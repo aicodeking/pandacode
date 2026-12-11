@@ -446,6 +446,7 @@ fn write_config(root: &Path, config: &Value) -> Option<AgentTemp> {
 }
 
 /// Who sent a request: the client's port, this server's port and the run's agent pid.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct Caller {
     port: u16,
     server_port: u16,

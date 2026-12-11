@@ -11,6 +11,7 @@ const MAX_VALUE: usize = 120;
 /// (`Refs::trim`); numbering continues, so an evicted ref fails instead of naming another element.
 const MAX_REFS: usize = 5_000;
 mod diff;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub use diff::diff;
 
 /// Containers that only add depth: their children are shown in their place.

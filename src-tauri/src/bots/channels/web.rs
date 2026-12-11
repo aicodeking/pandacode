@@ -67,6 +67,7 @@ pub(crate) fn channels_changed() {
 /// The list read last is reused while no channel was written since (`GENERATION`), so a
 /// computer call takes no store lock normally. Err when it must be read and cannot be: the
 /// caller treats the walls as unknown.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn public_urls(app: &tauri::AppHandle) -> crate::Result<Vec<String>> {
     static KEPT: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
     kept_or_read(&KEPT, &GENERATION, || {
@@ -78,6 +79,7 @@ pub fn public_urls(app: &tauri::AppHandle) -> crate::Result<Vec<String>> {
 
 /// `kept`'s list when it was read at the current `generation`, else `read` (kept on success
 /// under the generation seen before it ran, so a write during the read is read next time).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn kept_or_read(kept: &Mutex<Option<(u64, Vec<String>)>>, generation: &std::sync::atomic::AtomicU64, read: impl FnOnce() -> crate::Result<Vec<String>>) -> crate::Result<Vec<String>> {
     let now = generation.load(std::sync::atomic::Ordering::SeqCst);
     if let Some((_, urls)) = kept.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| *at == now) {
@@ -90,6 +92,7 @@ fn kept_or_read(kept: &Mutex<Option<(u64, Vec<String>)>>, generation: &std::sync
 
 /// Every channel's `publicUrl`; a row that cannot be read or parsed fails the whole read (the
 /// walls would be unknown).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn read_public_urls(db: &rusqlite::Connection) -> crate::Result<Vec<String>> {
     let mut query = db.prepare("SELECT config FROM bot_channels WHERE kind IN ('web','whatsapp')").map_err(|e| e.to_string())?;
     let configs = query.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;

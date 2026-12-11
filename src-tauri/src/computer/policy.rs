@@ -1,5 +1,6 @@
 //! Which apps agents may drive. Pure: matched by bundle id, so a renamed app keeps its rule.
 mod walk;
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub use walk::{wall_walk, WallNode};
 
 /// PandaCode's own bundle id (tauri.conf.json `identifier`).
