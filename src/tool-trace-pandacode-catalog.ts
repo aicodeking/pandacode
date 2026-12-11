@@ -2,14 +2,22 @@ import { ROW_TEXT } from './tool-text.ts';
 import { escape, icon } from './dom.ts';
 import { normalizeBoardName, sameBoardName } from './design-board-owner.ts';
 import { COMPLETE, basename, clip, field, kvTable, lines, resultCard, excerptCard, text, type Fields } from './tool-trace.ts';
+import { firstSentence, refusalReason } from './tool-trace-errors.ts';
 import {
-  action, actionCard, computerActRow, computerApp, computerAppRow, computerCard, artboard, artboardCard, assignments, beyond, bubble, chip, cloudCard, codeCard, commentCard, count, device, deviceCard, simDevice,
+  action, actionCard, artboard, artboardCard, assignments, beyond, bubble, chip, cloudCard, codeCard, commentCard, count, device, deviceCard, simDevice,
   directoryCard, directoryRow, dispatchCard, files, followupRow, host, isLocal, isObj, itemsCard, label, listCard, machine, machineCard, machines, manage,
   manageCard, messages, note, noteCard, noteRow, objects, pageCard, promptCard, prose, readCard, reportCard, rest, routeCard, routeRow, rowOnly,
   scheduleRow, sendRow, serverCard, shortId, shotCard, size, snapshotCard, subWorkersCard, subWorkersRow, summaryLead, task, taskCard, trackCard,
   worker, workerCount,
-  reportRow, computerHandoffRow, computerHandoffCard, computerSnapshotRow, type Out, type Row, type Spec,
+  reportRow, point, type Out, type Row, type Spec,
 } from './tool-trace-pandacode-parts.ts';
+
+/** Host computer use's catalog entries (tool-trace-computer.ts) load with its lazy UI (main.ts, the launcher) and are
+ *  added here by useComputerTrace (tool-trace-summary.ts); until then a computer call reads as a generic PandaCode tool,
+ *  and tool-trace.ts keeps its row out of its cache. That module imports nothing at run time: these are its helpers. */
+export const COMPUTER_HELPERS = { escape, clip, excerptCard, field, ROW_TEXT, firstSentence, refusalReason, count, isObj, objects, point };
+export type ComputerTraceHelpers = typeof COMPUTER_HELPERS;
+export const computerTraceReady = (): boolean => CATALOG.computer_act !== undefined;
 
 /** Row and card bodies too long for one catalog line. */
 type Verbs = [string, string];
@@ -231,20 +239,6 @@ export const CATALOG: Record<string, Spec> = {
     card: actionCard,
   },
   simulator_manage: { family: 'simulator', icon: 'phone', verbs: ['Managing', 'Managed'], row: manage('Simulator', device, 'phone'), card: manageCard },
-
-  computer_status: { family: 'computer', icon: 'monitor', verbs: ['Checking computer use', 'Checked computer use'] },
-  computer_snapshot: {
-    family: 'computer', icon: 'monitor', verbs: ['Reading', 'Read'],
-    row: computerSnapshotRow,
-    card: computerCard,
-  },
-  computer_act: { family: 'computer', icon: 'monitor', verbs: ['Acting', 'Acted'], row: computerActRow, card: computerCard },
-  computer_app: { family: 'computer', icon: 'monitor', verbs: ['Managing', 'Managed'], row: computerAppRow },
-  computer_handoff: {
-    family: 'computer', icon: 'monitor', verbs: ['Asking you to take over', 'Asked you to take over'],
-    row: computerHandoffRow,
-    card: computerHandoffCard,
-  },
 
   design_list: {
     family: 'design', icon: 'sketch', verbs: ['Listing artboards', 'Listed artboards'],

@@ -14,19 +14,20 @@ const HOOK = /^\s*(?:<tool_use_error>\s*)?(?:Hook\s+)?PreToolUse:[^\s:]+[\s:]/;
 const HOOK_LEAD = /^(?:Hook\s+)?PreToolUse:[^\s:]+(?: hook(?: error)?)?:?\s*(?:\[[^\]\n]{0,400}\]:?\s*)?/;
 /** PandaCode computer use leads every result that is not a real failure with a stable prefix (docs/computer-use.md):
  *  `Denied: ` (the user said no or let the prompt time out) reads as denied; `Not done: ` (stopped, turned off, handoff
- *  unfinished) is its own outcome, never a denial; `Refused: ` (a safety or policy refusal) reads as blocked. */
-const COMPUTER_DENIED = /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?Denied: /;
-const COMPUTER_NOT_DONE = /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?Not done: /;
-const COMPUTER_REFUSED = /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?Refused: /;
+ *  unfinished) is its own outcome, never a denial; `Refused: ` (a safety or policy refusal) reads as blocked. Those rules
+ *  and the Isolate agents hint load with computer use's rows (tool-trace-computer.ts, off the startup bundle) and register
+ *  here; until then such a result reads as a plain failure, and tool-trace.ts keeps its row out of the cache. */
+export type ComputerRules = { lead: RegExp; prefix: RegExp; isolationHint(output: string): string };
+let rules: ComputerRules | undefined;
+export function useComputerRules(registered: ComputerRules): void { rules = registered; }
 /** The prefixes are PandaCode computer use's contract only: any harness's name for a `pandacode_computer_*` tool
  *  (`mcp__pandacode__pandacode_computer_act`). A shell that prints `Refused: …`, or a call with no name, is a real failure. */
 const COMPUTER_TOOL = /pandacode_computer_/;
 export const computerTool = (name: string | undefined) => name !== undefined && COMPUTER_TOOL.test(name);
-const COMPUTER_LEAD = /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?(Refused|Denied|Not done): /;
 export type ComputerOutcome = 'Refused' | 'Denied' | 'Not done';
 /** A failed `pandacode_computer_*` call's own outcome lead, which its row keeps (`Not done: …`, never `Denied: …`). */
 export function computerOutcome(status: string, output: string, name?: string): ComputerOutcome | undefined {
-  return status === 'failed' && computerTool(name) ? COMPUTER_LEAD.exec(output)?.[1] as ComputerOutcome | undefined : undefined;
+  return status === 'failed' && computerTool(name) ? rules?.lead.exec(output)?.[1] as ComputerOutcome | undefined : undefined;
 }
 /** The user said no to the call (Claude Code's permission prompt, a harness's approval): `Denied: …`, quiet like a block. */
 const DENIED = [
@@ -46,17 +47,17 @@ export function stripToolError(output: string): string {
 export function isDeniedOutput(status: string, output: string, name?: string): boolean {
   if (status !== 'failed') return false;
   // PandaCode computer use (src-tauri/src/computer): its stable outcome prefixes, never its message texts.
-  return DENIED.some(pattern => pattern.test(output)) || (computerTool(name) && COMPUTER_DENIED.test(output));
+  return DENIED.some(pattern => pattern.test(output)) || computerOutcome(status, output, name) === 'Denied';
 }
 
 /** A computer call that stopped unfinished (`Not done: …`): neither denied nor a failure. */
 export function isNotDoneOutput(status: string, output: string, name?: string): boolean {
-  return status === 'failed' && computerTool(name) && COMPUTER_NOT_DONE.test(output);
+  return computerOutcome(status, output, name) === 'Not done';
 }
 
 /** A call refused before it ran: by a harness rule (`Blocked: …`) or by the user (a denied permission). */
 export function isBlockedOutput(status: string, output: string, name?: string): boolean {
-  return status === 'failed' && (BLOCKED.test(output) || HOOK.test(output) || (computerTool(name) && COMPUTER_REFUSED.test(output)) || isDeniedOutput(status, output, name) || isNotDoneOutput(status, output, name));
+  return status === 'failed' && (BLOCKED.test(output) || HOOK.test(output) || isDeniedOutput(status, output, name) || computerOutcome(status, output, name) !== undefined);
 }
 
 /** `Couldn't read` → `Blocked: read` (or `Denied: read`); a verb with no `Couldn't` lead (already an outcome) reads `Blocked: <verb>`. */
@@ -70,7 +71,6 @@ const PERMISSION = /^Permission to use (\S+) .*has been denied\b/s;
 /** A sentence ends at `. ` before a capital, never inside `e.g.`/`eg.` or a code span. */
 const SENTENCE_END = /(?<!\be\.g|\beg|\bi\.e)\.(?=\s+[A-Z]|\s*$)/;
 
-const COMPUTER_PREFIX = /^(?:Error:\s*)?(?:Refused|Denied|Not done):\s*/;
 const NO_PREFIX = /(?!)/;
 
 /** The first sentence of a text, skipping periods inside backticks. */
@@ -85,7 +85,7 @@ export function firstSentence(text: string): string {
 /** Computer use's prefixes are stripped only for a computer tool. With no name (a blocked call's card) only a leading one
  *  is: a refusal leads with it only for a computer tool, and a hook's `Denied: …` after its own lead keeps it. */
 export function refusalReason(output: string, name?: string): string {
-  const own = name === undefined || computerTool(name) ? COMPUTER_PREFIX : NO_PREFIX;
+  const own = (name === undefined || computerTool(name)) && rules ? rules.prefix : NO_PREFIX;
   const text = stripToolError(output).replace(own, '').replace(HOOK_LEAD, '').replace(/^(?:Error:\s*)?Blocked:\s*/, '');
   const permission = PERMISSION.exec(text);
   if (permission) return `Permission to use ${permission[1]} was denied.`;
@@ -151,17 +151,8 @@ export function editFailureReason(output: string): string {
   return clip(line.charAt(0).toLowerCase() + line.slice(1), REASON_WORDS);
 }
 
-/** macOS's answer when Isolate agents (computer use settings) keeps an agent out of a protected folder. Native reports
- *  `isolationActive` (macOS only, setting on) in `computer_status`; computer-busy.ts keeps this flag in step with it, so
- *  the hint never shows on Linux, in a VM or with the setting off. */
-const NOT_PERMITTED = /Operation not permitted/;
-export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.';
-let isolationActive = false;
-export function setIsolationActive(on: boolean): void { isolationActive = on; }
-/** The hint under a failed call's error when macOS refused it (`Operation not permitted`) under isolation; '' otherwise. */
-export function isolationHintHtml(output: string): string {
-  return isolationActive && NOT_PERMITTED.test(output.slice(0, 4000)) ? `<p class="tool-trace-note tool-trace-isolation-hint">${ISOLATION_HINT}</p>` : '';
-}
+/** The Isolate agents hint under a failed call's error (tool-trace-computer.ts); '' until computer use's rows load. */
+export function isolationHintHtml(output: string): string { return rules?.isolationHint(output) ?? ''; }
 
 /** The error's first line for a failed edit's card, above the diff it meant to make. */
 export function editFailureHtml(output: string): string {

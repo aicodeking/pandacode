@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { documentElement: { dataset: {} } };
+// Computer use's rows load lazily in the app (computer-ui.ts); register them as main.ts does.
+const { useComputerTrace } = await import('../src/tool-trace-summary.ts');
+useComputerTrace(await import('../src/tool-trace-computer.ts'));
 const { pandacodeTrace } = await import('../src/tool-trace-pandacode.ts');
 
 const act = step => { const trace = pandacodeTrace('computer_act', { app: 'Safari', actions: [step] }, '', false); return `${trace.verb} ${trace.object}`.trim(); };

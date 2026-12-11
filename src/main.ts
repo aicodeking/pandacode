@@ -82,7 +82,7 @@ import { installFlatLookFade } from './flat-look-fade';
 import { installPrewarm } from './prewarm';
 import { afterTypingQuiet, cancelStreamWork, endTypingBurst, scheduleStreamWork, typingQuietWait, typingRecently, typingSessionWait } from './stream-priority';
 import { $, button, escape, fileIcon, fileIconsReady, icon, isImeKey, markdown, markdownCache, markdownHtml, morph, showsHtml, type MarkdownOptions } from './dom';
-import { MORE_TURNS, PREFETCH_TURNS, ROWS_MARGIN, ROW_BUDGET, olderMargin, drawRows, markupCache, parseRow, rowsIntact, swapRowNodes, turnIds, untouchedFields, viewIndex, windowAnchor, windowShort, windowStart, type DrawnRow } from './transcript-rows';
+import { MORE_TURNS, PREFETCH_TURNS, ROWS_MARGIN, ROW_BUDGET, olderMargin, drawRows, markupCache, parseRow, rowsIntact, shedMarkup, swapRowNodes, turnIds, untouchedFields, viewIndex, windowAnchor, windowShort, windowStart, type DrawnRow } from './transcript-rows';
 import { LAZY_REPLY_CHARS, drawnFrom, lazyMarkdown, prepareMarkdown, touchedRows } from './transcript-window';
 import { leftRowsCache, leftViews, mountTileWindows, mountTranscriptView } from './transcript-view';
 import { botAvatarHtml } from './bot-avatars';
@@ -98,7 +98,7 @@ import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup,
 import { mergeSavedActivity, savedHasTool } from './live-restore';
 import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
-import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
+import { computerDrawnEarly, describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
 import type { DesignChange } from './design-host';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
@@ -168,6 +168,7 @@ import type { SlashCommand } from './slash-commands';
 /** Matches skill-manager-model.ts `SKILLS_CHANGED_EVENT` without pulling that module into startup. */
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
+import { useComputerTrace } from './tool-trace-summary';
 import { APPS_AVAILABLE_EVENT, appsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
@@ -12219,14 +12220,16 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   afterBootPaint(() => call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   afterBootPaint(ensureDefaultTeam);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
-  // Lazy so the computer prompts stay out of the startup bundle; their listeners register asynchronously either way.
-  // Installed in this order once all three load: the busy chip observes the handoff dialog, which must exist first.
+  // Computer use's UI loads off the startup bundle. Computer tool rows drawn before it registers (generic rows) are drawn again;
+  // the prompts install in this order, as the busy chip observes the handoff dialog.
   const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
-  void Promise.all([import('./computer-approval'), import('./computer-handoff'), import('./computer-busy')]).then(([approval, handoff, busy]) => {
-    approval.installComputerApproval(taskTitle);
-    handoff.installComputerHandoff(taskTitle);
-    busy.installComputerBusy(notifyError);
-  }).catch(error => console.error('Computer use prompts unavailable.', error));
+  void import('./computer-ui').then(ui => {
+    useComputerTrace(ui.trace);
+    if (computerDrawnEarly()) { shedMarkup(new Set()); renderTranscript(true); }
+    ui.installComputerApproval(taskTitle);
+    ui.installComputerHandoff(taskTitle);
+    ui.installComputerBusy(notifyError);
+  }).catch(error => console.error('Computer use UI unavailable.', error));
   // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
   listening.push(subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
   // A dropped or lagged event stream may have missed anything: reload the list, the open thread and its queue.

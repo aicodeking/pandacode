@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { documentElement: { dataset: {} } };
+// Computer use's rows load lazily in the app (computer-ui.ts); register them as main.ts does.
+const { useComputerTrace } = await import('../src/tool-trace-summary.ts');
+useComputerTrace(await import('../src/tool-trace-computer.ts'));
 const { pandacodeTrace, pandacodeFamily } = await import('../src/tool-trace-pandacode.ts');
 
 const row = (tool, fields, output = '', running = false) => {
@@ -225,10 +228,10 @@ test('r15: a failed handoff, and refused snapshot and app rows, lead with the ou
   const { describeTool } = await import('../src/tool-trace.ts');
   const d = (tool, fields, output) => { const t = describeTool({ name: `mcp__pandacode__pandacode_computer_${tool}`, input: JSON.stringify(fields), status: 'failed', output }); return `${t.verb} ${t.object}`; };
   assert.equal(d('handoff', { reason: 'Sign in' }, 'Not done: Computer use was turned off in Settings.'), 'Not done: Computer use was turned off in Settings.');
-  // The catalog's computer_snapshot entry must use computerSnapshotRow (outside this worker's scope); the row itself:
-  const { computerSnapshotRow } = await import('../src/tool-trace-pandacode-parts.ts');
-  const snap = computerSnapshotRow({ app: 'Keychain Access' }, { json: undefined, obj: {}, text: 'Refused: Keychain Access is protected.' });
-  assert.equal(`${snap.verbs[1]} ${snap.object}`, 'Refused: Keychain Access is protected. (in Keychain Access)');
+  // The catalog's computer_snapshot entry (tool-trace-computer.ts) uses its refused row:
+  const { pandacodeTrace: trace } = await import('../src/tool-trace-pandacode.ts');
+  const snap = trace('computer_snapshot', { app: 'Keychain Access' }, 'Refused: Keychain Access is protected.', false);
+  assert.equal(`${snap.verb} ${snap.object}`, 'Refused: Keychain Access is protected. (in Keychain Access)');
   assert.equal(d('app', { action: 'launch', app: 'Keychain Access' }, 'Refused: Keychain Access is protected.'), 'Refused: Keychain Access is protected. (in Keychain Access)');
   assert.equal(d('app', { action: 'quit', app: 'Mail' }, 'Denied: You denied Mail.'), 'Denied: You denied Mail. (in Mail)');
   assert.equal(d('app', { action: 'quit', app: 'Mail' }, 'Not done: The user stopped computer use.'), 'Not done: The user stopped computer use. (in Mail)');

@@ -14,6 +14,8 @@ type Options = {
   /** Whether running Mac apps may join the list (a local task); app-mentions.ts still checks computer use itself. */
   apps?(): boolean;
 };
+/** The running-app search (and its group labels), once the picker has loaded it. */
+let appSearch: typeof import('./app-mention-search') | undefined;
 /** Files shown before the Apps group when the query does not start an app's name, so apps stay reachable. */
 const FILES_BEFORE_APPS = 8;
 type Token = { start: number; end: number; query: string };
@@ -154,21 +156,8 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
       row.disabled = loading;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
     }
-    // Labels: "Apps" over the apps, and "Files" (or "More files") over the files that follow them. A listbox holds only
-    // options, so the label is hidden from AT and each option of its run names it with aria-describedby instead.
-    for (const row of rows.values()) row.removeAttribute('aria-describedby');
-    const label = (text: string, from: number, to: number) => {
-      const group = document.createElement('div'); group.className = 'file-mention-group'; group.setAttribute('aria-hidden', 'true');
-      group.id = `${list.id}-group-${from}`; group.textContent = text;
-      list.insertBefore(group, rows.get(files[from].path)!);
-      for (const file of files.slice(from, to)) rows.get(file.path)!.setAttribute('aria-describedby', group.id);
-    };
-    const firstApp = files.findIndex(file => file.app);
-    if (firstApp >= 0) {
-      const after = files.findIndex((file, index) => index > firstApp && !file.app);
-      if (after >= 0) label(firstApp ? 'More files' : 'Files', after, files.length);
-      label('Apps', firstApp, after >= 0 ? after : files.length);
-    }
+    // App rows exist only once app-mention-search.ts has loaded: it labels their groups.
+    appSearch?.labelGroups(list, files, rows);
     setActive(visible.has(active) ? active : files[0]?.path ?? '');
     list.setAttribute('aria-busy', String(loading));
     const apps = files.filter(file => file.app).length, references = files.filter(file => file.mention && !file.app).length;
@@ -186,7 +175,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     const current = () => !disposed && opened && ticket === generation && key === options.contextKey();
     // Running apps join only while host computer use is on. Both lookups settle before the list renders, so apps
     // never slide in under the pointer, and a failed file search still lists them; an older query is dropped by the ticket.
-    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? import('./app-mention-search').then(module => module.appMentions(value)) : null]);
+    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? import('./app-mention-search').then(module => (appSearch = module).appMentions(value)) : null]);
     if (!current()) return;
     const apps = looked.status === 'fulfilled' ? looked.value?.apps ?? [] : [];
     let found: MentionEntry[] = [];

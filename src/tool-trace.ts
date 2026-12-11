@@ -1,11 +1,12 @@
 import type { ToolActivity } from './types';
 import { brandFor } from './trace-brands.ts';
 import { pandacodeTool, pandacodeTrace } from './tool-trace-pandacode.ts';
+import { computerTraceReady } from './tool-trace-pandacode-catalog.ts';
 import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { parseFields, type Fields } from './tool-fields.ts';
 import { ROW_TEXT, basename, clip, lines, strings, unwrapHarness } from './tool-text.ts';
 import {
-  blockedVerb, computerOutcome, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
+  blockedVerb, computerOutcome, computerTool, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
 } from './tool-trace-errors.ts';
 import { exitCode, missingProgram, neverStarted, searchFoundNothing, unknownToolName, type ExitAnswer } from './tool-trace-outcome.ts';
 import {
@@ -649,9 +650,15 @@ function dropTraces(input: string): void {
   traceCacheChars -= entryChars(input, entries);
 }
 
+let drewComputerEarly = false;
+/** Whether a computer call was described before computer use's rows registered, so the window must draw it again. */
+export const computerDrawnEarly = (): boolean => drewComputerEarly;
+
 export function describeTool(raw: Tool): Trace {
   const same = (entry: CachedTrace): boolean => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output;
   if (largeTrace && largeTrace.input === raw.input && same(largeTrace)) return largeTrace.trace;
+  // A computer call drawn before its rows load (tool-trace-computer.ts) is not kept: the redraw once they register reads it in full.
+  if (computerTool(raw.name) && !computerTraceReady()) { drewComputerEarly = true; return Object.freeze(traceOf(raw)); }
   const hits = TRACE_CACHE.get(raw.input) ?? [];
   const hit = hits.find(same);
   if (hit) return hit.trace;

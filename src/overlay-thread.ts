@@ -14,6 +14,8 @@ import { attachToolImages } from './tool-image-viewer';
 import type { ToolImageLoader } from './tool-images';
 // The viewer's own styles; under `is-launcher` they also carry the tokens motion.css and design-system.css give the app.
 import './tool-trace.css';
+/** The launcher registers computer tool rows (tool-trace-computer.ts) through this, so it never imports the catalog itself. */
+export { useComputerTrace } from './tool-trace-summary';
 import './tool-cards.css';
 import './tool-images.css';
 

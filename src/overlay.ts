@@ -101,7 +101,8 @@ async function openThread(task: OverlayTask): Promise<void> {
   host.querySelector<HTMLElement>('.launcher-home')!.hidden = true;
   const threadHost = host.querySelector<HTMLElement>('.launcher-thread')!;
   threadHost.hidden = false;
-  threadLoading ??= import('./overlay-thread').then(({OverlayThreadView}) => threadView = new OverlayThreadView(threadHost,backToAgents, opened => { selectedTask = opened; }));
+  // Computer tool rows (tool-trace-computer.ts) register before the thread draws.
+  threadLoading ??= Promise.all([import('./overlay-thread'), import('./tool-trace-computer')]).then(([{OverlayThreadView, useComputerTrace}, computer]) => (useComputerTrace(computer), threadView = new OverlayThreadView(threadHost,backToAgents, opened => { selectedTask = opened; })));
   try {
     const view = await threadLoading;
     if (request !== threadRequest || !visible) return;

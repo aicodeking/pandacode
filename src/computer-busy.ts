@@ -2,7 +2,7 @@ import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { isImeKey } from './dom';
 import { errorText } from './error-text';
-import { setIsolationActive } from './tool-trace-errors.ts';
+import { setIsolationActive } from './tool-trace-computer.ts';
 import { type Busy, appList, busyShortText, busyText, busyTitle, HAND_BACK_HELP, handBackHelp, heldShortText, heldText, STOP_HELP, TAKE_OVER_HELP } from './computer-busy-text.ts';
 export { busyText, busyShortText, busyTitle, heldShortText, heldText, HAND_BACK_HELP, STOP_HELP, TAKE_OVER_HELP };
 

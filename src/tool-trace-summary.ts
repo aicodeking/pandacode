@@ -3,8 +3,9 @@ import { brandFor } from './trace-brands.ts';
 import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { pandacodeFamily, pandacodeTool } from './tool-trace-pandacode.ts';
 import { browserScreenshot, shellSummaryNoun, specialSummaryNoun } from './tool-trace-intent.ts';
-import type { Tool, TraceKind } from './tool-trace.ts';
-import { isNotDoneOutput } from './tool-trace-errors.ts';
+import type { Fields, Tool, TraceKind } from './tool-trace.ts';
+import { isNotDoneOutput, useComputerRules } from './tool-trace-errors.ts';
+import { CATALOG, COMPUTER_HELPERS } from './tool-trace-pandacode-catalog.ts';
 import {
   describeTool, failedVerb, kindIcon, kindNouns, mcpAction, mcpParts, shellCommand, toolBlocked, toolDenied, toolFailed, toolInterrupted, traceIcon,
   traceKind, toolUnavailable,
@@ -38,7 +39,6 @@ const FAMILY_NOUNS: Record<string, Noun> = {
   task: ['Making', 'Made', 'task update', 'task updates'],
   vm: ['Using', 'Used', 'the VM', 'the VM'],
   simulator: ['Using', 'Used', 'the simulator', 'the simulator'],
-  computer: ['Using', 'Used', 'the computer', 'the computer'],
   design: ['Making', 'Made', 'design edit', 'design edits'],
   browser: ['Using', 'Used', 'preview tool', 'preview tools'],
   cloud: ['Running', 'Ran', 'cloud command', 'cloud commands'],
@@ -54,21 +54,26 @@ const TOOL_NOUNS: Record<string, Noun> = {
   // Begin and complete are one bookkeeping act, counted without a number.
   track_files: ['Tracking', 'Tracked', '', 'file changes'],
   title: ['Naming', 'Named', '', 'the task'],
-  computer_handoff: ['Asking', 'Asked', '', 'you to take over'],
 };
 const UNAVAILABLE: Noun = ['Asking for', 'Asked for', 'unavailable tool', 'unavailable tools'];
 const WEB: Noun = ['Searching', 'Searched', 'search', 'searches'];
 /** Nouns that read as repeats rather than counts: `Ran tests`, `Ran tests twice`, `Used the simulator 3 times`. */
 const REPEATED: Record<string, string> = {
-  test: 'tests', install: 'packages', simulator: 'the simulator', vm: 'the VM', computer: 'the computer', team: 'with the team', web: 'the web',
+  test: 'tests', install: 'packages', simulator: 'the simulator', vm: 'the VM', team: 'with the team', web: 'the web',
 };
 /** Screenshots of a simulator, VM or browser count with the images an agent viewed. */
 const SCREENSHOT_TOOLS = /^(?:vm_screenshot|simulator_screenshot|capture_browser|jev_screenshot)$/;
-/** A computer snapshot is a text tree unless it asked for a screenshot; an act batch is an image only with `screenshot: true`. */
-function screenshotSnapshot(own: string, tool: Tool): boolean {
-  const input = fieldsOf(tool.input);
-  if (own === 'computer_act') return input.screenshot === true;
-  return own === 'computer_snapshot' && /^(?:screenshot|both)$/.test(String(input.mode ?? ''));
+/** Host computer use's screenshot rule, nouns, catalog entries and outcome rules load with its lazy UI
+ *  (tool-trace-computer.ts) and register here: main.ts, the launcher and the gallery call this once it loads. */
+let computerScreenshot: ((own: string, input: Fields) => boolean) | undefined;
+export function useComputerTrace(module: typeof import('./tool-trace-computer.ts')): void {
+  useComputerRules(module.computerRules);
+  if (CATALOG.computer_act) return;
+  Object.assign(CATALOG, module.computerTrace(COMPUTER_HELPERS));
+  FAMILY_NOUNS.computer = module.computerNouns.family;
+  TOOL_NOUNS.computer_handoff = module.computerNouns.handoff;
+  REPEATED.computer = module.computerNouns.repeated;
+  computerScreenshot = module.computerScreenshot;
 }
 
 function joinPhrases(parts: string[]): string {
@@ -79,7 +84,7 @@ function joinPhrases(parts: string[]): string {
 function mcpNoun(tool: Tool): SummaryNoun | undefined {
   const own = pandacodeTool(tool.name) ?? '';
   if (TOOL_NOUNS[own]) return { key: own, noun: TOOL_NOUNS[own] };
-  if (SCREENSHOT_TOOLS.test(own) || screenshotSnapshot(own, tool) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
+  if (SCREENSHOT_TOOLS.test(own) || computerScreenshot?.(own, fieldsOf(tool.input)) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
   const family = pandacodeFamily(tool.name);
   if (family && FAMILY_NOUNS[family]) return { key: family, noun: FAMILY_NOUNS[family] };
   const action = mcpAction(mcpParts(tool.name).tool);
