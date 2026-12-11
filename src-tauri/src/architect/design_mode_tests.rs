@@ -2602,6 +2602,8 @@ fn switching_to_design_only_stops_and_abandons_incompatible_workers_and_non_plan
             admitted_checkout_token: None,
             score_nudged: false,
             wrote_at: now,
+            queue_reason: None,
+            queued_since: None,
         });
         team.workers.iter_mut().for_each(|w| {
             if w.id == *imp_id || w.id == *ro_id || w.id == *var_id {

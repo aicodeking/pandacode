@@ -989,6 +989,8 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
             design: None,
             score_nudged: false,
             wrote_at: 0,
+            queue_reason: None,
+            queued_since: None,
             tool_catalog_version: 0,
             admitted_checkout_token: None,
         });

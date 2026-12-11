@@ -1026,6 +1026,8 @@ fn worker(id: &str, status: &str, files: &[&str], depends: &[&str]) -> Worker {
         admitted_checkout_token: None,
         score_nudged: false,
         wrote_at: 0,
+        queue_reason: None,
+        queued_since: None,
     }
 }
 #[test]
@@ -1056,6 +1058,84 @@ fn worker_summaries_explain_queue_reservations_and_access() {
     assert_eq!(summaries(&team, 0, None)["workers"][3]["queueReason"], "Waiting for an available worker slot");
     team.workers[0].status = "completed".into();
     assert_eq!(summaries(&team, 0, None)["workers"][1]["queueReason"], Value::Null);
+}
+#[test]
+fn save_persists_queue_reason_and_queued_since_for_blocked_workers() {
+    let (store, mut team) = fixture();
+    team.workers = vec![
+        worker("editor", "running", &["src"], &[]),
+        worker("blocked", "queued", &["src/main.rs"], &[]),
+        worker("dependent", "queued", &["tests"], &["editor"]),
+        worker("free", "queued", &["docs"], &[]),
+    ];
+    save(&store, &mut team).unwrap();
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&team.session_id],
+        |r| r.get(0),
+    ).unwrap();
+    let saved: Value = serde_json::from_str(&content).unwrap();
+    let workers = saved["workers"].as_array().unwrap();
+    assert_eq!(workers[1]["queueReason"], "Waiting for editor to finish editing shared files");
+    assert!(workers[1]["queuedSince"].as_i64().unwrap() > 0);
+    assert_eq!(workers[2]["queueReason"], "Waiting for a dependency");
+    assert!(workers[2]["queuedSince"].as_i64().unwrap() > 0);
+    assert_eq!(workers[3].get("queueReason"), None);
+    assert_eq!(workers[3].get("queuedSince"), None);
+    // The stamp is on the in-memory team too, and it survives a reload (additive decode).
+    assert_eq!(
+        team.workers[1].queue_reason.as_deref(),
+        Some("Waiting for editor to finish editing shared files")
+    );
+    let reloaded = load(&store, &team.session_id).unwrap().unwrap();
+    assert_eq!(
+        reloaded.workers[1].queue_reason.as_deref(),
+        Some("Waiting for editor to finish editing shared files")
+    );
+    assert!(reloaded.workers[1].queued_since.unwrap() > 0);
+}
+#[test]
+fn save_clears_the_persisted_queue_reason_once_the_worker_is_admitted() {
+    let (store, mut team) = fixture();
+    team.workers = vec![
+        worker("editor", "running", &["src"], &[]),
+        worker("blocked", "queued", &["src/main.rs"], &[]),
+    ];
+    save(&store, &mut team).unwrap();
+    let first = team.workers[1].queued_since;
+    assert!(first.is_some());
+    // Re-saving an unchanged block keeps the same timestamp.
+    save(&store, &mut team).unwrap();
+    assert_eq!(team.workers[1].queued_since, first);
+    // Admitting the worker clears both fields from the snapshot JSON.
+    team.workers[0].status = "completed".into();
+    team.workers[1].status = "running".into();
+    save(&store, &mut team).unwrap();
+    assert_eq!(team.workers[1].queue_reason, None);
+    assert_eq!(team.workers[1].queued_since, None);
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&team.session_id],
+        |r| r.get(0),
+    ).unwrap();
+    let saved: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(saved["workers"][1].get("queueReason"), None);
+    assert_eq!(saved["workers"][1].get("queuedSince"), None);
+}
+#[test]
+fn worker_summaries_fall_back_to_the_persisted_queue_reason() {
+    let (_, mut team) = fixture();
+    team.workers = vec![worker("stale", "queued", &[], &[])];
+    team.workers[0].queue_reason = Some("Waiting for a dependency".into());
+    // The live computation sees no gate, so the persisted reason fills in.
+    assert_eq!(summaries(&team, 0, None)["workers"][0]["queueReason"], "Waiting for a dependency");
+    // Live values stay primary over a stale persisted reason.
+    team.workers.push(worker("editor", "running", &["src"], &[]));
+    team.workers[0].files = vec!["src/main.rs".into()];
+    assert_eq!(
+        summaries(&team, 0, None)["workers"][0]["queueReason"],
+        "Waiting for editor to finish editing shared files"
+    );
 }
 #[test]
 fn independent_workers_are_eligible_but_dependencies_and_overlaps_wait() {
