@@ -1,7 +1,8 @@
 name: Mobile release (unsigned IPA)
 # Builds an unsigned PandaCode.ipa on a macOS runner, publishes it as a GitHub Release
-# tagged ios-v<version>, and rewrites appstore/source.json so the SideStore/AltStore
-# source names the newest build. SideStore and AltStore sign the IPA with the user's
+# tagged ios-v<version> (never marked latest: releases/latest belongs to the desktop
+# app's updater), attaches the regenerated appstore/source.json to it, and opens a PR
+# that updates the committed copy so the SideStore/AltStore source names the newest build. SideStore and AltStore sign the IPA with the user's
 # own Apple ID on install. See docs/app-store/sideloading.md.
 on:
   push:
@@ -20,8 +21,9 @@ on:
         description: 'Create the GitHub Release and update appstore/source.json'
         type: boolean
         default: false
+# Read-only by default; only the publish job may write.
 permissions:
-  contents: write
+  contents: read
 jobs:
   ipa:
     runs-on: macos-latest
@@ -31,8 +33,13 @@ jobs:
       # shows which value is missing on its sign-in screen.
       EXPO_PUBLIC_PANDACODE_RELAY_URL: ${{ vars.PANDACODE_RELAY_URL }}
       EXPO_PUBLIC_PANDACODE_GITHUB_CLIENT_ID: ${{ vars.PANDACODE_GITHUB_CLIENT_ID }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.build.outputs.build }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
@@ -43,8 +50,10 @@ jobs:
         run: npm ci
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          version="${{ inputs.version }}"
+          version="$INPUT_VERSION"
           if [ -z "$version" ]; then
             version=$(node -p "require('./mobile/app.json').expo.version")
           fi
@@ -60,8 +69,10 @@ jobs:
         run: npx expo prebuild --platform ios --no-install --clean
       - name: Resolve build number
         id: build
+        env:
+          INPUT_BUILD: ${{ inputs.build }}
         run: |
-          build="${{ inputs.build }}"
+          build="$INPUT_BUILD"
           if [ -z "$build" ]; then
             plist="mobile/ios/PandaCode/Info.plist"
             if [ -f "$plist" ]; then
@@ -102,11 +113,14 @@ jobs:
           cp "$RUNNER_TEMP/ipa/PandaCode.ipa" PandaCode.ipa
           shasum -a 256 PandaCode.ipa > PandaCode.ipa.sha256
       - name: Write the SideStore source
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.build.outputs.build }}
         run: |
           node scripts/release/mobile-source.mjs \
             --repository "$GITHUB_REPOSITORY" \
-            --version "${{ steps.version.outputs.version }}" \
-            --build "${{ steps.build.outputs.build }}" \
+            --version "$VERSION" \
+            --build "$BUILD" \
             --date "$(date -u +%F)" \
             --size "$(stat -f%z PandaCode.ipa)" \
             --output appstore/source.json
@@ -119,13 +133,30 @@ jobs:
             appstore/source.json
           if-no-files-found: error
           retention-days: 14
+  publish:
+    needs: ipa
+    if: github.ref_type == 'tag' || inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that writes: the release, and a branch plus PR for appstore/source.json.
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.ipa.outputs.version }}
+      BUILD: ${{ needs.ipa.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pandacode-mobile-${{ needs.ipa.outputs.version }}
+          path: ${{ runner.temp }}/mobile
       - name: Publish the release
-        if: github.ref_type == 'tag' || inputs.publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.build.outputs.build }}
         run: |
+          cd "$RUNNER_TEMP/mobile"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Unsigned PandaCode mobile $VERSION (build $BUILD) IPA, built from source by
           .github/workflows/mobile-release.yml. SideStore or AltStore signs it with your
@@ -134,21 +165,28 @@ jobs:
           if gh release view "ios-v$VERSION" >/dev/null 2>&1; then
             gh release upload "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json --clobber
           else
+            # Never latest: the desktop updater reads releases/latest/download/latest.json.
             gh release create "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json \
-              --title "PandaCode mobile $VERSION (build $BUILD)" --notes-file "$RUNNER_TEMP/notes.md"
+              --latest=false --title "PandaCode mobile $VERSION (build $BUILD)" --notes-file "$RUNNER_TEMP/notes.md"
           fi
-      - name: Commit the updated source
-        if: github.ref_type == 'tag' || inputs.publish
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.build.outputs.build }}
+      - name: Open a PR for the updated source
+        # A PR, not a push to main: main only moves through reviewed commits with CI.
         run: |
-          if [ -z "$(git status --porcelain appstore/source.json)" ]; then
-            echo "appstore/source.json is unchanged."
+          cp "$RUNNER_TEMP/mobile/appstore/source.json" appstore/source.json
+          if git diff --quiet -- appstore/source.json; then
+            echo "appstore/source.json is unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          branch="appstore-source/ios-v$VERSION-$BUILD"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add appstore/source.json
-          git commit -m "chore: update SideStore source for $VERSION (build $BUILD) [skip ci]"
-          git push origin HEAD:main || echo "::warning::Could not push appstore/source.json to main; update it manually."
+          git add -- appstore/source.json
+          git commit -m "chore: update SideStore source for $VERSION (build $BUILD)"
+          git push --force origin "HEAD:refs/heads/$branch"
+          if ! url=$(gh pr create --base main --head "$branch" \
+            --title "chore: update SideStore source for $VERSION (build $BUILD)" \
+            --body "Points appstore/source.json at the ios-v$VERSION release (build $BUILD). The same file is attached to that release."); then
+            echo "::warning::Could not open a PR for $branch; open it manually."
+            exit 0
+          fi
+          echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
