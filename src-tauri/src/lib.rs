@@ -111,6 +111,7 @@ mod terminal_preferences;
 mod turn_changes;
 mod usage_keychain;
 mod usage_ledger;
+mod user_css;
 mod workspace;
 mod worker_approvals;
 mod run_requests;
@@ -10635,6 +10636,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         reorder_sessions,
         get_task,
         configure_window_appearance,
+        user_css::user_stylesheet_read,
         create_session,
         create_board_task,
         update_task_details,

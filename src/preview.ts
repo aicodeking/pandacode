@@ -1802,6 +1802,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     send: async (sessionId, text) => { await invoke('send_message', { sessionId, text }); },
   });
   if (command.startsWith('tray_')) return trayCommand(command, args) as T;
+  // Sample custom stylesheet (#637): a file exists, with a rule the preview can draw.
+  if (command === 'user_stylesheet_read') return { path: '/home/you/.local/share/ai.pandacode.desktop/user.css', exists: true, bytes: 56, css: '/* Browser preview sample. */\n.preview-note{color:inherit}' } as T;
   // An if chain, not a switch: specs patch the first command switch in this file to record calls.
   if (command.startsWith('agents_dock_')) return previewAgentsDock<T>(command, args);
   if (command.startsWith('bambooed_')) return previewBambooed(command) as T;

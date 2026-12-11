@@ -2214,6 +2214,9 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "cloud_disconnect", "cloud_set_inherit_environment", "cloud_setup_sandboxes", "cloud_instabox_images",
     "cloud_instabox_set_image", "cloud_machines", "cloud_create", "cloud_power", "cloud_frame", "cloud_input",
     "themes_list", "theme_import", "theme_install", "theme_remove", "token_saver_tools", "token_saver_install",
+    // Reads one fixed file in the app data directory, sanitized in Rust and again before injection:
+    // CSS only, no script, no network. A tab should show the same stylesheet the desktop does.
+    "user_stylesheet_read",
     "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
     "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
     "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
