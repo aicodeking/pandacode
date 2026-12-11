@@ -174,6 +174,29 @@ pub(in crate::memory_release) fn release_method(
     }
 }
 
+/// `release_method` for a page that may be on screen. Suspension discards the page's painted layers until
+/// WebKit repaints, which shows as a white flash of the whole window, so a visible page never suspends: it takes
+/// pool GC when the scope allows it and otherwise waits (`Skip::Visible`) until it is hidden or covered.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(in crate::memory_release) fn page_release_method(
+    visible: bool,
+    shutting_down: bool,
+    rearmed: bool,
+    suspend: bool,
+    gc: bool,
+    main_only: bool,
+) -> Result<ReleaseMethod, Skip> {
+    if !visible {
+        release_method(shutting_down, rearmed, suspend, gc, main_only)
+    } else if shutting_down {
+        Err(Skip::Shutdown)
+    } else if gc && pool_gc_allowed(shutting_down, main_only) {
+        Ok(ReleaseMethod::Gc)
+    } else {
+        Err(Skip::Visible)
+    }
+}
+
 /// Runs one release attempt: aborts if shutdown is set before shedding or during `SHED_GRACE`,
 /// then rechecks scope (`scope_now`) before dispatching to any web view.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
