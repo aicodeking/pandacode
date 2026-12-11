@@ -279,10 +279,20 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
   };
   const unlisten: (() => void)[] = [];
   let disposed = false;
-  for (const [name, callback] of [['computer-handoff', enqueue], ['computer-handoff-done', settled]] as const) {
-    void listen(name, callback).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
-      .catch(error => console.warn('Computer use handoffs unavailable.', error));
-  }
+  // After a reload (or an event sent before this chunk loaded) no event shows a waiting handoff: native lists them in
+  // `computer_status().handoffs`. Events are held until that list is applied and replayed on top (as for approvals).
+  let early: (() => void)[] | null = [];
+  const held = (callback: (event: unknown) => void) => (event: unknown) => { if (early) early.push(() => callback(event)); else callback(event); };
+  const listening = ([['computer-handoff', enqueue], ['computer-handoff-done', settled]] as const).map(([name, callback]) =>
+    listen(name, held(callback)).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
+      .catch(error => console.warn('Computer use handoffs unavailable.', error)));
+  void Promise.all(listening).then(() => call<{ handoffs?: unknown }>('computer_status', {})).then(status => {
+    if (!disposed && Array.isArray(status?.handoffs)) status.handoffs.forEach(enqueue);
+  }).catch(error => console.warn('Computer use handoffs: status unavailable.', error)).finally(() => {
+    const replay = early ?? [];
+    early = null;
+    if (!disposed) replay.forEach(run => run());
+  });
   return () => {
     disposed = true; unlisten.forEach(stop => stop());
     clearInterval(ticker); clearTimeout(expiredTimer); clearTimeout(guardTimer);

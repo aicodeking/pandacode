@@ -17,8 +17,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(280);
 pub const MAX_REASON: usize = 300;
 const DONE: &str = "computer-handoff-done";
 
-/// Handoff id → (session, the waiting call's sender).
-type Map = HashMap<String, (String, oneshot::Sender<bool>)>;
+/// Handoff id → (session, the waiting call's sender, the `computer-handoff` payload).
+type Map = HashMap<String, (String, oneshot::Sender<bool>, Value)>;
 static PENDING: Mutex<Option<Map>> = Mutex::new(None);
 
 fn pending() -> std::sync::MutexGuard<'static, Option<Map>> {
@@ -59,13 +59,14 @@ impl Drop for Waiting {
 fn open(session: &str, emit: Emit, payload: impl FnOnce(&str) -> Value) -> Result<(Waiting, oneshot::Receiver<bool>), String> {
     let mut guard = pending();
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.values().any(|(owner, _)| owner == session) {
+    if map.values().any(|(owner, ..)| owner == session) {
         return Err("A handoff is already waiting for the user in this task; wait for it to end before asking again.".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
     let (sender, receiver) = oneshot::channel();
-    map.insert(id.clone(), (session.to_string(), sender));
-    emit("computer-handoff", payload(&id));
+    let payload = payload(&id);
+    map.insert(id.clone(), (session.to_string(), sender, payload.clone()));
+    emit("computer-handoff", payload);
     Ok((Waiting { id, emit }, receiver))
 }
 
@@ -109,7 +110,7 @@ async fn request_with<A: FnOnce()>(emit: &Emit, session: &str, target: Option<St
 }
 
 pub fn answer(emit: &Emit, id: &str, done: bool) -> Result<(), String> {
-    let (_, sender) = pending().as_mut().and_then(|m| m.remove(id)).ok_or("This handoff is no longer pending.")?;
+    let (_, sender, _) = pending().as_mut().and_then(|m| m.remove(id)).ok_or("This handoff is no longer pending.")?;
     let _ = sender.send(done);
     emit(DONE, json!({"id": id}));
     Ok(())
@@ -118,16 +119,22 @@ pub fn answer(emit: &Emit, id: &str, done: bool) -> Result<(), String> {
 /// Ends every handoff (computer use was turned off). The senders are dropped, not
 /// answered, so each waiting call ends as stopped, never as "the user did not finish".
 pub fn end_all(emit: &Emit) {
-    let all: Vec<(String, (String, oneshot::Sender<bool>))> = pending().as_mut().map(|m| m.drain().collect()).unwrap_or_default();
+    let all = pending().take().unwrap_or_default();
     for (id, _closed) in all {
         emit(DONE, json!({"id": id}));
     }
 }
 
+/// The `computer-handoff` payloads waiting now: a window that loads after the event (a
+/// reload) shows them from `computer_status`.
+pub fn shown() -> Vec<Value> {
+    pending().as_ref().map(|m| m.values().map(|(_, _, payload)| payload.clone()).collect()).unwrap_or_default()
+}
+
 #[cfg(test)]
 pub(super) fn waiting_for_test(id: &str) -> oneshot::Receiver<bool> {
     let (sender, receiver) = oneshot::channel();
-    pending().get_or_insert_with(HashMap::new).insert(id.into(), (id.into(), sender));
+    pending().get_or_insert_with(HashMap::new).insert(id.into(), (id.into(), sender, json!({"id": id})));
     receiver
 }
 
@@ -194,13 +201,30 @@ mod tests {
         let call = request_with(&emit, "early-drop", None, "Sign in".into(), &never, TIMEOUT, lookup);
         assert!(tokio::time::timeout(Duration::from_millis(30), call).await.is_err(), "dropped during the lookup");
         assert!(events.lock().unwrap().is_empty(), "no handoff shown, so no done event either: {:?}", events.lock().unwrap());
-        assert!(pending().as_ref().is_none_or(|m| m.values().all(|(owner, _)| !owner.starts_with("early-"))));
+        assert!(pending().as_ref().is_none_or(|m| m.values().all(|(owner, ..)| !owner.starts_with("early-"))));
         let bounced = std::cell::Cell::new(false);
         let call = request_with(&emit, "early-shown", None, "Sign in".into(), &never, Duration::from_millis(20), async { ((None, "Agent".to_string()), || bounced.set(true)) });
         assert_eq!(call.await.unwrap(), Outcome::TimedOut);
         let events = events.lock().unwrap();
         assert_eq!((events[0].0.as_str(), events[1].0.as_str()), ("computer-handoff", DONE), "shown, then done");
         assert!(bounced.get(), "the Dock bounces once it is on screen");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_handoff_is_listed_for_a_reloaded_window_until_it_ends() {
+        let _serial = PENDING_TESTS.lock().await;
+        let (emit, events) = recorder();
+        let (waiting, _receiver) = open("replay-handoff", emit.clone(), |id| json!({"id": id, "app": "Safari"})).unwrap();
+        let id = waiting.id.clone();
+        let event = events.lock().unwrap()[0].1.clone();
+        assert_eq!(shown().into_iter().find(|p| p["id"] == id.as_str()), Some(event), "the same payload as the event");
+        answer(&emit, &id, true).unwrap();
+        assert!(!shown().iter().any(|p| p["id"] == id.as_str()), "answered: no longer listed");
+        drop(waiting);
+        let (waiting, _receiver) = open("replay-handoff", emit, |id| json!({"id": id})).unwrap();
+        let id = waiting.id.clone();
+        drop(waiting); // the wait ended (timeout, stop or a dropped call)
+        assert!(!shown().iter().any(|p| p["id"] == id.as_str()), "ended: no longer listed");
     }
 
     #[tokio::test]

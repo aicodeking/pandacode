@@ -72,6 +72,41 @@ test('with computer use off, offers no apps, only the file and one hint to turn 
   await expect(draft(page)).toHaveValue('Open @No');
 });
 
+test('Enter and Tab on a lone Turn on computer use hint do nothing; a click still opens Settings', async ({ page }) => {
+  await setup(page, false);
+  await draft(page).pressSequentially('Open @Saf');
+  const hint = menu(page).locator('.file-mention-hint');
+  await expect(hint).toHaveCount(1);
+  await expect(menu(page).locator('.file-mention-option')).toHaveCount(1);
+  await draft(page).press('Enter');
+  await expect(page.locator('#computer-permissions-heading')).toHaveCount(0);
+  await expect(draft(page)).toHaveValue('Open @Saf');
+  await expect(hint).toBeVisible();
+  await draft(page).press('Tab');
+  await expect(page.locator('#computer-permissions-heading')).toHaveCount(0);
+  await draft(page).pressSequentially('a');
+  await expect(hint).toBeVisible();
+  await hint.click();
+  await expect(page.locator('#computer-permissions-heading')).toBeVisible();
+});
+
+test('a refused computer_status is not retried on every composer render', async ({ page }) => {
+  // Web mode: native refuses computer_status as desktop-only, every time.
+  await page.addInitScript(() => Object.defineProperty(window, '__computerFail', { get: () => 'computer_status', set: () => {}, configurable: true }));
+  await page.goto('/');
+  await expect(page.locator('#prompt')).toBeEnabled();
+  // Computer use's lazy UI reads the status once as it installs (the busy chip is its last installer).
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => { (window as any).__computerCalls = []; });
+  for (let i = 0; i < 5; i++) {
+    await page.evaluate(() => window.dispatchEvent(new Event('pandacode-github-change')));
+    await page.waitForTimeout(50);
+  }
+  const reads = await page.evaluate(() => (window as any).__computerCalls.filter((call: { command: string }) => call.command === 'computer_status').length);
+  expect(reads).toBeLessThanOrEqual(1);
+});
+
 test('apps follow the first eight files when the query does not start an app name', async ({ page }) => {
   await setup(page, true, { files: 20 });
   await draft(page).pressSequentially('Open @code');

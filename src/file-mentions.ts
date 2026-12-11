@@ -259,9 +259,11 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
         setActive(files[(index + (event.key === 'ArrowDown' ? 1 : -1) + files.length) % files.length].path, true);
       }
     } else if (event.key === 'Enter' || event.key === 'Tab') {
-      if (event.key === 'Tab' && !files.length && !loading) { close(true); return; }
+      // A lone settings hint (computer use off) is not a pick: keys act as on an empty picker; a click still opens it.
+      const empty = !files.some(file => !file.settings);
+      if (event.key === 'Tab' && empty && !loading) { close(true); return; }
       event.preventDefault(); event.stopImmediatePropagation();
-      if (!loading && active) choose(active);
+      if (!loading && active && !empty) choose(active);
     }
   }
   // Computer use turned off: cached lists must not keep offering apps (the next search adds the hint instead).

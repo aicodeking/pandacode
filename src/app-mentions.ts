@@ -17,7 +17,9 @@ export function setAppsAvailable(next: boolean): void {
 export function appsAvailable(): boolean {
   if (!started) {
     started = true;
-    void import('./app-mention-search').then(module => module.watchStatus()).catch(() => { started = false; });
+    // A refusal (web mode: computer_status is desktop-only) is kept: `computer-changed` and opening the picker re-read
+    // the status, so a render never retries it.
+    void import('./app-mention-search').then(module => module.watchStatus()).catch(() => {});
   }
   return available;
 }

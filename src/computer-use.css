@@ -97,7 +97,7 @@ dialog.computer-handoff[data-chip]>:not(.computer-handoff-chip,.computer-approva
    (the handoff docks bottom left); in Settings at the foot of the section list. computer-busy.ts sets the position. Same glass and dot as the handoff chip. */
 .computer-busy{position:fixed;right:16px;bottom:16px;z-index:90;isolation:isolate;display:flex;align-items:center;gap:8px;
   max-width:var(--busy-max-w,min(360px,calc(100vw - 32px)));min-height:var(--control);padding:0 4px 0 12px;border-radius:var(--radius-full);
-  font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-medium);color:var(--text);white-space:nowrap}
+  font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-regular);color:var(--text);white-space:nowrap}
 .computer-busy[hidden]{display:none}
 html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms var(--ds-ease-out)}
 @keyframes computer-busy-in{from{opacity:0}}
@@ -110,7 +110,9 @@ html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms v
 .computer-busy.computer-busy-mixed{flex-wrap:wrap;justify-content:flex-end;row-gap:4px;padding:6px 6px 6px 12px;border-radius:var(--ds-card-radius)}
 .computer-busy-mixed .computer-busy-text{flex:1 1 calc(100% - 24px);white-space:normal}
 .computer-busy-stop{flex:none;min-height:calc(var(--control) - 8px);padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full);
-  background:var(--ds-raised);color:var(--text);font:inherit;cursor:pointer;transition:background-color 120ms var(--ds-ease-out)}
+  background:var(--ds-raised);color:var(--text);font:inherit;font-weight:var(--weight-medium);cursor:pointer;transition:background-color 120ms var(--ds-ease-out)}
+/* In the approval dialog it is a plain control, not the chip's pill. */
+.computer-busy-stop.computer-approval-stop-all{border-radius:var(--ds-control-radius)}
 .computer-busy-stop:hover:not(:disabled){background:var(--ds-row-hover)}
 .computer-busy-stop:active:not(:disabled){scale:var(--ds-press)}
 .computer-busy-stop:focus-visible{outline:2px solid var(--focus);outline-offset:1px}

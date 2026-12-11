@@ -9,7 +9,7 @@ import type { Message, Session } from './types';
 
 type SteerMode = 'live' | 'next-turn';
 type SteerStatus = 'pending' | 'delivered' | 'failed';
-/** `own`: this window sent it (`steer`), so a failed one is this window's to queue again. */
+/** `own`: this window sent it (`steer`), so a failed one is queued again as attended. */
 interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean }
 type SteerEvent = { sessionId: string; text: string; data?: unknown };
 export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
@@ -214,13 +214,14 @@ export function createQueueOps(d: QueueDeps) {
     const shown = drawn ? drawn.id : !known && data.status !== 'failed' && event.text && event.sessionId === state.sessionId ? d.nextTransientId() : undefined;
     if (shown !== undefined && !drawn) state.messages = [...state.messages, { id: shown, sessionId: event.sessionId, role: 'user', content: event.text, createdAt: Date.now() }];
     steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status, ...(drawn ? { own: true } : {}) });
-    // Native code already queued an unattended steer again (`requeued`); a steer this window did not send is not its to queue.
-    if (data.status === 'failed' && (known?.own || drawn)) {
+    // Native code already queued an unattended steer again (`requeued`). Any other failed steer is queued here so nothing
+    // typed is lost; one this window did not send (a reload, another thread on screen) has no known origin: unattended.
+    if (data.status === 'failed') {
       const settled = event.data as { requeued?: boolean; lost?: boolean };
       // Native could not queue it again (the queue was full): it is gone, and the webview must not queue it attended.
       if (settled.lost) d.notifyError(STEER_LOST);
       else if (settled.requeued) d.notifyError('The agent could not take that message, so it was queued.');
-      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId);
+      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn));
     }
     if (event.sessionId === state.sessionId && (known?.messageId !== undefined || shown !== undefined)) d.renderTranscript(true);
     d.btw().event(event.sessionId, 'steer');
@@ -230,9 +231,12 @@ export function createQueueOps(d: QueueDeps) {
     for (const [id, item] of steers) if (item.sessionId === sessionId) steers.delete(id);
   }
   /** A steer the agent could not take goes back to the queue, so nothing typed is lost. */
-  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number): Promise<void> {
+  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number, attended = false): Promise<void> {
     if (!text) return;
-    const entry = await addQueueEntry(sessionId, text).catch(() => null);
+    // Without `attended` native gives the entry no origin, which reads as unattended (fails closed).
+    const unattended = () => mutateQueue(sessionId, () => call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] }),
+      entry => [...queueOf(sessionId).filter(item => item.id !== entry.id), entry]);
+    const entry = await (attended ? addQueueEntry(sessionId, text) : unattended()).catch(() => null);
     const s = state.sessions.find(item => item.id === sessionId);
     if (entry) notSteered.set(entry.id, reason);
     if (entry) d.notifyError('The agent could not take that message, so it was queued.');

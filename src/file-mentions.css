@@ -23,7 +23,7 @@ html[data-theme=dark] .file-mention-menu.floating-menu{box-shadow:0 16px 44px -1
 
 /* Micro-interactions: only without reduced motion. */
 @media(prefers-reduced-motion:no-preference){.file-mention-option{transition:background-color var(--ds-ease-in) ease-out}}
-.file-mention-group{margin:6px 10px 2px;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-medium);color:var(--muted,var(--launcher-muted))}
+.file-mention-group{margin:6px 10px 2px;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);letter-spacing:var(--tracking-none);line-height:var(--type-subheading-leading);color:var(--muted,var(--launcher-muted))}
 .file-mention-app>.icon{color:var(--accent-ink,var(--launcher-accent))}
 /* The `@` picker's "Turn on computer use" row (file-mentions.ts): muted, so it never reads as a file. */
 .file-mention-option.file-mention-hint{color:var(--muted)}

@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
-import { BUSY_GRACE_MS, prompt, settings, calls, approval, openApp, openComputerSettings, handoff } from './computer-use-helpers';
+import { BUSY_GRACE_MS, prompt, settings, calls, approval, openComputerApp, openComputerSettings, handoff, computerUiReady } from './computer-use-helpers';
 
 test('stopping computer actions closes open prompts and says so in a toast', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const events = await page.evaluate(async () => {
     const { subscribe } = await import('/src/bridge.ts');
     const log: string[] = [];
@@ -20,7 +20,7 @@ test('stopping computer actions closes open prompts and says so in a toast', asy
 });
 
 test('a busy chip names the agent and app while a batch runs, and Stop stops it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await expect(chip).toBeHidden();
   const busy = (event: Record<string, unknown>) => page.evaluate(e => (window as any).__previewComputerBusy(e), event);
@@ -50,7 +50,7 @@ test('a busy chip names the agent and app while a batch runs, and Stop stops it'
 });
 
 test('back-to-back batches keep the busy chip up and announce it once', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   const seen = await page.evaluate(async () => {
     const live = document.querySelector('.computer-busy-live')!;
@@ -72,7 +72,7 @@ test('back-to-back batches keep the busy chip up and announce it once', async ({
 });
 
 test('Stop stays usable in the grace period after the last batch; only Take over disables', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const busy = (event: Record<string, unknown>) => page.evaluate(e => (window as any).__previewComputerBusy(e), event);
   await busy({ app: 'Safari', agent: 'Codex', busy: true });
   const stop = page.getByRole('button', { name: /^Stop:/ });
@@ -111,7 +111,7 @@ test('a batch that ends while computer_status is in flight does not stick the bu
 });
 
 test('a stop keeps each batch in computer_status until its own busy:false, like native', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const listed = () => page.evaluate(async () => (await (await import('/src/bridge.ts' as string)).call('computer_status', {})).busy);
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await page.evaluate(() => (window as any).__previewComputerStop());
@@ -124,7 +124,7 @@ test('a stop keeps each batch in computer_status until its own busy:false, like 
 
 test('after a reload the busy chip shows what computer_status reports running', async ({ page }) => {
   await page.addInitScript(() => { (window as any).__previewComputerBusySeed = [{ app: 'Safari', agent: 'Codex' }]; });
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await expect(chip.locator('.computer-busy-text')).toHaveText('Codex is using Safari');
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: false }));
@@ -153,7 +153,7 @@ test('in Settings the busy chip docks at the foot of the section list, over no S
 });
 
 test('a failed computer_stop says so and leaves Stop enabled', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await page.evaluate(() => { (window as any).__computerFail = 'computer_stop'; });
@@ -165,7 +165,7 @@ test('a failed computer_stop says so and leaves Stop enabled', async ({ page }) 
 });
 
 test('the busy chip stays above a growing composer', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.locator('.computer-busy');
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await expect(chip).toBeVisible();
@@ -178,7 +178,7 @@ test('the busy chip stays above a growing composer', async ({ page }) => {
 
 test('in a narrow pane the busy chip stacks above the handoff panel', async ({ page }) => {
   await page.setViewportSize({ width: 760, height: 800 });
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
   await expect(handoff(page)).toBeVisible();
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
@@ -192,7 +192,7 @@ test('in a narrow pane the busy chip stacks above the handoff panel', async ({ p
 
 test('at 1100 px the busy chip raised above the handoff panel stays clear of the action dock', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
   await expect(handoff(page)).toBeVisible();
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
@@ -206,7 +206,7 @@ test('at 1100 px the busy chip raised above the handoff panel stays clear of the
 
 test('a held app and a new batch in another app: the chip names both in full and Let agents back in names the held app', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 800 });
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Notes', agent: 'Codex', busy: true }));
   await chip.getByRole('button', { name: /^Take over/ }).click();
@@ -231,7 +231,7 @@ test('a held app and a new batch in another app: the chip names both in full and
 });
 
 test('computer_stop mirrors the tray Stop: computer-stopped, computer-changed, then open prompts settle', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const events = await page.evaluate(async () => {
     const seen: string[] = [];
     const { subscribe } = await import('/src/bridge.ts' as string);
@@ -246,12 +246,12 @@ test('computer_stop mirrors the tray Stop: computer-stopped, computer-changed, t
 });
 
 test('the mock status starts with stoppedSince false', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   expect(await page.evaluate(async () => (await (await import('/src/bridge.ts' as string)).call('computer_status', {})).stoppedSince)).toBe(false);
 });
 
 test('keyboard Stop on the busy chip returns focus to the composer', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   const stop = chip.getByRole('button', { name: 'Stop: Codex is using Safari' });
@@ -262,7 +262,7 @@ test('keyboard Stop on the busy chip returns focus to the composer', async ({ pa
 });
 
 test('focus on Stop moves to the composer when the chip disables or hides on its own', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   const busy = (value: boolean) => page.evaluate(v => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: v }), value);
   const stop = chip.getByRole('button', { name: 'Stop: Codex is using Safari' });
@@ -282,7 +282,7 @@ test('focus on Stop moves to the composer when the chip disables or hides on its
 });
 
 test('the busy chip names two agents in one app as one app', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Claude Code', busy: true }));
@@ -296,7 +296,8 @@ test('a batch listed in computer_status and replayed from its event counts once,
     (window as any).__computerDelay = { computer_status: 800 };
   });
   await page.goto('/');
-  await page.waitForFunction(() => (window as any).__computerCalls?.some((c: { command: string }) => c.command === 'computer_status'));
+  // The busy installer has subscribed and its computer_status read is in flight (other modules read the status too).
+  await computerUiReady(page);
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true, id: 7 }));
   const chip = page.locator('.computer-busy');
   await expect(chip.locator('.computer-busy-text')).toHaveText('Codex is using Safari', { timeout: 5000 });
@@ -306,7 +307,7 @@ test('a batch listed in computer_status and replayed from its event counts once,
 });
 
 test('the busy mock sends an id on each edge and in computer_status, like native', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const seen = await page.evaluate(async () => {
     const { call, subscribe } = await import('/src/bridge.ts' as string);
     const events: unknown[] = [];
@@ -321,7 +322,7 @@ test('the busy mock sends an id on each edge and in computer_status, like native
 });
 
 test('Take over ends the batches without pausing Always allow and holds the app until the user lets agents back in', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   const takeOver = chip.getByRole('button', { name: 'Take over: Codex is using Safari' });
@@ -361,7 +362,7 @@ test('Take over ends the batches without pausing Always allow and holds the app 
 });
 
 test('a failed Take over says so and leaves the button usable', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await page.evaluate(() => { (window as any).__computerFail = 'computer_take_over'; });
@@ -377,7 +378,7 @@ test('a failed Take over says so and leaves the button usable', async ({ page })
 });
 
 test('a new batch right after a hand back is announced', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true, id: 1 }));
   await chip.getByRole('button', { name: /^Take over/ }).click();
@@ -390,7 +391,7 @@ test('a new batch right after a hand back is announced', async ({ page }) => {
 });
 
 test('a stop and turning computer use off end the hold', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   const takeOverSafari = async () => {
     await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
@@ -410,7 +411,7 @@ test('a stop and turning computer use off end the hold', async ({ page }) => {
 });
 
 test('a Take over that holds nothing does not claim control', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   // The batch ends while the call is in flight: native holds nothing and answers [].
@@ -430,7 +431,7 @@ test('a Take over that holds nothing does not claim control', async ({ page }) =
 test('Let agents back in survives a window reload while the user holds an app', async ({ page }) => {
   // Native keeps the hold across a webview reload and lists it in computer_status().held.
   await page.addInitScript(() => { (window as any).__previewComputerHeldSeed = ['Safari']; });
-  await openApp(page);
+  await openComputerApp(page);
   const chip = page.getByRole('group', { name: 'Computer use' });
   await expect(chip.locator('.computer-busy-text')).toHaveText('You have control of Safari');
   const letBack = chip.getByRole('button', { name: 'Let agents back in to Safari' });
@@ -474,7 +475,7 @@ test('in Settings the busy chip offers Take over and Stop without truncating its
 });
 
 test('F6 moves focus to the busy chip and back', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   const chip = page.getByRole('group', { name: 'Computer use' });
   await prompt(page).focus();

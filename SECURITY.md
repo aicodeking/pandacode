@@ -111,7 +111,8 @@ Computer use on the host Mac (off by default; see
   for every turn of the run they start (lead follow-ups, workers), and turns an agent starts
   in another task (`start_task`, `send_message`) get none either. An agent's or Connect's
   steer into a run that has computer tools is refused, so the text queues as an unattended
-  turn. Turns that slip past that
+  turn. Every turn a web access tab sends, queues, edits or steers is unattended, and so is a
+  goal turn it starts or resumes. Turns that slip past that
   flag (listed in docs/computer-use.md) still meet the presence gate: an app marked
   "always" or allowed for the task is driven without asking only when there was input in
   the last 5 minutes, the screen is not locked and the session is the one on the console

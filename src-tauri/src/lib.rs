@@ -4482,32 +4482,32 @@ async fn launch_task_in_project(
     launch_operation_admitted(app, state, session_id, text, image_ids, admission).await
 }
 
+/// A `task_goal` launch.
 async fn launch_operation(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-    text: Option<String>,
-    image_ids: Option<Vec<String>>,
-    expected_project: Option<String>,
-    goal: Option<task_controls::GoalLaunch>,
+    text: String,
+    goal: task_controls::GoalLaunch,
+    origin: Origin,
 ) -> Result<()> {
     launch_operation_admitted(
         app,
         state,
         session_id,
-        text,
-        image_ids,
+        Some(text),
+        None,
         OperationAdmission {
-            expected_project,
-            goal,
+            expected_project: None,
+            goal: Some(goal),
             team: None,
             cloud_attach: false,
             kind: None,
             command: None,
             retry: None,
-            // Only `task_goal` launches here: a webview-only command for the goal dialog and
-            // banner, whose objective the person at this Mac typed. Attended.
-            origin: Origin::Attended,
+            // Only `task_goal` launches here (the goal dialog and banner): attended from this
+            // Mac's window, unattended from a web access tab (`turn_origin::goal_origin`).
+            origin,
         },
     )
     .await

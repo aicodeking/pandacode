@@ -794,3 +794,37 @@ fn real_existing_install_backup_smoke() {
     drop(reopened);
     println!("Reopen: {} bytes, v{reopened_version}, integrity ok, {elapsed:?}; every row matched", size());
 }
+
+#[test]
+fn queued_rows_from_before_or_after_a_rollback_are_unattended() {
+    let (fixture, db) = TestDatabase::v37();
+    drop(db);
+    let session = {
+        let store = Store::open(&fixture.path()).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id
+    };
+    // A v37 install from before the column, with a row queued then.
+    const OLD_INSERT: &str = "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at) VALUES(?1,?2,?3,'queued',json('[]'),1,1)";
+    let db = Connection::open(fixture.path()).unwrap();
+    batch(&db, "ALTER TABLE queued_messages DROP COLUMN unattended; PRAGMA user_version=37;");
+    assert!(!columns(&db, "queued_messages").contains(&"unattended".to_owned()));
+    db.execute(OLD_INSERT, rusqlite::params!["before", session, 0]).unwrap();
+    drop(db);
+
+    let store = Store::open(&fixture.path()).unwrap();
+    assert_eq!(version(&store.db), 37);
+    assert!(columns(&store.db, "queued_messages").contains(&"unattended".to_owned()));
+    // An older release (after a rollback) inserts with its own column list.
+    store.db.execute(OLD_INSERT, rusqlite::params!["after", session, 1]).unwrap();
+    let rows = crate::message_queue::list(&store, Some(&session)).unwrap();
+    assert_eq!(rows.iter().map(|row| (row.id.as_str(), row.unattended)).collect::<Vec<_>>(), [("before", true), ("after", true)]);
+    let before = snapshot(&store.db, true);
+    drop(store);
+
+    // Reopening is a no-op.
+    let store = Store::open(&fixture.path()).unwrap();
+    assert_eq!(version(&store.db), 37);
+    assert!(snapshot(&store.db, true) == before);
+    assert_eq!(crate::message_queue::list(&store, Some(&session)).unwrap().len(), 2);
+}

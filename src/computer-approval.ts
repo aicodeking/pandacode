@@ -321,10 +321,21 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   const unlisten: (() => void)[] = [];
   let disposed = false;
   const changed = () => { if (hotkeyLoaded) loadHotkey(); };
-  for (const [name, callback] of [['computer-approval', enqueue], ['computer-approval-done', settled], ['computer-changed', changed]] as const) {
-    void listen(name, callback).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
-      .catch(error => console.warn('Computer use approvals unavailable.', error));
-  }
+  // After a reload (or an event sent before this chunk loaded) no event shows an open prompt: native lists them in
+  // `computer_status().approvals`. Events are held until that list is applied and replayed on top, so a prompt settled
+  // while the call is in flight is dropped again, and one in both is shown once (`enqueue` skips a known id).
+  let early: (() => void)[] | null = [];
+  const held = (callback: (event: unknown) => void) => (event: unknown) => { if (early) early.push(() => callback(event)); else callback(event); };
+  const listening = ([['computer-approval', enqueue], ['computer-approval-done', settled], ['computer-changed', changed]] as const).map(([name, callback]) =>
+    listen(name, held(callback)).then(stop => { if (disposed) stop(); else unlisten.push(stop); })
+      .catch(error => console.warn('Computer use approvals unavailable.', error)));
+  void Promise.all(listening).then(() => call<{ approvals?: unknown }>('computer_status', {})).then(status => {
+    if (!disposed && Array.isArray(status?.approvals)) status.approvals.forEach(enqueue);
+  }).catch(error => console.warn('Computer use approvals: status unavailable.', error)).finally(() => {
+    const replay = early ?? [];
+    early = null;
+    if (!disposed) replay.forEach(run => run());
+  });
   return () => {
     disposed = true; unlisten.forEach(stop => stop());
     clearInterval(ticker); clearTimeout(expiredTimer); clearTimeout(guardTimer);

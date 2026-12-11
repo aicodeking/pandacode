@@ -808,7 +808,25 @@ function studioDesignChanged(args: Record<string, any>, kind: 'board' | 'system'
 previewProgress.onChange = sessionId => emit('progress-changed', { sessionId });
 // Tests: deliver a native event, e.g. a background refresh of the open channel.
 (window as any).__previewEmit = emit;
-installPreviewComputer(emit);
+/** Like native `computer_status().approvals/handoffs`: the payloads of the prompts and handoffs still open, kept in step
+ *  with their events. `window.__previewComputerPendingSeed` (set before load, e.g. `addInitScript`) stands for native still
+ *  holding them across a reload: `[{ kind: 'approval' | 'handoff', ...payload }]`, emitted at install before any listener. */
+const computerOpen = new Map<string, { kind: 'approvals' | 'handoffs'; payload: unknown }>();
+installPreviewComputer((name, payload) => {
+  const id = (payload as { id?: unknown } | null)?.id;
+  if (typeof id === 'string') {
+    if (name === 'computer-approval') computerOpen.set(id, { kind: 'approvals', payload });
+    else if (name === 'computer-handoff') computerOpen.set(id, { kind: 'handoffs', payload });
+    else if (name === 'computer-approval-done' || name === 'computer-handoff-done') computerOpen.delete(id);
+  }
+  emit(name, payload);
+});
+for (const { kind, ...request } of (window as any).__previewComputerPendingSeed ?? []) {
+  (window as any)[kind === 'handoff' ? '__previewComputerHandoff' : '__previewComputerApproval'](request);
+}
+function computerPending(kind: 'approvals' | 'handoffs'): unknown[] {
+  return [...computerOpen.values()].filter(open => open.kind === kind).map(open => open.payload);
+}
 /** What the app told the native side about pre-warming and the visible thread (tests read `window.__previewHints`). */
 const previewHints: {
   prewarm?: string[];
@@ -1818,6 +1836,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     // Running GUI apps for `@` mentions (app-mentions.ts); recorded like the other computer calls.
     ((window as any).__computerCalls ??= []).push({ command, args });
     return [{ name: 'Notes', bundleId: 'com.apple.Notes' }, { name: 'Safari', bundleId: 'com.apple.Safari' }, { name: 'Visual Studio Code', bundleId: 'com.microsoft.VSCode' }] as T;
+  }
+  if (command === 'computer_status') {
+    // Read when the command runs, like the rest of the mock's status.
+    const open = { approvals: computerPending('approvals'), handoffs: computerPending('handoffs') };
+    return { ...(await invokeComputer<Record<string, unknown>>(command, args)), ...open } as T;
   }
   if (command.startsWith('computer_')) return invokeComputer<T>(command, args);
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {

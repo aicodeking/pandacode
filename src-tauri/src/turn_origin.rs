@@ -97,7 +97,12 @@ pub(crate) fn take_back(entry_id: &str) -> bool {
 ///   last run origin ([`follow_up_unattended`]).
 ///
 /// Both only make a send stricter or inherit; neither lets `attended` override a record.
+/// `attended: false` (what web access forces on every tab's send) is unattended whatever the
+/// records say: it can only make a send stricter.
 pub(crate) fn send_origin(session_id: &str, queue_entry_id: Option<&str>, follow_up: Option<bool>, attended: Option<bool>) -> Origin {
+    if attended == Some(false) {
+        return Origin::Unattended;
+    }
     let follow_up = follow_up == Some(true);
     let unattended = match queue_entry_id {
         // An entry delivered to another task than it was taken for is unattended.
@@ -105,6 +110,12 @@ pub(crate) fn send_origin(session_id: &str, queue_entry_id: Option<&str>, follow
         None => !follow_up && attended != Some(true),
     };
     Origin::from_unattended(unattended || (follow_up && follow_up_unattended(session_id)))
+}
+
+/// The origin of a `task_goal` turn: the window's goal dialog is the person at this Mac
+/// (attended); a web access tab's (`attended: false`) is unattended.
+pub(crate) fn goal_origin(attended: Option<bool>) -> Origin {
+    Origin::from_unattended(attended == Some(false))
 }
 
 pub(crate) fn record_run(session_id: &str, origin: Origin) {

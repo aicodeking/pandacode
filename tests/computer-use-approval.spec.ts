@@ -1,9 +1,9 @@
 import { expect, test } from '@playwright/test';
-import { prompt, settings, calls, approval, openApp, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
+import { prompt, settings, calls, approval, openComputerApp, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
 
 for (const [label, decision] of [['Allow once', 'once'], ['Allow for this task', 'session'], ['Always allow', 'always'], ['Deny', 'deny']] as const) {
   test(`computer approval answers ${decision}`, async ({ page }) => {
-    await openApp(page);
+    await openComputerApp(page);
     const id = await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes' }));
     const dialog = approval(page);
     await expect(dialog.getByRole('heading', { name: 'Claude Code wants to use Notes' })).toBeVisible();
@@ -15,7 +15,7 @@ for (const [label, decision] of [['Allow once', 'once'], ['Allow for this task',
 }
 
 test('computer approval queues requests and Escape denies', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first, second] = await page.evaluate(() => [
     (window as any).__previewComputerApproval({ app: 'Notes', taskTitle: 'Write the notes' }),
     (window as any).__previewComputerApproval({ app: 'Safari' }),
@@ -36,7 +36,7 @@ test('computer approval queues requests and Escape denies', async ({ page }) => 
 });
 
 test('computer approval keeps the request when an allow fails', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__computerFail = 'computer_approval_answer'; (window as any).__previewComputerApproval({}); });
   const dialog = approval(page);
   await dialog.getByRole('button', { name: 'Allow once', exact: true }).click();
@@ -47,7 +47,7 @@ test('computer approval keeps the request when an allow fails', async ({ page })
 });
 
 test('computer approval counts down and shows a timeout before closing', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ expiresAt: Date.now() + 65_000 }));
   const dialog = approval(page);
   await expect(dialog.locator('.computer-countdown-clock')).toHaveText(/^1:0\d left$/);
@@ -63,7 +63,7 @@ test('computer approval counts down and shows a timeout before closing', async (
 });
 
 test('computer approval uses the real modal surface', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({}));
   const sheet = approval(page).locator('.computer-approval-glass');
   const look = await sheet.evaluate(element => { const style = getComputedStyle(element); return { filter: style.backdropFilter, border: style.borderTopColor }; });
@@ -72,7 +72,7 @@ test('computer approval uses the real modal surface', async ({ page }) => {
 });
 
 test('computer approval closes when native settles the request first', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first, second] = await page.evaluate(() => [(window as any).__previewComputerApproval({ app: 'Notes' }), (window as any).__previewComputerApproval({ app: 'Safari' })]);
   const dialog = approval(page);
   await expect(dialog).toContainText('1 more waiting');
@@ -85,7 +85,7 @@ test('computer approval closes when native settles the request first', async ({ 
 });
 
 test('computer approval puts the widest scope apart on the left and focuses Deny', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const dialog = approval(page);
   const buttons = dialog.locator('.computer-approval-actions').getByRole('button');
@@ -99,7 +99,7 @@ test('computer approval puts the widest scope apart on the left and focuses Deny
 });
 
 test('computer approval names the stop hotkey only while it is registered', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   // Prompts only come while computer use is on, which is when native holds the hotkey.
   await page.evaluate(() => { (window as any).__previewComputerStatus({ enabled: true }); (window as any).__previewComputerApproval({ app: 'Notes', agent: 'Codex' }); });
   const dialog = page.getByRole('dialog', { name: 'Codex wants to use Notes' });
@@ -110,7 +110,7 @@ test('computer approval names the stop hotkey only while it is registered', asyn
 });
 
 test('computer approval keeps a failed answer’s error with its own request', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first] = await page.evaluate(() => { (window as any).__computerFail = 'computer_approval_answer'; return [(window as any).__previewComputerApproval({ app: 'Notes' }), (window as any).__previewComputerApproval({ app: 'Safari' })]; });
   const dialog = approval(page);
   await dialog.getByRole('button', { name: 'Allow once', exact: true }).click();
@@ -121,7 +121,7 @@ test('computer approval keeps a failed answer’s error with its own request', a
 });
 
 test('computer approval holds its buttons briefly when the next request replaces the shown one', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first, second] = await page.evaluate(() => [(window as any).__previewComputerApproval({ app: 'Notes' }), (window as any).__previewComputerApproval({ app: 'Safari' })]);
   const dialog = approval(page);
   await expect(dialog.getByRole('button', { name: 'Allow once', exact: true })).toBeEnabled();
@@ -150,7 +150,7 @@ test('computer approval holds its buttons briefly when the next request replaces
 });
 
 test('computer approval keeps a fast second Escape for the next request', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first, second] = await page.evaluate(() => {
     (window as any).__computerDelay = { computer_approval_answer: 200 };
     return [(window as any).__previewComputerApproval({ app: 'Notes' }), (window as any).__previewComputerApproval({ app: 'Safari' })];
@@ -165,7 +165,7 @@ test('computer approval keeps a fast second Escape for the next request', async 
 });
 
 test('computer approval fits its four buttons on one row and explains Always allow', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const dialog = approval(page);
   const top = async (name: string) => (await dialog.getByRole('button', { name, exact: true }).boundingBox())!.y;
@@ -175,7 +175,7 @@ test('computer approval fits its four buttons on one row and explains Always all
 });
 
 test('computer approval words a read-only request and a use request apart, and Settings marks read-only apps', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes', scope: 'view' }));
   const dialog = approval(page);
   await expect(dialog.getByRole('heading', { name: 'Claude Code wants to read Notes' })).toBeVisible();
@@ -199,7 +199,7 @@ test('computer approval words a read-only request and a use request apart, and S
 });
 
 test('computer approval holds a failed Always allow save without a native done event, then shows the next request', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__computerFail = 'computer_approval_answer'; (window as any).__previewComputerApproval({ app: 'Notes' }); });
   const dialog = approval(page);
   // Queued after the first is shown, so it was waiting behind it the whole time.
@@ -221,7 +221,7 @@ test('computer approval holds a failed Always allow save without a native done e
 });
 
 test('computer approval opening while the user types never takes the keystrokes', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const composer = prompt(page);
   await composer.click();
   await page.keyboard.type('please fix the');
@@ -238,7 +238,7 @@ test('computer approval opening while the user types never takes the keystrokes'
 });
 
 test('computer approval opening takes Enter only after the guard', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await prompt(page).click();
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   await page.keyboard.press('Enter');
@@ -253,7 +253,7 @@ test('computer approval opening takes Enter only after the guard', async ({ page
 });
 
 test('computer use mocks send done before the answer resolves and reject settled ids, like native', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const log = await page.evaluate(async () => {
     const { call, subscribe } = await import('/src/bridge.ts');
     const events: string[] = [];
@@ -284,7 +284,7 @@ test('computer use mocks send done before the answer resolves and reject settled
 });
 
 test('computer use mocks mirror native: act grants settle the task’s view prompt, bad decisions reject, saves announce a change', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const log = await page.evaluate(async () => {
     const { call, subscribe } = await import('/src/bridge.ts');
     const events: string[] = [];
@@ -312,7 +312,7 @@ test('computer use mocks mirror native: act grants settle the task’s view prom
 });
 
 test('computer approval drops the queued view prompt an act grant for the task covers', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => {
     (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes', scope: 'act' });
     (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes', scope: 'view' });
@@ -328,7 +328,7 @@ test('computer approval drops the queued view prompt an act grant for the task c
 });
 
 test('computer approval warns when PandaCode has no Accessibility access', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__previewComputerStatus({ enabled: true, accessibility: false }); (window as any).__previewComputerApproval({ app: 'Notes' }); });
   const dialog = approval(page);
   const warning = dialog.locator('.computer-approval-access');
@@ -356,7 +356,7 @@ test('computer approval warns when PandaCode has no Accessibility access', async
 });
 
 test('Open System Settings in the approval prompt opens Accessibility without answering or granting', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__previewComputerStatus({ enabled: true, accessibility: false }); (window as any).__previewComputerApproval({ app: 'Notes' }); });
   const dialog = approval(page);
   const open = dialog.getByRole('button', { name: 'Open System Settings' });
@@ -371,7 +371,7 @@ test('Open System Settings in the approval prompt opens Accessibility without an
 });
 
 test('computer approval allowed near its deadline closes without saying it timed out', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await watchTimedOut(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ expiresAt: Date.now() + 1400 }));
   const dialog = approval(page);
@@ -382,7 +382,7 @@ test('computer approval allowed near its deadline closes without saying it timed
 });
 
 test('computer approval shows the Always allow hint in the app tooltip, not a native title', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({}));
   const always = approval(page).getByRole('button', { name: 'Always allow' });
   await expect(always).toBeEnabled();
@@ -393,7 +393,7 @@ test('computer approval shows the Always allow hint in the app tooltip, not a na
 });
 
 test('the approval title wraps a long app name to two lines instead of cutting it off', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'A Very Long Application Name That Keeps Going Past The Edge Of The Dialog', bundleId: 'com.example.long' }));
   const title = approval(page).locator('#computer-approval-title');
   await expect(title).toBeVisible();
@@ -403,7 +403,7 @@ test('the approval title wraps a long app name to two lines instead of cutting i
 });
 
 test('after a stop the approval says why an always-allowed app asks again, beside the capability line', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes' }));
   const dialog = approval(page);
   await expect(dialog.getByRole('heading', { name: 'Claude Code wants to use Notes' })).toBeVisible();
@@ -425,7 +425,7 @@ test('after a stop the approval says why an always-allowed app asks again, besid
 });
 
 test('Stop all computer actions in an open approval reaches computer_stop while a batch runs', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
   await expect(page.getByRole('group', { name: 'Computer use' })).toBeVisible();
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
@@ -445,7 +445,7 @@ test('Stop all computer actions in an open approval reaches computer_stop while 
 });
 
 test('a failed Stop all in the approval says so and leaves the request and Stop usable', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const dialog = approval(page);
   await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
@@ -458,7 +458,7 @@ test('a failed Stop all in the approval says so and leaves the request and Stop 
 });
 
 test('Escape mid-composition never denies the approval', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const dialog = approval(page);
   await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
@@ -469,7 +469,7 @@ test('Escape mid-composition never denies the approval', async ({ page }) => {
 });
 
 test('the approval prompt shows the agent’s stated purpose as its words, escaped', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', purpose: 'Save <b>x</b> to Notes' }));
   const dialog = approval(page);
   const purpose = dialog.locator('.computer-approval-purpose');
@@ -488,7 +488,7 @@ test('the approval prompt shows the agent’s stated purpose as its words, escap
 });
 
 test('a long purpose is cut with an ellipsis and shown whole in its tooltip', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const long = `Open the quarterly report and copy ${'every total '.repeat(15)}into the summary`;
   await page.evaluate(purpose => (window as any).__previewComputerApproval({ app: 'Notes', purpose }), long);
   const purpose = approval(page).locator('.computer-approval-purpose');
@@ -500,7 +500,7 @@ test('a long purpose is cut with an ellipsis and shown whole in its tooltip', as
 });
 
 test('the prompt names the app a grant goes to by its bundle id, under the title', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Safari', bundleId: 'com.apple.Safari' }));
   const dialog = approval(page);
   const bundle = dialog.locator('.computer-approval-bundle');
@@ -512,10 +512,25 @@ test('the prompt names the app a grant goes to by its bundle id, under the title
 });
 
 test('Stop all in the approval explains what it costs', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const stop = approval(page).getByRole('button', { name: 'Stop all computer actions' });
   await expect(stop).toHaveAccessibleDescription(/^Stops every agent’s computer actions now\. Apps you set to Always allow will ask again/);
   await expect(stop).toHaveAttribute('data-tip', /^Stops every agent’s computer actions now/);
   await expect(stop).not.toHaveAttribute('title', /./);
+});
+
+test('computer approval pending across a reload shows again from computer_status', async ({ page }) => {
+  await openComputerApp(page);
+  const request = { id: 'a1', app: 'Safari', bundleId: 'com.apple.Safari' };
+  await page.evaluate(event => (window as any).__previewComputerApproval(event), request);
+  const dialog = approval(page);
+  await expect(dialog.getByRole('heading', { name: 'Claude Code wants to use Safari' })).toBeVisible();
+  // Native still holds it after the reload; its event went out before the window listened.
+  await page.addInitScript(seed => { (window as any).__previewComputerPendingSeed = [seed]; }, { kind: 'approval', ...request });
+  await page.reload();
+  await expect(dialog.getByRole('heading', { name: 'Claude Code wants to use Safari' })).toBeVisible({ timeout: 20_000 });
+  await dialog.getByRole('button', { name: 'Allow once', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => calls(page, 'computer_approval_answer')).toEqual([{ id: 'a1', decision: 'once' }]);
 });

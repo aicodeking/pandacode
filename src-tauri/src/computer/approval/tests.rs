@@ -432,7 +432,7 @@ async fn an_answer_after_a_stop_grants_nothing_past_its_call() {
 #[tokio::test]
 async fn a_stop_while_a_session_grant_is_made_takes_it_back() {
     let _serial = PENDING_TESTS.lock().await;
-    let pending = |session: &str| Pending { senders: Vec::new(), session: session.into(), bundle_id: "com.apple.Notes".into(), scope: Scope::Act, name: "Notes".into(), deadline: Instant::now() + TIMEOUT, expires_at: 0, generation: crate::computer::stop_generation() };
+    let pending = |session: &str| Pending { senders: Vec::new(), session: session.into(), bundle_id: "com.apple.Notes".into(), scope: Scope::Act, name: "Notes".into(), deadline: Instant::now() + TIMEOUT, expires_at: 0, generation: crate::computer::stop_generation(), shown: None };
     // The answer passed the generation check; the stop lands as the grant goes in.
     grant_session(&pending("race-test"), crate::computer::stop_all);
     assert!(!granted_for_test("race-test", "com.apple.Notes"), "no grant from before the stop survives it");
@@ -481,4 +481,37 @@ fn the_task_title_is_cleaned_and_capped_for_the_prompt() {
     assert_eq!(shown_title("Fix\u{202E}lmth.exe\u{200B}\n the  login").as_deref(), Some("Fix lmth.exe the login"));
     assert_eq!(shown_title(&"t".repeat(500)).map(|t| t.chars().count()), Some(MAX_TITLE));
     assert_eq!(shown_title("\u{202E}\u{FEFF} "), None, "nothing left: no title");
+}
+
+#[tokio::test]
+async fn an_open_prompt_is_listed_for_a_reloaded_window_until_answered_or_timed_out() {
+    let _serial = PENDING_TESTS.lock().await;
+    let (emit, events) = recorder();
+    let never = || false;
+    let listed = |id: &str| shown().iter().any(|p| p["id"] == id);
+    // Answered: listed with the event's payload while open, gone after.
+    let call = gate_with(&emit, "replay-answer", "com.apple.Safari", "Safari", None, Scope::Act, &never, Instant::now() + TIMEOUT, false, async { (None, "Agent".to_string()) });
+    let answering = async {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let event = events.lock().unwrap()[0].1.clone();
+        let id = event["id"].as_str().unwrap().to_string();
+        assert_eq!(shown().into_iter().find(|p| p["id"] == id.as_str()), Some(event), "the same payload as the event");
+        answer_with(&emit, &id, Decision::Once, |_, _, _| Ok(())).unwrap();
+        id
+    };
+    let (outcome, id) = tokio::join!(call, answering);
+    assert!(outcome.is_ok());
+    assert!(!listed(&id), "answered: no longer listed");
+    // Timed out: gone once the wait ends.
+    events.lock().unwrap().clear();
+    let call = gate_with(&emit, "replay-timeout", "com.apple.Safari", "Safari", None, Scope::Act, &never, Instant::now() + Duration::from_millis(40), false, async { (None, "Agent".to_string()) });
+    let watching = async {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let id = events.lock().unwrap()[0].1["id"].as_str().unwrap().to_string();
+        assert!(listed(&id), "listed while open");
+        id
+    };
+    let (outcome, id) = tokio::join!(call, watching);
+    assert!(outcome.is_err());
+    assert!(!listed(&id), "timed out: no longer listed");
 }

@@ -596,11 +596,12 @@ fn a_failed_unattended_steer_is_queued_again_unattended() {
     assert!(mine.data.as_ref().unwrap().get("requeued").is_none());
     assert_eq!(list(&store, Some(&task)).unwrap().len(), 1);
     assert!(include_str!("../lib.rs").contains("message_queue::settle_steer(&db, &mut e)"));
-    // The webview queues again only its own failed steers that native code did not.
+    // The webview queues again every failed steer native code did not, so nothing typed is lost: attended only for
+    // its own (`known?.own || drawn`), otherwise with no origin, which native reads as unattended.
     let ops = include_str!("../../../src/message-queue-ops.ts");
     let event = &ops[ops.find("function steerEvent(").unwrap()..];
     let event = &event[..event.find("\n  }\n").unwrap()];
-    assert!(event.contains("if (data.status === 'failed' && (known?.own || drawn)) {") && event.contains(".requeued) d.notifyError(") && event.contains("else void requeueSteer(") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
+    assert!(event.contains("if (data.status === 'failed') {") && event.contains(".requeued) d.notifyError(") && event.contains("else void requeueSteer(") && event.contains("known?.submissionId, Boolean(known?.own || drawn));") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
 }
 
 #[test]
@@ -608,9 +609,11 @@ fn the_webviews_automatic_follow_ups_say_so_and_its_own_failed_steer_does_not() 
     let main = include_str!("../../../src/main.ts");
     let ops = include_str!("../../../src/message-queue-ops.ts");
     let requeue = &ops[ops.find("async function requeueSteer(").unwrap()..];
-    // A steer that reaches the webview's re-queue was typed here: native re-queued any other.
+    // Attended (`addQueueEntry`) only when this window sent the steer; otherwise `queue_add` without `attended`
+    // (unattended, fails closed). Never a follow-up. `attended` defaults to false.
     let requeue = &requeue[..requeue.find("\n  }\n").unwrap()];
-    assert!(requeue.contains("await addQueueEntry(sessionId, text)") && !requeue.contains("followUp"), "{requeue}");
+    assert!(requeue.contains("submissionId?: number, attended = false)") && requeue.contains("call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] })")
+      && requeue.contains("(attended ? addQueueEntry(sessionId, text) : unattended())") && !requeue.contains("followUp") && !requeue.contains("attended: true"), "{requeue}");
     let add = &ops[ops.find("function addQueueEntry(").unwrap()..];
     assert!(add[..add.find("\n  }\n").unwrap()].contains("'queue_add', { sessionId: id, text, attachments, attended: true }"));
     let limit = &main[main.find("async function continueAfterLimit(").unwrap()..];
@@ -727,7 +730,7 @@ fn a_remote_edit_makes_an_attended_entry_unattended() {
     assert!(!calls.is_empty() && calls.iter().all(|call| call[..call.find(')').unwrap()].ends_with(",crate::turn_origin::Origin::Unattended")), "{calls:?}");
     let source = squash(include_str!("../message_queue.rs"));
     let command = &source[source.find("pubasyncfnqueue_update(").unwrap()..];
-    assert!(command[..command.find("#[tauri::command]").unwrap()].contains(",Origin::Attended,)"));
+    assert!(command[..command.find("#[tauri::command]").unwrap()].contains(",ifattended==Some(false){Origin::Unattended}else{Origin::Attended},)"));
 }
 
 #[tokio::test]
@@ -771,5 +774,6 @@ fn a_queued_entry_steered_into_another_task_is_unattended() {
     assert!(into_b, "another task's entry steers unattended");
     assert!(refuse_unattended_into_computer_run(&b, Origin::from_unattended(into_b)).is_err());
     assert!(!steer_unattended(&store, &a, Some(&entry.id), None).unwrap(), "its own task keeps its origin");
+    assert!(steer_unattended(&store, &a, Some(&entry.id), Some(false)).unwrap() && steer_unattended(&store, &a, None, Some(false)).unwrap(), "a web tab's steer");
     assert!(steer_unattended(&store, &a, Some("gone"), Some(true)).is_err(), "an unknown entry refuses");
 }

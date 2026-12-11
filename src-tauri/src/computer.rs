@@ -63,6 +63,10 @@ pub struct Status {
     /// The names of the apps the user took over and holds until Hand back (`takeover`),
     /// empty when none: a window that reloads restores its Hand back from it.
     pub held: Vec<String>,
+    /// The `computer-approval` and `computer-handoff` payloads still waiting for the user: a
+    /// window that loads after the event shows them.
+    pub approvals: Vec<serde_json::Value>,
+    pub handoffs: Vec<serde_json::Value>,
     /// The organization turned computer use off (`managed`): `enabled` is false and the
     /// switch cannot turn it on.
     pub managed: bool,
@@ -175,6 +179,8 @@ pub fn status() -> Status {
         #[cfg(not(target_os = "macos"))]
         busy: Vec::new(),
         held: takeover::held_names(),
+        approvals: approval::shown(),
+        handoffs: handoff::shown(),
         managed: managed::locked(),
         settings_error: RUNTIME.get().and_then(|r| r.error.lock().unwrap_or_else(|p| p.into_inner()).clone()),
     }

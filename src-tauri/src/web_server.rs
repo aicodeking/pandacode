@@ -2281,16 +2281,26 @@ fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: 
 
 /// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
 /// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
-/// the reply's `url` is opened by the tab instead.
+/// the reply's `url` is opened by the tab instead. Every [`WEB_TURN_COMMANDS`] call is forced unattended.
 fn web_args(command: &str, args: Value) -> Value {
     match (command, args) {
         ("remote_relay_connect_start", Value::Object(mut map)) => {
             map.insert("openBrowser".to_owned(), Value::Bool(false));
             Value::Object(map)
         }
+        (command, Value::Object(mut map)) if WEB_TURN_COMMANDS.contains(&command) => {
+            map.insert("attended".to_owned(), Value::Bool(false));
+            Value::Object(map)
+        }
         (_, args) => args,
     }
 }
+
+/// Nobody at this Mac typed a tab's text, so every command that starts or feeds a turn runs
+/// unattended (no computer tools): `attended: false` is forced, which native code treats as
+/// unattended whatever the queue entry or follow-up records say (`turn_origin::send_origin`,
+/// `message_queue::steer_unattended`, `queue_update`, `turn_origin::goal_origin`). A new turn command goes in this list.
+const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal"];
 
 /// The token checked on the head may have been rotated while the body trickled in or the
 /// command ran: a held-open request on the old token must never run a command or read a
@@ -3271,6 +3281,33 @@ mod tests {
         assert_eq!(web_args("remote_relay_connect_start", serde_json::json!({}))["openBrowser"], false);
         let other = serde_json::json!({ "openBrowser": true });
         assert_eq!(web_args("echo", other.clone()), other);
+    }
+
+    #[test]
+    fn web_invoke_never_marks_a_turn_attended() {
+        use crate::turn_origin::{send_origin, Origin};
+        let task = format!("web-turn-{}", std::process::id());
+        for command in WEB_TURN_COMMANDS {
+            for args in [serde_json::json!({ "sessionId": task, "attended": true }), serde_json::json!({ "followUp": true, "queueEntryId": "e1" }), serde_json::json!({})] {
+                let forced = web_args(command, args);
+                assert_eq!(forced["attended"], false, "{command}");
+                let (entry, follow_up) = (forced["queueEntryId"].as_str(), forced["followUp"].as_bool());
+                assert_eq!(send_origin(&task, entry, follow_up, forced["attended"].as_bool()), Origin::Unattended, "{command}");
+            }
+        }
+        // An entry the window took attended still delivers unattended from a tab.
+        crate::turn_origin::mark_taken("web-attended-entry", &task, Origin::Attended);
+        assert_eq!(send_origin(&task, Some("web-attended-entry"), None, Some(false)), Origin::Unattended);
+        assert_eq!(send_origin(&task, Some("web-attended-entry"), None, None), Origin::Attended, "the window's own delivery");
+        crate::turn_origin::delivered(Some("web-attended-entry"));
+        assert!(["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal"].iter().all(|c| WEB_TURN_COMMANDS.contains(c) && web_allowed_command(c)));
+        // A goal a tab sets, pauses, resumes or clears launches unattended; the window's own stays attended.
+        for action in ["set", "pause", "resume", "clear", "get"] {
+            let forced = web_args("task_goal", serde_json::json!({ "sessionId": task, "request": { "action": action }, "attended": true }));
+            assert_eq!(forced["request"]["action"], action);
+            assert_eq!(crate::turn_origin::goal_origin(forced["attended"].as_bool()), Origin::Unattended, "{action}");
+        }
+        assert_eq!(crate::turn_origin::goal_origin(None), Origin::Attended, "the window's goal dialog");
     }
 
     #[tokio::test]

@@ -12223,15 +12223,17 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   // Computer use's UI loads off the startup bundle. Computer tool rows drawn before it registers (generic rows) are drawn again;
   // the prompts install in this order, as the busy chip observes the handoff dialog.
   const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
-  void import('./computer-ui').then(ui => {
+  // Loaded once the first thread has painted (the installers replay pending prompts from computer_status). Not awaited,
+  // so the jobs queued after it do not wait for the chunk.
+  afterBootPaint(() => { void import('./computer-ui').then(ui => {
     useComputerTrace(ui.trace);
     if (computerDrawnEarly()) { shedMarkup(new Set()); renderTranscript(true); }
     ui.installComputerApproval(taskTitle);
     ui.installComputerHandoff(taskTitle);
     ui.installComputerBusy(notifyError);
-  }).catch(error => console.error('Computer use UI unavailable.', error));
+  }).catch(error => console.error('Computer use UI unavailable.', error)); });
   // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
-  listening.push(subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
+  afterBootPaint(() => subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
   // A dropped or lagged event stream may have missed anything: reload the list, the open thread and its queue.
   if (webMode) window.addEventListener('pandacode:web-resync', event => run(webResync(event as CustomEvent<{ viewerId: string | null }>)));
   // `pandacode --port` run while this app is open starts web access here instead of a second app. Only the desktop

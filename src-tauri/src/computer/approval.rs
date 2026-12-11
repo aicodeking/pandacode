@@ -69,6 +69,8 @@ struct Pending {
     /// The stop generation when it opened: a session or always answer to a prompt opened
     /// before a stop counts only once (`answer_with`).
     generation: u64,
+    /// The `computer-approval` payload once shown, for a window that loads later (`shown`).
+    shown: Option<serde_json::Value>,
 }
 static PENDING: Mutex<Option<HashMap<String, Pending>>> = Mutex::new(None);
 
@@ -114,7 +116,7 @@ fn join(session: &str, bundle: &str, scope: Scope, name: &str, wait: Duration, e
     }
     let id = uuid::Uuid::new_v4().to_string();
     let (deadline, expires_at) = (own, super::expires_at(wait));
-    map.insert(id.clone(), Pending { senders: vec![sender], session: session.into(), bundle_id: bundle.into(), scope, name: name.into(), deadline, expires_at, generation: super::stop_generation() });
+    map.insert(id.clone(), Pending { senders: vec![sender], session: session.into(), bundle_id: bundle.into(), scope, name: name.into(), deadline, expires_at, generation: super::stop_generation(), shown: None });
     drop(guard);
     if let Some(old) = stale {
         emit(DONE, json!({"id": old}));
@@ -272,7 +274,11 @@ async fn gate_with(emit: &Emit, session: &str, bundle: &str, name: &str, purpose
         let joined = join(session, bundle, scope, name, wait, emit);
         let mut waiting = Waiting { id: joined.id.clone(), receiver: Some(joined.receiver), emit: emit.clone() };
         if joined.opened {
-            emit("computer-approval", json!({"id": joined.id, "sessionId": session, "taskTitle": title.as_deref().and_then(shown_title), "agent": agent, "app": super::shown_text(name, MAX_APP_NAME).unwrap_or_else(|| bundle.to_string()), "bundleId": bundle, "scope": scope, "purpose": purpose, "expiresAt": joined.expires_at, "afterStop": super::stopped_since_enabled()}));
+            let payload = json!({"id": joined.id, "sessionId": session, "taskTitle": title.as_deref().and_then(shown_title), "agent": agent, "app": super::shown_text(name, MAX_APP_NAME).unwrap_or_else(|| bundle.to_string()), "bundleId": bundle, "scope": scope, "purpose": purpose, "expiresAt": joined.expires_at, "afterStop": super::stopped_since_enabled()});
+            if let Some(open) = pending().as_mut().and_then(|m| m.get_mut(&joined.id)) {
+                open.shown = Some(payload.clone());
+            }
+            emit("computer-approval", payload);
         }
         let outcome = waiting.wait(joined.deadline.min(deadline), stopped).await;
         drop(waiting);
@@ -290,6 +296,12 @@ async fn gate_with(emit: &Emit, session: &str, bundle: &str, name: &str, purpose
         Outcome::TimedOut => Err(Failure::denied(format!("The user did not answer the request to use {name} in time. Ask them before trying again."))),
         Outcome::Stopped => Err(halted()),
     }
+}
+
+/// The `computer-approval` payloads of the prompts open now: a window that loads after the
+/// event (a reload) shows them from `computer_status`.
+pub fn shown() -> Vec<serde_json::Value> {
+    pending().as_ref().map(|m| m.values().filter_map(|p| p.shown.clone()).collect()).unwrap_or_default()
 }
 
 /// How a wait for the user ended.

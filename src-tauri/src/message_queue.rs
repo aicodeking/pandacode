@@ -454,6 +454,7 @@ pub async fn queue_update(
     id: String,
     text: String,
     attachments: Option<serde_json::Value>,
+    attended: Option<bool>,
 ) -> Result<QueuedMessage> {
     if crate::skill_manager::typed_command(&text).is_some() {
         let session_id = get(&*state.store.lock().map_err(|e| e.to_string())?, &id)?.session_id;
@@ -461,12 +462,13 @@ pub async fn queue_update(
     }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        // The window's own edit is attended; a web tab's (`attended: false`) is not.
         update(
             &store,
             &id,
             &text,
             &attachments.unwrap_or_else(|| serde_json::json!([])),
-            Origin::Attended,
+            if attended == Some(false) { Origin::Unattended } else { Origin::Attended },
         )?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
@@ -553,9 +555,10 @@ pub async fn steer_task(
 
 /// A webview steer's origin: a queued entry's steer takes the entry's recorded origin, and is
 /// unattended when steered into another task than the entry's; anything else is attended only
-/// with `attended: true` (the desktop composer's own steer).
+/// with `attended: true` (the desktop composer's own steer). `attended: false` (a web tab's) is
+/// always unattended.
 pub(crate) fn steer_unattended(store: &Store, session_id: &str, queue_entry_id: Option<&str>, attended: Option<bool>) -> Result<bool> {
-    Ok(match queue_entry_id {
+    Ok(attended == Some(false) || match queue_entry_id {
         Some(id) => {
             let entry = get(store, id)?;
             entry.unattended || entry.session_id != session_id

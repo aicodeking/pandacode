@@ -1,9 +1,9 @@
 import { expect, test } from '@playwright/test';
-import { prompt, settings, calls, approval, openApp, handoff, overlaps, watchTimedOut, sawTimedOut, held } from './computer-use-helpers';
+import { prompt, settings, calls, approval, openComputerApp, handoff, overlaps, watchTimedOut, sawTimedOut, held } from './computer-use-helpers';
 
 for (const [label, done] of [['Done — hand back', true], ['Not done', false]] as const) {
   test(`computer handoff answers done:${done}`, async ({ page }) => {
-    await openApp(page);
+    await openComputerApp(page);
     const id = await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: '<b>Sign in</b> to your bank', taskTitle: 'Pay the bill' }));
     const panel = handoff(page);
     await expect(panel).toContainText('<b>Sign in</b> to your bank');
@@ -19,7 +19,7 @@ for (const [label, done] of [['Done — hand back', true], ['Not done', false]] 
 }
 
 test('computer handoff queues and closes when native settles it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first, second] = await page.evaluate(() => [
     (window as any).__previewComputerHandoff({ reason: 'Sign in' }),
     (window as any).__previewComputerHandoff({ reason: 'Solve the CAPTCHA', app: 'Chrome' }),
@@ -38,7 +38,7 @@ test('computer handoff queues and closes when native settles it', async ({ page 
 });
 
 test('computer handoff leaves focus in the composer and keeps clear of the send button', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const composer = prompt(page);
   await composer.click();
   await page.keyboard.type('half a ');
@@ -56,7 +56,7 @@ test('computer handoff leaves focus in the composer and keeps clear of the send 
 });
 
 test('computer handoff names the agent, counts down and times out', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ agent: 'Codex', reason: 'Sign in', expiresAt: Date.now() + 5 * 60_000 }));
   const panel = page.getByRole('dialog', { name: 'Codex needs you' });
   await expect(panel.locator('.computer-countdown-clock')).toHaveText(/^[45]:\d\d left$/);
@@ -70,7 +70,7 @@ test('computer handoff names the agent, counts down and times out', async ({ pag
 });
 
 test('computer handoff keeps the panel open when an answer fails, and a retry sends it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const id = await page.evaluate(() => { (window as any).__computerFail = 'computer_handoff_answer'; return (window as any).__previewComputerHandoff({ reason: 'Sign in' }); });
   const panel = handoff(page);
   const done = panel.getByRole('button', { name: 'Done — hand back' });
@@ -86,7 +86,7 @@ test('computer handoff keeps the panel open when an answer fails, and a retry se
 for (const width of [1280, 1440]) {
   test(`computer handoff stays clear of Settings and the composer at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 860 });
-    await openApp(page);
+    await openComputerApp(page);
     await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in to your bank, then hand back.' }));
     const panel = handoff(page);
     await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeVisible();
@@ -122,7 +122,7 @@ for (const width of [1280, 1440]) {
 }
 
 test('computer handoff collapses to a chip and expands again', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ agent: 'Codex', reason: 'Sign in' }));
   const panel = page.getByRole('dialog', { name: 'Codex needs you' });
   await panel.getByRole('button', { name: 'Collapse' }).click();
@@ -137,7 +137,7 @@ test('computer handoff collapses to a chip and expands again', async ({ page }) 
 });
 
 test('computer handoff answered from the keyboard gives focus back to the composer', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const composer = prompt(page);
   await composer.click();
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
@@ -158,7 +158,7 @@ test('computer handoff answered from the keyboard gives focus back to the compos
 });
 
 test('computer handoff keeps focus in the panel when the next request replaces the answered one', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__previewComputerHandoff({ reason: 'Sign in' }); (window as any).__previewComputerHandoff({ reason: 'Solve the CAPTCHA' }); });
   const panel = handoff(page);
   await page.keyboard.press('F6');
@@ -169,7 +169,7 @@ test('computer handoff keeps focus in the panel when the next request replaces t
 
 test('computer handoff scrolls a tall request inside its glass', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 520 });
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: Array.from({ length: 40 }, (_, i) => `Step ${i + 1}: do the thing.`).join('\n') }));
   const panel = handoff(page);
   const body = panel.locator('.computer-handoff-body');
@@ -188,7 +188,7 @@ test('computer handoff scrolls a tall request inside its glass', async ({ page }
 });
 
 test('computer handoff answered near its deadline closes without saying it timed out', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await watchTimedOut(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in', expiresAt: Date.now() + 1000 }));
   const panel = handoff(page);
@@ -198,7 +198,7 @@ test('computer handoff answered near its deadline closes without saying it timed
 });
 
 test('answering an approval or handoff native already settled closes it quietly', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   // Native settled each one, but the UI missed the done event.
   await page.evaluate(() => {
     (window as any).__previewComputerApprovalDone((window as any).__previewComputerApproval({}), { missed: true });
@@ -214,7 +214,7 @@ test('answering an approval or handoff native already settled closes it quietly'
 });
 
 test('computer handoff guards the next request after Done, so a held Enter cannot answer it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const [first] = await page.evaluate(() => [(window as any).__previewComputerHandoff({ reason: 'Sign in' }), (window as any).__previewComputerHandoff({ reason: 'Solve the CAPTCHA' })]);
   const panel = handoff(page);
   await page.keyboard.press('F6');
@@ -229,7 +229,7 @@ test('computer handoff guards the next request after Done, so a held Enter canno
 });
 
 test('computer handoff leaves F6 alone while a modal approval covers it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => { (window as any).__previewComputerHandoff({ reason: 'Sign in' }); (window as any).__previewComputerApproval({ app: 'Notes' }); });
   const dialog = approval(page);
   await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
@@ -240,7 +240,7 @@ test('computer handoff leaves F6 alone while a modal approval covers it', async 
 });
 
 test('the handoff announcement leaves out F6 while a toast with buttons owns it', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => {
     const toast = document.querySelector<HTMLElement>('#toast')!;
     toast.innerHTML = '<span>Saved</span><button type="button">Undo</button>';
@@ -252,7 +252,7 @@ test('the handoff announcement leaves out F6 while a toast with buttons owns it'
 });
 
 test('a collapsed handoff that times out is announced', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ agent: 'Codex', reason: 'Sign in', expiresAt: Date.now() + 2500 }));
   const panel = page.getByRole('dialog', { name: 'Codex needs you' });
   await panel.getByRole('button', { name: 'Collapse' }).click();
@@ -263,7 +263,7 @@ test('a collapsed handoff that times out is announced', async ({ page }) => {
 });
 
 test('the handoff announcement never doubles a reason’s own full stop', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const live = page.locator('.computer-handoff-live');
   for (const [reason, said] of [['Sign in.', 'Sign in.'], ['Solve the CAPTCHA!', 'Solve the CAPTCHA!'], ['Approve the login?', 'Approve the login?'], ['Sign in', 'Sign in.']]) {
     const id = await page.evaluate(r => (window as any).__previewComputerHandoff({ reason: r }), reason);
@@ -274,7 +274,7 @@ test('the handoff announcement never doubles a reason’s own full stop', async 
 });
 
 test('F6 mid-composition leaves the handoff alone', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
   await expect(handoff(page)).toBeVisible();
   await prompt(page).focus();
@@ -288,4 +288,34 @@ test('F6 mid-composition leaves the handoff alone', async ({ page }) => {
     expect(prevented).toBe(false);
     await expect(prompt(page)).toBeFocused();
   }
+});
+
+test('computer handoff pending across a reload shows again from computer_status', async ({ page }) => {
+  await openComputerApp(page);
+  const request = { id: 'h1', app: 'Safari', reason: 'Sign in to your bank' };
+  await page.evaluate(event => (window as any).__previewComputerHandoff(event), request);
+  const panel = handoff(page);
+  await expect(panel).toContainText('Sign in to your bank');
+  // Native still holds it after the reload; its event went out before the window listened.
+  await page.addInitScript(seed => { (window as any).__previewComputerPendingSeed = [seed]; }, { kind: 'handoff', ...request });
+  await page.reload();
+  await expect(panel).toContainText('Sign in to your bank', { timeout: 20_000 });
+  await panel.getByRole('button', { name: 'Done — hand back' }).click();
+  await expect(panel).toBeHidden();
+  await expect.poll(() => calls(page, 'computer_handoff_answer')).toEqual([{ id: 'h1', done: true }]);
+});
+
+test('an approval and a handoff asked before computer use UI loads still show once it does', async ({ page }) => {
+  // Computer use's UI loads after the first paint; native lists what is pending in computer_status, which the installers replay.
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/src/computer-ui.ts*', async route => { await held; await route.continue(); });
+  await page.goto('/');
+  await expect(prompt(page)).toBeEnabled({ timeout: 20_000 });
+  await page.evaluate(() => { (window as any).__previewComputerApproval({ app: 'Notes' }); (window as any).__previewComputerHandoff({ reason: 'Sign in' }); });
+  await expect(page.locator('.computer-busy-live')).toHaveCount(0);
+  release();
+  await expect(approval(page)).toBeVisible();
+  await approval(page).getByRole('button', { name: 'Deny' }).click();
+  await expect(handoff(page)).toContainText('Sign in');
 });

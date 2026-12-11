@@ -17,8 +17,16 @@ export async function openApp(page: Page): Promise<void> {
   await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant', { timeout: BOOT_TIMEOUT });
 }
 
-export async function openComputerSettings(page: Page): Promise<void> {
+/** Computer use's UI loads after the first paint (main.ts `afterBootPaint`); the busy chip is its last installer. */
+export const computerUiReady = (page: Page) => page.locator('.computer-busy-live').waitFor({ state: 'attached', timeout: BOOT_TIMEOUT });
+/** `openApp`, then waits for computer use's prompts and chip to install (specs that fire their events right away). */
+export async function openComputerApp(page: Page): Promise<void> {
   await openApp(page);
+  await computerUiReady(page);
+}
+
+export async function openComputerSettings(page: Page): Promise<void> {
+  await openComputerApp(page);
   await page.keyboard.press('Meta+,');
   await settings(page).getByRole('tab', { name: 'Tools', exact: true }).click();
   await settings(page).getByRole('tab', { name: 'Computer use', exact: true }).click();

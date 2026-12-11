@@ -64,6 +64,7 @@ pub(super) async fn task_goal(
     state: State<'_, AppState>,
     session_id: String,
     request: GoalRequest,
+    attended: Option<bool>,
 ) -> Result<Option<GoalState>> {
     if !matches!(request, GoalRequest::Get) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -142,10 +143,9 @@ pub(super) async fn task_goal(
         app,
         state,
         session_id,
-        Some(text),
-        None,
-        None,
-        Some(GoalLaunch { request, reply: tx }),
+        text,
+        GoalLaunch { request, reply: tx },
+        crate::turn_origin::goal_origin(attended),
     )
     .await?;
     tokio::time::timeout(std::time::Duration::from_secs(45), rx)

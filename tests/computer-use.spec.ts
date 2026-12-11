@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { approval, handoff, openApp, openComputerSettings, settings } from './computer-use-helpers';
+import { approval, handoff, openComputerApp, openComputerSettings, settings } from './computer-use-helpers';
 
 const busy = (page: Page, value = true) => page.evaluate(v => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: v }), value);
 const chip = (page: Page) => page.getByRole('group', { name: 'Computer use' });
@@ -31,7 +31,7 @@ test('in Settings, keyboard Take over, Let agents back in and Stop keep focus on
 });
 
 test('the held chip’s dot is steady; the busy one pulses', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await busy(page);
   const dot = chip(page).locator('.computer-handoff-chip-dot');
   await expect(dot).not.toHaveCSS('animation-name', 'none');
@@ -41,7 +41,7 @@ test('the held chip’s dot is steady; the busy one pulses', async ({ page }) =>
 });
 
 test('a Not done computer result is tallied as not done, never denied', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const html = await page.evaluate(async () => {
     const { summarizeTools } = await import('/src/tool-trace-summary.ts' as string);
     const failed = (output: string) => ({ name: 'mcp__pandacode__pandacode_computer_handoff', input: '{"reason":"Sign in"}', status: 'failed', output });
@@ -51,7 +51,7 @@ test('a Not done computer result is tallied as not done, never denied', async ({
 });
 
 test('a Not done computer row has a neutral stop look, not the refused shield', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const rows = await page.evaluate(async () => {
     const { describeTool, traceIcon } = await import('/src/tool-trace.ts' as string);
     const failed = (output: string) => describeTool({ name: 'mcp__pandacode__pandacode_computer_handoff', input: '{"reason":"Sign in"}', status: 'failed', output });
@@ -62,7 +62,7 @@ test('a Not done computer row has a neutral stop look, not the refused shield', 
 });
 
 test('the Isolate agents hint shows only while native reports isolation active, and never for a VM command', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const render = () => page.evaluate(async () => {
     const { toolPreview } = await import('/src/tool-trace-cards.ts' as string);
     const output = 'ls: /Users/you/Documents: Operation not permitted\nExit code 1';
@@ -81,7 +81,7 @@ test('the Isolate agents hint shows only while native reports isolation active, 
 });
 
 test('a long stated reason is cut on screen but given whole to assistive tech, in approval and handoff', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   const long = `Open the quarterly report and copy ${'every total '.repeat(15)}into the summary`;
   await page.evaluate(purpose => (window as any).__previewComputerApproval({ app: 'Notes', purpose }), long);
   const dialog = approval(page);
@@ -100,7 +100,7 @@ test('a long stated reason is cut on screen but given whole to assistive tech, i
 });
 
 test('Isolate agents names Downloads and warns about a protected project before it is turned on', async ({ page }) => {
-  await openApp(page);
+  await openComputerApp(page);
   await page.evaluate(async () => (await import('/src/bridge.ts' as string)).call('add_project', { path: '/Users/you/Downloads/inbox' }));
   await page.keyboard.press('Meta+,');
   await settings(page).getByRole('tab', { name: 'Tools', exact: true }).click();

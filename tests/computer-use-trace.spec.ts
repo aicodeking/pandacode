@@ -163,6 +163,8 @@ test('a user-typed steer that fails is queued again attended, even in a run an u
 
 test('computer_act rows name hold, mouse_down, mouse_up, a path drag and back/forward clicks', async ({ page }) => {
   await openApp(page);
+  // The rows register when computer use's lazy UI loads, after the first paint.
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
   const rows = await page.evaluate(async () => {
     const { pandacodeTrace } = await import('/src/tool-trace-pandacode.ts' as string);
     const act = (step: Record<string, unknown>) => { const t = pandacodeTrace('computer_act', { app: 'Figma', actions: [step] }, '', false); return `${t.verb} ${t.object}`.trim(); };
@@ -207,4 +209,48 @@ test('a failed call macOS refused with Operation not permitted hints at Isolate 
   // The hint renders in the card as a note.
   await page.setContent(html.refused);
   await expect(page.locator('.tool-trace-card .tool-trace-isolation-hint')).toHaveText(HINT);
+});
+
+test('a computer row drawn before the lazy computer UI loads is drawn again as a computer row', async ({ page }) => {
+  // A saved computer call on the opened thread, drawn on first paint.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    await route.fulfill({ response, body: `${source}
+messages['session-1'].push({ id: 99001, sessionId: 'session-1', role: 'tool', createdAt: Date.now(), content: encodeTool({ id: 'held-act', name: 'pandacode_computer_act', status: 'completed', input: JSON.stringify({ app: 'Figma', actions: [{ type: 'click', ref: 'e5' }] }), output: '{"ok":true}' }) });
+` });
+  });
+  // Hold computer use's lazy chunk: until it registers, the row reads as a generic PandaCode tool.
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/src/computer-ui.ts*', async route => { await held; await route.continue(); });
+  await openApp(page);
+  const card = page.locator('[data-tool-name="pandacode_computer_act"]'), row = card.locator('> summary');
+  await expect(card).toHaveCount(1);
+  await expect(card).toHaveAttribute('data-tool-family', 'pandacode');
+  await expect(row.locator('.tool-trace-verb')).toHaveText('Used');
+  release();
+  await expect(card).toHaveAttribute('data-tool-family', 'computer');
+  await expect(row.locator('.tool-trace-verb')).toHaveText('Clicked');
+  await expect(row.locator('.tool-trace-object')).toHaveText('element e5 in Figma');
+});
+
+test('a failed steer this window did not send is queued again unattended', async ({ page }) => {
+  // A reload or another window sent it: this window has no record of it, so its origin is unknown and fails closed.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /switch\s*\(command\)\s*\{/;
+    const body = source.replace(marker, `(window.__steerCalls ??= []).push({ command, args: structuredClone(args) });
+      if (command === 'send_message') { session(args.sessionId).status = 'running'; return; }
+      switch (command) {`);
+    await route.fulfill({ response, body: `${body}\nwindow.__steerAgent = agent;\n` });
+  });
+  await openApp(page);
+  await prompt(page).fill('Build the feature');
+  await prompt(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+  await page.evaluate(() => (window as any).__steerAgent({ sessionId: 'session-1', kind: 'steer', text: 'Sent before a reload', data: { id: 'steer-elsewhere', status: 'failed', mode: 'live' } }));
+  const queue = page.getByRole('region', { name: 'Queued messages', exact: true });
+  await expect(queue.locator('.queue-text')).toHaveText(['Sent before a reload']);
+  const adds = await page.evaluate(() => (window as any).__steerCalls.filter((c: any) => c.command === 'queue_add').map((c: any) => c.args));
+  expect(adds).toEqual([{ sessionId: 'session-1', text: 'Sent before a reload', attachments: [] }]);
 });
