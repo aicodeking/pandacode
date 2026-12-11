@@ -26,6 +26,9 @@ async function open(page: Page, width = 1440, height = 940): Promise<void> {
   await page.goto('/');
   await expect(page.locator('#prompt')).toBeEnabled();
   await expect(page.locator('#transcript .message').first()).toBeVisible();
+  // The open thread's wake-up strip arrives with the boot work after the first paint and grows the composer, which
+  // re-centres the dock: measure once it is drawn (the preview's first thread has wake-ups).
+  await expect(page.locator('#wake-strip:not([hidden])')).toBeVisible();
   // Measure after the entrance has settled and the opening thread switch has let go (items snap during one).
   await expect(page.locator('#action-dock:not([data-snap])')).toHaveCount(1);
   await expect.poll(() => dockAnimations(page)).toBe(0);
@@ -61,7 +64,7 @@ test.describe('action dock', () => {
     // It hovers over the thread, and stays clear of the composer.
     expect(overlaps(box, await rect(page, '#composer'))).toBe(false);
     const glass = await toolbar.evaluate(node => getComputedStyle(node).backdropFilter);
-    expect(glass).toContain('blur');
+    expect(glass).toBe('none');
 
     await toolbar.getByRole('button', { name: 'Toggle inspector', exact: true }).click();
     await expect(page.locator('#inspector')).toBeHidden();
@@ -82,6 +85,12 @@ test.describe('action dock', () => {
     await expect(browser).toHaveAttribute('aria-pressed', 'false');
     await expect(inspector).toHaveAttribute('aria-keyshortcuts', 'Meta+Shift+B Control+Shift+B');
     await inspector.focus();
+    // Hide thread sits right after the inspector toggle (it shows and hides a region, so aria-expanded, not aria-pressed).
+    const thread = toolbar.getByRole('button', { name: 'Hide thread', exact: true });
+    await page.keyboard.press('ArrowDown');
+    await expect(thread).toBeFocused();
+    await expect(thread).toHaveAttribute('aria-expanded', 'true');
+    await expect(thread).not.toHaveAttribute('aria-pressed');
     await page.keyboard.press('ArrowDown');
     await expect(terminal).toBeFocused();
     await expect(terminal).toHaveAttribute('tabindex', '0');
@@ -100,6 +109,7 @@ test.describe('action dock', () => {
     await expect(more).toBeFocused();
     await page.keyboard.press('Home');
     await expect(inspector).toBeFocused();
+    await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
     await expect(terminal).toHaveClass(/\bactive\b/);
@@ -198,7 +208,7 @@ test.describe('action dock', () => {
     await expect.poll(async () => (await at()).opacity).toBe('0');
     await page.locator('#inspector-toggle').focus();
     await page.keyboard.press('ArrowDown');
-    await expect.poll(async () => (await at()).top).toBe(Math.round(terminal.top));
+    await expect.poll(async () => (await at()).top).toBe(Math.round((await rect(page, '#thread-pane-toggle')).top));
   });
 
   test('the tooltip waits on hover, then follows instantly, resizing to each label', async ({ page }) => {
@@ -454,11 +464,11 @@ test.describe('action dock', () => {
       await page.addInitScript(value => localStorage.setItem('pandacode.theme', value), theme);
       await open(page);
       const material = () => dock(page).evaluate(node => ({ filter: getComputedStyle(node).backdropFilter, solid: !/(, | \/ )0?\.\d+\)$/.test(getComputedStyle(node).backgroundColor) }));
-      expect(await material()).toEqual({ filter: 'blur(16px) saturate(1.15)', solid: false });
+      expect(await material()).toEqual({ filter: 'none', solid: false });
       await page.emulateMedia({ contrast: 'more' });
       await expect.poll(material).toEqual({ filter: 'none', solid: true });
       await page.emulateMedia({ contrast: 'no-preference' });
-      await expect.poll(material).toEqual({ filter: 'blur(16px) saturate(1.15)', solid: false });
+      await expect.poll(material).toEqual({ filter: 'none', solid: false });
       // Reduced transparency is emulated through the DevTools protocol (Chromium only).
       if (browserName !== 'chromium') return;
       const cdp = await page.context().newCDPSession(page);

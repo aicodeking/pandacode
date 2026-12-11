@@ -20,7 +20,7 @@ async function installControlledStreaming(page: Page): Promise<void> {
       window.__scrollFixture = {
         follow: followTranscript,
         spring(now) { easeFollow(now); return followFrame; },
-        reset() { cancelAnimationFrame(followFrame); followFrame = 0; stickToBottom = true; sendFollow = true; followVelocity = 0; followAt = 0; },
+        reset() { cancelAnimationFrame(followFrame); followFrame = 0; stickToBottom = true; followVelocity = 0; followAt = 0; followStill = 0; },
         following() { return stickToBottom; }
       };
     ` });
@@ -223,8 +223,8 @@ test.describe('streamed responses', () => {
         return first;
       }, id);
       await expect(liveGroups(page)).toHaveCount(1);
-      // Completed calls lead the live group's sentence; the running call is counted apart.
-      await expect(liveGroups(page).first().locator('.tool-group-label')).toHaveText('Read 1 file');
+      // The summary names both started calls and tallies the one still running.
+      await expect(liveGroups(page).first().locator('.tool-group-label')).toHaveText('Ran tests and read 1 file');
       await expect(liveGroups(page).first().locator('.tool-group-status')).toHaveText(' · 1 running');
       // Live groups are the open step rail; the header carries the running sentence instead of a group summary.
       await expect(liveGroups(page).first()).toHaveAttribute('open', '');
@@ -242,7 +242,7 @@ test.describe('streamed responses', () => {
       await expect(page.locator('#stream-region [data-commentary]')).toHaveText('Inspecting the project.');
       const thirdToolId = await page.evaluate(id => (window as any).__streamFixtures[id].startTool(), id);
       await expect(liveGroups(page)).toHaveCount(2);
-      await expect(liveGroups(page).last().locator('.tool-group-label')).toHaveText('Running 1 command…');
+      await expect(liveGroups(page).last().locator('.tool-group-label')).toHaveText('Running tests…');
       await expect(liveGroups(page).last()).toHaveAttribute('open', '');
       await expect(generating).toBeHidden();
       await expect.poll(() => liveSequence(page)).toEqual(['Inspecting the project.', '2 tools', '1 tool', 'Found one issue.']);
@@ -724,6 +724,224 @@ test.describe('streaming scroll regressions', () => {
     await expect(page.locator('.task-item.selected .task-title')).toHaveText('Turn cards');
   });
 
+  test('long live Markdown keeps its newest blocks mounted and restores the head for reading and Find', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const id = await startTurn(page, 'conversation', false);
+    const blocks = Array.from({ length: 36 }, (_, index) =>
+      `Section ${index} unique marker.  \n${'A line in this section.  \n'.repeat(7)}Last line.`);
+    const body = blocks.join('\n\n') + '\n\n';
+    const tail = 'An **open tail**.';
+    const output = live(page), spacer = output.locator(':scope > .stream-head-spacer');
+    await push(page, id, body + tail + '\n');
+    await expect(output.locator('strong')).toHaveText('open tail');
+    await expect(spacer).toHaveAttribute('aria-hidden', 'true');
+    await expect(output).toContainText('Section 35 unique marker.');
+    await expect(output).not.toContainText('Section 0 unique marker.');
+    expect(await output.locator(':scope > p').count()).toBeLessThanOrEqual(13);
+    await expect.poll(() => transcript(page).evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
+
+    const collapsedHeight = await transcript(page).evaluate(node => node.scrollHeight);
+    await spacer.evaluate(node => {
+      const scroller = node.closest('#transcript')!;
+      scroller.scrollTop += node.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top - 30;
+    });
+    await expect(spacer).toHaveCount(0);
+    await expect(output.locator(':scope > p')).toHaveCount(37);
+    expect(Math.abs(await transcript(page).evaluate(node => node.scrollHeight) - collapsedHeight)).toBeLessThanOrEqual(1);
+
+    const box = (await transcript(page).boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    const returnToBottom = async (): Promise<void> => {
+      await page.mouse.wheel(0, 100_000);
+      await expect.poll(() => page.evaluate(() => (window as any).__scrollFixture.following())).toBe(true);
+      await expect.poll(() => transcript(page).evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
+    };
+    await returnToBottom();
+    await push(page, id, '\nLast live paragraph.\n');
+    await expect(spacer).toHaveCount(1);
+    await output.evaluate(node => document.getSelection()?.selectAllChildren(node));
+    await expect(spacer).toHaveCount(0);
+    expect(await page.evaluate(() => document.getSelection()?.toString())).toContain('Section 0 unique marker.');
+    await page.evaluate(() => document.getSelection()?.removeAllRanges());
+    await returnToBottom();
+    await push(page, id, 'One more line.\n');
+    await expect(spacer).toHaveCount(1);
+    await page.keyboard.press('Control+f');
+    const find = page.getByRole('searchbox', { name: 'Find in thread' });
+    await find.fill('Section 0 unique marker.');
+    await expect(page.locator('.thread-find-count')).toHaveText('1 of 1');
+    await expect(spacer).toHaveCount(0);
+
+    await find.press('Escape');
+    await returnToBottom();
+    const ending = '\nFinal **Markdown** with a literal `tick.\n';
+    await push(page, id, ending);
+    await expect(spacer).toHaveCount(1);
+    await expect.poll(() => transcript(page).evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThanOrEqual(2);
+    expect(await page.evaluate(() => (window as any).__scrollFixture.following())).toBe(true);
+    await page.evaluate(id => {
+      (window as any).__streamHoldMessages = id;
+      (window as any).__streamFixtures[id].done();
+    }, id);
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseStreamMessages)).toBe('function');
+    await expect(spacer).toHaveCount(0);
+    await expect(output.locator(':scope > p')).toHaveCount(39);
+    await expect(output.locator(':scope > p').last()).toHaveText('Final Markdown with a literal `tick.');
+    await page.evaluate(() => { (window as any).__streamHoldMessages = null; (window as any).__releaseStreamMessages(); });
+    await expect(output).toHaveCount(0);
+    const saved = transcript(page).locator('.turn-card-reply [data-markdown]').last();
+    await expect(saved.locator(':scope > p')).toHaveCount(39);
+    const expected = await page.evaluate(async source => (await import('/src/dom.ts')).markdownHtml(source, false),
+      body + tail + '\n\nLast live paragraph.\nOne more line.\n' + ending);
+    expect(await saved.innerHTML()).toBe(expected);
+  });
+
+  test('streaming Markdown caps a burst and cancels queued commits when its reply detaches', async ({ page }) => {
+    const observed = await page.evaluate(async () => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const value = Array.from({ length: 40 }, (_, i) => `Paragraph ${i}.\n\n`).join('') + '**Latest tail**\n';
+      await markdownHtml('Warm the Markdown renderer.', false);
+      const scroller = document.body.appendChild(document.createElement('div'));
+      scroller.innerHTML = '<div class="turn-card is-live"><div class="turn-card-reply is-live"><div class="live-text"></div></div></div>';
+      const output = scroller.querySelector<HTMLElement>('.live-text')!;
+      let firstCommit = 0, lateWrites = 0;
+      const lateObserver = new MutationObserver(late => { lateWrites += late.length; });
+      await new Promise<void>(resolve => {
+        const observer = new MutationObserver(records => {
+          if (!output.querySelector('strong')) return;
+          firstCommit = output.querySelectorAll('p').length;
+          observer.disconnect();
+          lateObserver.observe(output, { subtree: true, childList: true, characterData: true });
+          scroller.remove();
+          // Reattach after the disconnect is observed. Old timers could otherwise wake onto a connected node.
+          queueMicrotask(() => { document.body.append(scroller); resolve(); });
+        });
+        observer.observe(output, { childList: true });
+        streamMarkdown(output, value, scroller);
+      });
+      for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame);
+      lateObserver.disconnect();
+      scroller.remove();
+      return { firstCommit, lateWrites };
+    });
+    expect(observed.firstCommit).toBeGreaterThan(0);
+    expect(observed.firstCommit).toBeLessThanOrEqual(4);
+    expect(observed.lateWrites).toBe(0);
+  });
+
+  test('streaming Markdown commits in its caller’s slot and caps blocks per frame during typing', async ({ page }) => {
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    const output = page.locator('#typing-stream-fixture');
+    const source = 'One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.\n\n## Open tail\n';
+    await page.evaluate(async source => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const { scheduleStreamWork, typingRecently } = await import('/src/stream-priority.ts');
+      await markdownHtml('Warm the Markdown renderer.', false);
+      const target = document.body.appendChild(document.createElement('div'));
+      target.id = 'typing-stream-fixture';
+      const commits: { blocks: number; frame: number; typing: boolean }[] = [];
+      let frame = 0;
+      const countFrame = () => {
+        frame++;
+        if (target.querySelectorAll('p').length < 5) requestAnimationFrame(countFrame);
+      };
+      requestAnimationFrame(countFrame);
+      const observer = new MutationObserver(() => {
+        const blocks = target.querySelectorAll('p').length;
+        if (!blocks || commits.at(-1)?.blocks === blocks) return;
+        commits.push({ blocks, frame, typing: typingRecently() });
+        target.dataset.commits = JSON.stringify(commits);
+        if (blocks === 5) observer.disconnect();
+      });
+      observer.observe(target, { childList: true });
+      document.querySelector('#prompt')!.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      scheduleStreamWork(target, () => {
+        target.dataset.slotFrame = String(frame);
+        streamMarkdown(target, source);
+      });
+    }, source);
+    await page.clock.runFor(90);
+    expect(await output.locator('h2').textContent()).toBe('Open tail');
+    const midCount = await output.locator('p').count();
+    expect(midCount).toBeGreaterThanOrEqual(1);
+    expect(midCount).toBeLessThan(5);
+    const firstFrame = Number(await output.getAttribute('data-slot-frame'));
+    expect(firstFrame).toBeGreaterThanOrEqual(1);
+    await output.evaluate(async (target, text) => {
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const { scheduleStreamWork } = await import('/src/stream-priority.ts');
+      document.querySelector('#prompt')!.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      scheduleStreamWork(target, () => streamMarkdown(target as HTMLElement, text));
+    }, source.replace('Open tail', 'Updated tail'));
+    await page.clock.runFor(160);
+    expect(await output.locator('h2').textContent()).toBe('Updated tail');
+    await page.clock.runFor(120);
+    const commits: { blocks: number; frame: number; typing: boolean }[] = JSON.parse(await output.getAttribute('data-commits') ?? '[]');
+    expect(commits.map(({ blocks }) => blocks)).toEqual([1, 2, 3, 4, 5]);
+    expect(commits[0].frame).toBe(firstFrame);
+    for (let i = 1; i < commits.length; i++) expect(commits[i].frame).toBeGreaterThan(commits[i - 1].frame);
+    expect(commits.every(({ typing }) => typing)).toBe(true);
+    await expect(output.locator('p')).toHaveText(['One.', 'Two.', 'Three.', 'Four.', 'Five.']);
+  });
+
+  test('a live code block uses a scroller after typing pauses and its lines overflow', async ({ page }) => {
+    await page.clock.install();
+    const id = await startTurn(page, 'conversation', false);
+    const pre = live(page).locator('pre');
+    await push(page, id, '```txt\nshort\n');
+    await expect(pre).toHaveCSS('overflow-x', 'clip');
+    await expect(pre).not.toHaveAttribute('tabindex', '0');
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+    await prompt(page).press('a');
+    await push(page, id, 'wide_'.repeat(400) + '\n');
+    await page.clock.runFor(399);
+    await expect(pre).toContainText('wide_'.repeat(400));
+    await expect(pre).not.toHaveAttribute('tabindex', '0');
+    await page.clock.runFor(120);
+    await expect(pre).toHaveCSS('overflow-x', 'auto');
+    await expect(pre).toHaveAttribute('tabindex', '0');
+    await page.clock.resume();
+    await finish(page, id);
+  });
+
+  test('streaming Markdown collapses its offscreen head after typing pauses without another delta', async ({ page }) => {
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    const output = page.locator('#collapse-stream-fixture .live-text');
+    await page.evaluate(async () => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const { followTranscriptBottom } = await import('/src/transcript-scroll.ts');
+      await markdownHtml('Warm the Markdown renderer.', false);
+      const scroller = document.body.appendChild(document.createElement('div'));
+      scroller.id = 'collapse-stream-fixture';
+      scroller.style.cssText = 'position: fixed; top: 0; height: 200px; width: 500px; overflow: auto;';
+      scroller.innerHTML = '<div class="turn-card is-live"><div class="turn-card-reply is-live"><div class="live-text"></div></div></div>';
+      const target = scroller.querySelector<HTMLElement>('.live-text')!;
+      followTranscriptBottom(scroller, () => true);
+      new ResizeObserver(() => { scroller.scrollTop = scroller.scrollHeight; }).observe(target);
+      document.querySelector('#prompt')!.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText' }));
+      const blocks = Array.from({ length: 5 }, (_, i) => `Section ${i}.  \n${'A line.  \n'.repeat(32)}Last line.\n\n`);
+      streamMarkdown(target, blocks.join('') + '## Open tail\n', scroller);
+    });
+    await page.clock.runFor(90);
+    for (let i = 0; i < 4; i++) {
+      await page.evaluate(() => {
+        document.querySelector('#prompt')!.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText' }));
+      });
+      await page.clock.runFor(220);
+    }
+    await expect(output.locator('p')).toHaveCount(5);
+    const spacer = output.locator('.stream-head-spacer');
+    await expect(spacer).toHaveCount(0);
+    await page.clock.runFor(280);
+    await expect(spacer).toHaveCount(1);
+    await expect(output.locator('h2')).toHaveText('Open tail');
+  });
+
   for (const reducedMotion of ['no-preference', 'reduce'] as const) {
     test(`final tool-only handoff keeps the reply at the reading line (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
@@ -756,10 +974,63 @@ test.describe('streaming scroll regressions', () => {
     });
   }
 
+  test('paces streaming Markdown between keystrokes and renders every delta after typing stops', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const id = await startTurn(page, 'conversation', false);
+    const output = live(page), field = prompt(page);
+    await push(page, id, '**Starting the reply.**');
+    await expect(output.locator('strong')).toHaveText('Starting the reply.');
+    await field.focus();
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+    await output.evaluate((node, id) => {
+      const fixture = (window as any).__streamFixtures[id];
+      let visibleText = node.textContent;
+      const observer = new MutationObserver(() => {
+        if (visibleText === node.textContent) return;
+        visibleText = node.textContent;
+        const count = Number(node.getAttribute('data-stream-paints') ?? 0);
+        node.setAttribute('data-stream-paints', String(count + 1));
+      });
+      observer.observe(node, { subtree: true, childList: true, characterData: true });
+      let delta = 0;
+      const timer = setInterval(() => fixture.push(` part ${++delta}.`), 16);
+      (window as any).__stopPacingStream = () => {
+        clearInterval(timer);
+        observer.disconnect();
+        fixture.push(' **All done.**');
+        return delta;
+      };
+    }, id);
+
+    const paintCount = async () => Number(await output.getAttribute('data-stream-paints'));
+    for (let i = 0; i < 5; i++) {
+      const before = await paintCount();
+      await field.press('a');
+      await page.clock.runFor(19);
+      expect(await paintCount()).toBe(before);
+      await page.clock.runFor(231);
+      expect(await paintCount()).toBeGreaterThan(before + 1);
+    }
+    await expect(field).toHaveValue('aaaaa');
+    await expect(field).toBeFocused();
+    const parts: number = await page.evaluate(() => (window as any).__stopPacingStream());
+
+    // Let the typing session expire with the reply still live.
+    await page.clock.runFor(600);
+    const expected = 'Starting the reply.' + Array.from({ length: parts }, (_, i) => ` part ${i + 1}.`).join('') + ' All done.';
+    await expect(output.locator('strong')).toHaveText(['Starting the reply.', 'All done.']);
+    await expect(output.locator(':scope > p')).toHaveText(expected);
+    await page.clock.resume();
+    await finish(page, id);
+    await expect(transcript(page).locator('.agent-message .message-content').last()).toHaveText(expected);
+  });
+
   test('typing during long streaming avoids mention measurements and composer mutation follows', async ({ page }) => {
     const id = await startTurn(page, 'conversation', false);
-    await push(page, id, 'A long streaming paragraph.\n\n'.repeat(100));
-    await expect(live(page)).toContainText('A long streaming paragraph.');
+    // A complete line after the marker establishes its block boundary, so its arrival means the backlog drained.
+    await push(page, id, 'A long streaming paragraph.\n\n'.repeat(99) + 'The newest settled paragraph.\n\nThe open tail.\n');
+    await expect(live(page).locator(':scope > p').filter({ hasText: 'The newest settled paragraph.' })).toBeVisible();
     await prompt(page).focus();
     await page.waitForTimeout(400);
     await prompt(page).evaluate(node => {
@@ -777,7 +1048,8 @@ test.describe('streaming scroll regressions', () => {
     await prompt(page).pressSequentially(draft, { delay: 5 });
     await page.evaluate(() => clearInterval((window as any).__typingStream));
     expect(await page.evaluate(() => (window as any).__mentionReads)).toBe(0);
-    expect(await page.evaluate(() => (window as any).__promptReads)).toBe(draft.length);
+    // One line of plain text is measured off-layout (main.ts fitTyped): typing it reads no prompt layout at all.
+    expect(await page.evaluate(() => (window as any).__promptReads)).toBe(0);
     await page.waitForTimeout(200);
     const calls = await page.evaluate(async () => {
       const input = document.querySelector('#prompt')!;
@@ -859,7 +1131,7 @@ test.describe('streaming scroll regressions', () => {
         window.requestAnimationFrame = () => { queued = true; return 1; };
         const steps = [];
         for (let frame = 1; frame <= 12; frame++) {
-          queued = false; fixture.spring(frame * 16); steps.push(top);
+          queued = false; fixture.spring(frame * 8); steps.push(top);
           if (!queued) break;
         }
         return { steps, queued, gap: 500.75 - top };

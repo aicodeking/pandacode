@@ -986,6 +986,51 @@ fn a_non_utf8_exclude_list_is_refused_and_left_unchanged() {
     assert!(!root.join(".claude/skills/release-notes").exists());
 }
 
+#[test]
+fn reimport_preserves_provenance_and_lifecycle() {
+    let fx = Fixture::new();
+    let source = fx.folder("release-notes", &[("SKILL.md", SKILL)]);
+    let item = fx.import(Kind::Skill, &source);
+    let mut meta = item.meta;
+    meta.created_by = "agent".into();
+    meta.state = "stale".into();
+    meta.pinned = true;
+    meta.use_count = 12;
+    meta.last_used_at = Some(1_234_567);
+    fx.library.save(&meta).unwrap();
+
+    let reimported = fx.import(Kind::Skill, &source);
+    assert_eq!(reimported.meta.created_by, "agent");
+    assert_eq!(reimported.meta.state, "stale");
+    assert!(reimported.meta.pinned);
+    assert_eq!(reimported.meta.use_count, 12);
+    assert_eq!(reimported.meta.last_used_at, Some(1_234_567));
+}
+
+#[test]
+fn curate_writes_only_entries_whose_state_changes() {
+    let fx = Fixture::new();
+    let source = fx.folder("release-notes", &[("SKILL.md", SKILL)]);
+    let item = fx.import(Kind::Skill, &source);
+    let mut meta = item.meta;
+    meta.created_by = "agent".into();
+    meta.last_used_at = Some(1_000);
+    fx.library.save(&meta).unwrap();
+    let before = fs::read(fx.library.meta_path("release-notes")).unwrap();
+
+    assert!(fx.library.curate(1_000 + 30 * 24 * 60 * 60 * 1000 - 1).unwrap().is_empty());
+    assert_eq!(fs::read(fx.library.meta_path("release-notes")).unwrap(), before);
+
+    let changed = fx.library.curate(1_000 + 30 * 24 * 60 * 60 * 1000).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].meta.state, "stale");
+    assert_ne!(fs::read(fx.library.meta_path("release-notes")).unwrap(), before);
+
+    let archived = fx.library.curate(1_000 + 90 * 24 * 60 * 60 * 1000).unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].meta.state, "archived");
+}
+
 /// A FIFO at `info/exclude` is refused instead of blocking under the library lock.
 #[cfg(unix)]
 #[test]

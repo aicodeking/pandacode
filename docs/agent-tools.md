@@ -44,6 +44,11 @@ home directory). Results are untrusted data. When codedb is absent the tool says
 and agents keep their harness's own search tools. The tool runs without an
 approval prompt, like the other read-only app tools.
 
+While Bambooed is connected (Settings → Agents → Providers), every run also gets
+`pandacode_bambooed_write` (prose from `panda-1`), and runs with the design write tools get
+`pandacode_design_generate` (a first-draft artboard from `pandesign-1`, saved through
+`pandacode_design_write`'s own path). Neither is listed without a saved key. See [Bambooed](bambooed.md).
+
 Host callbacks are outside the harness's shell sandbox, so PandaCode enforces its
 own approval boundary: mutations and browser/UI access request approval in Standard
 and Auto modes, are unavailable in Plan mode, and run without a prompt only when

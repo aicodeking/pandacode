@@ -1,0 +1,3 @@
+AB_ORDER=A1 B1 B2 A2 B3 A3 B4 A4 B5 A5 A6 B6
+SEED=0xfc0fb3bcf7f177c8
+METHOD=Python random.Random(secrets.randbits(64)): coin flip per adjacent A/B pair

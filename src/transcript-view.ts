@@ -2,10 +2,12 @@
  * it (the reader nearing the top, Find, a fetched page joining) and narrow it (a return to the bottom). What a row holds
  * (turn cards, folds, notes, workers) stays with main.ts, which supplies it through TranscriptViewHost. */
 import { captureTranscriptAnchor } from './transcript-scroll';
-import { MIN_TRIM_MESSAGES, MIN_TRIM_TURNS, MORE_TURNS, ROWS_MARGIN, ROW_BUDGET, drawRows, joinIndex, parseRow, rowsIntact, swapRowNodes, trimCount, turnWeight, windowAnchor, windowShort, windowStart, type DrawnRow, type TurnIds } from './transcript-rows';
-import { markdownCache } from './dom';
-import { FIND_REFRESH } from './thread-find';
-import { drawnFrom, emptyWindow, prepareMarkdown, firstRowNode, holdPlace, insertRowsAbove, rowTops, skipFarRows, stepFrom, stepWhenFormatted, takeTrimmed, trimWindow, type RowsWindow } from './transcript-window';
+import { MIN_TRIM_MESSAGES, MIN_TRIM_TURNS, MORE_TURNS, ROW_BUDGET, SLICE_MS_PER_WEIGHT, learnSliceCost, olderMargin, sliceWeight, drawRows, joinIndex, parseRow, rowsIntact, shedMarkup, swapRowNodes, trimCount, turnWeight, windowAnchor, windowShort, windowStart, type DrawnRow, type TurnIds } from './transcript-rows';
+import { markdownCache, prepareFindMarkdown, pruneCodeScroll, withPreparedMarkdown } from './dom';
+import { exactCount, FIND_CLOSE, FIND_REFRESH, replyCount } from './thread-find';
+import { exactFindReplyCount, forgetFindRendered, rememberFindRendered, setFindQuery } from './transcript-host';
+import { notePaneSession, reportForeground, unobserveDetachedRows, visibleThreads } from './transcript-view-memory';
+import { drawnFrom, emptyWindow, firstRowNode, holdPlace, insertRowsAbove, noteOpeningTranscript, rowTops, skipFarRows, stepFrom, stepWhenFormatted, takeTrimmed, trimWindow, type RowsWindow } from './transcript-window';
 
 type Formattable = { role: string; content: string } | undefined;
 
@@ -45,10 +47,16 @@ export interface TranscriptViewHost<Turn, Views> {
   /** How many matches Find would find in a turn once drawn, counted in memory (main.ts findCount, thread-find.ts drawnText). */
   findCount(turn: Turn, query: string): number;
   /** Works out in the background what findCount cannot count yet in `turns` (transcript-host.ts findCounter); undefined when nothing. */
-  prepareCounts(turns: readonly Turn[]): Promise<void> | undefined;
+  prepareCounts(turns: readonly Turn[], signal?: AbortSignal): Promise<void> | undefined;
   /** The drawn replies left to format as they near the reader (main.ts lazyReplies), and painting those now formatted. */
   deferredReplies(): readonly Formattable[];
-  paintDeferred(): void;
+  paintDeferred(source?: string): void;
+  /** Whether a step up should wait (a wheel or touch momentum gesture under way, well clear of the top): drawing rows
+   *  above the reader writes scrollTop, which ends WKWebView's momentum mid-swipe. The step waits for flushPendingStep. */
+  deferCommit?(): boolean;
+  /** Whether off-screen above-viewport far-row reveals should wait until the reader's scroll gesture settles.
+   *  Falls back to `deferCommit` when omitted. */
+  deferAboveReveal?(): boolean;
   /** Every loaded turn is drawn and the window is still too short to scroll: the host fetches an older page. */
   fetchOlder(): void;
   report(error: unknown): void;
@@ -56,27 +64,40 @@ export interface TranscriptViewHost<Turn, Views> {
 
 /** How long the reader stays at the bottom before a widened window narrows, so a scroll passing through is left alone. */
 const TRIM_SETTLE_MS = 400;
+/** Match the native memory release's quiet window without waiting for its event to reclaim markup. */
+const INACTIVE_MARKUP_KEEP_MS = 5_000;
 /** The idle time a trim's slice of rows may take before the rest waits for the next idle period. */
 const TRIM_SLICE_MS = 4;
-
 /** Runs `run` when the page is idle, never forced by a timeout: a trim is never worth delaying the reader's input. */
 const idle = (run: (deadline?: IdleDeadline) => void): void => {
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run);
   else setTimeout(run);
 };
 
+
 export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, Views>) {
   const scroller = host.scroller;
   let view: RowsWindow<Turn, Views> = emptyWindow();
   /** Threads whose next step up is being formatted: one thread's wait must not hold up the next one opened. */
-  const preparing = new Map<string, (() => void) | null>(), forFind = new Map<string, (() => void) | null>();
+  const preparing = new Map<string, (() => void) | null>();
   /** Which thread the reader last searched: a Find bar left open draws nothing in a thread it merely arrived at. */
   let findAsked = '', findStepping = '';
+  let findQuery = '', findWork = new AbortController(), formatting: Promise<void> | undefined;
+  /** Deferred replies still pending after a paint attempt. A failed paint must not restart Find's formatting loop. */
+  const findUnpainted = new Set<string>();
   /** The window last measured with nothing worth trimming: unchanged, it is not measured again. */
   let settled = '';
   let trimTimer = 0;
+  let markupShedTimer = 0;
+  const scheduleMarkupShed = (): void => {
+    if (typeof window === 'undefined' || markupShedTimer) return;
+    markupShedTimer = window.setTimeout(() => {
+      markupShedTimer = 0;
+      shedMarkup(new Set(visibleThreads()));
+    }, INACTIVE_MARKUP_KEEP_MS);
+  };
   /** Rows far from the reader skip layout; a bot thread's rows never do. */
-  const farRows = skipFarRows(scroller, () => host.placed(scroller.scrollTop));
+  const farRows = skipFarRows(scroller, () => host.placed(scroller.scrollTop), () => Boolean(host.deferAboveReveal ? host.deferAboveReveal() : host.deferCommit?.()));
   const syncFarRows = (): void => farRows.sync(view.sessionId === host.openId() && !host.drawsWhole() ? view.rows.flatMap(row => row.nodes) : []);
 
   /** Whether the transcript still shows `shown`: a shared channel, an error page, a loading line or a thread switch replaces the rows. */
@@ -112,27 +133,96 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
       fresh = swapRowNodes(drawn, host.prepare(fragment, back));
     });
     view = { ...shown, first: windowAnchor(shown.ids, from), rows: [...fresh, ...shown.rows], trimmed };
-    // Every write first (workers, threads cards), then the one pass of reads (the new replies' heights and the scroll),
-    // then the replies' clamps, already counted in the scroll: one layout a step.
+    // Every write first (workers, threads cards), then the new replies' heights and their clamps, and only then the
+    // scroll, read at the final extent: an estimate of the clamps left to the engine's anchoring lands thousands of
+    // pixels off in WebKit, which claims `overflow-anchor` yet does not anchor the transcript.
     host.rowsChanged();
-    const replies = host.watch(fresh.flatMap(row => row.nodes), farRows.isAside);
-    host.placed(restore(replies.shift));
-    replies.apply();
+    host.watch(fresh.flatMap(row => row.nodes), farRows.isAside).apply();
+    host.placed(restore());
     syncFarRows();
     fill();
   }
 
+  /** A reader's step being drawn a slice per frame: its thread, the anchor of the oldest turn it draws to, and the latest
+   *  request made meanwhile (asked once the step is drawn, as stepWhenFormatted does). */
+  let slicing: { sessionId: string; anchor: string; again?: () => void } | undefined;
+  /** What a slice costs per unit of turnWeight, as measured on this machine. */
+  let msPerWeight = SLICE_MS_PER_WEIGHT;
+  const endSlices = (): void => {
+    const again = slicing?.again;
+    slicing = undefined;
+    if (again) { try { again(); } catch (error) { host.report(error); } }
+  };
+  /** Draws the turns from `from` up to the window a slice per frame, each slice sized to STEP_SLICE_MS, so no frame of
+   *  the reader's scroll carries a whole step. Every slice holds the reader's place (prepend), and one waits while their
+   *  gesture is under way (host.deferCommit) as a whole step does. The target is a message id, so a page joining
+   *  meanwhile (which shifts every index) still ends the step where it was asked to. */
+  function prependInSlices(from: number): void {
+    const sessionId = view.sessionId, anchor = view.ids[from]?.[0];
+    if (anchor === undefined) return;
+    slicing = { sessionId, anchor };
+    const next = (): void => {
+      if (slicing?.sessionId !== sessionId || slicing.anchor !== anchor) return;
+      const target = view.ids.findIndex(ids => ids.includes(anchor)), until = drawnFrom(view);
+      if (view.sessionId !== sessionId || target < 0 || until <= target || !canShowOlder(view)) { endSlices(); return; }
+      if (host.deferCommit?.()) { pendingStep = { sessionId, run: next }; return; }
+      const start = Math.max(target, stepFrom(view, MORE_TURNS, sliceWeight(msPerWeight)));
+      const weight = view.ids.slice(start, until).reduce((total, ids) => total + turnWeight(ids), 0), began = performance.now();
+      prepend(start);
+      msPerWeight = learnSliceCost(msPerWeight, performance.now() - began, weight);
+      if (drawnFrom(view) > target && canShowOlder(view)) afterPaint(next); else endSlices();
+    };
+    next();
+  }
+
   /** Draws older turns above the ones shown, formatted first so they arrive in their final height. False when there are none.
-   *  `again` asks afresh if the reader asked while a step was formatting (stepWhenFormatted). */
+   *  `again` asks afresh if the reader asked while a step was formatting (stepWhenFormatted). A reader's step (the
+   *  usual size) lands a slice per frame (prependInSlices); a larger one (a host's backfill) lands at once. */
   function showOlder(more = MORE_TURNS, budget = ROW_BUDGET, again?: () => void): boolean {
     const shown = view;
     if (!canShowOlder(shown)) return false;
+    // A step still landing its slices covers this request; asked again once it is drawn. One left in another thread
+    // (held for a gesture when the reader switched) is dropped: its next slice sees the change and stops.
+    if (slicing && slicing.sessionId !== shown.sessionId) slicing = undefined;
+    if (pendingStep && pendingStep.sessionId !== shown.sessionId) pendingStep = undefined;
+    if (slicing) {
+      if (again) slicing.again = again;
+      if (pendingStep && !host.deferCommit?.()) flushPendingStep();
+      return true;
+    }
+    if (pendingStep) {
+      if (!host.deferCommit?.()) flushPendingStep();
+      return true;
+    }
+    const sliced = more <= MORE_TURNS && budget <= ROW_BUDGET;
     // A step whose text was already formatted lands in the same task, so a reader asking again (`again`) could chain
     // several in one frame: each waits for a frame of its own.
     stepWhenFormatted(preparing, shown.sessionId, host.messagesOf(shown.turns.slice(stepFrom(shown, more, budget), drawnFrom(shown))), () => inFrame(() => {
-      if (view.sessionId === shown.sessionId && view.first === shown.first && canShowOlder(view)) prepend(stepFrom(view, more, budget));
+      const commit = (): void => {
+        if (view.sessionId !== shown.sessionId || view.first !== shown.first || !canShowOlder(view)) return;
+        if (sliced) prependInSlices(stepFrom(view, more, budget)); else prepend(stepFrom(view, more, budget));
+      };
+      // Formatted already; only the drawing waits for the reader's gesture to settle.
+      if (host.deferCommit?.()) { pendingStep = { sessionId: shown.sessionId, run: commit }; return; }
+      pendingStep = undefined;
+      commit();
     }), host.report, again);
     return true;
+  }
+
+  /** A step up formatted while the reader's gesture was under way (host.deferCommit), drawn once it settles. */
+  let pendingStep: { sessionId: string; run: () => void } | undefined;
+  /** Draws the step held back during a gesture, if the window still wants it (the reader still near the top). */
+  function flushPendingStep(): void {
+    farRows.flush();
+    const step = pendingStep;
+    pendingStep = undefined;
+    if (!step || step.sessionId !== view.sessionId || !canShowOlder(view) || scroller.scrollTop > olderMargin(scroller.clientHeight)) {
+      // A step held mid-slice that the reader no longer wants ends here, so the next one is not kept waiting on it.
+      if (step && slicing) endSlices();
+      return;
+    }
+    inFrame(step.run);
   }
 
   const findWanted = (sessionId: string): HTMLInputElement | undefined => {
@@ -159,10 +249,29 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     for (let index = before - 1; index >= 0; index--) if (countIn(view.turns[index], query)) return index;
     return -1;
   }
-  /** Matches above the window, for the bar's count. */
+  /** Matches in one unpainted deferred reply (already inside the drawn window, invisible to DOM search). */
+  function deferredReplyMatches(source: string, query: string): number {
+    const exact = exactFindReplyCount(source, query);
+    if (exact !== undefined) return exact;
+    const html = markdownCache.get(source);
+    if (html !== undefined) {
+      const text = rememberFindRendered(source, html);
+      return exactFindReplyCount(source, query) ?? exactCount(text, query);
+    }
+    return replyCount({}, source, query);
+  }
+  /** Whether an unpainted deferred reply still needs Find formatting/painting for the active query. */
+  const hasPendingDeferred = (): boolean => Boolean(findQuery) && host.deferredReplies().some(message =>
+    message?.role === 'assistant' && !findUnpainted.has(message.content) && exactFindReplyCount(message.content, findQuery) !== 0);
+  /** Matches above the window plus unpainted deferred replies inside the window, for the bar's count. */
   function olderMatches(query: string): number {
-    if (!query || view.sessionId !== host.openId() || !canShowOlder(view)) return 0;
-    return view.turns.slice(0, drawnFrom(view)).reduce((total, turn) => total + countIn(turn, query), 0);
+    if (!query || !onScreen(view)) return 0;
+    let total = canShowOlder(view)
+      ? view.turns.slice(0, drawnFrom(view)).reduce((sum, turn) => sum + countIn(turn, query), 0)
+      : 0;
+    for (const message of host.deferredReplies())
+      if (message?.role === 'assistant') total += deferredReplyMatches(message.content, query);
+    return total;
   }
   /** Draws down to turn `target`, formatted first so a match spanning formatting is found, one step a frame so a long
    *  way down never freezes; then `done`. The rows lay out at their true height before the observer sets far ones aside,
@@ -175,69 +284,151 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     queuedExtend = undefined;
     queued.run();
   };
-  function drawDownTo(sessionId: string, target: number, done: () => void): boolean {
+  function drawDownTo(sessionId: string, query: string, target: number, done: () => void): boolean {
     if (findStepping === sessionId) return false;
-    return stepWhenFormatted(forFind, sessionId, host.messagesOf(view.turns.slice(target, drawnFrom(view))), () => {
-      if (findStepping === sessionId) return;
-      // The window changed under the formatting (a redraw): the search that change set off may already have run and
-      // found this draw-down busy, so the bar searches again now, which draws down afresh if a match is still above.
-      if (!findWanted(sessionId)) { findDrawn = ''; refreshFind(sessionId); runQueuedExtend(sessionId); return; }
-      findStepping = sessionId;
-      const next = (): void => {
-        if (!findWanted(sessionId) || drawnFrom(view) <= target) {
-          findStepping = '';
-          if (findWanted(sessionId) || view.sessionId === sessionId) done();
-          runQueuedExtend(sessionId);
-          return;
-        }
+    findStepping = sessionId;
+    const { signal } = findWork;
+    const current = (): boolean => !signal.aborted && view.sessionId === sessionId && host.openId() === sessionId;
+    const end = (): void => {
+      if (signal.aborted) return;
+      findStepping = '';
+      if (current()) done();
+      runQueuedExtend(sessionId);
+      if (current() && findStepping !== sessionId) refreshFind(sessionId);
+    };
+    const finish = (): void => {
+      if (!current() || host.elsewhere()) { end(); return; }
+      // A matching reply may have been deferred when it drew after HTML eviction. Let it paint before
+      // the bar tries to select its range, including a step queued while we were drawing down.
+      formatForFind(sessionId, query);
+      if (formatting) void formatting.then(finish, end); else end();
+    };
+    const step = (): void => {
+      if (!current() || !findWanted(sessionId) || drawnFrom(view) <= target) { finish(); return; }
+      const from = Math.max(stepFrom(view), target);
+      // Prepare each step's replies right before prepending so every step stays hot in the 1 MiB HTML cache
+      // (preventing earlier steps from evicting `target` and avoiding raw-text layout on deferred oversized turns),
+      // with `from` prepared last so `target` is most recently cached.
+      const sources = new Set<string>();
+      for (const message of host.messagesOf(view.turns.slice(from, drawnFrom(view)).reverse(), true)) {
+        if (message?.role !== 'assistant' || message.content.length * 2 > markdownCache.limit) continue;
+        sources.delete(message.content);
+        sources.add(message.content);
+      }
+      const commit = (): void => {
+        if (!current() || !findWanted(sessionId) || drawnFrom(view) <= target) { finish(); return; }
         // A step that throws must not leave Find stepping for good, which would keep every later draw-down (and trim) off.
-        try { prepend(Math.max(stepFrom(view), target)); } catch (error) { findStepping = ''; findDrawn = ''; queuedExtend = undefined; host.report(error); return; }
-        inFrame(next);
+        try { prepend(Math.max(stepFrom(view), target)); } catch (error) { findStepping = ''; findDrawn = ''; queuedExtend = undefined; host.report(error); refreshFind(sessionId); return; }
+        inFrame(step);
       };
-      inFrame(next);
-    }, host.report);
+      if (!sources.size) { inFrame(commit); return; }
+      void prepareFindMarkdown(sources, undefined, () => !current()).catch(host.report).then(() => inFrame(commit));
+    };
+    step();
+    return true;
   }
-  /** Threads whose tools above the window are being worked out for Find's count, and threads whose replies are being formatted for it. */
-  const counting = new Set<string>(), formatting = new Set<string>();
-  /** Until a reply is formatted Find reads its source: a count above the window only approximates what it draws
-   *  (thread-find.ts replyCount), and a drawn long folded reply left to format lazily (host.deferredReplies) shows its
-   *  raw Markdown; a tool above the window counts once its text is worked out (host.prepareCounts). A search does both
-   *  in the background, each on its own: the tools' counts land (and the bar counts again) without waiting on any
-   *  formatting, and the replies, once formatted, are painted and counted again. */
-  function formatForFind(sessionId: string): void {
+  /** Threads whose tools above the window are being worked out for Find's count. */
+  const counting = new Map<string, Promise<void>>();
+  /** Find approximates undrawn reply counts from the source until their rendered text is known. Tools above the window
+   *  count once prepared. A search does both in the background, and paints each deferred reply while its HTML is cached. */
+  function formatForFind(sessionId: string, query: string): void {
     const older = canShowOlder(view) ? view.turns.slice(0, drawnFrom(view)) : [];
-    const landed = (busy: Set<string>) => (): void => { busy.delete(sessionId); findDrawn = ''; refreshFind(sessionId); };
-    const counts = counting.has(sessionId) ? undefined : host.prepareCounts(older);
-    if (counts) { counting.add(sessionId); void counts.catch(host.report).finally(landed(counting)); }
-    if (formatting.has(sessionId)) return;
-    const pending = [...host.messagesOf(older, true), ...host.deferredReplies()].filter(message => message?.role === 'assistant' && markdownCache.get(message.content) === undefined);
-    if (!pending.length) return;
-    formatting.add(sessionId);
-    const formatted = landed(formatting);
-    void prepareMarkdown(pending).catch(host.report).finally(() => { if (view.sessionId === sessionId) host.paintDeferred(); formatted(); });
+    const { signal } = findWork;
+    const counts = counting.has(sessionId) ? undefined : host.prepareCounts(older, signal);
+    if (counts) {
+      counting.set(sessionId, counts);
+      const clearCounting = (): void => { if (counting.get(sessionId) === counts) counting.delete(sessionId); };
+      void counts.then(() => {
+        clearCounting();
+        if (!signal.aborted && view.sessionId === sessionId && host.openId() === sessionId && findAsked === sessionId) {
+          findDrawn = '';
+          refreshFind(sessionId);
+        }
+      }, error => {
+        clearCounting();
+        host.report(error);
+      }).finally(clearCounting);
+    }
+    if (formatting) return;
+    const pending = new Set<string>(), deferred = new Set<string>();
+    for (const message of host.messagesOf(older, true))
+      if (message?.role === 'assistant' && exactFindReplyCount(message.content, query) === undefined) pending.add(message.content);
+    // A reply already counted above the window can become deferred once its turn draws after eviction.
+    // If its exact count is zero, it can stay deferred until the reader reaches it.
+    for (const message of host.deferredReplies()) {
+      if (message?.role !== 'assistant' || findUnpainted.has(message.content)) continue;
+      if (exactFindReplyCount(message.content, query) === 0) continue;
+      deferred.add(message.content);
+      pending.add(message.content);
+    }
+    if (!pending.size) return;
+    const cancelled = (): boolean => signal.aborted || view.sessionId !== sessionId || host.openId() !== sessionId;
+    const clearFormatting = (): void => { if (formatting === batch) formatting = undefined; };
+    const batch = prepareFindMarkdown(pending, (source, html) => {
+      rememberFindRendered(source, html);
+      if (deferred.has(source)) withPreparedMarkdown(source, html, () => host.paintDeferred(source));
+    }, cancelled).then(() => {
+      clearFormatting();
+      if (cancelled()) return;
+      if (deferred.size) for (const message of host.deferredReplies())
+        if (message?.role === 'assistant' && deferred.has(message.content)) findUnpainted.add(message.content);
+      findDrawn = '';
+      refreshFind(sessionId);
+    });
+    formatting = batch;
+    void batch.catch(error => { clearFormatting(); host.report(error); }).finally(clearFormatting);
+  }
+  function changeFindQuery(query: string): void {
+    if (query === findQuery) return;
+    findQuery = query;
+    findWork.abort();
+    findWork = new AbortController();
+    formatting = undefined;
+    counting.clear();
+    findDrawn = '';
+    findStepping = '';
+    queuedExtend = undefined;
+    findUnpainted.clear();
+    setFindQuery(query);
+  }
+  function onFindInput(event: Event): void {
+    changeFindQuery((event.currentTarget as HTMLInputElement).value);
+  }
+  function forgetFind(): void {
+    changeFindQuery('');
+    findAsked = '';
+    forgetFindRendered();
   }
   /** A search with a query draws down to its newest match above the window, once per query; the bar searches again when it lands. */
   function showForFind(query: string): void {
     const shown = view, key = `${shown.sessionId}\n${query}`;
-    if (query && findAsked === shown.sessionId && shown.sessionId === host.openId() && !host.elsewhere()) formatForFind(shown.sessionId);
+    const input = host.findInput();
+    input?.addEventListener(FIND_CLOSE, forgetFind, { once: true });
+    input?.addEventListener('input', onFindInput);
+    if (query && findAsked === shown.sessionId && shown.sessionId === host.openId() && !host.elsewhere()) {
+      changeFindQuery(query);
+      formatForFind(shown.sessionId, query);
+    }
     if (!query || findDrawn === key || findStepping === shown.sessionId || !findWanted(shown.sessionId)) return;
     const target = matchAbove(query, false);
     findDrawn = key;
     // Landing searches afresh, even when the draw reached the top (the window is whole and no longer `findWanted`).
     const landed = (): void => { if (view.sessionId === shown.sessionId) host.findInput()?.dispatchEvent(new Event('input')); };
-    if (target >= 0 && !drawDownTo(shown.sessionId, target, landed)) findDrawn = '';
+    if (target >= 0 && !drawDownTo(shown.sessionId, query, target, landed)) findDrawn = '';
   }
   /** The reader stepped past the oldest drawn match: draws down to the next one above (`all`: the oldest), then `done`. */
   function extendFind(query: string, all: boolean, done: () => void): boolean {
     const shown = view;
-    if (!query || !findWanted(shown.sessionId)) return false;
+    if (!query || shown.sessionId !== host.openId() || findAsked !== shown.sessionId || host.elsewhere()) return false;
+    changeFindQuery(query);
     // A draw-down still on its way: this step runs once it lands, and lands where the reader asked even if that one drew it.
-    if (findStepping === shown.sessionId || forFind.has(shown.sessionId)) {
+    if (findStepping === shown.sessionId) {
       queuedExtend = { sessionId: shown.sessionId, run: () => { if (!extendFind(query, all, done) && view.sessionId === shown.sessionId) done(); } };
       return true;
     }
+    if (!findWanted(shown.sessionId)) return false;
     const target = matchAbove(query, all);
-    return target >= 0 && drawDownTo(shown.sessionId, target, done);
+    return target >= 0 && drawDownTo(shown.sessionId, query, target, done);
   }
 
   /** A window too short to scroll (a few long agent turns folded to their headers) takes older turns until it can, a
@@ -263,8 +454,9 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
    *  messages than make one worth it, can never be cut (trimCount), so nothing is measured. */
   function worthTrimming(shown: RowsWindow<Turn, Views>): boolean {
     const start = drawnFrom(shown), limit = windowStart(shown.ids, undefined) - start;
-    if (limit < 1 || settled === windowKey(shown)) return false;
-    return limit >= MIN_TRIM_TURNS || shown.ids.slice(start, start + limit).reduce((total, ids) => total + turnWeight(ids), 0) >= MIN_TRIM_MESSAGES;
+    if (limit < 1) return false;
+    const wide = limit >= MIN_TRIM_TURNS || shown.ids.slice(start, start + limit).reduce((total, ids) => total + turnWeight(ids), 0) >= MIN_TRIM_MESSAGES;
+    return wide && (!settled || settled !== windowKey(shown));
   }
   /** The reader reached the bottom: once they stay there, a widened window narrows, in idle time. */
   function scheduleTrim(): void {
@@ -273,7 +465,7 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
   }
   /** Whether nothing keeps a trim of `shown` off right now. */
   const mayTrim = (shown: RowsWindow<Turn, Views>): boolean =>
-    !host.drawsWhole() && onScreen(shown) && host.visible() && !host.trimBlocked() && !preparing.has(shown.sessionId) && !findStepping;
+    !host.drawsWhole() && onScreen(shown) && host.visible() && !host.trimBlocked() && !preparing.has(shown.sessionId) && !findStepping && !revealing && !slicing;
   /** A trim still taking its rows down, a slice per idle period. */
   let trimming = false;
   /** A reader back at the bottom of a widened thread gives the older turns back, keeping enough above them that the next
@@ -285,7 +477,7 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     // One pass of reads over the widened rows only; the far ones among them are out of layout, so it stays cheap.
     const tops = rowTops(shown.rows, limit + 1);
     if (!tops) return;
-    const cut = trimCount(tops, limit, scroller.scrollTop, shown.ids.slice(start, start + tops.length).map(turnWeight));
+    const cut = trimCount(tops, limit, scroller.scrollTop, shown.ids.slice(start, start + tops.length).map(turnWeight), olderMargin(scroller.clientHeight));
     if (!cut) { settled = windowKey(shown); return; }
     if (shown.rows.slice(0, cut).some(row => row.nodes.some(node => node.contains(document.activeElement)))) return;
     trimming = true;
@@ -326,71 +518,128 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     const redrawn = html !== oldest.html ? host.redrawRow(oldest, html) : undefined;
     if (redrawn) view = { ...view, rows: [redrawn, ...rest] };
     // The redrawn row lost what is drawn into it after the fact: its workers and any threads card. Then, as a step
-    // does, the reads in one pass and the replies' clamps after them.
+    // does, the replies' clamps, and the reader's place last, measured at the final layout.
     host.rowsChanged();
-    const replies = redrawn ? host.watch(redrawn.nodes, farRows.isAside) : undefined;
-    restore(replies?.shift);
-    replies?.apply();
+    if (redrawn) host.watch(redrawn.nodes, farRows.isAside).apply();
+    restore();
     host.placed(scroller.scrollTop);
     return true;
   }
 
+  /* Jumps to a turn (the scroll indicator, a link to a message): the window draws down to it first, a step a frame,
+   * and the target row and its neighbours lay out at once, so the position the caller scrolls to is exact. */
+  /** Threads whose reveal is being formatted, kept apart from the reader's own steps (`preparing`) and Find's. */
+  const forReveal = new Map<string, (() => void) | null>();
+  /** Reveals in flight: a trim would take down the rows they draw. */
+  let revealing = 0;
+  /** The latest reveal: a newer one supersedes it. */
+  let revealToken = 0;
+  const turnIndexOf = (messageId: string): number => view.ids.findIndex(ids => ids.includes(messageId));
+  const rowElement = (row: DrawnRow | undefined): HTMLElement | null => row?.nodes.find((node): node is HTMLElement => node instanceof HTMLElement) ?? null;
+  /** Lays out drawn turn `index` (and its neighbours) now; its first element, or null. */
+  function revealDrawn(index: number): HTMLElement | null {
+    const element = rowElement(view.rows[index - drawnFrom(view)]);
+    farRows.reveal(element);
+    return element;
+  }
+  /** Draws down to the turn holding `messageId` and lays it out; true once it is drawn, false if it cannot be
+   *  (not in the thread, the thread left, `signal` aborted, a newer reveal). */
+  function revealTurn(messageId: string, signal?: AbortSignal): Promise<boolean> {
+    const shown = view, sessionId = shown.sessionId, target = turnIndexOf(messageId);
+    if (target < 0 || !onScreen(shown) || signal?.aborted) return Promise.resolve(false);
+    if (target >= drawnFrom(shown)) { revealDrawn(target); return Promise.resolve(true); }
+    const token = ++revealToken;
+    revealing++;
+    return new Promise<boolean>(resolve => {
+      let done = false;
+      const finish = (landed: boolean): void => {
+        if (done) return;
+        done = true; revealing--;
+        signal?.removeEventListener('abort', aborted);
+        resolve(landed);
+      };
+      const aborted = (): void => finish(false);
+      signal?.addEventListener('abort', aborted, { once: true });
+      const live = (): boolean => !done && token === revealToken && !signal?.aborted && view.sessionId === sessionId && onScreen(view);
+      const next = (): void => {
+        if (!live()) { finish(false); return; }
+        // Asked afresh each step: a page joining meanwhile shifts every index.
+        const at = turnIndexOf(messageId);
+        if (at < 0) { finish(false); return; }
+        if (drawnFrom(view) <= at) { revealDrawn(at); finish(true); return; }
+        if (!canShowOlder(view)) { finish(false); return; }
+        try { prepend(Math.max(stepFrom(view), at)); } catch (error) { host.report(error); finish(false); return; }
+        inFrame(next);
+      };
+      const begin = (): void => {
+        if (!live()) { finish(false); return; }
+        const at = turnIndexOf(messageId);
+        if (at < 0) { finish(false); return; }
+        // Busy with an earlier reveal: `begin` runs again once that step is done. A formatting error is only reported:
+        // the step still runs and draws the rows unformatted.
+        stepWhenFormatted(forReveal, sessionId, host.messagesOf(view.turns.slice(Math.min(at, drawnFrom(view)), drawnFrom(view))), () => inFrame(next), host.report, begin);
+      };
+      begin();
+    });
+  }
+  /** The drawn row holding `messageId`, laid out now; null when it is not drawn. */
+  function rowElementForMessage(messageId: string): HTMLElement | null {
+    const index = turnIndexOf(messageId);
+    return index < 0 || index < drawnFrom(view) ? null : revealDrawn(index);
+  }
+  /** Every drawn turn with its first element, in order, while the transcript shows the window. */
+  function drawnRowElements(): { index: number; ids: TurnIds; element: HTMLElement }[] {
+    if (!onScreen(view)) return [];
+    const start = drawnFrom(view);
+    return view.rows.flatMap((row, offset) => {
+      const element = rowElement(row);
+      return element ? [{ index: start + offset, ids: view.ids[start + offset], element }] : [];
+    });
+  }
+
+  const reset = (): void => {
+    clearTimeout(trimTimer);
+    trimTimer = 0;
+    trimming = false;
+    slicing = undefined;
+    pendingStep = undefined;
+    forgetFind();
+    const previous = view;
+    view = emptyWindow();
+    if (previous.rows.length) unobserveDetachedRows(previous.rows);
+    if (previous.sessionId) scheduleMarkupShed();
+    farRows.sync([]);
+    pruneCodeScroll();
+  };
+
   return {
     get view(): RowsWindow<Turn, Views> { return view; },
-    set view(next: RowsWindow<Turn, Views>) { view = next; },
-    onScreen, canShowOlder, showOlder, showForFind, extendFind, olderMatches, fill, scheduleTrim, joinPage, syncFarRows,
+    set view(next: RowsWindow<Turn, Views>) {
+      const previous = view;
+      view = next;
+      if (previous.rows.length && previous.rows !== next.rows) unobserveDetachedRows(previous.rows);
+      if (previous.sessionId !== next.sessionId) {
+        if (next.sessionId) noteOpeningTranscript(scroller);
+        if (previous.sessionId) { pruneCodeScroll(); scheduleMarkupShed(); }
+      }
+      notePaneSession(next.sessionId);
+    },
+    onScreen, canShowOlder, showOlder, flushPendingStep, flushFarRows: farRows.flush, showForFind, extendFind, olderMatches, fill, scheduleTrim, joinPage, syncFarRows,
+    revealTurn, rowElementForMessage, drawnRowElements, reset,
     /** Whether a step for the open thread is being formatted. */
     preparing: (sessionId: string): boolean => preparing.has(sessionId),
     /** The reader searched this thread: a query now draws its older turns too. */
-    noteFind(sessionId: string): void { findAsked = sessionId; },
-    forgetFind(): void { findAsked = ''; findDrawn = ''; queuedExtend = undefined; },
-    /** Whether Find's count for the open thread is final: every tool above the window worked out, every reply it reads formatted. */
-    countsSettled: (): boolean => !counting.has(view.sessionId) && !formatting.has(view.sessionId),
+    noteFind(sessionId: string): void {
+      if (findAsked !== sessionId) forgetFind();
+      findAsked = sessionId;
+    },
+    forgetFind,
+    /** Whether Find has finished its background count, draw-down and deferred-reply formatting work for the open thread. */
+    countsSettled: (): boolean => findAsked === view.sessionId && !counting.has(view.sessionId) && !formatting && findStepping !== view.sessionId && !hasPendingDeferred(),
   };
 }
 export type TranscriptView<Turn, Views> = ReturnType<typeof mountTranscriptView<Turn, Views>>;
-
-/** The rows of the last threads left, out of the document, so switching straight back reattaches them instead of
- *  parsing, formatting and measuring every turn again. Nothing stale comes back: drawRows keeps a row only while its
- *  markup (every input of which is in the turn's parts or markupEnv) is identical, and redraws the rest; a reply that
- *  finished formatting while out of the document is formatted again (main.ts staleMarkdown). `keys` are each row's
- *  turn's last message id, which a trim keys what the reader set by (takeTrimmed). */
-export function leftRowsCache<Views>(limit = 2) {
-  type Left = { rows: DrawnRow[]; trimmed: ReadonlyMap<string, Views>; keys: readonly string[] };
-  const left = new Map<string, Left>();
-  return {
-    keep(sessionId: string, kept: Left): void {
-      left.delete(sessionId);
-      left.set(sessionId, kept);
-      for (const key of left.keys()) { if (left.size <= limit) break; left.delete(key); }
-    },
-    /** `id`'s rows, once: only rows nothing else took into the document in the meantime. */
-    take(id: string): Left | undefined {
-      const kept = left.get(id);
-      left.delete(id);
-      return kept && kept.rows.every(row => row.nodes.every(node => !node.parentNode)) ? kept : undefined;
-    },
-    /** Whether `node` is in rows kept to come back. */
-    holds(node: Node): boolean {
-      for (const kept of left.values()) if (kept.rows.some(row => row.nodes.some(root => root.contains(node)))) return true;
-      return false;
-    },
-  };
-}
-
-/** What the reader set in rows of a thread switched back to that the reopened window leaves out (a widened window
- *  opens from its tail again): kept as a trim keeps them, so they come back as the reader left them. `drawn` are the
- *  rows now on screen; `dropped` says whether a turn (by its last message id) is above the reopened window. */
-export function leftViews<Views>(left: { rows: readonly DrawnRow[]; keys: readonly string[]; trimmed: ReadonlyMap<string, Views> }, drawn: readonly DrawnRow[], dropped: (key: string) => boolean, capture: (row: DrawnRow) => Views | undefined): ReadonlyMap<string, Views> {
-  const shown = new Set(drawn);
-  const taken = left.rows.flatMap((row, index): [string, Views][] => {
-    const key = left.keys[index];
-    if (shown.has(row) || key === undefined || !dropped(key)) return [];
-    const views = capture(row);
-    return views === undefined ? [] : [[key, views]];
-  });
-  return taken.length ? new Map([...left.trimmed, ...taken]) : left.trimmed;
-}
+export { LEFT_ROWS_KEEP_MS, leftRowsCache, leftViews, shedHiddenThreads, visibleThreads } from './transcript-view-memory';
 
 /** What a tile view has drawn: the anchor of its oldest drawn turn (null: all of them), every saved turn, and the rows. */
 export type TileWindow<Turn> = { first: string | null; ids: TurnIds[]; turns: Turn[]; rows: DrawnRow[] };
@@ -409,15 +658,18 @@ export interface TileWindowsHost<Turn> {
 export function mountTileWindows<Turn>(host: TileWindowsHost<Turn>) {
   const views = new WeakMap<HTMLElement, TileWindow<Turn>>(), preparing = new WeakMap<HTMLElement, (() => void) | null>();
   /** Whether a tile's reader is within reach of its top (thread-tiles.ts asks for more there). */
-  const nearTop = (scroller: HTMLElement): boolean => scroller.scrollTop < ROWS_MARGIN && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= 48;
+  const nearTop = (scroller: HTMLElement): boolean => scroller.scrollTop < olderMargin(scroller.clientHeight) && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= 48;
 
   /** Draws `saved` into a tile's rows from its window, keeping every row whose markup did not change, then `trailing`.
    *  `restore` puts back what the reader had open and answers which nodes replaced which. */
   function draw(rows: HTMLElement, saved: Turn[], markup: (turn: Turn) => string, trailing: string, restore: () => Map<ChildNode, ChildNode>): { from: number; added: ChildNode[] } {
     const view = views.get(rows), ids = saved.map(host.turnIds), from = windowStart(ids, view && rowsIntact(rows, view.rows) ? view.first : undefined);
     const { rows: drawn, added } = drawRows(rows, view?.rows ?? [], saved.slice(from).map(markup), trailing);
+    if (view?.rows.length) unobserveDetachedRows(view.rows);
     // A note the reader had open goes back in place of the redrawn one, so the row lists the node that is on screen.
     views.set(rows, { first: windowAnchor(ids, from), ids, turns: saved, rows: swapRowNodes(drawn, restore()) });
+    // A tile shown or redrawn: the memory release learns the threads on screen if they changed.
+    reportForeground(false);
     return { from, added };
   }
 
@@ -446,7 +698,7 @@ export function mountTileWindows<Turn>(host: TileWindowsHost<Turn>) {
     draw, showMore,
     /** What the tile view holding `rows` has drawn. */
     of: (rows: HTMLElement): TileWindow<Turn> | undefined => views.get(rows),
-    /** What `id`'s tile has drawn, for the pane opening it at the tile's place. */
+    /** What `id`'s tile has drawn, for the pane opening it at the tile's place (main.ts openFromTile). */
     ofThread: (id: string): TileWindow<Turn> | undefined => {
       const rows = document.querySelector<HTMLElement>(`.thread-tile[data-tile="${CSS.escape(id)}"] .thread-mirror-rows`);
       return rows ? views.get(rows) : undefined;

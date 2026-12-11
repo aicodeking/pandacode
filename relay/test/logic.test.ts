@@ -9,7 +9,7 @@ import { MAX_FRAME_BYTES, RATE_LIMITED_PARSE_CHARS, STALE_MS, TOKEN_TTL_SECONDS 
 import { hostChanged, isStale, issuedAfterRegistration, keyChanged, tokenCurrent } from "../src/policy.ts";
 import { isKnownRoute } from "../src/routes.ts";
 import { signToken, verifyToken } from "../src/token.ts";
-import { parseDevice } from "../src/validate.ts";
+import { displayText, hasUnsafeText, parseDevice } from "../src/validate.ts";
 
 const ID = "3f2b8c1e-9a4d-4e0b-8c55-0a1b2c3d4e5f";
 const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
@@ -69,6 +69,28 @@ test("device validation", () => {
   bad({ publicKey: 5 });
   assert.equal(typeof parseDevice(null), "string");
   assert.equal(typeof parseDevice({ ...device, name: "x".repeat(64) }), "object");
+});
+
+test("device names and platforms refuse C0, C1 and bidi/format controls", () => {
+  const refused = [0x00, 0x1f, 0x7f, 0x80, 0x85, 0x9f, 0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
+  for (const cp of refused) {
+    const c = String.fromCodePoint(cp);
+    assert.equal(typeof parseDevice({ ...device, name: `Mac${c}Book` }), "string", `name with U+${cp.toString(16)}`);
+    assert.equal(typeof parseDevice({ ...device, platform: `mac${c}os` }), "string", `platform with U+${cp.toString(16)}`);
+    assert.ok(hasUnsafeText(c));
+  }
+  // Neighbours of the refused ranges, and ordinary non-ASCII names, still pass.
+  for (const name of ["Ana\u00a0Mac", "Zoë’s iPad", "\u200d👩‍💻 laptop", "\u2065x", "\u206ax", "\u2010dash", "Mac\u202fmini", "日本語"]) {
+    assert.equal(typeof parseDevice({ ...device, name }), "object", JSON.stringify(name));
+  }
+});
+
+test("displayText makes every refused character visible", () => {
+  assert.equal(displayText("evil\u202Eyppah"), "evil\\u{202E}yppah");
+  assert.equal(displayText("a\u0085b\u2066c\u0007"), "a\\u{0085}b\\u{2066}c\\u{0007}");
+  assert.equal(displayText("plain Zoë"), "plain Zoë");
+  assert.equal(displayText(undefined), "");
+  assert.equal(displayText(42), "42");
 });
 
 test("frame parsing and limits", () => {

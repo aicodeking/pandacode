@@ -54,6 +54,7 @@ pub(crate) async fn launch_agent_started(
             cloud_attach: false,
             kind: None,
             command: None,
+            retry: None,
             origin: Origin::Unattended,
         },
     )
@@ -84,6 +85,7 @@ pub(crate) async fn launch_unattended(
             cloud_attach: false,
             kind: None,
             command: None,
+            retry: None,
             origin: Origin::Unattended,
         },
     )

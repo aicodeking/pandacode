@@ -1,4 +1,4 @@
-import { reducedMotion, springEasing, type Spring } from './motion';
+import { reducedMotion, releaseOnEnd, springEasing, type Spring } from './motion';
 import { isImeKey } from './dom';
 import { dismissPinnedTip } from './tooltip';
 
@@ -42,13 +42,18 @@ export function snapDockDuring<T>(work: () => Promise<T>): Promise<T> {
 }
 const snap = (): boolean => switching > 0 || still();
 const running = new WeakMap<Element, Map<string, Animation>>();
+/** Cancels `animation` and drops its timeline (WebKit otherwise keeps it and its element alive), without committing a
+ *  forwards fill: a leaving item or tip goes back to its CSS state. */
+const drop = (animation: Animation | undefined): void => { if (animation) { releaseOnEnd(animation); animation.cancel(); } };
 function track(element: Element, animation: Animation, pseudo = ''): Animation {
   const map = running.get(element) ?? new Map<string, Animation>();
-  map.get(pseudo)?.cancel();
+  drop(map.get(pseudo));
   map.set(pseudo, animation); running.set(element, map);
-  return animation;
+  // A forwards fill is held until its caller drops it; anything else is released as it ends.
+  const fill = animation.effect?.getTiming().fill;
+  return fill === 'forwards' || fill === 'both' ? animation : releaseOnEnd(animation);
 }
-const cancel = (element: Element, pseudo = '') => running.get(element)?.get(pseudo)?.cancel();
+const cancel = (element: Element, pseudo = '') => drop(running.get(element)?.get(pseudo));
 
 /** Animates `element` from what is on screen now to the state `change()` leaves in CSS. Reads
  * before the change, so an interrupted motion continues from where it was. */
@@ -116,7 +121,7 @@ function tooltip(dock: HTMLElement) {
     if (!text || item.hasAttribute('data-dock-notip')) return;
     const wasShown = !tip.hidden && !leave;
     const before = wasShown ? { box: tip.getBoundingClientRect(), side: tip.dataset.side } : undefined;
-    leave?.cancel(); leave = undefined;
+    drop(leave); leave = undefined;
     anchor = item; tip.textContent = text; tip.hidden = false; tip.style.width = '';
     const row = !vertical(dock), box = item.getBoundingClientRect(), frame = host.getBoundingClientRect();
     tip.dataset.side = row ? 'below' : 'left';
@@ -134,9 +139,9 @@ function tooltip(dock: HTMLElement) {
       const after = tip.getBoundingClientRect();
       const dx = row ? (before.box.left + before.box.width / 2) - (after.left + after.width / 2) : before.box.right - after.right;
       const dy = (before.box.top + before.box.height / 2) - (after.top + after.height / 2);
-      tip.animate([{ translate: `${dx}px ${dy}px`, width: `${before.box.width}px`, offset: 0 }, { translate: '0 0', width: `${after.width}px` }], { duration, easing });
+      releaseOnEnd(tip.animate([{ translate: `${dx}px ${dy}px`, width: `${before.box.width}px`, offset: 0 }, { translate: '0 0', width: `${after.width}px` }], { duration, easing }));
     } else {
-      tip.animate([{ opacity: 0, scale: 0.9, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing });
+      releaseOnEnd(tip.animate([{ opacity: 0, scale: 0.9, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing }));
     }
   };
   /** Pointer hover waits a moment unless a bubble is already up (or just left), iOS style. */
@@ -151,7 +156,7 @@ function tooltip(dock: HTMLElement) {
     hiddenAt = performance.now();
     if (still() || typeof tip.animate !== 'function') { tip.hidden = true; return; }
     leave = tip.animate([{ opacity: 0, scale: 0.96 }], { duration: 90, easing: 'ease-in', fill: 'forwards' });
-    leave.onfinish = () => { tip.hidden = true; leave?.cancel(); leave = undefined; hiddenAt = performance.now(); };
+    leave.onfinish = () => { tip.hidden = true; drop(leave); leave = undefined; hiddenAt = performance.now(); };
   };
   return { show, hover, hide, get anchor() { return anchor; } };
 }
@@ -196,7 +201,7 @@ function disappear(dock: HTMLElement, item: HTMLButtonElement): void {
   const animation = track(item, item.animate([{ opacity: 0, scale: 0.5, ...slot(dock) }], { duration, easing: LEAVE, fill: 'forwards' }));
   // The group stays laid out (it still holds a leaving item) while its separator folds away.
   const separator = group && track(group, group.animate([rule(dock)], { duration, easing: LEAVE, fill: 'forwards', pseudoElement: '::before' }), '::before');
-  animation.onfinish = () => { item.removeAttribute('data-leaving'); item.removeAttribute('aria-hidden'); item.inert = false; animation.cancel(); separator?.cancel(); };
+  animation.onfinish = () => { item.removeAttribute('data-leaving'); item.removeAttribute('aria-hidden'); item.inert = false; drop(animation); drop(separator); };
 }
 
 /** The staggered entrance, once per app session (a remount or reload in the same window skips it). */
@@ -208,9 +213,9 @@ export function enterDock(dock: HTMLElement): void {
   if (still() || typeof dock.animate !== 'function') return;
   const row = !vertical(dock);
   const { easing, duration } = curve();
-  if (!row) dock.animate([{ opacity: 0, scale: 0.94, translate: '10px 0', offset: 0 }], { duration, easing });
+  if (!row) releaseOnEnd(dock.animate([{ opacity: 0, scale: 0.94, translate: '10px 0', offset: 0 }], { duration, easing }));
   dockItems(dock).forEach((item, index) => {
-    item.animate([{ opacity: 0, scale: 0.7, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing, delay: 40 + index * STAGGER, fill: 'backwards' });
+    releaseOnEnd(item.animate([{ opacity: 0, scale: 0.7, translate: row ? '0 -4px' : '6px 0', offset: 0 }], { duration, easing, delay: 40 + index * STAGGER, fill: 'backwards' }));
   });
 }
 
@@ -225,15 +230,48 @@ function clearOverlay(dock: HTMLElement, header: HTMLElement): void {
   dock.style.right = `${Math.min(frame.right - left + 10, frame.width - dock.offsetWidth - 20)}px`;
 }
 
+/** The thread pane's own running or pending animations (a transform on it scales every rect the dock measures). */
+function paneAnimations(): Animation[] {
+  const pane = document.querySelector<HTMLElement>('.main-pane');
+  if (!pane || typeof pane.getAnimations !== 'function') return [];
+  // A finite one only: an endless animation never finishes, and the dock must still place.
+  return pane.getAnimations().filter(animation => (animation.playState === 'running' || animation.pending)
+    && Number.isFinite(Number(animation.effect?.getComputedTiming().endTime ?? Infinity)));
+}
+
+/** A tall or maximized terminal drawer reaches up under the floating dock. Reserve the dock's column
+ * inside the drawer (`--terminal-dock-clear`, terminal-resize.css) so the dock's buttons and the
+ * drawer's tabs, Close button and rightmost columns never overlap. Layout offsets, as in clearOverlay. */
+function clearTerminal(dock: HTMLElement | undefined, header: HTMLElement, bottom = 0): void {
+  const drawer = document.querySelector<HTMLElement>('#terminal-drawer');
+  if (!drawer) return;
+  let clear = 0;
+  if (dock && !drawer.hidden) {
+    const box = drawer.getBoundingClientRect(), left = header.getBoundingClientRect().left + dock.offsetLeft;
+    if (bottom > box.top && left < box.right) clear = Math.ceil(box.right - left);
+  }
+  const value = clear ? `${clear}px` : '';
+  if (drawer.style.getPropertyValue('--terminal-dock-clear') === value) return;
+  if (value) drawer.style.setProperty('--terminal-dock-clear', value);
+  else drawer.style.removeProperty('--terminal-dock-clear');
+}
+
 /** Centres a floating dock in the free space between the header (and any file tabs) and the
  * composer, clamped `GAP` from both; a short pane pins it under the header. */
 function placement(dock: HTMLElement, ready: () => void) {
   const header = dock.parentElement!;
-  let frame = 0, placed = false, follow = false;
+  let frame = 0, placed = false, follow = false, settling = false;
   const place = () => {
     frame = 0;
+    // The thread pane is mid-transform (Full View's exit scales `.main-pane`): its rects are scaled, so the dock would
+    // stay a few pixels off once it settles. Place it again when the pane's animations end, from its resting layout.
+    const moving = paneAnimations();
+    if (moving.length) {
+      if (!settling) { settling = true; void Promise.allSettled(moving.map(animation => animation.finished)).then(() => { settling = false; schedule(); }); }
+      return;
+    }
     const following = follow; follow = false;
-    if (!floating(dock)) { dock.style.top = ''; dock.style.right = ''; placed = false; dock.style.visibility = ''; ready(); return; }
+    if (!floating(dock)) { dock.style.top = ''; dock.style.right = ''; placed = false; dock.style.visibility = ''; clearTerminal(undefined, header); ready(); return; }
     clearOverlay(dock, header);
     const pane = document.querySelector<HTMLElement>('.conversation-pane');
     const composer = document.querySelector<HTMLElement>('#composer-area');
@@ -245,6 +283,7 @@ function placement(dock: HTMLElement, ready: () => void) {
     if (composer?.querySelector<HTMLElement>('#composer')?.offsetHeight) { dock.style.visibility = ''; ready(); }
     const end = composerTop - GAP;
     const y = Math.round(Math.max(start, Math.min((start + end - height) / 2, end - height)));
+    clearTerminal(dock, header, y + height);
     const next = `${y - top.top}px`, previous = dock.style.top;
     if (next === previous) return;
     const shift = placed && previous ? parseFloat(previous) - (y - top.top) : 0;
@@ -264,6 +303,9 @@ function placement(dock: HTMLElement, ready: () => void) {
     observer.disconnect();
     for (const selector of ['.conversation-pane', '#composer-area', '.main-pane', '#inspector']) { const node = document.querySelector(selector); if (node) observer.observe(node); }
     observer.observe(dock);
+    // Opening, resizing or maximizing the terminal can put it under the dock without moving the composer.
+    const drawer = document.querySelector('#terminal-drawer');
+    if (drawer) observer.observe(drawer, { box: 'border-box' });
   };
   watch();
   addEventListener('resize', schedule);
@@ -417,7 +459,7 @@ export function mountAgents(item: HTMLButtonElement, flyout: HTMLElement, source
     if (snap() || !interacted || typeof badge.animate !== 'function') { badge.hidden = !count; return; }
     const { easing, duration } = curve();
     const animation = track(badge, badge.animate(count ? [{ opacity: 0, scale: 0.3, offset: 0 }] : [{ opacity: 0, scale: 0.3 }], count ? { duration, easing } : { duration: duration * 0.7, easing: LEAVE, fill: 'forwards' }));
-    if (!count) animation.onfinish = () => { badge.hidden = true; animation.cancel(); };
+    if (!count) animation.onfinish = () => { badge.hidden = true; drop(animation); };
   };
   const refresh = () => {
     const present = sources().filter(source => source.present);

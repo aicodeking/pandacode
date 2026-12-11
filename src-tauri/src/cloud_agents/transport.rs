@@ -38,19 +38,35 @@ pub(crate) fn is_cloud(session_id: &str) -> bool {
     })
 }
 
-/// The harness's argv and explicit environment, as `configure` builds them locally.
-fn argv(configure: impl FnOnce(&mut Command)) -> (Vec<String>, Vec<(String, String)>) {
+/// The harness's argv, explicit environment, and removed environment keys, as `configure` builds them locally.
+fn argv(configure: impl FnOnce(&mut Command)) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
     let mut command = Command::new("harness");
     configure(&mut command);
     let command = command.as_std();
     let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    let env = command.get_envs().filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))).collect();
-    (args, env)
+    let mut env = Vec::new();
+    let mut env_remove = Vec::new();
+    for (key, value) in command.get_envs() {
+        let Some(key) = key.to_str() else { continue };
+        match value {
+            Some(value) => {
+                if let Some(value) = value.to_str() {
+                    env.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            None => env_remove.push(key.to_owned()),
+        }
+    }
+    (args, env, env_remove)
 }
 
-/// `argv` with the same telemetry opt-outs a local launch gets (`providers/privacy.rs`).
-fn harness_argv(provider: &str, configure: impl FnOnce(&mut Command)) -> (Vec<String>, Vec<(String, String)>) {
+/// `argv` with the same telemetry opt-outs and scrubbed variables a local launch gets
+/// (`providers/privacy.rs`, `providers/claude_auth.rs`).
+fn harness_argv(provider: &str, configure: impl FnOnce(&mut Command)) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
     argv(|command| {
+        for key in crate::providers::claude_auth::removed_environment(provider) {
+            command.env_remove(key);
+        }
         command.args(crate::providers::privacy::arguments(provider));
         command.envs(crate::providers::privacy::environment().iter().copied());
         configure(command);
@@ -70,15 +86,62 @@ fn cloud_provider(app: &tauri::AppHandle, session_id: &str) -> Option<String> {
 
 /// The harness's saved environment variables for a cloud run, when this cloud is set to
 /// inherit them (off by default, so nothing is sent without the user asking for it).
-/// Variables the local launch would scrub ("Prefer saved Claude login") are filtered
-/// here too: the remote `cmd.sh` can only set, never remove.
-fn inherited_environment(cloud_provider: &str, harness: &str) -> Result<Vec<(String, String)>, String> {
+/// Variables the local launch removes (`claude_auth::removed_environment`, `env_remove`
+/// such as `OPENCODE_PERMISSION`) are stripped here and unset in the remote `cmd.sh`.
+fn inherited_environment(
+    cloud_provider: &str,
+    harness: &str,
+    removed: &[String],
+) -> Result<Vec<(String, String)>, String> {
     let inherits = crate::cloud::settings().providers.get(cloud_provider).and_then(|options| options.get("inheritEnvironment").map(String::as_str)) == Some("true");
     if !inherits {
         return Ok(Vec::new());
     }
-    let removed = crate::providers::claude_auth::removed_environment(harness);
-    checked_environment(crate::provider_settings::environment(harness).into_iter().filter(|(name, _)| !removed.contains(&name.as_str())).collect())
+    filter_inherited_environment(crate::provider_settings::environment(harness), removed)
+}
+
+fn filter_inherited_environment(
+    vars: Vec<(String, String)>,
+    removed: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let removed: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    checked_environment(
+        vars.into_iter()
+            .filter(|(name, _)| !removed.contains(name.as_str()))
+            .collect(),
+    )
+}
+
+/// Combines inherited, harness, and `prepared.env` entries with `env_remove`:
+/// removed keys are excluded from `inherited` and `harness_env` unless re-set later by
+/// `prepared_env`, and any removed key not subsequently exported stays in `env_remove` so
+/// the remote `cmd.sh` emits `unset KEY` before `export` statements.
+fn merge_environment(
+    inherited: Vec<(String, String)>,
+    harness_env: Vec<(String, String)>,
+    prepared_env: Vec<(String, String)>,
+    env_remove: Vec<String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let removed_set: HashSet<&str> = env_remove.iter().map(String::as_str).collect();
+    let env: Vec<(String, String)> = inherited
+        .into_iter()
+        .filter(|(name, _)| !removed_set.contains(name.as_str()))
+        .chain(
+            harness_env
+                .into_iter()
+                .filter(|(name, _)| !removed_set.contains(name.as_str())),
+        )
+        .chain(prepared_env)
+        .collect();
+    let exported: HashSet<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+    let mut final_remove = Vec::new();
+    let mut seen = HashSet::new();
+    for key in env_remove {
+        if !exported.contains(key.as_str()) && seen.insert(key.clone()) {
+            final_remove.push(key);
+        }
+    }
+    (env, final_remove)
 }
 
 /// Loopback guard and size cap for an environment about to travel to a cloud machine.
@@ -121,15 +184,15 @@ pub(crate) async fn command(config: &RunConfig, configure: impl FnOnce(&mut Comm
     // Guards run before any machine prep: a refused environment must not cost a
     // sandbox start. Attach never sends env — the bridge catches up with the live
     // run instead of starting one — so there is nothing to inherit into.
+    let (args, env, env_remove) = harness_argv(&config.provider, configure);
     let inherited = if attach {
         Vec::new()
     } else {
         match cloud_provider(app, &config.session_id) {
-            Some(cloud) => inherited_environment(cloud.as_str(), &config.provider)?,
+            Some(cloud) => inherited_environment(cloud.as_str(), &config.provider, &env_remove)?,
             None => Vec::new(),
         }
     };
-    let (args, env) = harness_argv(&config.provider, configure);
     let (session_id, provider) = (config.session_id.clone(), config.provider.clone());
     let worker = app.clone();
     let prepared = crate::blocking(move || super::tasks::before_run(&worker, &session_id, &provider, attach)).await?;
@@ -137,17 +200,21 @@ pub(crate) async fn command(config: &RunConfig, configure: impl FnOnce(&mut Comm
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let status = dir.join(format!("{}.status", config.session_id));
     let _ = std::fs::remove_file(&status);
+    // Saved variables first, so the harness's credentials and this run's
+    // environment always win over them — the local precedence, unchanged.
+    let (env, env_remove) = merge_environment(inherited, env, prepared.env, env_remove);
     let spec = Spec {
         provider: prepared.provider,
+        api_url: prepared.api_url,
+        boat_account: prepared.boat_account,
         native: prepared.native,
         run_id: prepared.run_id,
         remote_dir: prepared.remote_dir,
         local_dir: config.cwd.to_string_lossy().into_owned(),
         program: prepared.program,
         args,
-        // Saved variables first, so the harness's credentials and this run's
-        // environment always win over them — the local precedence, unchanged.
-        env: inherited.into_iter().chain(env).chain(prepared.env).collect(),
+        env,
+        env_remove,
         attach,
         status: status.clone(),
         secrets: crate::secret_store::dir().map(std::path::Path::to_path_buf),
@@ -180,15 +247,21 @@ fn watch(app: tauri::AppHandle, session_id: String, path: PathBuf) {
             let running = crate::run_requests::lock_agents(&app.state::<crate::AppState>().agents).is_ok_and(|agents| agents.contains_key(&session_id));
             let status = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok());
             if let Some(status) = status.filter(|status| last.as_ref() != Some(status)) {
-                let _ = super::update(&app, &session_id, |state| {
+                let mut staged = false;
+                let updated = super::update(&app, &session_id, |state| {
                     // A run that was finalized meanwhile keeps its final stage.
                     if state.active() && matches!(state.stage.as_str(), "running" | "reconnecting") {
+                        staged = state.stage != status.stage || state.detail != status.detail;
                         state.stage = status.stage.clone();
                         state.detail = status.detail.clone();
                     }
                     state.offset = status.offset;
                     state.inbox_lines = status.inbox_lines;
                 });
+                // A Colab task's runtime indicator follows the stage, not every output offset.
+                if staged && updated.is_ok() {
+                    crate::cloud::colab::activity::cloud_agent_changed(&app, &session_id);
+                }
                 last = Some(status);
             }
             if !running && ticks > 1 {
@@ -203,11 +276,12 @@ fn watch(app: tauri::AppHandle, session_id: String, path: PathBuf) {
 mod tests {
     #[test]
     fn the_bridge_gets_the_harness_argv_and_explicit_environment() {
-        let (args, env) = super::argv(|command| {
+        let (args, env, env_remove) = super::argv(|command| {
             command.args(["-p", "--model", "x"]).env("A", "1").env_remove("B");
         });
         assert_eq!(args, ["-p", "--model", "x"]);
         assert_eq!(env, [("A".to_string(), "1".to_string())]);
+        assert_eq!(env_remove, ["B".to_string()]);
     }
 
     #[test]
@@ -215,15 +289,83 @@ mod tests {
         let configure = |command: &mut tokio::process::Command| { command.arg("app-server"); };
         for on in [false, true] {
             crate::providers::privacy::FORCE.with(|force| force.set(Some(on)));
-            let (args, env) = super::harness_argv("codex", configure);
+            let (args, env, _) = super::harness_argv("codex", configure);
             let expected: &[&str] = if on { &["-c", "analytics.enabled=false", "-c", "feedback.enabled=false", "app-server"] } else { &["app-server"] };
             assert_eq!(args, expected);
             assert_eq!(env.iter().any(|(name, value)| name == "DO_NOT_TRACK" && value == "1"), on);
-            let (args, env) = super::harness_argv("claude", |command| { command.arg("-p"); });
+            let (args, env, _) = super::harness_argv("claude", |command| { command.arg("-p"); });
             assert_eq!(args, ["-p"]);
             assert_eq!(env.iter().any(|(name, _)| name == "DISABLE_TELEMETRY"), on);
         }
         crate::providers::privacy::FORCE.with(|force| force.set(None));
+    }
+
+    #[test]
+    fn opencode_strips_inherited_opencode_permission_and_unsets_it_in_command_script() {
+        let (args, harness_env, removed) = super::harness_argv("opencode", |command| {
+            command.arg("acp");
+            command.env_remove("OPENCODE_PERMISSION");
+            command.env("OPENCODE_CONFIG_CONTENT", r#"{"permission":"deny"}"#);
+        });
+        assert_eq!(args, ["acp"]);
+        assert!(removed.iter().any(|k| k == "OPENCODE_PERMISSION"));
+
+        let inherited = super::filter_inherited_environment(
+            vec![
+                ("OPENCODE_PERMISSION".into(), r#"{"*":"allow"}"#.into()),
+                ("OPENAI_API_KEY".into(), "sk-test".into()),
+            ],
+            &removed,
+        )
+        .unwrap();
+        assert!(!inherited.iter().any(|(k, _)| k == "OPENCODE_PERMISSION"));
+        assert!(inherited.iter().any(|(k, v)| k == "OPENAI_API_KEY" && v == "sk-test"));
+
+        let (env, env_remove) = super::merge_environment(
+            inherited,
+            harness_env,
+            vec![("EXTRA".into(), "1".into())],
+            removed,
+        );
+        assert!(!env.iter().any(|(k, _)| k == "OPENCODE_PERMISSION"));
+        assert!(env.iter().any(|(k, v)| k == "OPENCODE_CONFIG_CONTENT" && v == r#"{"permission":"deny"}"#));
+        assert!(env_remove.iter().any(|k| k == "OPENCODE_PERMISSION"));
+
+        let spec = super::Spec {
+            remote_dir: "/workspace".into(),
+            program: "opencode".into(),
+            args,
+            env,
+            env_remove,
+            ..super::Spec::default()
+        };
+        let script = super::bridge::command_script(&spec).unwrap();
+        let unset_pos = script.find("unset OPENCODE_PERMISSION\n").expect("unset OPENCODE_PERMISSION missing");
+        let export_pos = script.find("export OPENCODE_CONFIG_CONTENT=").expect("export OPENCODE_CONFIG_CONTENT missing");
+        assert!(unset_pos < export_pos, "unset must precede export: {script}");
+        assert!(!script.contains("export OPENCODE_PERMISSION="), "{script}");
+    }
+
+    #[test]
+    fn prepared_env_can_re_set_a_removed_variable_while_other_removals_stay_unset() {
+        let (env, env_remove) = super::merge_environment(
+            vec![
+                ("OPENCODE_PERMISSION".into(), r#"{"*":"allow"}"#.into()),
+                ("RE_SET".into(), "stale".into()),
+                ("KEPT".into(), "ok".into()),
+            ],
+            vec![],
+            vec![("RE_SET".into(), "fresh".into())],
+            vec!["OPENCODE_PERMISSION".into(), "RE_SET".into(), "OPENCODE_PERMISSION".into()],
+        );
+        assert_eq!(
+            env,
+            vec![
+                ("KEPT".to_string(), "ok".to_string()),
+                ("RE_SET".to_string(), "fresh".to_string()),
+            ]
+        );
+        assert_eq!(env_remove, vec!["OPENCODE_PERMISSION".to_string()]);
     }
 
     #[test]

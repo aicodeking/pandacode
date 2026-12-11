@@ -13,12 +13,26 @@ const activeOption = (page: Page) => picker(page).locator('[role="option"][aria-
 async function open(page: Page, url = '/?teams'): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, body: `${await response.text()}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
+    await route.fulfill({ response, body: `${(await response.text()).replace('async function invoke(command, args) {', `async function invoke(command, args) {
+      if (command === 'list_opencode_models') {
+        (window.__pickerCatalogCalls ??= []).push('opencode');
+        if (window.__pickerOpenCode) return structuredClone(window.__pickerOpenCode);
+      }
+      if (command === 'list_provider_models') {
+        (window.__pickerCatalogCalls ??= []).push(args.provider);
+        if (window.__pickerFailCatalogs?.includes(args.provider)) throw new Error('Catalog is offline.');
+      }
+      if (command === 'configure_session') window.__pickerSelection = structuredClone(args);
+    `)}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
   });
   await page.goto(url);
-  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
-  await trigger(page).click();
-  await expect(picker(page)).toBeVisible();
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1', { timeout: 15_000 });
+  await expect(trigger(page)).toBeVisible({ timeout: 15_000 });
+  // A composer redraw while the app starts cancels a menu just opened, so try again until one stays.
+  await expect(async () => {
+    if (!await picker(page).isVisible()) await trigger(page).click();
+    await expect(picker(page)).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
 }
 
 // Issue #123: the picker lists only installed harnesses. The preview marks
@@ -39,7 +53,7 @@ test('the harness picker hides harnesses that are not installed', async ({ page 
 test('opens on the current harness with one-line rows, a scrollable rail and a focused search', async ({ page }) => {
   await open(page);
   await expect(search(page)).toBeFocused();
-  await expect(search(page)).toHaveAttribute('placeholder', /^Search \d+ models, \d+ harnesses…$/);
+  await expect(search(page)).toHaveAttribute('placeholder', 'Search models or enter a model ID…');
   // The popover's entrance spring scales it, so wait for it to settle.
   await expect.poll(async () => (await picker(page).boundingBox())!.width).toBeCloseTo(520, 0);
   expect((await picker(page).boundingBox())!.height).toBeLessThanOrEqual(440);
@@ -80,7 +94,7 @@ test('the picker is a small inset shell: a bare rail beside one inset list panel
       rail: getComputedStyle(panel.querySelector('.model-menu-rail')!).backgroundColor,
       listBorder: [list.borderTopWidth, list.borderTopColor], border: resolved('color', '--ds-border'),
       listFill: list.backgroundColor, inner: resolved('backgroundColor', '--ds-card-inner'),
-      listRadius: list.borderTopLeftRadius, radius: getComputedStyle(document.documentElement).getPropertyValue('--ds-radius-inner').trim(),
+      listRadius: list.borderTopLeftRadius, radius: getComputedStyle(document.documentElement).getPropertyValue('--radius-inner').trim(),
       thumb: thumb.backgroundColor, thumbToken: resolved('backgroundColor', '--ds-thumb'),
       listEdges: [box('.model-menu-list').left, box('.model-menu-list').right], trackEdges: [box('.model-menu-effort').left, box('.model-menu-effort').right],
     };
@@ -97,6 +111,7 @@ test('the picker is a small inset shell: a bare rail beside one inset list panel
 test('a team row keeps its name readable; the detail gives way first', async ({ page }) => {
   await open(page);
   await picker(page).getByRole('tab', { name: 'Teams, 2' }).click();
+  await expect(picker(page).getByRole('tab', { name: 'Teams, 2' }).locator('.model-menu-count')).toHaveCSS('font-weight', '400');
   const names = picker(page).locator('.model-menu-team .model-menu-name');
   await expect(names).toHaveCount(2);
   expect(await names.evaluateAll(nodes => nodes.every(node => node.scrollWidth <= Math.ceil(node.getBoundingClientRect().width)))).toBe(true);
@@ -149,7 +164,7 @@ test('search flattens matches across harnesses and the rail becomes a hit map', 
   await search(page).fill('codex');
   await expect(picker(page).getByRole('option', { name: /^Use "/ })).toHaveCount(0);
   await search(page).fill('no-such-thing-at-all');
-  await expect(picker(page).locator('.model-menu-empty')).toHaveText('No matching models.');
+  await expect(picker(page).locator('.model-menu-empty')).toHaveCount(0);
   await expect(picker(page).getByRole('option')).toHaveCount(1);
   await expect(picker(page).getByRole('option').first()).toHaveAccessibleName('Use "no-such-thing-at-all" with Claude Code');
   await search(page).fill('Ship');
@@ -207,6 +222,47 @@ test('effort is a segmented radiogroup that saves on choice', async ({ page }) =
   await expect.poll(async () => (await task(page)).reasoningEffort).toBeNull();
   await expect(trigger(page).locator('.model-effort')).toBeHidden();
   await expect(picker(page)).toBeVisible();
+});
+
+test('Vibe offers each selected model’s own thinking levels', async ({ page }) => {
+  await open(page);
+  await picker(page).getByRole('tab', { name: 'Mistral Vibe', exact: true }).click();
+  await picker(page).getByRole('option', { name: 'Mistral Vibe · Default', exact: true }).click();
+  for (const [model, levels, selected] of [
+    ['Default', ['Default', 'Low', 'High', 'Max'], 'Max'],
+    ['Mistral Large 4', ['Default', 'Low', 'Medium', 'High'], 'Medium'],
+    ['DeepSeek V4.1 Flash', ['Default', 'Off', 'Low', 'High', 'Max'], 'Off'],
+    ['GLM 5.3', ['Default', 'Low', 'High', 'Max'], 'Max'],
+  ] as [string, string[], string][]) {
+    await trigger(page).click();
+    if (model !== 'Default') {
+      await picker(page).getByRole('option', { name: `Mistral Vibe · ${model}`, exact: true }).click();
+      await trigger(page).click();
+    }
+    const effort = picker(page).getByRole('radiogroup', { name: 'Effort' });
+    await expect(effort.getByRole('radio')).toHaveText(levels);
+    await effort.getByRole('radio', { name: selected, exact: true }).click();
+    await expect.poll(async () => (await task(page)).reasoningEffort).toBe(selected.toLowerCase());
+    await page.keyboard.press('Escape');
+    await expect(picker(page)).toHaveCount(0);
+  }
+});
+
+test('effort is a segmented radiogroup with full labels at --ui-scale 1.6 in the minimum window', async ({ page }) => {
+  // open() may retry a startup redraw for up to 15s; triple the budget so that fits under load.
+  test.slow();
+  await page.setViewportSize({ width: 860, height: 940 });
+  await page.addInitScript(() => localStorage.setItem('pandacode.uiScale', '1.6'));
+  await open(page);
+  const segments = picker(page).getByRole('radiogroup', { name: 'Effort' }).getByRole('radio');
+  await expect(segments).toHaveCount(4);
+  expect(await segments.evaluateAll(buttons => buttons.every(button => {
+    const style = getComputedStyle(button);
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    return button.scrollWidth <= button.clientWidth && style.textOverflow !== 'ellipsis'
+      && range.getBoundingClientRect().width <= button.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  }))).toBe(true);
 });
 
 test('teams: picking one sets the team, a plain model clears it', async ({ page }) => {
@@ -298,6 +354,61 @@ test('a harness list that answers late still fills the picker', async ({ page })
   await page.keyboard.type('sonne');
   await expect(search(page)).toHaveValue('sonne');
   await expect(picker(page).getByRole('tab', { name: 'Grok Build', exact: true })).toBeVisible();
+});
+
+/** Holds `list_providers` until the test releases it, exposing `window.__releaseProviders`. */
+async function holdProviders(page: Page): Promise<void> {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const marker = /switch\s*\(command\)\s*\{/;
+    const gate = `const __providersGate = new Promise(done => { window.__releaseProviders = done; });\n`;
+    const body = (await response.text()).replace(marker, `if (command === 'list_providers') await __providersGate;\nswitch (command) {`);
+    await route.fulfill({ response, body: `${gate}${body}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
+  });
+}
+
+test('opening the picker on a single-agent task with saved teams while harnesses load stays off Teams', async ({ page }) => {
+  await holdProviders(page);
+  await page.goto('/?teams');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await trigger(page).click();
+  await expect(picker(page)).toBeVisible();
+  // While harnesses are still loading, saved teams must not hijack the view or Enter selection.
+  await expect(search(page)).toHaveAttribute('placeholder', 'Loading models…');
+  await expect(picker(page).getByRole('tab', { name: 'Teams, 2' })).toHaveAttribute('aria-selected', 'false');
+  await expect(picker(page).locator('.model-menu-list')).toHaveText(/Loading…/);
+  await expect(picker(page).locator('.model-menu-team')).toHaveCount(0);
+  await expect(activeOption(page)).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(picker(page)).toBeVisible();
+  await expect(trigger(page)).not.toContainText('Ship crew');
+  const teamBefore = await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    return invoke('architect_get', { sessionId: 'session-1' });
+  });
+  expect(teamBefore).toBeNull();
+  // Once harnesses resolve, the picker lands on the task's harness and current model, not Teams.
+  await page.evaluate(() => (window as any).__releaseProviders());
+  await expect(picker(page).getByRole('tab', { name: 'Claude Code', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(picker(page).getByRole('tab', { name: 'Teams, 2' })).toHaveAttribute('aria-selected', 'false');
+  await expect(activeOption(page)).toHaveAccessibleName('Claude Code · Claude Sonnet 5');
+  await expect(activeOption(page)).toHaveAttribute('aria-current', 'true');
+  await expect(picker(page).locator('.model-menu-team')).toHaveCount(0);
+});
+
+test('explicitly clicking Teams while harnesses load shows saved teams and stays there', async ({ page }) => {
+  await holdProviders(page);
+  await page.goto('/?teams');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await trigger(page).click();
+  await expect(picker(page).locator('.model-menu-list')).toHaveText(/Loading…/);
+  await picker(page).getByRole('tab', { name: 'Teams, 2' }).click();
+  await expect(picker(page).getByRole('tab', { name: 'Teams, 2' })).toHaveAttribute('aria-selected', 'true');
+  await expect(picker(page).getByRole('option', { name: 'Agent team · Ship crew', exact: true })).toBeVisible();
+  await page.evaluate(() => (window as any).__releaseProviders());
+  await expect(picker(page).getByRole('tab', { name: 'Claude Code', exact: true })).toBeVisible();
+  await expect(picker(page).getByRole('tab', { name: 'Teams, 2' })).toHaveAttribute('aria-selected', 'true');
+  await expect(picker(page).getByRole('option', { name: 'Agent team · Ship crew', exact: true })).toBeVisible();
 });
 
 test('the Model button pressed while New task is on its way opens on the new task and stays open', async ({ page }) => {
@@ -439,4 +550,113 @@ test('the Speed row lists a model\'s tiers and saves the choice', async ({ page 
   await trigger(page).click();
   await expect(picker(page).getByRole('radiogroup', { name: 'Effort' })).toBeVisible();
   await expect(speed(page)).toHaveCount(0);
+});
+
+test('OpenCode picker identifies and searches endpoints while selecting the exact model ID', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).__pickerOpenCode = {
+      models: ['opencode-go', 'opencode', 'custom-endpoint'].map(endpoint => ({
+        id: `${endpoint}/gemini-4-argon`, name: 'Gemini 4 Argon', description: '',
+      })),
+      selectedModelIds: [], error: null,
+    };
+  });
+  await open(page);
+  const results = picker(page).locator('[role="option"][data-provider="opencode"]:not(.model-menu-custom)');
+  await search(page).fill('Gemini 4 Argon');
+  await expect(results.locator('.model-menu-meta')).toHaveText(['OpenCode Go', 'OpenCode Zen', 'custom-endpoint']);
+  await expect(results.nth(0)).toHaveAccessibleName('OpenCode Go · Gemini 4 Argon');
+  await expect(results.nth(1)).toHaveAccessibleName('OpenCode Zen · Gemini 4 Argon');
+  await expect(results.nth(2)).toHaveAccessibleName('custom-endpoint · Gemini 4 Argon');
+  const go = picker(page).getByRole('option', { name: 'OpenCode Go · Gemini 4 Argon', exact: true });
+  await search(page).fill('go');
+  await expect(go).toBeVisible();
+  await search(page).fill('opencode zen');
+  await expect(results).toHaveCount(1);
+  await expect(results.first()).toHaveAccessibleName('OpenCode Zen · Gemini 4 Argon');
+  await search(page).fill('opencode go');
+  await expect(results).toHaveCount(1);
+  await go.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__pickerSelection)).toEqual(expect.objectContaining({
+    provider: 'opencode', model: 'opencode-go/gemini-4-argon',
+  }));
+});
+
+test('hidden harnesses stay out of the rail, search, Recent and catalog requests', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('pandacode.model-picker.hidden.claude', '1');
+    localStorage.setItem('pandacode.model-picker.hidden.codex', '1');
+    localStorage.setItem('pandacode.recent-models.codex', '["gpt-6-astra"]');
+  });
+  await open(page, '/');
+  await expect(picker(page).getByRole('tab', { name: 'Claude Code', exact: true })).toHaveCount(0);
+  await expect(picker(page).getByRole('tab', { name: 'Codex', exact: true })).toHaveCount(0);
+  await expect(picker(page).getByRole('tab', { name: 'Recent' })).toHaveCount(0);
+  await search(page).fill('astra');
+  await expect(picker(page).locator('[data-provider="codex"],[data-provider="claude"]')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__pickerCatalogCalls ?? [])).toContain('opencode');
+  expect(await page.evaluate(() => (window as any).__pickerCatalogCalls)).not.toContain('codex');
+  expect((await task(page)).provider).toBe('claude');
+});
+
+test('the empty picker links to Provider Settings when every harness is hidden', async ({ page }) => {
+  await open(page, '/');
+  await page.keyboard.press('Escape');
+  await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    const providers = await invoke('list_providers', {});
+    for (const { id } of providers) localStorage.setItem('pandacode.model-picker.hidden.' + id, '1');
+  });
+  await trigger(page).click();
+  await expect(picker(page).getByText('No harnesses are shown.')).toBeVisible();
+  await picker(page).getByRole('button', { name: 'Open Provider Settings' }).click();
+  await expect(page.getByRole('tabpanel', { name: 'Providers' })).toBeVisible();
+});
+
+test('catalog failures keep manual IDs available only for harnesses that accept them', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__pickerFailCatalogs = ['claude', 'devin']; });
+  await open(page, '/');
+  const menu = picker(page);
+  const devin = menu.getByRole('tab', { name: 'Devin CLI' });
+  await devin.click();
+  await expect(menu.getByText('Unavailable', { exact: true })).toBeVisible();
+  await expect(search(page)).not.toHaveAttribute('placeholder', /enter a model ID/);
+  await search(page).fill('unknown-model-id');
+  await expect(menu.getByRole('option', { name: /^Use "/ })).toHaveCount(0);
+
+  await menu.getByRole('tab', { name: 'Claude Code', exact: true }).click();
+  await expect(menu.getByText('Unavailable', { exact: true })).toBeVisible();
+  await expect(search(page)).toHaveAttribute('placeholder', 'Search models or enter a model ID…');
+  await search(page).fill('custom-model-id');
+  await menu.getByRole('option', { name: 'Use "custom-model-id" with Claude Code' }).click();
+  await expect.poll(async () => (await task(page)).model).toBe('custom-model-id');
+});
+
+test('OpenCode Settings and team models share the picker’s endpoint labels', async ({ page }) => {
+  const models = [
+    { id: 'opencode-go/sample', name: 'Example', description: '' },
+    { id: 'opencode/sample', name: 'Example', description: '' },
+    { id: 'my-endpoint/sample', name: 'Example', description: '' },
+    { id: 'sample-native', name: 'Example', description: '' },
+  ];
+  await page.addInitScript(models => { (window as any).__pickerOpenCode = { models, selectedModelIds: [], error: null }; }, models);
+  await open(page, '/');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Agents', exact: true }).click();
+  const harnesses = page.getByRole('tabpanel', { name: 'Harnesses' });
+  await harnesses.getByText('Advanced', { exact: true }).click();
+  const catalog = harnesses.getByRole('group', { name: 'Available OpenCode models' });
+  for (const endpoint of ['OpenCode Go', 'OpenCode Zen', 'my-endpoint', 'Native']) {
+    await expect(catalog.getByText(new RegExp('^' + endpoint + ' · '))).toBeVisible();
+  }
+
+  await page.evaluate(async ({ path, models }) => {
+    const { openAddTeamModels } = await import(path);
+    await openAddTeamModels({ provider: 'opencode', name: 'OpenCode', loadModels: async () => models, trigger: () => null });
+  }, { path: '/src/team-model-add.ts', models });
+  const team = page.getByRole('dialog', { name: 'Models for teams: OpenCode' });
+  await expect(team.locator('.team-model-id')).toHaveText(['OpenCode Go', 'OpenCode Zen', 'my-endpoint', 'Native']);
+  await team.getByRole('searchbox').fill('OpenCode Zen');
+  await expect(team.locator('.team-model-id')).toHaveText(['OpenCode Zen']);
 });

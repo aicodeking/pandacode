@@ -5,8 +5,19 @@
   "scripts": {
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "node --test test/*.test.ts"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.selfhost.json",
+    "test": "node --test test/*.test.ts",
+    "build:selfhost": "node selfhost/build.mjs",
+    "test:selfhost": "npm run build:selfhost && node --test --test-concurrency=1 selfhost/test/*.test.ts"
   },
-  "devDependencies": { "@cloudflare/workers-types": "^5.20261008.1", "@types/node": "^22.0.0", "typescript": "^6.0.3" }
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261008.1",
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
 }

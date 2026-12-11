@@ -169,6 +169,109 @@ async function workerSurface(element: Locator) {
 }
 
 test.describe('architect teams', () => {
+  test('hydrates suppressed worker text and joins overlapping deltas received during the read', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2') });
+    const key = 'session-2:build';
+    const prefix = 'Checking 🐼 worker output';
+    const end = ' before publishing.';
+    await page.evaluate(({ key, prefix }) => {
+      const fixture = (window as any).__architectTest;
+      fixture.histories[key] = { messages: [], hasOlder: false, liveText: prefix, liveMsgSeq: 100 };
+      fixture.hold[key] = true;
+    }, { key, prefix });
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    const waiting = () => page.evaluate(key => (window as any).__architectTest.release[key]?.length ?? 0, key);
+    await expect.poll(waiting).toBe(1);
+    await page.evaluate(prefix => {
+      const fixture = (window as any).__architectTest;
+      const send = (text: string, liveOffset: number) => fixture.event({ sessionId: 'worker-build', kind: 'text', text, liveMsgSeq: 100, liveOffset });
+      const overlap = prefix.indexOf('worker');
+      send(prefix.slice(overlap) + ' before', overlap);
+      send(' publishing.', prefix.length + ' before'.length);
+    }, prefix);
+    await nextPaint(page);
+    await expect(live(page)).toBeEmpty();
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      delete fixture.hold[key];
+      fixture.release[key].shift()();
+    }, key);
+    await expect(live(page)).toHaveText(prefix + end);
+
+    await page.evaluate(({ key, prefix, end }) => {
+      const fixture = (window as any).__architectTest;
+      const text = prefix + end;
+      fixture.histories[key] = { hasOlder: false, messages: [{ id: 101, sessionId: 'worker-build', role: 'assistant', content: text, createdAt: 1 }] };
+      fixture.event({ sessionId: 'worker-build', kind: 'tool', text: '', tool: { id: 'verify', name: 'verify', status: 'running', input: '', output: '' } });
+    }, { key, prefix, end });
+    await expect(panel(page).locator('.architect-worker-history .markdown')).toHaveText(prefix + end);
+    await expect(live(page)).toBeEmpty();
+    await page.evaluate(({ prefix, end }) => {
+      (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'text', text: end, liveMsgSeq: 100, liveOffset: prefix.length });
+    }, { prefix, end });
+    await nextPaint(page);
+    await expect(live(page)).toBeEmpty();
+  });
+
+  test('keeps newer worker text when an old boundary and snapshot arrive late', async ({ page }) => {
+    await installArchitect(page, { 'session-2': team('session-2') });
+    const key = 'session-2:build';
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      fixture.histories[key] = { messages: [], hasOlder: false, liveText: 'Previous reply', liveMsgSeq: 100 };
+      fixture.hold[key] = true;
+    }, key);
+    await openWorkers(page).click();
+    await row(page, 'build').click();
+    await expect.poll(() => page.evaluate(key => (window as any).__architectTest.release[key]?.length ?? 0, key)).toBe(1);
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest;
+      fixture.event({ sessionId: 'worker-build', kind: 'text', text: 'Current reply', liveMsgSeq: 101, liveOffset: 0 });
+      fixture.event({ sessionId: 'worker-build', kind: 'message_start', text: '', liveMsgSeq: 100, liveOffset: 'Previous reply'.length });
+    });
+    await expect(live(page)).toHaveText('Current reply');
+    await page.evaluate(key => {
+      const fixture = (window as any).__architectTest;
+      delete fixture.hold[key];
+      fixture.release[key].shift()();
+    }, key);
+    await expect.poll(async () => (await calls(page, 'architect_worker_messages')).length).toBe(2);
+    await expect(live(page)).toHaveText('Current reply');
+  });
+
+  test('reports only the open worker transcript for live text and tools', async ({ page }) => {
+    const snapshot = team('session-2');
+    await installArchitect(page, { 'session-2': snapshot });
+    await openWorkers(page).click();
+    const visibleWorkers = async () => (await calls(page, 'set_visible_session')).at(-1)?.args.extraSessionIds ?? [];
+    await expect.poll(visibleWorkers).toEqual([]);
+    await row(page, 'build').click();
+    await expect.poll(visibleWorkers).toEqual(['worker-build']);
+
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest;
+      const visible = fixture.calls.findLast((call: any) => call.command === 'set_visible_session').args.extraSessionIds;
+      // The preview normally forwards every event. Model the native visibility gate here.
+      for (const sessionId of ['worker-build', 'worker-review']) {
+        if (!visible.includes(sessionId)) continue;
+        fixture.event({ sessionId, kind: 'text', text: 'Worker is checking the result.' });
+        fixture.event({ sessionId, kind: 'tool', text: '', tool: { id: 'check', name: 'Bash', status: 'completed', input: 'echo verified', output: 'verified' } });
+      }
+    });
+    await expect(live(page)).toHaveText('Worker is checking the result.');
+    await expect(panel(page).locator('.architect-worker-tools [data-tool-key]')).toHaveCount(1);
+
+    await publish(page, { ...snapshot, revision: 2, workers: [worker('build', { sessionId: 'worker-retry' }), worker('review')] });
+    await expect.poll(visibleWorkers).toEqual(['worker-retry']);
+    await panel(page).getByRole('button', { name: 'Back to workers' }).click();
+    await expect.poll(visibleWorkers).toEqual([]);
+    await row(page, 'review').click();
+    await expect.poll(visibleWorkers).toEqual(['worker-review']);
+    await panel(page).getByRole('button', { name: 'Close workers' }).click();
+    await expect.poll(visibleWorkers).toEqual([]);
+  });
+
   for (const theme of ['light', 'dark'] as const) for (const view of ['conversation', 'board'] as const) {
     test(`workers are one solid surface and keep detail sharp in ${theme} ${view}`, async ({ page, browserName }) => {
       await page.setViewportSize({ width: 1280, height: 820 });
@@ -183,10 +286,19 @@ test.describe('architect teams', () => {
       await openWorkers(page).click();
       await expect(panel(page)).toBeVisible();
       await expect(panel(page)).toHaveCSS('opacity', '1'); await expect(panel(page)).toHaveCSS('filter', 'none');
-      // The Agents flyout around the panel is the app's glass: translucent over a blur, with no gradient or border.
+      // The Agents flyout around the panel is the app's glass, with no gradient or border. The team's run is on screen
+      // (#transcript[data-running] sets html[data-streaming], src/scenes/page-state.ts), and while a stream shows every glass
+      // takes its solid fill with no blur (src/motion.css), since a blur re-renders on each streamed frame behind it.
+      await expect(page.locator('html')).toHaveAttribute('data-streaming', '');
       const material = await workerSurface(page.locator('#agents-flyout'));
-      expect(material.alpha).toBeLessThan(1); expect(material.image).toBe('none');
-      expect(material.blur).toContain('blur');
+      expect(material.alpha).toBe(1); expect(material.image).toBe('none');
+      expect(material.blur).toBe('none');
+      // At rest (no stream on screen) it is translucent over a blur again.
+      await page.evaluate(() => document.documentElement.removeAttribute('data-streaming'));
+      const resting = await workerSurface(page.locator('#agents-flyout'));
+      expect(resting.alpha).toBeLessThan(1); expect(resting.image).toBe('none');
+      expect(resting.blur).toContain('blur');
+      await page.evaluate(() => document.documentElement.setAttribute('data-streaming', ''));
       await expect(panel(page)).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
       const normalRow = await row(page, 'build').evaluate(node => getComputedStyle(node).backgroundColor);
       await row(page, 'build').hover();
@@ -264,20 +376,28 @@ test.describe('architect teams', () => {
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async (text:string) => { (window as any).__copiedMessage = text; }}});
     });
     await installArchitect(page, {'session-2':team('session-2')});
-    const saved = '**Worker result**\n\n```ts\nconst count = 2;\n```';
+    const saved = '## Worker result\n\n```ts\nconst count = 2;\n```';
     await seedHistory(page,'session-2','build',saved);
     await openWorkers(page).click(); await row(page,'build').click();
     const message = panel(page).locator('.architect-worker-message[data-message-id="101"]');
-    await expect(message).toContainText('Worker result');
+    const savedHeading = message.getByRole('heading', { name: 'Worker result', level: 2 });
+    await expect(savedHeading).toBeVisible();
     await expect(message.getByRole('button',{name:'Fork from here'})).toHaveAttribute('data-message-session','worker-build');
     await message.getByRole('button',{name:'Copy message',exact:true}).click();
     await expect.poll(() => page.evaluate(() => (window as any).__copiedMessage)).toBe(saved);
     expect((await calls(page,'get_message_content')).at(-1).args).toEqual({sessionId:'worker-build',messageId:101});
-    await page.evaluate(() => (window as any).__architectTest.event({sessionId:'worker-build',kind:'text',text:'**Still verifying** the worker result.'}));
-    await expect(live(page)).toContainText('Still verifying');
+    const streaming = '## Still verifying\n\nChecking the worker result.';
+    await page.evaluate(text => (window as any).__architectTest.event({sessionId:'worker-build',kind:'text',text}), streaming);
+    const liveHeading = live(page).getByRole('heading', { name: 'Still verifying', level: 2 });
+    await expect(liveHeading).toBeVisible();
+    const headingStyle = (heading: Locator) => heading.evaluate(element => {
+      const { fontSize, fontWeight, lineHeight, marginTop } = getComputedStyle(element);
+      return { fontSize, fontWeight, lineHeight, marginTop };
+    });
+    expect(await headingStyle(savedHeading)).toEqual(await headingStyle(liveHeading));
     const actions = panel(page).locator('.architect-live-actions');
     await actions.getByRole('button',{name:'Copy message',exact:true}).click();
-    await expect.poll(() => page.evaluate(() => (window as any).__copiedMessage)).toBe('**Still verifying** the worker result.');
+    await expect.poll(() => page.evaluate(() => (window as any).__copiedMessage)).toBe(streaming);
     await expect(actions.getByRole('button',{name:'Fork from here'})).toHaveCount(0);
   });
 
@@ -330,6 +450,223 @@ test.describe('architect teams', () => {
     expect(await page.evaluate(() => (window as any).__checkpointNode === document.querySelector('.architect-worker-checkpoint'))).toBe(true);
     await panel(page).getByRole('button', { name: 'Back to workers', exact: true }).click(); await row(page, 'review').click();
     await expect(checkpoint).toBeHidden();
+  });
+
+  test('a local lean snapshot hydrates team and worker detail, and a newer lean revision keeps only matching full text', async ({ page }) => {
+    const long = (head: string, tail: string) => `${head}${'x'.repeat(3000)} ${tail}`;
+    const full = (revision: number, error: string, assignment: string, changes: Partial<TeamSnapshot> = {}) => team('session-2', {
+      revision, status: 'paused', error,
+      workers: [worker('build', { status: 'paused', assignment, files: ['src/a.ts', 'src/b.ts'] }), worker('review', { status: 'paused' })], ...changes,
+    });
+    // As native's event payload does: cut text keeps a prefix and the suffix, and long scopes are left out.
+    const cut = (text: string) => `${text.slice(0, 2048)}\n[Truncated]`;
+    const lean = (snapshot: TeamSnapshot): TeamSnapshot => ({ ...snapshot, error: cut(snapshot.error!),
+      workers: snapshot.workers.map(member => member.id === 'build' ? { ...member, assignment: cut(member.assignment), files: ['src/a.ts'], filesTruncated: true } : member) });
+    // The event carries the lean snapshot while `architect_get` (held until released) answers the saved one.
+    const publishLean = (snapshot: TeamSnapshot) => page.evaluate(snapshot => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = true;
+      fixture.publish(snapshot.lean); fixture.snapshots['session-2'] = snapshot.full;
+    }, { lean: lean(snapshot), full: snapshot });
+    const release = () => page.evaluate(() => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = false;
+      for (const resolve of fixture.release['session-2']?.splice(0) ?? []) resolve();
+    });
+    await installArchitect(page, { 'session-2': full(1, 'Team paused. Short.', 'Short assignment.') });
+    await seedHistory(page, 'session-2', 'build');
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    await expect(note).toHaveText('Team paused. Short.');
+    // Revision 2's text differs from the full revision 1 held here: its preview shows until the full read lands.
+    const second = full(2, long('Team paused. ', 'ERROR-TWO-END'), long('Assignment two ', 'ASSIGNMENT-TWO-END'));
+    await publishLean(second);
+    await expect(note).toContainText('[Truncated]');
+    await expect(note).not.toContainText('Short.');
+    // A local team's lean cut is not a mirror's: no note sends the reader to another computer.
+    await expect(note).not.toContainText('other computer');
+    await release();
+    await expect(note).toContainText('ERROR-TWO-END');
+    await expect(note).not.toContainText('[Truncated]');
+    await row(page, 'build').click();
+    const assignment = panel(page).locator('.architect-assignment');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-TWO-END');
+    await expect(assignment.locator('small')).toHaveText('Write scope: src/a.ts, src/b.ts');
+    // A newer lean revision of the same text keeps the full text on screen (no flash of the preview), with its other changes.
+    await publishLean(full(3, second.error!, second.workers[0].assignment, { round: 3 }));
+    await expect(panel(page).locator('.architect-panel-count')).toHaveAttribute('title', 'Round 3');
+    await expect(note).toContainText('ERROR-TWO-END');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-TWO-END');
+    await expect(assignment.locator('small')).toHaveText('Write scope: src/a.ts, src/b.ts');
+    // The borrowed text is still checked against the saved revision.
+    expect((await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2')).toHaveLength(3);
+    await release();
+    // A newer revision with different text never shows the older full text under its revision.
+    await publishLean(full(4, long('Team paused. Another ', 'ERROR-FOUR-END'), long('Assignment four ', 'ASSIGNMENT-FOUR-END')));
+    await expect(note).toContainText('Team paused. Another');
+    await expect(note).not.toContainText('ERROR-TWO-END');
+    await expect(assignment.locator('p')).toContainText('Assignment four');
+    await expect(assignment.locator('p')).not.toContainText('ASSIGNMENT-TWO-END');
+    await release();
+    await expect(note).toContainText('ERROR-FOUR-END');
+    await expect(assignment.locator('p')).toContainText('ASSIGNMENT-FOUR-END');
+  });
+
+  test('a burst of lean revisions during a held full read asks for one more read, and the latest revision is shown', async ({ page }) => {
+    const full = (revision: number) => team('session-2', {
+      revision, round: revision, status: 'paused', error: `Team paused. Revision ${revision} ${'x'.repeat(3000)} ERROR-${revision}-END`,
+      config: { ...config(), maxRounds: 10 },
+    });
+    const lean = (snapshot: TeamSnapshot): TeamSnapshot => ({ ...snapshot, error: `${snapshot.error!.slice(0, 2048)}\n[Truncated]` });
+    const reads = async () => (await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2').length;
+    const held = () => page.evaluate(() => (window as any).__architectTest.release['session-2']?.length ?? 0);
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'paused', error: 'Team paused. Short.', config: { ...config(), maxRounds: 10 } }) });
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    const count = panel(page).locator('.architect-panel-count');
+    await expect(note).toHaveText('Team paused. Short.');
+    const before = await reads();
+    // Revision 2's lean event starts the one full read, which is held until released.
+    await page.evaluate(({ lean, full }) => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = true;
+      fixture.publish(lean); fixture.snapshots['session-2'] = full;
+    }, { lean: lean(full(2)), full: full(2) });
+    await expect.poll(held).toBe(1);
+    expect(await reads()).toBe(before + 1);
+    // Revisions 3 to 8 arrive while it is held: each shows its preview, none starts another read.
+    for (let revision = 3; revision <= 8; revision++) {
+      await page.evaluate(({ lean, full }) => {
+        const fixture = (window as any).__architectTest;
+        fixture.publish(lean); fixture.snapshots['session-2'] = full;
+      }, { lean: lean(full(revision)), full: full(revision) });
+      await expect(count).toHaveAttribute('title', `Round ${revision}`);
+      await expect(note).toContainText(`Team paused. Revision ${revision}`);
+      await expect(note).toContainText('[Truncated]');
+    }
+    expect(await held()).toBe(1);
+    expect(await reads()).toBe(before + 1);
+    // Releasing answers revision 2's full team, older than shown: it never replaces revision 8, and one follow-up read does.
+    await page.evaluate(() => {
+      const fixture = (window as any).__architectTest; fixture.hold['session-2'] = false;
+      for (const resolve of fixture.release['session-2']?.splice(0) ?? []) resolve();
+    });
+    await expect(note).toContainText('ERROR-8-END');
+    await expect(note).not.toContainText('[Truncated]');
+    await expect(note).not.toContainText('Revision 2 ');
+    await expect(count).toHaveAttribute('title', 'Round 8');
+    await nextPaint(page);
+    expect(await reads()).toBe(before + 2);
+  });
+
+  test('team setup never saves back lead guidance cut by a lean snapshot that raced its read', async ({ page }) => {
+    const guidance = `${'Plan carefully. '.repeat(200)}GUIDANCE-END`;
+    const saved = (revision: number) => team('session-2', { revision, status: 'paused', config: { ...config(), leadGuidance: guidance } });
+    const lean = (revision: number) => team('session-2', { revision, status: 'paused', config: { ...config(), leadGuidance: `${guidance.slice(0, 2048)}\n[Truncated]` } });
+    await installArchitect(page, { 'session-2': saved(1) });
+    await openWorkers(page).click();
+    // The setup's team read is held while a lean event for a newer revision arrives, so the read answers the cached lean team.
+    const race = async (revision: number, failFullRead: boolean) => {
+      await page.evaluate(() => { (window as any).__architectTest.hold['session-2'] = true; });
+      await panel(page).getByRole('button', { name: 'View team setup', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as any).__architectTest.release['session-2']?.length ?? 0)).toBe(1);
+      await page.evaluate(({ lean, full, failFullRead }) => {
+        const fixture = (window as any).__architectTest;
+        fixture.publish(lean); fixture.snapshots['session-2'] = full;
+        if (failFullRead) fixture.failures.architect_get = 'offline';
+        fixture.hold['session-2'] = false;
+        for (const resolve of fixture.release['session-2'].splice(0)) resolve();
+      }, { lean: lean(revision), full: saved(revision), failFullRead });
+      await expect(setup(page)).toBeVisible();
+      await expect(setup(page).locator('#team-guidance')).toBeVisible();
+    };
+    // The tall guidance can push the footer below a small viewport: submit the form as its button does.
+    const submit = () => setup(page).locator('form.architect-setup').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    await race(2, false);
+    await expect(setup(page).locator('#team-guidance')).toHaveValue(guidance);
+    await submit();
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBe(guidance);
+    await page.keyboard.press('Escape');
+    await expect(setup(page)).toHaveCount(0);
+    if (!(await panel(page).isVisible())) await openWorkers(page).click();
+    // When the full read fails, the cut guidance is shown but not saved back.
+    await race(3, true);
+    await expect(setup(page).locator('#team-guidance')).toHaveValue(/\n\[Truncated\]$/);
+    await submit();
+    const refused = 'The lead guidance did not load in full. Close and reopen setup, or replace the cut text, before saving.';
+    await expect(setup(page).locator('.architect-setup-error')).toHaveText(refused);
+    expect(await calls(page, 'architect_configure')).toHaveLength(1);
+    // Nor is it saved as a team profile: the profile library's own error explains why, by mouse or keyboard.
+    const library = setup(page).locator('.team-library');
+    const profileError = library.locator('.team-library-error');
+    const name = library.locator('.team-library-editor input');
+    await library.locator('.team-library-create').click();
+    await name.fill('Reviewed team');
+    await library.locator('.team-library-confirm').click();
+    await expect(profileError).toHaveText(refused);
+    await expect(library.locator('.team-library-editor')).toBeVisible();
+    await page.evaluate(() => { document.querySelector<HTMLElement>('.team-library-error')!.hidden = true; });
+    await name.press('Enter');
+    await expect(profileError).toHaveText(refused);
+    // An edit that keeps the cut text is still the cut text.
+    const guidanceField = setup(page).locator('#team-guidance');
+    const cutValue = await guidanceField.inputValue();
+    await guidanceField.fill(`Edited. ${cutValue}`);
+    await name.press('Enter');
+    await expect(profileError).toHaveText(refused);
+    expect(await calls(page, 'architect_save_profile')).toHaveLength(0);
+    // Replacing the cut text saves the profile from the keyboard.
+    await guidanceField.fill('Edited guidance.');
+    await name.press('Enter');
+    await expect.poll(async () => (await calls(page, 'architect_save_profile')).length).toBe(1);
+    expect((await calls(page, 'architect_save_profile')).at(-1).args.setup.config.leadGuidance).toBe('Edited guidance.');
+    await expect(profileError).toBeHidden();
+    // Putting the cut text back makes the saved profile modified, and Update profile refuses it too.
+    await guidanceField.fill(cutValue);
+    const updateProfile = library.locator('.team-library-update');
+    await expect(updateProfile).toBeVisible();
+    await updateProfile.click();
+    await expect(profileError).toHaveText(refused);
+    expect(await calls(page, 'architect_save_profile')).toHaveLength(1);
+    // A reset clears the guidance on Apply setup.
+    await setup(page).getByRole('button', { name: 'Reset to default', exact: true }).click();
+    await submit();
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(2);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBeNull();
+  });
+
+  test('team setup saves lead guidance that only ends like a cut once it is read in full', async ({ page }) => {
+    const guidance = 'Quote logs as they are.\n[Truncated]';
+    await installArchitect(page, { 'session-2': team('session-2', { status: 'paused', config: { ...config(), leadGuidance: guidance } }) });
+    await openWorkers(page).click();
+    await panel(page).getByRole('button', { name: 'View team setup', exact: true }).click();
+    const field = setup(page).locator('#team-guidance');
+    await expect(field).toHaveValue(guidance);
+    // The setup read the team in full, so the text is the user's own: saved as a profile by mouse, then applied.
+    expect((await calls(page, 'architect_get')).filter((call: any) => call.args.sessionId === 'session-2').length).toBeGreaterThan(0);
+    const library = setup(page).locator('.team-library');
+    await library.locator('.team-library-create').click();
+    await library.locator('.team-library-editor input').fill('Log team');
+    await library.locator('.team-library-confirm').click();
+    await expect.poll(async () => (await calls(page, 'architect_save_profile')).length).toBe(1);
+    expect((await calls(page, 'architect_save_profile')).at(-1).args.setup.config.leadGuidance).toBe(guidance);
+    await expect(library.locator('.team-library-error')).toBeHidden();
+    await setup(page).locator('form.architect-setup').evaluate(form => (form as HTMLFormElement).requestSubmit());
+    await expect.poll(async () => (await calls(page, 'architect_configure')).length).toBe(1);
+    expect((await calls(page, 'architect_configure')).at(-1).args.config.leadGuidance).toBe(guidance);
+    await expect(setup(page).locator('.architect-setup-error')).toBeHidden();
+  });
+
+  test('only a mirror\'s cut team sends the reader to the other computer', async ({ page }) => {
+    await installArchitect(page);
+    await page.evaluate(() => (window as any).__previewMirrorTeam());
+    await page.locator('.task-item[data-id="mirror-team"]').click();
+    await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'mirror-team');
+    await openWorkers(page).click();
+    const note = panel(page).locator('.architect-panel-error');
+    await expect(note).toHaveText('Messages between teammates stay on the other computer.');
+    // The host cut a worker's write scope to fit its reply.
+    await page.evaluate(() => (window as any).__mirrorTeamWorker({ id: 'w1', files: ['src/a.ts'], filesTruncated: true }));
+    await expect(note).toContainText('Some agent details were left out to fit. Open this task on the other computer to see them.');
+    await expect(note).toContainText('Messages between teammates stay on the other computer.');
   });
 
   test('a parked worker only waits on sub-workers while its team runs', async ({ page }) => {
@@ -468,6 +805,8 @@ test.describe('architect teams', () => {
     await expect(trigger(page)).not.toHaveAttribute('data-on');
     await expect(page.locator('[data-team-model-label]')).toBeHidden();
     expect((await calls(page, 'architect_configure')).at(-1).args).toMatchObject({ sessionId: 'session-2', config: null, profileId: null });
+    // Let deferred module and worker fetches settle before reloading so WebKit does not abort an in-flight module script.
+    await page.waitForLoadState('networkidle');
     await page.reload(); await selectTask(page, 'session-2');
     await expect(openWorkers(page)).toBeHidden();
     await expect(page.locator('#prompt')).toBeEnabled();
@@ -535,6 +874,33 @@ test.describe('architect teams', () => {
     await tools.locator('.team-progress-toggle').click();
     await expect(tools.locator('.team-progress-worker[data-worker-id="build"]')).toBeVisible();
     await expect(tools.locator('.team-progress-worker[data-worker-id="review"]')).toBeVisible();
+  });
+
+  test('workers without a dispatch row stay inside the live card and then the saved continuation card', async ({ page }) => {
+    test.setTimeout(40_000);
+    const history = [
+      { id: 301, sessionId: 'session-2', role: 'user', content: 'Build it.', createdAt: 1000 },
+      { id: 302, sessionId: 'session-2', role: 'assistant', content: 'Initial work.', createdAt: 2000 },
+      { id: 303, sessionId: 'session-2', role: 'changes', content: '', createdAt: 2000 },
+    ];
+    await installArchitect(page, { 'session-2': team('session-2', { workers: [] }) }, { 'session-2': history });
+    await expect(transcript(page).getByText('Initial work.', { exact: true })).toBeVisible();
+    await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'session-2', kind: 'text', text: 'Continuing the work.' }));
+    const liveCard = transcript(page).locator('.turn-card.is-live');
+    await expect(liveCard.locator('.live-text')).toContainText('Continuing the work.');
+    const build = worker('build', { createdAt: await page.evaluate(() => Date.now()), status: 'completed' });
+    await publish(page, team('session-2', { status: 'completed', workers: [build] }));
+    await expect(liveCard.locator(':scope > #team-progress-host .team-progress-worker')).toHaveCount(1);
+    await expect(transcript(page).locator('.team-progress:not(.turn-card *)')).toHaveCount(0);
+    await page.evaluate(createdAt => {
+      const fixture = (window as any).__architectTest;
+      fixture.taskMessages['session-2'].push({ id: 304, sessionId: 'session-2', role: 'assistant', content: 'Continuing the work.', createdAt });
+      fixture.event({ sessionId: 'session-2', kind: 'done', text: '' });
+    }, build.createdAt);
+    await expect(liveCard).toHaveCount(0, { timeout: 20_000 });
+    const savedCard = transcript(page).locator('.turn-card:not(.is-live)').filter({ hasText: 'Continuing the work.' });
+    await expect(savedCard.locator('.team-progress-worker[data-worker-id="build"]')).toHaveCount(1);
+    await expect(transcript(page).locator('.team-progress')).toHaveCount(1);
   });
 
   test('keeps earlier workers above a resumed coordination turn', async ({ page }) => {
@@ -943,7 +1309,7 @@ test.describe('architect teams', () => {
     await installArchitect(page, { 'session-2': team('session-2', { status: 'completed', workers }) }, { 'session-2': [
       { id: 301, sessionId: 'session-2', role: 'user', content: 'Build it.', createdAt: 2000 },
     ] as Message[] });
-    const list = transcript(page).locator('.team-progress'), toggle = list.locator('.team-progress-toggle');
+    const list = transcript(page).locator('.turn-card .team-progress'), toggle = list.locator('.team-progress-toggle');
     const row = list.locator('.team-progress-worker[data-worker-id="build"]');
     await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await expect(row).toBeHidden();
@@ -1007,6 +1373,8 @@ test.describe('architect teams', () => {
         await expect(cards).toHaveCount(1); await expect(cards).toContainText('2 changed filesacross 2 runs+17');
       };
       await verify();
+      // Let deferred module and worker fetches settle before reloading so WebKit does not abort an in-flight module script.
+      await page.waitForLoadState('networkidle');
       await page.reload();
       await selectTask(page, 'session-2', view);
       await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
@@ -1498,6 +1866,36 @@ async function openShowcase(page: Page): Promise<void> {
 }
 
 test.describe('compact workers list', () => {
+test('worker labels fit their line heights at 160% in a narrow window', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.uiScale', '1.6'));
+  await openShowcase(page);
+  await page.setViewportSize({ width: 540, height: 800 });
+  const worker = row(page, 'styles');
+  await expect(page.locator('html')).toHaveCSS('--ui-scale', '1.6');
+  for (const [selector, role] of [
+    ['.architect-worker-copy strong', 'subheading'],
+    ['.architect-worker-state', 'caption'],
+    ['.architect-worker-meta-line small', 'meta'],
+    ['.architect-worker-effort', 'caption'],
+    ['.architect-worker-attempt', 'caption'],
+  ]) {
+    const { height, leading, expected } = await worker.locator(selector).evaluate((element, role) => {
+      const style = getComputedStyle(element);
+      return {
+        height: parseFloat(style.height),
+        leading: parseFloat(style.lineHeight),
+        expected: parseFloat(style.fontSize) * Number(style.getPropertyValue(`--type-${role}-leading`)),
+      };
+    }, role);
+    expect.soft(leading, selector).toBeCloseTo(expected, 1);
+    expect.soft(height, selector).toBeGreaterThanOrEqual(expected - 0.1);
+  }
+  const name = worker.locator('.architect-worker-copy strong');
+  await expect(name).toHaveCSS('text-overflow', 'ellipsis');
+  expect(await name.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  expect(await worker.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+});
+
 test('workers are dense rows ordered by status, with effort and attempt chips', async ({ page }) => {
   await openShowcase(page);
   const rows = panel(page).locator('.architect-worker-row');
@@ -1943,8 +2341,10 @@ test.describe('compact workers states', () => {
     await item.getByRole('button', { name: 'Open transcript', exact: true }).hover();
     expect(await item.getByRole('button', { name: 'Open transcript', exact: true }).evaluate(button => getComputedStyle(button).backgroundColor)).toMatch(/rgba\(0, 0, 0, 0\)|transparent/);
     await page.mouse.move(2, 2);
-    await page.keyboard.press('Shift');
-    await panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-row').focus();
+    // Real keyboard navigation (WebKit ignores a bare modifier press as keyboard modality): arrow from the open row to the next.
+    await row(page, 'build').focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(row(page, 'review')).toBeFocused();
     const caret = panel(page).locator('.architect-worker-item[data-worker-id="review"] .architect-worker-expand');
     // One focus indicator: the row's ring; the caret only brightens (no ring of its own).
     const idle = await panel(page).locator('.architect-worker-item[data-worker-id="build"] .architect-worker-expand').evaluate(element => getComputedStyle(element).color);
@@ -2215,8 +2615,10 @@ test.describe('compact workers focus on filled buttons', () => {
     await installArchitect(page, { 'session-2': team('session-2', { workers: [worker('build', { status: 'running' })] }) });
     await openWorkers(page).click();
     const target = row(page, 'build');
-    await page.keyboard.press('Shift');
+    // Home is the list's own keyboard navigation; a real key press (not a bare modifier) is keyboard modality in WebKit too.
     await target.focus();
+    await page.keyboard.press('Home');
+    await expect(target).toBeFocused();
     const box = await target.evaluate(element => {
       const style = getComputedStyle(element), rect = element.getBoundingClientRect();
       const elapsed = element.querySelector('.architect-worker-elapsed')!.getBoundingClientRect();
@@ -2238,12 +2640,15 @@ test.describe('compact workers focus on filled buttons', () => {
     await page.evaluate(() => (window as any).__architectTest.event({ sessionId: 'worker-build', kind: 'approval', requestId: 'ring-build', text: 'Run the worker verification command?' }));
     const card = panel(page).locator('.architect-worker-approvals .approval-card');
     const approve = card.getByRole('button', { name: 'Approve', exact: true });
-    await page.keyboard.press('Shift');
-    await approve.focus();
-    expect(await approve.evaluate(button => ({ visible: button.matches(':focus-visible'), offset: getComputedStyle(button).outlineOffset, style: getComputedStyle(button).outlineStyle }))).toEqual({ visible: true, offset: '2px', style: 'solid' });
     const deny = card.getByRole('button', { name: 'Deny', exact: true });
+    // Option+Tab moves to every control, as macOS WebKit's plain Tab skips buttons without Full Keyboard Access.
     await deny.focus();
-    expect(await deny.evaluate(button => getComputedStyle(button).outlineOffset)).toBe('-2px');
+    await page.keyboard.press('Alt+Tab');
+    await expect(approve).toBeFocused();
+    expect(await approve.evaluate(button => ({ visible: button.matches(':focus-visible'), offset: getComputedStyle(button).outlineOffset, style: getComputedStyle(button).outlineStyle }))).toEqual({ visible: true, offset: '2px', style: 'solid' });
+    await page.keyboard.press('Alt+Shift+Tab');
+    await expect(deny).toBeFocused();
+    expect(await deny.evaluate(button => ({ visible: button.matches(':focus-visible'), offset: getComputedStyle(button).outlineOffset }))).toEqual({ visible: true, offset: '-2px' });
   });
 });
 
@@ -2367,7 +2772,10 @@ test.describe('compact workers round 14', () => {
     // Measured once the panel's open spring has settled (it scales the bar while it runs).
     await panelSettled(page);
     // Narrow enough that the line ends with "+N more" (at the default width every count fits).
-    await page.evaluate(() => { (document.querySelector('.agents-flyout') as HTMLElement).style.width = '300px'; });
+    await page.evaluate(() => new Promise<void>(resolve => {
+      (document.querySelector('.agents-flyout') as HTMLElement).style.width = '300px';
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
     const tally = panel(page).locator('.architect-panel-tally-text');
     for (const button of [tally.locator('.architect-tally-asking'), tally.locator('.architect-tally-more')]) {
       await expect(button).toBeVisible();

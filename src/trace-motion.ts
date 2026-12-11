@@ -1,8 +1,11 @@
-/** Live tool-trace choreography: the one exception to PandaCode's instant UI (MOTION = false).
- * Timings were measured frame by frame from the reference trace: a new step blurs in, a result
+/** Live tool-trace choreography.
+ * Timings were measured frame by frame from the reference trace: a new step fades in, a result
  * card unfolds under it, the card two results back folds away, and the turn folds to one line at
- * the end. Everything uses the Web Animations API (CSS transitions are globally off) and is
- * instant under prefers-reduced-motion. */
+ * the end. Everything uses the Web Animations API and is instant under reduced motion. */
+import { releaseOnEnd } from './motion';
+import { animateMotion, prefersReducedMotion } from './reduced-motion';
+import { typingRecently } from './stream-priority';
+import { MEMORY_SHED } from './streaming-markdown';
 
 /** The reference keeps the two newest result cards open. */
 export const OPEN_CARDS = 2;
@@ -20,12 +23,19 @@ const FOLD_EASE = 'cubic-bezier(.3,0,.12,1)';
 const ROW_STAGGER_MS = 33;
 const EASE_OUT = 'cubic-bezier(.22,1,.36,1)';
 const EASE_IN_OUT = 'cubic-bezier(.4,0,.2,1)';
-const BLUR_IN: Keyframe[] = [{ opacity: 0, filter: 'blur(4px)' }, { opacity: 1, filter: 'blur(0)' }];
+const FADE_IN: Keyframe[] = [{ opacity: 0 }, { opacity: 1 }];
 
-const still = (): boolean => document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches;
+const still = (): boolean => document.hidden || typingRecently() || prefersReducedMotion();
 const seen = new Map<string, Set<string>>();
 // Tools the reader opened or closed by hand keep that state for the rest of the turn.
 const pinned = new Map<string, Set<string>>();
+
+window.addEventListener(MEMORY_SHED, () => {
+  if (!seen.size && !pinned.size) return;
+  const connected = new Set([...document.querySelectorAll<HTMLElement>('[data-turn-key]')].map(turn => turn.dataset.turnKey));
+  for (const key of seen.keys()) if (!connected.has(key)) seen.delete(key);
+  for (const key of pinned.keys()) if (!connected.has(key)) pinned.delete(key);
+});
 
 document.addEventListener('click', event => {
   const summary = (event.target as Element | null)?.closest?.('.live-activity details.tool-trace > summary');
@@ -36,9 +46,9 @@ document.addEventListener('click', event => {
   delete tool.dataset.auto;
 }, true);
 
-/** A new step row (or, after `delay`, the header's new sentence) arrives out of a soft blur. */
+/** A new step row (or, after `delay`, the header's new sentence) fades in (opacity only: a blur filter gives every streamed row its own compositing layer). */
 export function enterText(element: Element, delay = 0): void {
-  if (!still()) element.animate(BLUR_IN, { duration: ENTER_MS, delay, easing: EASE_OUT, fill: 'backwards' });
+  if (!still()) releaseOnEnd(animateMotion(element, FADE_IN, { duration: ENTER_MS, delay, easing: EASE_OUT, fill: 'backwards' }));
 }
 /** The header's sentence follows its row a beat later, as in the reference. */
 export function enterHeader(element: Element): void { enterText(element, HEADER_DELAY_MS); }
@@ -52,7 +62,7 @@ const padding = (element: HTMLElement): Keyframe => { const { paddingTop, paddin
 /** Height from the current height to `to`, with overflow clipped while it runs. */
 function resize(element: HTMLElement, frames: Keyframe[], duration: number, easing: string, done: () => void): void {
   element.style.overflow = 'hidden';
-  const animation = element.animate(frames, { duration, easing });
+  const animation = releaseOnEnd(animateMotion(element, frames, { duration, easing }));
   const finish = () => { element.style.overflow = ''; done(); };
   animation.onfinish = finish;
   animation.oncancel = finish;
@@ -63,7 +73,7 @@ const unfolded = new WeakMap<Element, number>();
 /** A card's trace folds no sooner than this after a result card finished unfolding, so it is read before it closes. */
 const UNFOLD_REST_MS = 400;
 /** Milliseconds until `activity` may fold (0 when no result card unfolded lately). */
-export const foldWait = (activity: Element): number => Math.max(0, (unfolded.get(activity) ?? 0) + UNFOLD_REST_MS - performance.now());
+export const foldWait = (activity: Element): number => still() ? 0 : Math.max(0, (unfolded.get(activity) ?? 0) + UNFOLD_REST_MS - performance.now());
 
 function expand(details: HTMLDetailsElement): void {
   delete details.dataset.closing;
@@ -78,27 +88,28 @@ function expand(details: HTMLDetailsElement): void {
   if (activity) unfolded.set(activity, performance.now() + duration);
   resize(content, [{ height: '0px', paddingTop: '0px', paddingBottom: '0px', opacity: 0 }, { height: `${height}px`, ...pad, opacity: 1 }], duration, carded ? EASE_IN_OUT : EASE_OUT, () => {});
   content.querySelectorAll('.trace-row, .tool-trace-more, .tc-row').forEach((row, index) => {
-    row.animate([{ opacity: 0, transform: 'translateY(-3px)' }, { opacity: 1, transform: 'none' }], { duration: EXPAND_MS, delay: index * ROW_STAGGER_MS, easing: EASE_OUT, fill: 'backwards' });
+    releaseOnEnd(animateMotion(row, [{ opacity: 0, transform: 'translateY(-3px)' }, { opacity: 1, transform: 'none' }], { duration: EXPAND_MS, delay: index * ROW_STAGGER_MS, easing: EASE_OUT, fill: 'backwards' }));
   });
 }
 
 /** A live card's row that the header mirrored shows once its step finishes or prints: its line grows in (and the
  * trace's padding, if it is the first row), so the card's height eases instead of stepping. */
 export function revealRow(activity: HTMLDetailsElement, row: HTMLElement): void {
-  // The trace's padding arrives with its first shown row, unless the body already showed (a status line kept it open).
-  const content = body(activity), first = !content?.offsetHeight;
-  row.removeAttribute('data-mirrored');
   // A trace folding (or folded) closes over the row; its own animations would hold the body open.
-  if (still() || activity.dataset.folded !== undefined) return;
+  const animate = !still() && activity.dataset.folded === undefined;
+  // The trace's padding arrives with its first shown row, unless the body already showed (a status line kept it open).
+  const content = animate ? body(activity) : null, first = content && !content.offsetHeight;
+  row.removeAttribute('data-mirrored');
+  if (!animate) return;
   const summary = row.querySelector<HTMLElement>(':scope > summary');
   if (summary) resize(summary, [{ height: '0px', minHeight: '0px', paddingTop: '0px', paddingBottom: '0px', opacity: 0 }, { height: `${summary.offsetHeight}px`, minHeight: getComputedStyle(summary).minHeight, ...padding(summary), opacity: 1 }], EXPAND_MS, EASE_OUT, () => {});
-  if (first && content) content.animate([{ paddingTop: '0px', paddingBottom: '0px' }, padding(content)], { duration: EXPAND_MS, easing: EASE_OUT });
+  if (first && content) releaseOnEnd(animateMotion(content, [{ paddingTop: '0px', paddingBottom: '0px' }, padding(content)], { duration: EXPAND_MS, easing: EASE_OUT }));
 }
 
 /** Content fades first, then the height closes; the chevron turns right away (`data-closing`). */
 function collapse(details: HTMLDetailsElement, duration = COLLAPSE_MS, done = () => {}, turn = false): void {
   const content = body(details);
-  if (!content || still()) { details.open = false; done(); return; }
+  if (!content || still()) { delete details.dataset.closing; details.open = false; done(); return; }
   if (details.dataset.closing !== undefined) return;
   details.dataset.closing = '';
   // The padding closes with the height, so nothing is left to drop out when the details shut. A turn's fold keeps its
@@ -112,7 +123,7 @@ function collapse(details: HTMLDetailsElement, duration = COLLAPSE_MS, done = ()
   });
 }
 
-/** Opens the newest result cards, folds older ones and blurs in rows it has not shown before.
+/** Opens the newest result cards, folds older ones and fades in rows it has not shown before.
  * `answering` folds every card while the reply streams; `expandAll` honours the reader's setting. */
 export function choreograph(host: HTMLElement, turnKey: string, options: { answering: boolean; expandAll: boolean; hold?: boolean }): void {
   const first = !seen.has(turnKey);

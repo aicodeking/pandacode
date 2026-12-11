@@ -16,6 +16,15 @@ The architect can delegate several assignments in one call, review their results
 and send corrections to an existing worker context. **Open workers** shows each
 assignment's streamed response, tools and saved conversation.
 
+Before dispatch, the architect gives each writer a short hypothesis block: the observed
+symptom (not an inference), its own pre-dispatch guess at the cause, the wanted behavior,
+and what must not change. Each assignment also names an exact verification command or
+test where one exists, favoring deterministic timing/order tests without sleeps over
+manual checks. Workers begin their final report with exact commands, full output and
+exit status, plus tests run and skipped/filtered; the architect treats partial or filtered
+runs as unverified. Before finishing changed work, the architect or responsible worker
+explains the change's mechanism in plain words, not merely its file list.
+
 The team panel's compact **Workers** list (`WorkerList` and `teamTally` in `src/architect-worker-list.ts`) shows one row per
 worker, sorted by status, under a tally ("3 working · 2 done") and a progress bar;
 a row's chevron opens that worker's details. The `?workers` preview seeds a running
@@ -113,8 +122,11 @@ authority, so the backend (`src-tauri/src/worker_approvals.rs`) answers a worker
 Worker sessions stay out of manual use, so their full access never carries into a user's own
 chat:
 
-- `readOnly` is advisory, not enforced: it shapes the worker's rules and lets read-only work
-  run alongside writers, but a read-only worker still has full access.
+- Read-only workers, including Design mode Critique and Council seats, run in their provider's
+  Plan/read-only mode. A lead in Plan mode can dispatch only read-only workers.
+- Writable workers in pre-implementation Design phases and in Design-only cycles also use the
+  provider's read-only `plan` sandbox. They can write through `pandacode_design_*` tools within
+  their assigned design paths.
 - A worker session cannot be continued by hand, during or after its team: `architect::check_manual`
   refuses messages, settings changes and Codex commands that change the conversation.
 - **Console:** opening a worker's harness console is refused (checked when it opens and again
@@ -138,7 +150,19 @@ chat:
 
 An assignment or follow-up may set `reasoningEffort` (a worker's own sub-worker follow-ups
 accept it too, and the `sub_workers` schema advertises it) (`low`…`max`; some models also
-`off`, `minimal`); it overrides the profile's or the lead's default. It is normalised
+`off`, `minimal`); it overrides the profile's or the lead's default.
+
+When a routed assignment names no effort, the router's own difficulty estimate picks the starting
+level rather than leaving it at the model's default: `≤3` opens at `low`, `4–6` at `medium` and
+`≥7` at `high`, with *Cheap* shifting one step down and *Best* one step up, and never above `high`
+on its own — a lead that wants `max` says so. The level is only a request: it is fitted to the
+model's catalog exactly like an explicit one (below), so a model without it lands on its nearest
+supported level with a note. It is chosen at dispatch only, never per turn, because changing a
+top-level effort mid-conversation invalidates the harness's prompt cache. An explicit
+`reasoningEffort` always wins, and unrouted assignments (no difficulty to read) keep the
+profile's or the lead's default.
+
+It is normalised
 (trimmed, lowercase) and fitted to the chosen model (`architect/model_efforts.rs`):
 - A level is lowered only when the model's harness catalog is known to lack it (the
   nearest supported level, else the default). With no catalog, the harness's general
@@ -184,13 +208,19 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
 - **Reviewers.** The lead chooses the lenses and dispatches at least 2 reviewers, or exactly the
   configured count, with `councilLens` (1-80 characters). That forces `readOnly`, and the reviewer's rules
   say to inspect the work its assignment names (code, output, frames, renders) and report rather than fix,
-  without changing the work under review: any renders or builds go outside the checkout. Sub-workers cannot
+  working from the requirements and the diff rather than the implementer's summary and naming one concrete
+  path, requirement or edge case the tests do not cover, with the test that would cover it, without changing the work under review: any renders or builds go outside the checkout. A reviewer the
+  lead gave no `reasoningEffort` runs at high: verification deserves the spend, and a level the lead named
+  stands as sent. An `architecture` lens reads the shape of the work as well as its behavior: deep modules
+  carrying the real logic, related code kept local, and the duplication shallow modules hide. Sub-workers cannot
   convene, and a lens with Council off is refused. `followup_worker` is refused: the next round uses fresh
   reviewers, who never see earlier scores or the target. A seat with a score stands: `cancel_worker` and
   `replaces` refuse it, and also a seat whose score nudge is pending or that started and is running or parked
   (the watchdog fails a hung one). A stopped, failed or never-started seat can be cancelled or replaced; a replacement keeps the replaced seat's lens. In one dispatch, routed reviewers avoid repeating a
   provider and model (`routing::diversify`); with routing off the rules ask for a different roster model per
-  reviewer.
+  reviewer. When a team note named `spec` holds the goal, scope and acceptance criteria, a reviewer's rules
+  point requirements coverage at it and quote its head; with no such note the rules say nothing about one,
+  and coverage is judged against the assignment alone as before.
 - **Rounds.** A reviewer joins the latest round while it is open, current and has room, and a `replaces` joins
   the round of the seat it replaces; otherwise it opens the next round. `maxRounds` (1-100, 10 by default)
   counts every round that started this cycle (one of its seats ran), an overtaken one too: at the limit no new
@@ -213,12 +243,22 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   only when the old cycle has nothing outstanding (Council passed, the limit was reached, or nothing changed),
   so "keep going" after a stop continues its rounds. Earlier cycles' reviewers stay on the snapshot for
   history but do not count.
-- **Scores.** A reviewer ends its report with `Council score: N/10`. PandaCode reads the tail of its last
+- **Scores.** A reviewer ends its report with `Council score: N/10`, preceded by the exact line
+  `Merge danger: <one-way|two-way> door, blast radius <small|medium|large>` with a short reason — its
+  classification of the change for the user's triage, which the gate never reads. The verdict scores
+  against a fixed rubric of four named dimensions, each answered with evidence cited from the work (a
+  file and line, or observed behavior): correctness, verification and evidence, requirements coverage
+  (naming at least one requirement or path the reviewer could not cover), and regressions and risks. The
+  rubric shapes the report; the score stays a plain integer and the gate stays the lowest score.
+  PandaCode reads the tail of the reviewer's last
   message and takes the last line that starts with those words, past markdown; a number outside 0-10 is no
   score. A run that ends without one is asked once on the same session to repeat its final report in full,
   ending with that line (`scoreNudged`, which no reply resets), so the summary and `read_worker` carry the whole
   report. A second miss fails the reviewer so the lead wakes. A failover to another harness clears the nudge,
-  the summary and the score.
+  the summary and the score. A readable merge-danger line is stored on the seat (`council.danger`) with the
+  score; the finish prompt's first-and-final table appends it beside the lens's final score, the review's
+  `council.scores` carry it per seat with a `council.mergeDanger` summary, and `councilStatus` carries
+  `mergeDanger` the same way.
 - **Changes.** A cycle has changes when a writer ran (`Worker.wroteAt`, set when a writing run starts and ends,
   and when a live writer is cancelled, paused or stopped), or when any team conversation recorded changed files in
   `turn_changes`. That covers the lead and workers, in git and non-git projects alike. Reviewers' records, and
@@ -248,7 +288,7 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   capture (`lastWriteAt` in its `turn_changes` summary), so a lead that edits and then convenes in the same
   turn is not out of date; a reported edit with no write tool event is dated by the turn's end.
 - **Status.** Every saved and emitted snapshot, and `architect_get`, carries `councilStatus` while Council is
-  on: `{state, round, lowest, target, stale, notice?}`. `state` is `accepted` (the user accepted this cycle's
+  on: `{state, round, lowest, target, stale, notice?, mergeDanger?}`. `state` is `accepted` (the user accepted this cycle's
   scores), `waiting` (no round yet), `reviewing`
   (a seat of the latest round is live), `dispatch` (the latest round is incomplete and no seat is live: the lead
   must act), `asking` (the team rests with its below-target refusal as its error: the lead asked the user),
@@ -263,7 +303,62 @@ no Council keeps the team's, and removing the team removes it. Council is per ta
   to finish with the table when the accept lifted a refusal, and the next cycle reviews as usual; a setting that gives a resting team (ready or completed) a refusal again, such as a raised round limit
   after a round below the target, wakes the lead once with that refusal; a refusal lifted from a paused team's error leaves the pause
   note. The lead's review carries `council`: `round`, `target`, `lowest`, `complete`, `passed`, `roundsLeft`,
-  `scores` (the latest round), `firstScores` (each lens's first score this cycle) and `next`.
+  `mergeDanger`, `scores` (the latest round, each seat with its `danger` when its report classified the change),
+  `firstScores` (each lens's first score this cycle) and `next`.
+
+## Design mode
+
+With Design mode on (`src-tauri/src/architect/design_mode.rs`), the team runs a structured
+multi-agent, multi-model design workflow built on checkout-root `DESIGN.md` and
+[Design Studio](design-canvas.md): authoring `DESIGN.md` and design tokens first, exploring
+parallel multi-model artboard variations, refining the shared design philosophy across rounds,
+and then implementing the finalized design in project code.
+
+- **Configuration and scope.** `DesignModeConfig` holds `variations` (`2–6`, default `3`
+  variation agents per round), `rounds` (`1–5`, default `2` exploration and philosophy refinement
+  rounds), and `implement` (default `true`; when `false`, the workflow finishes after design
+  convergence). Like Council, Design mode is **per task**: saved default setups and saved team
+  profiles never carry it. The composer's Design mode popover stores remembered defaults per
+  window in `localStorage` (`pandacode.designMode`), including **Turn on for new threads**, and
+  updates the task through `architect_set_design_mode`.
+- **Pipeline stages.** Native reports authoritative progress in `TeamSnapshot.designStatus`
+  (`DesignModeStatus`) across the 5-stage pipeline (starting from `waiting` before the cycle
+  begins): `philosophy` → `exploring` → `refining` → `implementing` → `complete` (or `accepted`
+  when the user accepts early). Each active cycle is scoped by `designSince`.
+- **Dispatch fields and read-only critique.** `pandacode_dispatch_workers` accepts `designPhase`
+  (`philosophy | system | variation | critique | implement`) and `designLabel`
+  (`TOOL_CATALOG_VERSION` 14; older Codex contexts refresh atomically via the existing bounded
+  conversation handoff). Dispatching a `critique` worker forces `readOnly: true` so critiques
+  inspect and evaluate artboards without mutating them. `variation` workers may only scope design
+  files (`DESIGN.md` or `.pandacode/design/*`); project source files require
+  `designPhase: "implement"`. With `implement: false` (**Design only**), every non-design
+  source scope is refused.
+- **Dispatch and finish gating.** Native enforces stage prerequisites at both dispatch and
+  `finish_team`:
+  1. A structurally valid `<root>/DESIGN.md` and valid `.pandacode/design/tokens.json` are
+     required before dispatching `variation` workers. `has_tokens` requires a verified token
+     file that parses and compiles successfully. Starter tokens shown in the Studio and a
+     rules-only `system.md` do not satisfy this gate. Workers initializing or updating tokens
+     through `pandacode_design_system` must scope `.pandacode/design/tokens.json`,
+     `.pandacode/design/tokens.css`, and `system.md`.
+  2. Completing the configured exploration rounds and refining `DESIGN.md` are required before
+     entering implementation. The gate compares SHA-256 hashes of verified document content and
+     raw artboard bytes. Timestamp-only changes leave progress unchanged.
+  3. When `implement: true`, `finish_team` requires non-design project code changes made at or
+     after both the last exploration round and the refinement of the current `DESIGN.md`.
+- **Multi-model diversity.** In `architect/routing.rs`, routed design batches prefer distinct
+  models within a batch and prefer fresh, unused models across consecutive rounds so parallel
+  variations and critiques bring genuinely different model perspectives, falling back gracefully
+  when only a single model is installed.
+- **Escape hatches.** The composer's Design mode progress strip drawer (`src/design-mode-panel.ts`)
+  exposes two explicit user overrides: **Skip to implement** (`architect_design_mode_advance`,
+  available when `implement` is on and the cycle has not yet entered implementation or settled;
+  moves `DesignModeStatus.stage` to `"implementing"` and sets `skippedToImplement: true` in the
+  lead's `designMode` review payload) and **Accept & finish** (`architect_design_mode_accept`,
+  which marks the cycle `accepted` and lifts remaining Design mode gates).
+- **Composition with Council.** Design mode and Council compose cleanly on the same task: the
+  Design mode gate runs first, and once Design mode is complete (or accepted), Council reviews
+  the finished work as usual.
 
 ## Saved setups and profiles
 
@@ -307,6 +402,14 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
 
 - Worker profiles are reusable model choices, not permanently running processes.
   The architect creates named assignments from those profiles as needed.
+- The built-in rules ask the architect to clarify missing scope, constraints, or
+  verification with the user before dispatching instead of guessing, and, when an
+  objective needs several workers or will span sessions, to save a short spec —
+  goal, scope, non-goals, acceptance criteria — as the team note `spec`, which
+  assignments and reviews treat as the source of truth. After a team settles, the
+  architect distills recurring review findings or user corrections into durable
+  improvements, preferring deterministic checks (lint or test rules, saved rules)
+  over prose reminders, one line each.
 - PandaCode imposes no global limit on simultaneous agents. New team setups use
   **Unlimited** parallel workers; existing finite team preferences remain saved.
   A team with a finite limit queues excess assignments until a slot is available.
@@ -323,9 +426,10 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
   Follow-ups inherit the previous scope and access unless explicitly changed.
   The architect batches independent work and can reuse the same model profile for
   several assignments. Queued workers explain dependency, slot, or edit-scope waits
-  in the team panel and worker tools. These are advisory task
-  boundaries, not an operating-system filesystem sandbox. Workers run with full
-  access (see above). Other apps and terminals can still edit files.
+  in the team panel and worker tools. The architect enforces scope at dispatch and follow-up,
+  and PandaCode Studio tools check each mutation against the calling worker's scope and
+  `readOnly` setting. Provider-native shell and file tools run under the worker's harness
+  permissions, typically full access as described above.
 - Dependencies refer to already-created assignments. The scheduler launches work
   only when its dependencies have completed. Assignment keys prevent a retried
   tool call from creating the same worker twice within one objective; a new
@@ -341,7 +445,11 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
 - If a review or update turn ends without dispatching work or finishing, the
   architect gets one **Continuing the plan** turn; a second stall pauses the team
   with a notice. A turn that answers the user's own message without delegating
-  (a question about the work) leaves the team ready, not paused.
+  (a question about the work) leaves the team ready, not paused. A user turn that only
+  announced work it never started (a reply that ends planning a dispatch, with no
+  dispatch and no `finish_team`), or ends without any reply after its last tool
+  call, is treated as a stall and gets the same one Continue turn, then the pause
+  notice.
 - A worker that cannot start (for example while an agent update installs) fails
   alone; the rest of the team keeps working and the architect reviews it.
 - A worker that fails while others still run goes to the architect right away in

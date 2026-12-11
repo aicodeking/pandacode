@@ -1,6 +1,6 @@
 // Pieces the computer hub and its tool screens share: loading and error states, the computer's
 // name, its projects (projects.list, else the inbox's), and pickers for a project or a task.
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { StyleSheet } from 'react-native';
 import { useHostSupports } from '../../connect/api/capabilities.ts';
 import { listProjects, type HostProject } from '../../connect/api/files.ts';
@@ -40,22 +40,35 @@ export const useComputerName = (device: string) => useConnect(s => s.devices.fin
 export const keyDevice = (key: string) => key.split(/[/:]/, 1)[0] ?? '';
 
 
-/** An async load with its error and a reload; `key` changes start over, and so does the computer
- * coming back online (`device`, by default the key's leading id). While a load runs after a failure
- * (Retry), the error clears so screens show their loading state instead of the stale failure. */
+/** Reloads when the key changes or the computer comes back online. Retrying keeps cached content
+ * visible while switching from the previous error to the loading state. */
 export function useLoad<T>(load: (() => Promise<T>) | null, key: string, device: string = keyDevice(key)) {
   const [state, setState] = useState<{ key: string; value?: T; error?: string; loading?: boolean }>({ key });
+  const request = useRef(0);
   const run = useCallback(async () => {
-    if (!load) return;
+    const id = ++request.current;
+    if (!load) return false;
     setState(s => (s.key === key ? { key, value: s.value, loading: true } : { key, loading: true }));
     try {
       const value = await load();
-      setState({ key, value });
+      if (id === request.current) {
+        setState({ key, value });
+        return true;
+      }
+      return false;
     } catch (e) {
-      setState(s => ({ key, value: s.key === key ? s.value : undefined, error: (e as Error).message }));
+      if (id === request.current) {
+        const error = e instanceof Error ? e.message : String(e);
+        setState(s => ({ key, value: s.key === key ? s.value : undefined, error }));
+      }
+      return false;
     }
   }, [load, key]);
-  useEffect(() => { void run(); }, [run]);
+  useEffect(() => {
+    let current = true;
+    queueMicrotask(() => { if (current) void run(); });
+    return () => { current = false; };
+  }, [run]);
   useReloadOnReconnect(device, run);
   const current = state.key === key ? state : { key, loading: !!load };
   return { value: current.value, error: current.error, loading: !!current.loading, reload: run };

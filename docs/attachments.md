@@ -1,6 +1,6 @@
 # Attachments and mockups
 
-The **+** button in the message box opens one menu for everything a message can
+The paperclip button in the message box opens one menu for everything a message can
 carry besides text:
 
 - **Attach files…** — images, PDFs and documents from anywhere on disk.
@@ -8,13 +8,17 @@ carry besides text:
 - **Project files** — the Files tab, for source context from the checkout.
 - **Sketch a mockup…** — draw a wireframe and attach it as an image.
 
+Click the paperclip again to close the menu.
+
 Images can also be **pasted** into the message box or **dropped** anywhere on the
 window (the composer lights up while you drag), and files and folders can be
 dropped too. On macOS and Linux plain text can be dragged into the message box and
 lands at the caret; on Windows the native drop handler still takes every drag, so
 it cannot yet. Attachments belong to their task
 and stay put while you switch tasks; they leave with the message that sends them
-and come back if that send fails.
+and come back if that send fails. They are also kept with the thread's unsent draft,
+so a restart for an update brings them back with the text ([crash recovery](crash-recovery.md#what-a-launch-restores));
+an image whose capture the registry has pruned by then shows as **File missing**.
 
 ## Images
 

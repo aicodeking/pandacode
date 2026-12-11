@@ -1,11 +1,20 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { prompt, pill, calls, open, start, release, mockVoiceSend } from './voice-test-helpers';
+
+// The composer's wake-up strip loads after the first paint (the delayed scenario's thread has wake-ups); a height
+// baseline taken before it lands measures boot, not dictation.
+async function openSettled(page: Page) {
+  await open(page, 'delayed'); await expect(page.locator('#wake-strip')).toBeVisible();
+}
+// A wallpaper scene: its composer carries the frost (the default sky has none).
+const pinWallpaper = (page: Page) => page.addInitScript(() => localStorage.setItem('pandacode.wallpaperPreferences',
+  JSON.stringify({ version: 3, enabled: true, visibility: 20, blur: 0, set: 'automatic', pinned: 'mon-morning' })));
 
 // Layout in narrow and short windows: floating cards, long review and error text, tray controls and the composer's
 // size. Split from voice-input-visual.spec.ts; titles start inside 'voice input' so the WebKit config's grep picks them up.
 test.describe('voice input', () => {
   test('short floating cards keep actions visible and unobscured while only the text scrolls', async ({ page }) => {
-    await page.setViewportSize({ width: 860, height: 580 }); await open(page, 'disclosure-profile');
+    await page.setViewportSize({ width: 860, height: 580 }); await pinWallpaper(page); await open(page, 'disclosure-profile');
     await page.evaluate(() => { (window as any).__voiceHold = true; (window as any).__voiceText = 'A lengthy transcript. '.repeat(150); });
     await start(page);
     const checkActions = async () => {
@@ -170,7 +179,7 @@ test.describe('voice input', () => {
 
   for (const width of [320, 390]) test(`keeps composer height and voice controls inside ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 940 });
-    await open(page, 'delayed');
+    await openSettled(page);
     const before = await page.locator('#composer').boundingBox();
     await start(page);
     const after = await page.locator('#composer').boundingBox();
@@ -200,7 +209,7 @@ test.describe('voice input', () => {
 
   test('docked inspector leaves a supported desktop composer narrow enough for wrapped voice controls', async ({ page }) => {
     await page.setViewportSize({ width: 1024, height: 940 });
-    await open(page, 'delayed');
+    await openSettled(page);
     if (!await page.locator('.inspector').isVisible()) await page.getByRole('button', { name: 'Toggle inspector', exact: true }).click();
     await expect(page.locator('.inspector')).toBeVisible();
     const before = await page.locator('#composer').boundingBox();

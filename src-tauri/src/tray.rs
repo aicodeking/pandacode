@@ -1,7 +1,11 @@
 //! Menu bar item: a popover (`?view=tray`) with running tasks, finished tasks not yet
 //! viewed, and plan usage. Usage is checked only when the popover opens or on Refresh.
 
-use crate::{agent_usage::Usage, storage::Session, AppState};
+use crate::{
+    agent_usage::Usage,
+    storage::{ListedProject, Session},
+    AppState,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +60,7 @@ pub(crate) fn sync_computer(app: &AppHandle) {
     }
 }
 
+/// Registers the tray icon before the main window's close handler is installed.
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     let menu = menu(app, crate::computer::settings().enabled)?;
     TrayIconBuilder::with_id(ID)
@@ -73,7 +78,6 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    refresh(app);
     Ok(())
 }
 
@@ -121,10 +125,32 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 }
 
 pub fn show(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+    let Some(window) = app.get_webview_window("main").or_else(|| reopen_main_window(app)) else { return };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// The configured window the menu bar item opens: the workspace window, labelled `main`.
+fn workspace_window(config: &tauri::utils::config::Config) -> Option<&tauri::utils::config::WindowConfig> {
+    config.app.windows.iter().find(|window| window.label == "main")
+}
+
+/// The workspace window when the close button left nothing behind: build it again from the app
+/// config, so "Open PandaCode" opens a window instead of doing nothing. `hide_on_close` normally
+/// keeps the window alive; this is the fallback for when it did not, where a new window is the
+/// only way back to the tasks.
+fn reopen_main_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let config = workspace_window(app.config())?.clone();
+    match tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build()) {
+        Ok(window) => {
+            crate::install_main_window(app, &window);
+            Some(window)
+        }
+        Err(error) => {
+            eprintln!("Workspace window could not be reopened: {error}");
+            None
+        }
     }
 }
 
@@ -277,27 +303,41 @@ pub(crate) struct TraySnapshot {
     asking_claude: bool,
 }
 
+/// Async with the reads on the blocking pool: a sync command would lock the store on the main
+/// thread. Locks in turn, never nested: agents then store (`listed_sessions`), store
+/// (projects), `UNSEEN`, `USAGE`; each guard is dropped before the next and before `snapshot`.
 #[tauri::command]
-pub(crate) fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String> {
-    let state = app.state::<AppState>();
-    let sessions = crate::listed_sessions(&state)?;
-    let projects: HashMap<String, String> = state
-        .store
-        .lock()
-        .map_err(|e| e.to_string())?
-        .projects()?
-        .into_iter()
-        .map(|p| (p.id, p.name))
-        .collect();
-    let unseen = lock(&UNSEEN).clone();
-    Ok(snapshot(&sessions, &projects, &unseen, lock(&USAGE).values().cloned().collect()))
+pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String> {
+    crate::blocking(move || {
+        let state = app.state::<AppState>();
+        let sessions = crate::listed_sessions(&state)?;
+        let projects = state
+            .store
+            .lock()
+            .map_err(|e| e.to_string())?
+            .listed_projects()?;
+        let unseen = lock(&UNSEEN).clone();
+        let usage: Vec<Usage> = lock(&USAGE).values().cloned().collect();
+        Ok(snapshot(&sessions, &projects, &unseen, usage))
+    })
+    .await
 }
 
-fn snapshot(sessions: &[Session], projects: &HashMap<String, String>, unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+fn snapshot(sessions: &[Session], projects: &[ListedProject], unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+    let projects: HashMap<&str, &str> = projects.iter()
+        .map(|listed| {
+            let project = &listed.project;
+            let name = project.display_name.as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(project.name.as_str());
+            (project.id.as_str(), name)
+        })
+        .collect();
     let task = |s: &Session, at: i64| TrayTask {
         id: s.id.clone(),
         title: s.title.clone(),
-        project: projects.get(&s.project_id).cloned().unwrap_or_default(),
+        project: projects.get(s.project_id.as_str()).copied().unwrap_or_default().to_owned(),
         provider: s.provider.clone(),
         at,
         failed: unseen.get(&s.id).copied().unwrap_or(false),
@@ -406,8 +446,8 @@ fn show_saved(saved: Option<Usage>) -> bool {
     true
 }
 
-/// Claude and Codex, plus every agent a task has used. Each result updates the popover.
-fn refresh_usage(app: &AppHandle, refresh_now: bool) {
+/// Claude and Codex, plus every agent a task has used.
+fn usage_providers(app: &AppHandle) -> BTreeSet<String> {
     let mut providers: BTreeSet<String> = ["claude", "codex"].map(String::from).into();
     if let Ok(store) = app.state::<AppState>().store.lock() {
         if let Ok(mut statement) = store.db.prepare("SELECT DISTINCT provider FROM sessions") {
@@ -416,6 +456,28 @@ fn refresh_usage(app: &AppHandle, refresh_now: bool) {
             }
         }
     }
+    providers
+}
+
+/// Checks every provider of `usage_providers`; each result updates the popover. Returns at
+/// once: callers run on the main thread (the tray click, `tray_refresh_usage`), so the store
+/// is read on the blocking pool.
+fn refresh_usage(app: &AppHandle, refresh_now: bool) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let reader = app.clone();
+        let providers = match tauri::async_runtime::spawn_blocking(move || usage_providers(&reader)).await {
+            Ok(providers) => providers,
+            Err(error) => {
+                eprintln!("Menu bar item could not list the agents to check: {error}");
+                return;
+            }
+        };
+        check_usage(&app, providers, refresh_now);
+    });
+}
+
+fn check_usage(app: &AppHandle, providers: BTreeSet<String>, refresh_now: bool) {
     CHECKING.fetch_add(providers.len(), Ordering::SeqCst);
     let _ = app.emit_to(LABEL, "tray-changed", ());
     for provider in providers {
@@ -446,6 +508,24 @@ fn refresh_usage(app: &AppHandle, refresh_now: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_snapshot_uses_the_project_display_name_or_folder_name() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        session.status = "running".into();
+        let mut projects = store.listed_projects().unwrap();
+        for (display_name, expected) in [
+            (None, project.name.as_str()),
+            (Some(" \t "), project.name.as_str()),
+            (Some("  Workbench HQ  "), "Workbench HQ"),
+        ] {
+            projects[0].project.display_name = display_name.map(str::to_owned);
+            let result = snapshot(std::slice::from_ref(&session), &projects, &BTreeMap::new(), vec![]);
+            assert_eq!(result.running[0].project, expected);
+        }
+    }
 
     #[test]
     fn a_claude_result_without_windows_keeps_its_row_with_its_state() {
@@ -495,5 +575,37 @@ mod tests {
         assert!(close_quits(true, false));
         assert!(close_quits(false, false), "nothing could reopen the window");
         assert!(!close_quits(false, true), "macOS and Windows with a menu bar item only hide");
+    }
+
+    #[test]
+    fn desktop_startup_builds_the_tray_after_the_first_frame_then_defers_its_refresh() {
+        // Native tray creation requires the GUI event loop on the main thread, and it waits for the
+        // window's first usable frame (`boot_painted`), with a fallback for a window that never reports.
+        let lib = include_str!("lib.rs");
+        let start = lib.split_once("fn start_tray(").expect("one place builds the menu bar item").1;
+        let start = start.split_once("\n}\n").unwrap().0;
+        assert!(start.contains("run_on_main_thread"));
+        let setup = start.find("tray::setup(&handle)").expect("start_tray builds the tray");
+        let refresh = start.find("defer_startup(&handle, \"menu-bar-item\", |app| tray::refresh(&app))").expect("the first task-list refresh is deferred");
+        assert!(setup < refresh);
+        let painted = include_str!("early_startup.rs").split_once("fn boot_painted(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(painted.contains("start_tray(&app)"), "the first frame builds the tray");
+        let startup = lib.split_once(".setup(|app| {").unwrap().1;
+        assert!(startup.contains("start_tray(&fallback)"), "a window that never reports still gets the tray");
+        assert!(!startup.contains("tray::setup(app.handle())"), "setup no longer builds the tray before the first frame");
+
+        let tray_setup = include_str!("tray.rs").split_once("pub(crate) fn setup(").unwrap().1;
+        let tray_setup = tray_setup.split_once("pub(crate) fn refresh(").unwrap().0;
+        assert!(tray_setup.contains(".build(app)?"));
+        assert!(!tray_setup.contains("refresh(app)"));
+    }
+
+    #[test]
+    fn open_rebuilds_the_window_it_looks_for() {
+        let mut config = tauri::utils::config::Config::default();
+        config.app.windows = vec![tauri::utils::config::WindowConfig { label: "main".into(), ..Default::default() }];
+        assert!(workspace_window(&config).is_some(), "the workspace window is the one show finds");
+        config.app.windows[0].label = "renamed".into();
+        assert!(workspace_window(&config).is_none(), "only the window show looks for is rebuilt");
     }
 }

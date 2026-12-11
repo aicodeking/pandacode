@@ -1,18 +1,19 @@
 /* Inset shell. One frame tone (--frame) fills the window; the sidebar and the Settings nav have no
  * fill of their own and sit on it. The conversation (.main-pane), the inspector and the Settings
- * content are inset panels (--panel-surface, 12px radius, 8px from the window edges) with a hairline
+ * content are inset panels (--panel-surface, card radius, 8pt from the window edges) with a hairline
  * edge (--ds-border, drawn as an inset outline above the content) and the soft card shadow; Increase
  * Contrast makes the edge solid. The frame gaps are a window drag region
  * (`data-tauri-drag-region` on .workspace). Base rules (styles.css, settings.css, inspector-bar.css)
  * paint with these tokens; this file holds the tokens and the inset geometry.
  *
  * Top row: the main pane's header and the inspector strip are the title bar's height less the
- * panel's top and bottom inset (--header-height), so their items centre on the traffic lights and
+ * panel's top and bottom inset (--header-height, both in points), so their items centre on the traffic lights and
  * the sidebar's brand row. With the sidebar hidden (collapsed, board, GitHub) the main pane is fully
  * full-bleed (no margin, no radius), so the traffic lights sit on its header; an open inspector is
  * then a flat full-height pane past an 8px frame gutter. */
 .workspace{
-  --inset:8px;--inset-radius:12px;--pane-top:var(--inset);
+  /* Native points, like the title bar row: the frame gap divides by the page zoom so Settings → Interface size never fattens it. The panel radius stays the card role, so it scales with the cards the panels hold. */
+  --inset:calc(8px / var(--page-zoom,1));--inset-radius:var(--ds-card-radius);--pane-top:var(--inset);
   --header-height:calc(var(--titlebar-height) - 2 * var(--pane-top));
   /* A step from the sidebar tone toward the text, so the frame reads apart from the panels in both themes. */
   --frame:color-mix(in srgb,var(--sidebar),var(--text) 4%);
@@ -32,7 +33,7 @@ html[data-vsix][data-theme="light"] .workspace{--frame:color-mix(in srgb,var(--s
 .workspace>.inspector{margin:var(--inset);border-radius:var(--inset-radius);overflow:hidden}
 .workspace:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{margin:0 0 0 var(--inset);border-radius:0}
 /* Panel edges: a hairline over the content and the soft card shadow. Full-bleed main panes have none. */
-.workspace>:is(.main-pane,.inspector),.workspace .settings-content{outline:1px solid var(--ds-border);outline-offset:-1px;box-shadow:var(--ds-shadow-card)}
+.workspace>:is(.main-pane,.inspector),.settings-page-root>.settings-content{outline:1px solid var(--ds-border);outline-offset:-1px;box-shadow:var(--ds-shadow-card)}
 .workspace:is(.sidebar-collapsed,.board-view,.github-view)>.main-pane{outline:none;box-shadow:none}
 /* A closing inspector keeps its column for its ~130 ms fade (hidePanel in src/motion.ts); it takes no input. */
 .workspace>.inspector[data-leaving]{pointer-events:none}
@@ -66,7 +67,7 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
 /* The narrow rail spends no space on insets. */
 @media(max-width:650px){
   .workspace{--inset:0px;--inset-radius:0px}
-  .workspace>.inspector,.workspace:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{border-radius:12px 0 0 12px}
+  .workspace>.inspector,.workspace:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{border-start-start-radius:var(--ds-card-radius);border-start-end-radius:0;border-end-end-radius:0;border-end-start-radius:var(--ds-card-radius)}
 }
 
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
@@ -74,4 +75,43 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
   html:not([data-vsix]):is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) .workspace,
   html[data-theme]:not([data-vsix]):is([data-native-material="liquidGlass"],[data-native-material="vibrancy"]) .workspace{--frame:color-mix(in srgb,var(--sidebar),var(--text) 4%)}
 }
-@media(prefers-contrast:more){.workspace>:is(.main-pane,.inspector),.workspace .settings-content{outline:1px solid var(--border);outline-offset:-1px;box-shadow:none}}
+@media(prefers-contrast:more){.workspace>:is(.main-pane,.inspector),.settings-page-root>.settings-content{outline:1px solid var(--border);outline-offset:-1px;box-shadow:none}}
+
+/* Give the Studio the wider share of the split, keeping chat readable alongside docked Layers (≥420px). */
+@media(min-width:921px){
+  .workspace.design-studio-expanded:not(.inspector-closed){
+    --studio-chat-min:280px;
+    --conversation-min-width:var(--studio-chat-min);
+    --studio-track-min:calc(420px + 2 * var(--inset));
+    --studio-sidebar:min(var(--sidebar-width,var(--sidebar-default-width)),calc(100% - var(--studio-chat-min) - var(--studio-track-min)));
+    grid-template-columns:var(--studio-sidebar) minmax(var(--studio-chat-min),1fr) minmax(var(--studio-track-min),1.5fr);
+  }
+  .workspace.design-studio-expanded:is(.sidebar-collapsed,.board-view,.github-view):not(.inspector-closed){grid-template-columns:minmax(var(--studio-chat-min),1fr) minmax(var(--studio-track-min),1.5fr)}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane>.composer-area{padding-inline:10px}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane .composer-input textarea{padding-left:12px}
+  .workspace.design-studio-expanded:not(.inspector-closed) .conversation-pane .composer-actions{gap:4px}
+}
+
+/* Design Studio Full View (design-canvas.ts openFullView): the inspector becomes one inset panel across the whole
+ * workspace over --frame; the sidebar and thread keep their layout (and scroll) underneath, hidden, for the way back. */
+.workspace.design-studio-full{position:relative}
+.workspace.design-studio-full>.inspector{position:absolute;inset:0;z-index:30;width:auto;margin:var(--inset);border-radius:var(--inset-radius);background:var(--panel-surface,var(--bg))}
+/* While Full View's hold or entrance plays (.design-studio-entering), the thread stays painted beneath it: never a bare frame. */
+.workspace.design-studio-full:not(.design-studio-entering)>:is(.sidebar,.main-pane){visibility:hidden}
+/* The resize handles go inert underneath (sidebar-resize.ts hides them too), so the widths come back unchanged. */
+.workspace.design-studio-full :is(.sidebar-resize-handle,.inspector-resize-handle){display:none;pointer-events:none}
+/* The traffic lights sit over the panel's top-left corner on macOS; its strip starts past them. */
+html[data-native-platform=macos] .workspace.design-studio-full>.inspector .inspector-strip{padding-left:76px}
+@media(max-width:650px){.workspace.design-studio-full>.inspector{margin:0;border-radius:0}}
+
+/* Thread pane closed (src/thread-pane.ts; only while the inspector shows in the Conversation view): the inspector takes the
+ * main column beside the sidebar, an inset panel at every width (never the ≤920px overlay). The thread keeps laid out,
+ * hidden and out of the grid, like Full View, so its scroll and draft come back unchanged. */
+html .workspace.thread-closed{position:relative;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(0,1fr)}
+html .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view){grid-template-columns:minmax(0,1fr)}
+.workspace.thread-closed>.main-pane{position:absolute;inset:0;visibility:hidden;pointer-events:none}
+html .workspace.thread-closed>.inspector{position:relative;inset:auto;z-index:auto;width:auto;margin:var(--inset);border-radius:var(--inset-radius);box-shadow:var(--ds-shadow-card)}
+html .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view)>.inspector{margin:0;border-radius:0}
+.workspace.thread-closed .inspector-resize-handle{display:none}
+html[data-native-platform=macos] .workspace.thread-closed:is(.sidebar-collapsed,.board-view,.github-view)>.inspector .inspector-strip{padding-left:var(--traffic-light-gutter)}
+@media(max-width:650px){html .workspace.thread-closed{grid-template-columns:58px minmax(0,1fr)}}

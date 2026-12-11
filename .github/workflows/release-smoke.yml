@@ -1,0 +1,52 @@
+name: Release smoke
+# The real audio smoke on macOS arm64 under the unmodified (shipped) release profile. ci.yml's
+# rust-platforms darwin-aarch64 row builds pandacode with 16 codegen units to survive slow runners, which
+# also changes cpal's generic CoreAudio callback code monomorphised into pandacode; this run covers it as
+# shipped. Same toolchain and smoke command as that row, minus the --config override
+# (scripts/release/release-smoke.test.mjs checks both).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: release-smoke-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  macos-release-smoke:
+    name: Real audio smoke (shipped release profile, darwin-aarch64)
+    runs-on: macos-latest
+    # One codegen unit: about 30 minutes on a normal runner, 120+ on the slow ones.
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
+      # rust-cache keys by job id unless shared-key is set: v0-rust-<job>-<OS>-<arch>-<rustc+env hash>-<lockfile hash>.
+      # shared-key rust-platforms produces the key of ci.yml's rust-platforms macOS arm64 row (its only
+      # Darwin-arm64 row), so dependencies restore warm from the latest push. Read-only: saving here would
+      # put a release-only cache under that exact key, and ci.yml skips saving on an exact hit.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+          shared-key: rust-platforms
+          save-if: false
+      # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
+      - run: npm ci
+      - run: npm run build
+      - name: Real audio smoke (shipped release profile)
+        timeout-minutes: 200
+        # macOS runners have virtual inputs, so a runner with no input must fail instead of passing.
+        env:
+          PANDACODE_REQUIRE_REAL_MIC: '1'
+        shell: bash
+        # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run.
+        # `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
+        run: |
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"

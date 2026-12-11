@@ -3,6 +3,7 @@ import { call, subscribe } from './bridge';
 import { escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
 import { hidePopover, showPopover } from './popover-motion';
+import { MEMORY_SHED } from './streaming-markdown';
 import { infoMark } from './tooltip';
 import type { Provider, ProviderId } from './types';
 
@@ -27,7 +28,7 @@ export interface AgentUpdatesHost {
   providers(): Provider[];
   report(error: unknown): void;
 }
-export interface AgentUpdatesController { show(): Promise<void>; dispose(): void; }
+export interface AgentUpdatesController { show(): Promise<void>; providersChanged(): void; dispose(): void; }
 
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 const DISMISS_KEY = 'pandacode.agent-updates.dismissed';
@@ -71,7 +72,10 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
     allowPopup = false; hidePopup(true);
   }
   function blockedPopup(): boolean {
-    return document.hidden || Boolean(document.querySelector('dialog[open], .floating-menu:not(.agent-updates-popup):not([aria-hidden="true"])'));
+    const root = document.documentElement;
+    return document.hidden
+      || (!pending.size && (root.hasAttribute('data-streaming') || root.hasAttribute('data-idle-shed')))
+      || Boolean(document.querySelector('dialog[open], .floating-menu:not(.agent-updates-popup):not([aria-hidden="true"])'));
   }
   function syncPopup(): void {
     if (disposed) return;
@@ -92,7 +96,9 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
       showPopover(popup, popup);
     } else {
       for (const entry of candidates()) popupIds.add(entry.provider);
-      renderRows(popup.querySelector('ul')!, visibleEntries().filter(entry => popupIds.has(entry.provider)));
+      const visible = visibleEntries().filter(entry => popupIds.has(entry.provider));
+      if (!visible.length) { hidePopup(); return; }
+      renderRows(popup.querySelector('ul')!, visible);
     }
   }
 
@@ -210,20 +216,24 @@ export function initializeAgentUpdates(host: AgentUpdatesHost): AgentUpdatesCont
     await check(true);
   }
   const overlayObserver = new MutationObserver(records => {
-    if (records.some(record => record.type === 'attributes' ? record.target instanceof Element && record.target.matches('dialog,.floating-menu') : [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && node.matches('dialog,.floating-menu')))) syncPopup();
+    if (records.some(record => record.target === document.documentElement || (record.type === 'attributes' ? record.target instanceof Element && record.target.matches('dialog,.floating-menu') : [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && node.matches('dialog,.floating-menu'))))) syncPopup();
   });
   overlayObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'aria-hidden'] });
+  overlayObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-streaming', 'data-idle-shed'] });
   const visibility = () => { if (document.hidden) hidePopup(); else { backgroundCheck(); syncPopup(); } };
+  const onMemoryShed = () => { if (!pending.size) hidePopup(); };
   document.addEventListener('visibilitychange', visibility);
   window.addEventListener('focus', backgroundCheck);
+  window.addEventListener(MEMORY_SHED, onMemoryShed);
   void subscribe('agent-update-progress', value => {
     if (disposed || !pending.has(value.provider)) return;
     pending.set(value.provider, value); render();
   }).then(off => { if (disposed) off(); else unlisten = off; }).catch(() => { /* The IPC result still reports success or failure. */ });
   schedule();
-  return { show, dispose() {
+  return { show, providersChanged: render, dispose() {
     disposed = true; clearTimeout(timer); unlisten?.(); overlayObserver.disconnect();
     document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', backgroundCheck);
+    window.removeEventListener(MEMORY_SHED, onMemoryShed);
     hidePopup(); dialogBody?.removeEventListener('click', onClick); dialogBody = undefined;
   } };
 }

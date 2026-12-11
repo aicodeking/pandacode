@@ -116,8 +116,10 @@ test.describe('shared bot channels', () => {
     await sidebar(page).getByRole('button', { name: '#launch' }).click();
     const box = page.getByRole('textbox', { name: 'Message channel' });
     await box.fill('half a thought');
-    // Written at once, as a crash would find it; a channel that no longer exists has text left too.
-    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('pandacode.draft:channel:sample-launch') ?? 'null')?.text)).toBe('half a thought');
+    // Written within the draft batch window (launch-restore DRAFT_WRITE_DELAY), with no blur or send to flush it, as a
+    // crash after that would find it; a channel that no longer exists has text left too.
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('pandacode.draft:channel:sample-launch') ?? 'null')?.text), { timeout: 2_000 }).toBe('half a thought');
+    await expect(box).toBeFocused();
     await page.evaluate(() => localStorage.setItem('pandacode.draft:channel:gone-channel', JSON.stringify({ t: Date.now(), text: 'orphan' })));
     await showBots(page);
     await sidebar(page).getByRole('button', { name: '#launch' }).click();

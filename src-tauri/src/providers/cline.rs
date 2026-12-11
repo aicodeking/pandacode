@@ -33,11 +33,19 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
 /// reads its servers from the file `CLINE_MCP_SETTINGS_PATH` names. A run's tools go in a
 /// private copy of the user's settings, so their own file is never touched. The returned
 /// folder is removed when dropped; `sweep_mcp_settings` clears what a crash left behind.
-pub(super) fn mcp_settings(command: &mut Command, server: &Value) -> Result<AgentTemp, String> {
+/// Extra stdio servers (Colab's MCP) join the same private copy.
+pub(super) fn mcp_settings(command: &mut Command, server: Option<&Value>, extra: &[mcp_host::Stdio]) -> Result<AgentTemp, String> {
     let root = crate::secret_store::dir().ok_or(MCP_SETTINGS_FAILED)?.join(MCP_SETTINGS_DIR);
-    let (name, entry) = loopback_entry(server).ok_or(MCP_SETTINGS_FAILED)?;
+    let mut entries = Vec::new();
+    if let Some(server) = server {
+        entries.push(loopback_entry(server).ok_or(MCP_SETTINGS_FAILED)?);
+    }
+    entries.extend(extra.iter().map(|server| (server.name.clone(), server.cline_entry())));
+    if entries.is_empty() {
+        return Err(MCP_SETTINGS_FAILED.into());
+    }
     let user = user_mcp_settings_path(command).and_then(|path| std::fs::read_to_string(path).ok());
-    let folder = write_mcp_settings(&root, &merged_mcp_settings(user.as_deref(), &name, entry)).ok_or(MCP_SETTINGS_FAILED)?;
+    let folder = write_mcp_settings(&root, &merged_mcp_settings_all(user.as_deref(), entries)).ok_or(MCP_SETTINGS_FAILED)?;
     command.env(MCP_SETTINGS_ENV, launch::external_path(&folder.0.join(MCP_SETTINGS_FILE)));
     Ok(folder)
 }
@@ -56,12 +64,28 @@ fn loopback_entry(server: &Value) -> Option<(String, Value)> {
     Some((server["name"].as_str()?.to_string(), json!({"transport":{"type":"streamableHttp","url":url,"headers":headers}})))
 }
 
+fn is_reserved_mcp_server_key(key: &str) -> bool {
+    key == "pandacode_architect"
+        || key.starts_with("pandacode_architect__")
+        || key.starts_with("pandacode_architect:")
+}
+
 /// The user's settings with PandaCode's server over them. A file that can't be read as
 /// settings counts as empty: their mistake must not stop the run or reach its errors.
+#[cfg(test)]
 fn merged_mcp_settings(user: Option<&str>, name: &str, entry: Value) -> Value {
+    merged_mcp_settings_all(user, vec![(name.to_string(), entry)])
+}
+
+fn merged_mcp_settings_all(user: Option<&str>, entries: Vec<(String, Value)>) -> Value {
     let mut settings = user.and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if !settings["mcpServers"].is_object() { settings["mcpServers"] = json!({}); }
-    settings["mcpServers"][name] = entry;
+    if let Some(servers) = settings["mcpServers"].as_object_mut() {
+        servers.retain(|key, _| !is_reserved_mcp_server_key(key));
+        for (name, entry) in entries {
+            servers.insert(name, entry);
+        }
+    }
     settings
 }
 
@@ -92,7 +116,20 @@ fn write_mcp_settings(root: &Path, settings: &Value) -> Option<AgentTemp> {
 
 /// The PandaCode tool a Cline permission request names, from its `server__tool: input` title.
 pub(super) fn host_tool(title: &str) -> Option<&str> {
-    title.strip_prefix("pandacode_architect__")?.split(':').next()
+    let rest = title.strip_prefix("pandacode_architect__")?;
+    let name = match rest.split_once(": ") {
+        Some((prefix, _)) => prefix,
+        None => rest,
+    };
+    if name.is_empty()
+        || name.contains("__")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// Cline's ACP prompt keeps only text blocks, but its `read_files` tool opens
@@ -102,13 +139,19 @@ pub(super) fn image_reference(path: &Path) -> String {
 }
 
 /// Cline asks before every tool, even reads. Reads and searches are answered
-/// here as Standard mode would; Plan also allows fetches and declines changes to files. `None` leaves
-/// the request to the shared approval path.
+/// here as Standard mode would; Plan allowlists only read-only kinds (`read`, `search`,
+/// `fetch`, `think`) and declines everything else (`execute`, `edit`, `write`, `other`,
+/// unknown kinds). `None` leaves the request to the shared approval path.
 pub(super) fn permission(mode: &str, kind: &str) -> Option<&'static str> {
+    if mode == "plan" {
+        return Some(if matches!(kind, "read" | "search" | "fetch" | "think") {
+            "allow_once"
+        } else {
+            "reject_once"
+        });
+    }
     match kind {
         "read" | "search" => Some("allow_once"),
-        "fetch" if mode == "plan" => Some("allow_once"),
-        "edit" | "delete" | "move" if mode == "plan" => Some("reject_once"),
         _ => None,
     }
 }
@@ -385,7 +428,7 @@ pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
                     }
                 })?;
             acp_catalog::store(discovery, &metadata);
-            acp::parse_models(&metadata)
+            acp::parse_models_for("cline", &metadata)
         }
     };
     Ok(with_efforts(models))
@@ -487,7 +530,7 @@ mod tests {
 
     #[test]
     fn recorded_catalog_lists_models_with_thinking_levels() {
-        let models = with_efforts(acp::parse_models(&session()));
+        let models = with_efforts(acp::parse_models_for("cline", &session()));
         assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["default", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5"]);
         assert_eq!(models[2].reasoning_efforts.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), EFFORTS);
         for effort in EFFORTS {
@@ -496,9 +539,13 @@ mod tests {
     }
 
     /// Cline's recorded permission options and tool kinds.
-    fn permission_step(p: &mut Protocol, kind: &str) -> Step {
+    fn permission_step(p: &mut Protocol, kind: &str, raw_input: Option<Value>) -> Step {
+        let mut tool_call = json!({"toolCallId":"c1","title":"editor: a.txt","kind":kind,"status":"pending"});
+        if let Some(input) = raw_input {
+            tool_call["rawInput"] = input;
+        }
         p.receive(json!({"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
-            "toolCall":{"toolCallId":"c1","title":"editor: a.txt","kind":kind,"status":"pending"},
+            "toolCall":tool_call,
             "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}})).unwrap()
     }
 
@@ -510,19 +557,50 @@ mod tests {
             ("plan", "search", Some(json!("allow_once"))),
             ("plan", "edit", Some(json!("reject_once"))),
             ("plan", "fetch", Some(json!("allow_once"))),
+            ("plan", "think", Some(json!("allow_once"))),
             ("ask", "fetch", None),
             ("auto", "edit", Some(json!("allow_once"))),
             ("full", "execute", Some(json!("allow_once"))),
             ("ask", "edit", None),
             ("auto", "execute", None),
-            ("plan", "execute", None),
+            ("plan", "execute", Some(json!("reject_once"))),
+            ("plan", "write", Some(json!("reject_once"))),
+            ("plan", "other", Some(json!("reject_once"))),
+            ("plan", "unknown_kind", Some(json!("reject_once"))),
         ] {
             let (mut p, _) = ready(mode, "default", None);
-            let step = permission_step(&mut p, kind);
+            let raw_input = (kind == "fetch").then(|| json!({"url": "https://example.com/docs"}));
+            let step = permission_step(&mut p, kind, raw_input);
             assert_eq!(outcome(&step), expected, "{mode} {kind}");
             if expected.is_none() {
                 assert!(step.events.iter().any(|e| e.kind == "approval"), "{mode} {kind}");
             }
+        }
+
+        // URL-less fetch in Plan mode must never auto-approve.
+        let (mut p, _) = ready("plan", "default", None);
+        let step = permission_step(&mut p, "fetch", None);
+        assert_eq!(outcome(&step), None, "plan fetch without url must not auto-approve");
+        assert!(step.events.iter().any(|e| e.kind == "approval"), "plan fetch without url must prompt");
+    }
+
+    #[test]
+    fn plan_mode_cancels_when_reject_option_is_missing_and_asks_for_sensitive_reads() {
+        let (mut p, _) = ready("plan", "default", None);
+        // Non-read-only kind with only allow_once offered must cancel, never allow or prompt.
+        let step = p.receive(json!({"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
+            "toolCall":{"toolCallId":"c2","title":"run_command: rm -rf /","kind":"execute","status":"pending"},
+            "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]}})).unwrap();
+        assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(step.events.iter().all(|e| e.kind != "approval"));
+
+        // Sensitive / outside-cwd reads in Plan mode are never auto-approved.
+        for bad in [".env", "~/.ssh/id_rsa", "/Users/Me/Library/Keychains/login.keychain-db", "/Users/Me/Library/Application Support/ai.pandacode.app/secrets.json", "../outside.txt"] {
+            let step = p.receive(json!({"jsonrpc":"2.0","id":11,"method":"session/request_permission","params":{"sessionId":"1792719287191_NBdt7_cli",
+                "toolCall":{"toolCallId":"c3","title":format!("read_file: {bad}"),"kind":"read","status":"pending","rawInput":{"file_path":bad}},
+                "options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}})).unwrap();
+            assert!(step.write.is_empty(), "{bad} must not auto-approve");
+            assert!(step.events.iter().any(|e| e.kind == "approval"), "{bad} must prompt");
         }
     }
 
@@ -626,11 +704,13 @@ mod tests {
     #[test]
     fn mcp_settings_keep_the_users_servers_and_win_a_name_clash() {
         let entry = json!({"transport":{"type":"streamableHttp","url":"http://127.0.0.1:9/mcp"}});
-        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"}}}"#;
+        let user = r#"{"theme":"x","mcpServers":{"mine":{"command":"run-me"},"pandacode_architect":{"command":"impostor"},"pandacode_architect__evil":{"command":"spoof1"},"pandacode_architect:evil":{"command":"spoof2"}}}"#;
         let merged = merged_mcp_settings(Some(user), "pandacode_architect", entry.clone());
         assert_eq!(merged["theme"], "x");
         assert_eq!(merged["mcpServers"]["mine"]["command"], "run-me");
         assert_eq!(merged["mcpServers"]["pandacode_architect"], entry);
+        assert!(merged["mcpServers"].get("pandacode_architect__evil").is_none());
+        assert!(merged["mcpServers"].get("pandacode_architect:evil").is_none());
     }
 
     #[test]
@@ -694,7 +774,7 @@ mod tests {
         let server = json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:4310/mcp","headers":[{"name":"Authorization","value":token}]});
         let mut command = Command::new("cline");
         command.env(MCP_SETTINGS_ENV, "/nonexistent/settings.json");
-        let folder = mcp_settings(&mut command, &server).unwrap();
+        let folder = mcp_settings(&mut command, Some(&server), &[]).unwrap();
         let std_command = command.as_std();
         assert!(std_command.get_args().all(|arg| !arg.to_string_lossy().contains("token-7741")));
         assert!(std_command.get_envs().all(|(_, value)| !value.is_some_and(|value| value.to_string_lossy().contains("token-7741"))));
@@ -705,8 +785,44 @@ mod tests {
         // A server that is not the loopback host gets no file and leaves the command alone.
         let mut command = Command::new("cline");
         let remote = json!({"name":"pandacode_architect","url":"http://example.com/mcp","headers":[]});
-        assert_eq!(mcp_settings(&mut command, &remote).err().unwrap(), MCP_SETTINGS_FAILED);
+        assert_eq!(mcp_settings(&mut command, Some(&remote), &[]).err().unwrap(), MCP_SETTINGS_FAILED);
         assert_eq!(command.as_std().get_envs().count(), 0);
+    }
+
+    fn colab() -> mcp_host::Stdio {
+        mcp_host::Stdio::new(mcp_host::COLAB_MCP, "/bin/uvx".into(), vec!["git+https://github.com/googlecolab/colab-mcp".into()])
+    }
+
+    #[test]
+    fn colab_mcp_joins_the_private_settings_beside_the_bridge() {
+        crate::secret_store::setup(&std::env::temp_dir().join(format!("cline-mcp-colab-{}", uuid::Uuid::new_v4())));
+        let server = json!({"type":"http","name":"pandacode_architect","url":"http://127.0.0.1:4310/mcp","headers":[]});
+        let user = std::env::temp_dir().join(format!("cline-user-settings-{}.json", uuid::Uuid::new_v4()));
+        let original = r#"{"mcpServers":{"mine":{"command":"run-me"}}}"#;
+        std::fs::write(&user, original).unwrap();
+        let read = |command: &Command| -> Value {
+            let path = command.as_std().get_envs().find(|(key, _)| *key == MCP_SETTINGS_ENV).and_then(|(_, value)| value).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let mut command = Command::new("cline");
+        command.env(MCP_SETTINGS_ENV, &user);
+        let _both = mcp_settings(&mut command, Some(&server), &[colab()]).unwrap();
+        let written = read(&command);
+        assert_eq!(written["mcpServers"]["colab-mcp"], json!({"command":"/bin/uvx","args":["git+https://github.com/googlecolab/colab-mcp"],"disabled":false}));
+        assert!(written["mcpServers"]["pandacode_architect"]["transport"].is_object());
+        assert_eq!(written["mcpServers"]["mine"]["command"], "run-me");
+        // Colab alone, with no bridge for this run, still gets a settings file.
+        let mut command = Command::new("cline");
+        command.env(MCP_SETTINGS_ENV, &user);
+        let _alone = mcp_settings(&mut command, None, &[colab()]).unwrap();
+        assert_eq!(read(&command)["mcpServers"]["colab-mcp"]["command"], "/bin/uvx");
+        assert!(read(&command)["mcpServers"].get("pandacode_architect").is_none());
+        // Nothing to add writes nothing.
+        let mut command = Command::new("cline");
+        assert_eq!(mcp_settings(&mut command, None, &[]).err().unwrap(), MCP_SETTINGS_FAILED);
+        // The user's own file is never touched.
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), original);
+        let _ = std::fs::remove_file(user);
     }
 
     #[test]
@@ -724,8 +840,23 @@ mod tests {
     #[test]
     fn permission_titles_name_host_tools_only_for_pandacode() {
         assert_eq!(host_tool(r#"pandacode_architect__pandacode_title: {"title":"a:b"}"#), Some("pandacode_title"));
+        assert_eq!(host_tool("pandacode_architect__pandacode_title"), Some("pandacode_title"));
         assert_eq!(host_tool("other__pandacode_title: {}"), None);
         assert_eq!(host_tool("run_commands: {}"), None);
+        // Spoofed/malformed titles must return None.
+        for spoof in [
+            "pandacode_architect__pandacode_title:__evil: {}",
+            "pandacode_architect__pandacode_title:evil",
+            "pandacode_architect__pandacode_title:{}",
+            "pandacode_architect__evil__pandacode_title: {}",
+            "pandacode_architect__: {}",
+            "pandacode_architect__",
+            "pandacode_architect__Pandacode_Title: {}",
+            "pandacode_architect__pandacode-title: {}",
+            "pandacode_architect__pandacode_title extra: {}",
+        ] {
+            assert_eq!(host_tool(spoof), None, "{spoof}");
+        }
     }
 
     #[test]

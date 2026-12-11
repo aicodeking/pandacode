@@ -68,6 +68,7 @@ class VoiceDictation {
     start: number; end: number; direction: 'forward' | 'backward' | 'none';
   } | null = null;
   private popoverSelector: string | undefined;
+  private migratedThread: { from: string; to: string } | undefined;
   private captures: VoiceCaptures;
   private pill;
   private wave;
@@ -78,7 +79,7 @@ class VoiceDictation {
     this.pill = createVoicePill(host);
     this.captures = new VoiceCaptures({
       ...host, subscribeTranscript: host.subscribeTranscript ?? subscribeClosedTranscripts,
-      sendPending: (id, since) => this.sendPending(id, since), snapshot: () => this.snapshot(), changed: () => this.paint(),
+      sendPending: (id, since) => this.sendPending(this.threadFor(id), since), snapshot: () => this.snapshot(), changed: () => this.paint(),
       received: c => this.insert(c), configurationChanged: () => void this.refreshPreferences(),
     });
     document.addEventListener('selectionchange', () => this.restoreSelection());
@@ -113,7 +114,10 @@ class VoiceDictation {
     if (phase === 'recording') void this.stop();
     else if (phase === 'starting') this.stopOnRecording = true;
   }
-  private visible() { return Boolean(this.captures.value && this.captures.value.threadId === this.host.thread()); }
+  private threadFor(id: string) {
+    return this.migratedThread?.from === id ? this.migratedThread.to : id;
+  }
+  private visible() { return this.ownsThread(this.host.thread()); }
   private locked() {
     const phase = this.visible() ? this.captures.value?.phase : undefined;
     return phase === 'starting' || phase === 'recording';
@@ -254,7 +258,7 @@ class VoiceDictation {
     const current = this.captures.value;
     if (current) {
       if (!this.visible()) {
-        const title = this.host.threadTitle?.(current.threadId) ?? 'Original thread';
+        const title = this.host.threadTitle?.(this.threadFor(current.threadId)) ?? 'Original thread';
         this.pill.hint(`Dictation is waiting in “${title}”.`, Boolean(this.host.showThread));
         return;
       }
@@ -283,7 +287,7 @@ class VoiceDictation {
     if (name === 'cancel') { this.invalidate(); this.prompt?.focus({ preventScroll: true }); }
     if (name === 'insert' && this.captures.value) this.insert(this.captures.value, true);
     if (name === 'settings') this.host.settings();
-    if (name === 'origin' && this.captures.value) this.host.showThread?.(this.captures.value.threadId);
+    if (name === 'origin' && this.captures.value) this.host.showThread?.(this.threadFor(this.captures.value.threadId));
   }
   private bindInput(next: HTMLTextAreaElement | null) {
     if (next === this.prompt) return;
@@ -296,7 +300,7 @@ class VoiceDictation {
     next.addEventListener('compositionend', () => { this.composing = false; });
   }
   bind(next: HTMLTextAreaElement | null) {
-    if (this.captures.value && this.host.thread() !== this.captures.value.threadId) this.captures.detach();
+    if (this.captures.value && !this.visible()) this.captures.detach();
     this.bindInput(next); this.wave.bind(next);
     const c = this.captures.value;
     if (c?.detached && next && this.ownedBy(next, c.threadId)) this.returnTo(c);
@@ -313,7 +317,8 @@ class VoiceDictation {
   }
   /** A redraw can rebind the outgoing textarea after the thread already switched; only the origin's own draft counts. */
   private ownedBy(prompt: HTMLTextAreaElement, threadId: string) {
-    return this.host.thread() === threadId && (prompt.dataset.sessionId ?? threadId) === threadId;
+    const id = this.threadFor(threadId);
+    return this.host.thread() === id && (prompt.dataset.sessionId ?? id) === id;
   }
   private insertOnReturn() {
     const c = this.captures.value, prompt = this.prompt;
@@ -326,11 +331,22 @@ class VoiceDictation {
   }
   detach() { this.captures.detach(); }
   invalidate(message?: string) { this.captures.invalidate(message); }
-  discardThreads(ids: readonly string[]) { this.captures.discardThreads(ids); }
-  ownsThread(id: string) { return this.captures.value?.threadId === id; }
+  discardThreads(ids: readonly string[]) {
+    const c = this.captures.value;
+    if (c && ids.includes(this.threadFor(c.threadId))) this.captures.discardThreads([c.threadId]);
+  }
+  ownsThread(id: string | null) {
+    const c = this.captures.value;
+    return Boolean(c && this.threadFor(c.threadId) === id);
+  }
+  /** A hydrated draft keeps its capture and caret. Native replies still match the original capture identity. */
+  migrateThread(from: string, to: string) {
+    const c = this.captures.value;
+    if (c && this.threadFor(c.threadId) === from) this.migratedThread = { from: c.threadId, to };
+  }
   draftCleared(threadId = this.host.thread(), sent = false) {
     const c = this.captures.value;
-    if (c && c.threadId === threadId) this.captures.forgetAnchor(c, sent);
+    if (c && this.threadFor(c.threadId) === threadId) this.captures.forgetAnchor(c, sent);
   }
   prepareSubmit() {
     if (!this.locked()) return true;
@@ -354,7 +370,7 @@ class VoiceDictation {
     const rest = pending.filter(item => item !== settled);
     if (rest.length) this.sends.set(id, rest); else this.sends.delete(id);
     const c = this.captures.value;
-    if (c?.threadId === id && c.phase === 'transcribing' && c.transcript !== undefined && !this.sendPending(id, c.anchorSend)) {
+    if (c && this.threadFor(c.threadId) === id && c.phase === 'transcribing' && c.transcript !== undefined && !this.sendPending(id, c.anchorSend)) {
       this.captures.review(c, c.transcript.trim() ? undefined : 'No speech detected. Try recording again.');
     }
   }

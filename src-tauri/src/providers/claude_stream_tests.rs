@@ -17,6 +17,28 @@ fn text(events: &[AgentEvent]) -> String {
 }
 
 #[test]
+fn model_reports_are_explicit_distinct_and_scoped_to_the_run() {
+    use crate::storage::model_audit::REPORTED_MODEL_EVENT;
+    let mut config = config("claude");
+    config.model = "claude-sonnet-5-5".into();
+    let mut protocol = Protocol::new(config);
+    let start = |model: &str, parent: Value| json!({
+        "type":"stream_event", "parent_tool_use_id":parent,
+        "event":{"type":"message_start","message":{"model":model}}
+    });
+    let observed = [
+        start("claude-sonnet-5-5", Value::Null),
+        start("claude-sonnet-5-5", Value::Null),
+        start("claude-haiku-5-5", json!("child-tool")),
+        start("claude-opus-5-5", Value::Null),
+    ].into_iter().flat_map(|frame| protocol.receive(frame).unwrap().events)
+        .filter(|event| event.kind == REPORTED_MODEL_EVENT)
+        .map(|event| event.text)
+        .collect::<Vec<_>>();
+    assert_eq!(observed, ["claude-sonnet-5-5", "claude-opus-5-5"]);
+}
+
+#[test]
 fn parent_stream_excludes_subagent_transcripts_without_losing_final_suffix() {
     let events = events(&[
         json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"main"}}}),
@@ -151,10 +173,127 @@ fn app_instructions_ride_the_cached_system_prompt_not_every_message() {
     // Nothing to add, no flag; relays that wrap Claude Code take it the same way.
     assert!(!args_for("claude", "").iter().any(|arg| arg == "--append-system-prompt"));
     // Background waits need a session that outlives the turn; PandaCode's does not.
-    assert!(args.iter().any(|arg| arg == "--disallowedTools=ScheduleWakeup,Monitor,CronCreate"));
+    // Tools PandaCode never renders are dropped from every request too.
+    assert!(args.iter().any(|arg| arg == "--disallowedTools=ScheduleWakeup,Monitor,CronCreate,ReportFindings,DesignSync"));
     assert!(args_for("glm", "x").iter().any(|arg| arg == "--append-system-prompt"));
+    // Native edits are tracked from the stream: Claude is told to hand-track shell writes only.
+    let app = format!("A{}B", crate::turn_changes::instruction());
+    let args = args_for("claude", &app);
+    let prompt = &args[args.iter().position(|arg| arg == "--append-system-prompt").unwrap() + 1];
+    assert_eq!(*prompt, format!("A{}B", crate::turn_changes::STREAM_TRACKED_INSTRUCTION));
+    assert!(prompt.len() < app.len());
     assert!(super::takes_system_instructions("mimo"));
     assert!(!super::takes_system_instructions("codex"));
+}
+
+#[test]
+fn claude_launches_trim_the_cli_default_payload() {
+    let env_for = |provider: &str| -> std::collections::HashMap<String, Option<String>> {
+        let mut command = tokio::process::Command::new(provider);
+        super::configure_command(&mut command, &config(provider));
+        command.as_std().get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect()
+    };
+    let claude = env_for("claude");
+    for name in ["CLAUDE_CODE_DISABLE_WORKFLOWS", "CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL", "CLAUDE_CODE_DISABLE_CRON"] {
+        assert_eq!(claude[name].as_deref(), Some("1"), "{name}");
+    }
+    assert_eq!(claude["BASH_MAX_OUTPUT_LENGTH"].as_deref(), Some("15000"));
+    // The agent keeps its Git safety guidance and its Explore/Plan agents.
+    for name in ["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS"] {
+        assert!(!claude.contains_key(name), "{name}");
+    }
+    // `auto` would inline every PandaCode MCP schema; first-party Claude Code defers them.
+    assert_eq!(claude["ENABLE_TOOL_SEARCH"].as_deref(), Some("true"));
+    // Relays share the client-side trims but keep their endpoint's own tool search default.
+    for relay in ["glm", "mimo", "alibaba"] {
+        let env = env_for(relay);
+        assert_eq!(env["CLAUDE_CODE_DISABLE_WORKFLOWS"].as_deref(), Some("1"), "{relay}");
+        assert_eq!(env["BASH_MAX_OUTPUT_LENGTH"].as_deref(), Some("15000"), "{relay}");
+        assert!(!env.contains_key("ENABLE_TOOL_SEARCH"), "{relay}");
+    }
+    // Core tools and features PandaCode surfaces stay: background agents and auto memory.
+    assert!(!claude.contains_key("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"));
+    assert!(!claude.contains_key("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
+    assert!(!env_for("codex").contains_key("CLAUDE_CODE_DISABLE_WORKFLOWS"));
+}
+
+#[test]
+fn claude_launches_keep_session_messaging_tools() {
+    let mut command = tokio::process::Command::new("claude");
+    super::configure_command(&mut command, &config("claude"));
+    let args: Vec<String> = command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let disallowed = args.iter().find_map(|arg| arg.strip_prefix("--disallowedTools=")).unwrap();
+    let tools: Vec<&str> = disallowed.split(',').collect();
+    for kept in ["SendMessage", "ListAgents"] {
+        assert!(!tools.contains(&kept), "{kept} stays available");
+    }
+    for trimmed in ["ReportFindings", "DesignSync"] {
+        assert!(tools.contains(&trimmed), "{trimmed}");
+    }
+}
+
+#[test]
+fn the_provider_environment_wins_over_the_slim_launch_defaults() {
+    // `provider_command` applies the provider's saved environment before the launch is configured.
+    let mut command = tokio::process::Command::new("claude");
+    command.env("CLAUDE_CODE_DISABLE_WORKFLOWS", "0");
+    command.env("ENABLE_TOOL_SEARCH", "auto");
+    command.env("BASH_MAX_OUTPUT_LENGTH", "32000");
+    super::configure_command(&mut command, &config("claude"));
+    let env: std::collections::HashMap<String, Option<String>> = command.as_std().get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    assert_eq!(env["CLAUDE_CODE_DISABLE_WORKFLOWS"].as_deref(), Some("0"));
+    assert_eq!(env["ENABLE_TOOL_SEARCH"].as_deref(), Some("auto"));
+    assert_eq!(env["BASH_MAX_OUTPUT_LENGTH"].as_deref(), Some("32000"));
+    // Names the user left alone still get the trim.
+    assert_eq!(env["CLAUDE_CODE_DISABLE_CRON"].as_deref(), Some("1"));
+    assert_eq!(env["CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL"].as_deref(), Some("1"));
+}
+
+#[test]
+fn an_inherited_value_wins_over_the_slim_launch_defaults() {
+    // A value exported in the shell that opened PandaCode reaches the CLI by inheritance.
+    let inherited = |name: &str| match name {
+        "CLAUDE_CODE_DISABLE_CRON" => Some("0".into()),
+        "ENABLE_TOOL_SEARCH" => Some("false".into()),
+        "BASH_MAX_OUTPUT_LENGTH" => Some("42000".into()),
+        _ => None,
+    };
+    let mut command = tokio::process::Command::new("claude");
+    command.env("CLAUDE_CODE_DISABLE_WORKFLOWS", "0");
+    super::set_unless_user_set_with(&mut command, super::CLAUDE_SLIM_ENVIRONMENT, &inherited);
+    super::set_unless_user_set_with(&mut command, &[super::CLAUDE_TOOL_SEARCH], &inherited);
+    let env: std::collections::HashMap<String, Option<String>> = command.as_std().get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    // Inherited names are not overridden on the command, so the child keeps the user's value.
+    assert!(!env.contains_key("CLAUDE_CODE_DISABLE_CRON"));
+    assert!(!env.contains_key("ENABLE_TOOL_SEARCH"));
+    assert!(!env.contains_key("BASH_MAX_OUTPUT_LENGTH"));
+    // The saved provider environment still wins, and untouched names still get the trim.
+    assert_eq!(env["CLAUDE_CODE_DISABLE_WORKFLOWS"].as_deref(), Some("0"));
+    assert_eq!(env["CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL"].as_deref(), Some("1"));
+    // An exported empty value is still the user's choice.
+    let mut command = tokio::process::Command::new("claude");
+    super::set_unless_user_set_with(&mut command, &[super::CLAUDE_TOOL_SEARCH], &|_| Some("".into()));
+    assert_eq!(command.as_std().get_envs().count(), 0);
+}
+
+#[test]
+fn inherited_trim_values_feed_the_warm_key() {
+    let none = super::claude_trim_inheritance_with(&|_| None);
+    let names: Vec<&str> = none.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["CLAUDE_CODE_DISABLE_WORKFLOWS", "CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL", "CLAUDE_CODE_DISABLE_CRON", "BASH_MAX_OUTPUT_LENGTH", "ENABLE_TOOL_SEARCH"]);
+    assert!(none.iter().all(|(_, value)| value.is_none()));
+    let exported = super::claude_trim_inheritance_with(&|name| (name == "CLAUDE_CODE_DISABLE_CRON").then(|| "0".into()));
+    assert_ne!(none, exported);
+    assert!(exported.contains(&("CLAUDE_CODE_DISABLE_CRON", Some("0".into()))));
+    let bash = super::claude_trim_inheritance_with(&|name| (name == "BASH_MAX_OUTPUT_LENGTH").then(|| "42000".into()));
+    assert_ne!(none, bash);
+    assert!(bash.contains(&("BASH_MAX_OUTPUT_LENGTH", Some("42000".into()))));
 }
 
 /// Frames recorded from Claude Code 2.1.308 (`-p --input-format stream-json
@@ -1372,22 +1511,38 @@ fn an_idle_run_with_a_stale_nested_parent_ends_through_the_wait() {
     assert!(!text(&last.events).contains("did not reach"), "it reported to its parent");
 }
 
-/// Parallel first runs ask the CLI once.
-#[cfg(unix)]
+/// Parallel first runs share one help probe for a stamped native build.
 #[test]
 fn parallel_first_runs_share_one_help_probe() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("pandacode-help-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (script, count) = (dir.join("claude"), dir.join("count"));
-    std::fs::write(&script, format!("#!/bin/sh\necho x >> '{}'\nsleep 0.2\necho --include-hook-events\n", count.display())).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
+
+    struct ProbeFile(std::path::PathBuf);
+    impl Drop for ProbeFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("pandacode-help-{}", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&path).unwrap();
+    let binary = ProbeFile(path);
+    let count = AtomicUsize::new(0);
+    const RUNS: usize = 4;
+    let ready = Barrier::new(RUNS);
     std::thread::scope(|scope| {
-        let runs: Vec<_> = (0..4).map(|_| scope.spawn(|| super::claude_lists_hook_events(&tokio::process::Command::new(&script)))).collect();
+        let runs: Vec<_> = (0..RUNS)
+            .map(|_| scope.spawn(|| {
+                ready.wait();
+                super::hook_events_answer(&binary.0, |_| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Some(super::HOOK_EVENTS_FLAG.into())
+                })
+            }))
+            .collect();
         assert!(runs.into_iter().all(|run| run.join().unwrap()));
     });
-    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
 }
 
 /// nested.log: outer ends first (13.84 s), so inner's report (13.98 s) gets its own main-agent
@@ -1617,8 +1772,60 @@ fn a_no_turn_result_delivers_only_a_slash_steer_and_not_for_the_prompts_own_comm
 /// at the next run, and only an answer is remembered.
 #[test]
 fn a_slow_help_probe_is_not_remembered_but_an_answer_is() {
-    let key = || std::path::PathBuf::from(format!("/slow-help-{}", std::process::id()));
-    assert!(!super::hook_events_answer(key(), || None), "timed out");
-    assert!(super::hook_events_answer(key(), || Some("--include-hook-events".into())), "asked again");
-    assert!(super::hook_events_answer(key(), || panic!("remembered")));
+    struct ProbeFile(std::path::PathBuf);
+    impl Drop for ProbeFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("pandacode-slow-help-{}", uuid::Uuid::new_v4()));
+    std::fs::File::create_new(&path).unwrap();
+    let binary = ProbeFile(path);
+    let path = binary.0.as_path();
+    assert!(!super::hook_events_answer(path, |_| None), "timed out");
+    assert!(super::hook_events_answer(path, |_| Some("--include-hook-events".into())), "asked again");
+    assert!(super::hook_events_answer(path, |_| panic!("remembered")));
+}
+
+#[test]
+fn native_edit_paths_are_tracked_as_soon_as_the_path_streams() {
+    use super::streamed_write_path as path;
+    assert_eq!(path("Edit", r#"{"file_path": "src/a.rs", "old_str"#).as_deref(), Some("src/a.rs"));
+    assert_eq!(path("NotebookEdit", r#" { "notebook_path":"n\"b.ipynb""#).as_deref(), Some("n\"b.ipynb"));
+    assert_eq!(path("Write", r#"{"file_path":"src/a"#), None, "path still streaming");
+    assert_eq!(path("Write", r#"{"content":"\"file_path\":\"x\"","file_path":"y"}"#).as_deref(), Some("y"), "a top-level key, never text inside a value");
+    assert_eq!(path("Bash", r#"{"file_path":"x"}"#), None);
+    assert_eq!(path("Write", r#"{"file_path":""}"#), None);
+
+    let mut protocol = Protocol::new(config("claude"));
+    protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"w","name":"Write","input":{}}}})).unwrap();
+    let early = protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"out.txt\",\"content\":\"par"}}})).unwrap();
+    let tool = early.events.iter().find_map(|event| event.tool.as_ref()).expect("baseline event before the content finishes");
+    assert_eq!(tool.write_paths, Some(vec!["out.txt".to_string()]));
+    let later = protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"tial\"}"}}})).unwrap();
+    assert!(later.events.iter().all(|event| event.tool.is_none()), "no repeat once tracked");
+}
+
+#[test]
+fn a_native_edit_path_after_its_content_is_tracked_before_the_input_closes() {
+    let mut protocol = Protocol::new(config("claude"));
+    protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"r","name":"Write","input":{}}}})).unwrap();
+    // Content longer than the input preview, a decoy key inside it, then the path, in chunks.
+    let content = format!("{}\\\"file_path\\\": \\\"/decoy\\\"", "x".repeat(5_000));
+    let input = format!("{{\"content\":\"{content}\",\"file_path\":\"/x\"}}");
+    let (head, tail) = input.split_at(input.len() - 2);
+    let mut tracked = None;
+    for chunk in head.as_bytes().chunks(97) {
+        let delta = std::str::from_utf8(chunk).unwrap();
+        let step = protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":delta}}})).unwrap();
+        if let Some(tool) = step.events.iter().find_map(|event| event.tool.as_ref()) {
+            assert!(tracked.is_none(), "tracked once");
+            tracked = tool.write_paths.clone();
+        }
+    }
+    assert_eq!(tracked, None, "the path value has not closed yet");
+    let step = protocol.receive(json!({"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":tail}}})).unwrap();
+    let tool = step.events.iter().find_map(|event| event.tool.as_ref()).expect("baseline once the path closes");
+    assert_eq!(tool.write_paths, Some(vec!["/x".to_string()]));
 }

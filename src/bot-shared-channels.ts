@@ -82,7 +82,7 @@ function messageHtml(message: SharedChannelMessage, bots: Bot[]): string {
   // Assignment rows and the working row already show progress; a post only flags what needs the user.
   const marker = message.status === 'Failed' || message.status === 'Stopped' ? `<small class="bc-message-status">${escape(message.status)}</small>` : '';
   return `<article class="bc-message ${message.kind === 'user' ? 'from-user' : 'from-bot'}" data-message-id="${escape(message.id)}" ${bot?.color ? `style="--bot-color:${escape(bot.color)}"` : ''}>
-    ${bot ? botAvatarHtml(bot.avatar, bot.name, 'bc-message-avatar', bot.color) : ''}<div class="bc-message-main"><header><strong>${escape(name)}</strong>${marker}</header><div class="bc-message-text" data-message-id="${escape(message.id)}"></div></div></article>`;
+    ${bot ? botAvatarHtml(bot.avatar, bot.name, 'bc-message-avatar', bot.color) : ''}<div class="bc-message-main"><header><strong>${escape(name)}</strong>${marker}</header><div class="bc-message-text markdown" data-message-id="${escape(message.id)}"></div></div></article>`;
 }
 
 function workingHtml(channel: SharedChannelDetail, bots: Bot[]): string {
@@ -90,7 +90,7 @@ function workingHtml(channel: SharedChannelDetail, bots: Bot[]): string {
   if (!ids.length) return '';
   const names = ids.map(id => bots.find(bot => bot.id === id)?.name).filter(Boolean) as string[];
   const label = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)} are working` : `${names[0] ?? 'A bot'} is working`;
-  return `<div class="bc-working bot-working" data-shimmer><span class="bc-working-faces">${faces(ids, bots)}</span><span class="bot-working-label">${escape(WORKING_LABELS[0])}</span><span class="bc-working-status sr-only" role="status">${escape(label)}</span></div>`;
+  return `<div class="bc-working bot-working"><span class="bc-working-faces">${faces(ids, bots)}</span><span class="bot-working-label">${escape(WORKING_LABELS[0])}</span><span class="bc-working-status sr-only" role="status">${escape(label)}</span></div>`;
 }
 
 export function sharedChannelThreadHtml(channel: SharedChannelDetail, bots: Bot[]): string {

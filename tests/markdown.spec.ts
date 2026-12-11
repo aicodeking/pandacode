@@ -17,13 +17,57 @@ async function render(page: Page, markdown: string): Promise<void> {
 }
 const probe = (page: Page) => page.locator('#markdown-probe');
 
-test.beforeEach(async ({ page }) => { await page.goto('/'); });
+test.beforeEach(async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('.workspace')).toBeVisible({ timeout: 15_000 });
+});
+
+test('finds text in the thread and keeps Find open during IME Escape', async ({ page }) => {
+  await expect(page.locator('#transcript .user-message').first()).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+f');
+  const input = page.getByRole('searchbox', { name: 'Find in thread', exact: true });
+  await expect(input).toBeFocused();
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    await input.dispatchEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...ime });
+    await expect(input).toBeFocused();
+  }
+  await input.press('Escape');
+  await expect(input).toHaveCount(0);
+});
 
 test.describe('enriched markdown', () => {
+  test('transcript headings keep the same relative hierarchy with and without a trace', async ({ page }) => {
+    await render(page, Array.from({ length: 6 }, (_, index) => `${'#'.repeat(index + 1)} Heading ${index + 1}`).join('\n\n'));
+    await probe(page).evaluate(el => {
+      const message = document.createElement('article');
+      message.className = 'agent-message';
+      el.before(message);
+      message.append(el);
+      el.classList.add('message-content');
+    });
+    for (const traced of [false, true]) {
+      await probe(page).evaluate((el, value) => el.parentElement!.classList.toggle('after-trace', value), traced);
+      for (let level = 1; level <= 6; level++) {
+        const heading = probe(page).getByRole('heading', { level });
+        const size = level <= 2 ? 19.04 : 16;
+        const style = await heading.evaluate(el => {
+          const cs = getComputedStyle(el);
+          return [parseFloat(cs.fontSize), parseFloat(cs.lineHeight)];
+        });
+        expect(style[0]).toBeCloseTo(size, 2);
+        expect(style[1]).toBeCloseTo(size * 1.25, 2);
+        await expect(heading).toHaveCSS('font-weight', '600');
+        await expect(heading).toHaveCSS('letter-spacing', 'normal');
+        await expect(heading).toHaveCSS('margin-bottom', traced ? '8px' : level === 6 ? '0px' : '10px');
+      }
+    }
+  });
+
   for (const fallback of [false, true]) test(`Arabic and English prose blocks keep independent direction${fallback ? ' in fallback Markdown' : ''}`, async ({ page }) => {
     if (fallback) {
       await page.route('**/src/vendor/enriched-markdown/md4c.js*', route => route.fulfill({ contentType: 'text/javascript', body: 'export default async () => { window.__fallbackUsed = true; throw new Error("No WebAssembly"); };' }));
       await page.reload();
+      await expect(page.locator('.workspace')).toBeVisible({ timeout: 15_000 });
     }
     const source = '## النتيجة!\n\nمرحبا بالعالم!\n\nHello, world!\n\n`npm test` مرحبا!\n\n- عنصر عربي!\n- English item!\n  - عنصر متداخل!\n\n1. خطوة!\n2. Next!\n\n- فقرة عربية!\n\n  Another paragraph!\n\n| الاسم | Name |\n| --- | --- |\n| أحمد! | Alice! |\n\n```js\nconst label = "مرحبا!";\n```';
     await render(page, source);
@@ -110,11 +154,28 @@ test.describe('enriched markdown', () => {
     await expect(probe(page).locator('th.md-align-center')).toHaveText('Middle');
     await expect(probe(page).locator('td.md-align-right')).toHaveText('c');
     await expect(probe(page).locator('td').first()).toHaveClass('md-align-left');
+    for (const header of await probe(page).getByRole('columnheader').all()) {
+      const metrics = await header.evaluate(el => {
+        const cs = getComputedStyle(el);
+        return { size: parseFloat(cs.fontSize), leading: parseFloat(cs.lineHeight) };
+      });
+      expect(metrics.size).toBeCloseTo(11, 1);
+      await expect(header).toHaveCSS('font-weight', '500');
+      expect(metrics.leading).toBeCloseTo(14.3, 1);
+    }
+    await expect(probe(page).locator('th.md-align-center')).toHaveCSS('text-align', 'center');
+    await expect(probe(page).locator('th.md-align-right')).toHaveCSS('text-align', 'right');
+    const cellSize = await probe(page).locator('td').first().evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    expect(cellSize).toBeCloseTo(16, 1);
+    await expect(probe(page).locator('td').first()).toHaveCSS('font-weight', '400');
+
   });
 
   test('typesets inline and display math, but leaves prices alone', async ({ page }) => {
     await render(page, 'Energy is $E=mc^2$, which costs $5 and $10.\n\n$$\\int_0^1 x\\,dx = \\tfrac{1}{2}$$');
     await expect(probe(page).locator('p .katex')).toHaveCount(1);
+    const katexSize = await probe(page).locator('p .katex').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    expect(katexSize).toBeCloseTo(16.8, 1);
     await expect(probe(page).locator('p .katex-mathml annotation')).toHaveText('E=mc^2');
     await expect(probe(page).locator('p')).toContainText('costs $5 and $10.');
     await expect(probe(page).locator('.md-math-block .katex-display')).toHaveCount(1);
@@ -218,6 +279,190 @@ test.describe('streamed markdown', () => {
     expect(result.lineByLine).toBeGreaterThan(result.checked / 2);
   });
 
+  test('blocks split at a fence under a paragraph render as the whole does, and doubtful fences keep their syntax', async ({ page }) => {
+    const samples = [
+      'Here is the change:\n```diff\n- a\n+ b\n```\nAnd then:\n~~~ts\nconst x = 1;\n~~~\nDone.\n',
+      '- item one\n- item two\n```js\nlet a;\n```\n- after\n',
+      '> quoted\n```\ncode\n```\n',
+      '| a | b |\n| - | - |\n| 1 | 2 |\n```\ncode\n```\n',
+      '<div>\n```\nnot code\n```\n</div>\n\nok\n',
+      '```html\n<script src="a.js"></script>\n<!-- c -->\n<details>\n\n[x]: http://a\n```\n\nSee [x].\n',
+      'See [x].\n\n- a\n  ```\n  code\nb\n\n[x]: http://y\n',
+      'See [x].\n\n<div>\n```\n\n[x]: http://y\n',
+      'See [a\\] b].\n\n[a\\]\nb]: https://example.com/\n',
+    ];
+    const mismatches = await page.evaluate(async list => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const { blockBoundaries } = await import('/src/streaming-markdown.ts');
+      const render = (text: string) => markdownHtml(text, false);
+      const failed: string[] = [];
+      for (const sample of list) for (let end = 1; end <= sample.length; end++) {
+        const value = sample.slice(0, end), ends = blockBoundaries(value);
+        const parts = [0, ...ends].map((start, index) => value.slice(start, ends[index] ?? value.length));
+        if ((await Promise.all(parts.map(render))).join('') !== await render(value)) { failed.push(value); break; }
+      }
+      return failed;
+    }, samples);
+    expect(mismatches).toEqual([]);
+    // The fence right under a paragraph line is a block of its own.
+    expect(await page.evaluate(async () => (await import('/src/streaming-markdown.ts')).blockBoundaries('Text:\n```ts\nx\n```\n'))).toEqual([6]);
+  });
+
+  for (const [ending, newline] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+    for (const [name, block] of [
+      ['an indented list closer', ['1) item', '    ~~~', '    nested code', '    ~~~']],
+      ['an unindented list closer', ['- ```', '  nested code', '```']],
+      ['both kinds of list closer', ['- ```', '  nested code', '```', '- next item', '  ```', '  more code', '  ```']],
+      ['a blockquote closer', ['> ```', '> nested code', '> ```']],
+    ] as const) {
+      test(`${name} with ${ending} preserves streamed and saved paragraphs`, async ({ page }) => {
+        const source = ['Intro.', '', 'Before the container.', '', ...block, '', 'After.', ''].join(newline);
+        const result = await page.evaluate(async source => {
+          const { markdownCache, markdownHtml } = await import('/src/dom.ts');
+          const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+          const host = document.body.appendChild(document.createElement('div'));
+          const mismatches: number[] = [];
+          // Split on each side of the line ending, between CR and LF, and inside fence markers.
+          const cuts = [...source.matchAll(/\r?\n|```|~~~/g)].flatMap(match => match[0].length === 3
+            ? [{ at: match.index! + 2, check: false }, { at: match.index! + 3, check: true }]
+            : [{ at: match.index! + match[0].length - 1, check: true }, { at: match.index! + match[0].length, check: true }]);
+          for (const { at: cut, check } of cuts) {
+            const value = source.slice(0, cut), expected = await markdownHtml(value, false);
+            streamMarkdown(host, value);
+            // Incomplete inline backtick runs are provisionally closed by the live renderer.
+            if (!check) { await new Promise(requestAnimationFrame); continue; }
+            for (let i = 0; i < 25 && host.innerHTML !== expected; i++) await new Promise(requestAnimationFrame);
+            if (host.innerHTML !== expected) mismatches.push(cut);
+          }
+          return {
+            mismatches,
+            paragraph: host.querySelector(':scope > p:last-of-type')?.textContent,
+            savedMatches: (await markdownCache.settle(source)) === await markdownHtml(source, false),
+          };
+        }, source);
+        expect(result).toEqual({ mismatches: [], paragraph: 'After.', savedMatches: true });
+      });
+    }
+  }
+
+  test('HTML quoted in fences and a fence right under a paragraph never repaint the settled blocks', async ({ page }) => {
+    // Raw HTML and reference-like lines inside fences are code, not syntax spanning the document, and a fence that
+    // follows a paragraph line starts a block of its own: the reply settles block by block instead of reparsing whole.
+    const config = Array.from({ length: 40 }, (_, i) => `key_${i} = "value ${i}"`).join('\n');
+    const reply = `Intro paragraph.\n\nHere is the page:\n\`\`\`html\n<!-- head -->\n<script src="app.js"></script>\n<style>\nbody { margin: 0 }\n</style>\n<details><summary>x</summary></details>\n\`\`\`\nAnd the config:\n\`\`\`toml\n[tool]: value\n${config}\n\`\`\`\n\nDone.\n`;
+    const result = await page.evaluate(async value => {
+      const { markdownHtml } = await import('/src/dom.ts');
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const cold = async (text: string) => { const t = document.createElement('template'); t.innerHTML = await markdownHtml(text, false); return t.innerHTML; };
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const host = document.createElement('div'); document.body.append(host);
+      const mismatches: number[] = [];
+      let intro: Node | null = null, quoted: Node | null = null, replaced = 0, lineByLine = 0;
+      for (let end = 20; end < value.length + 53; end += 53) {
+        const text = value.slice(0, Math.min(end, value.length)), expected = await cold(text);
+        streamMarkdown(host, text);
+        for (let i = 0; i < 40 && host.innerHTML !== expected; i++) await frame();
+        if (host.innerHTML !== expected) mismatches.push(end);
+        const first = host.querySelector(':scope > p'), html = host.querySelector(':scope > pandacode-code');
+        if (intro && first !== intro) replaced++;
+        if (quoted && html !== quoted && text.includes('And the config')) replaced++;
+        intro ??= first;
+        if (text.includes('And the config')) quoted ??= html;
+        const code = [...host.querySelectorAll('pre code')].at(-1);
+        if (text.includes('[tool]') && !text.endsWith('Done.\n') && code?.childNodes.length === 2) lineByLine++;
+      }
+      host.remove();
+      return { mismatches, replaced, lineByLine, intro: Boolean(intro), quoted: Boolean(quoted) };
+    }, reply);
+    expect(result.mismatches).toEqual([]);
+    expect(result.intro && result.quoted).toBe(true);
+    expect(result.replaced).toBe(0);
+    // The fence under "And the config:" is the open tail, painted line by line.
+    expect(result.lineByLine).toBeGreaterThan(3);
+  });
+
+  test('bare CR around a fence and reference definition matches a full Markdown render', async ({ page }) => {
+    const prefix = 'See [x].\n\n```text\nexample';
+    const reply = `${prefix}\r\`\`\`\r[x]: https://example.com/\r`;
+    await page.evaluate(async value => {
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const host = document.createElement('div');
+      host.id = 'markdown-probe';
+      document.body.append(host);
+      streamMarkdown(host, value);
+    }, prefix);
+    await expect(probe(page).locator('pre code')).toHaveText('example');
+    const result = await probe(page).evaluate(async (host, value) => {
+      const { markdownCache, markdownHtml } = await import('/src/dom.ts');
+      const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+      streamMarkdown(host as HTMLElement, value);
+      const full = await markdownHtml(value, false);
+      return { full, saved: await markdownCache.settle(value) };
+    }, reply);
+    expect(result.saved).toBe(result.full);
+    await expect(probe(page).getByRole('link', { name: 'x' })).toHaveAttribute('href', 'https://example.com/');
+  });
+
+  test('split CRLF stays incremental across paragraphs, headings, lists and fences', async ({ page }) => {
+    const result = await page.evaluate(async () => {
+      const { markdownCache, markdownHtml } = await import('/src/dom.ts');
+      const { scanBlocks, streamMarkdown } = await import('/src/streaming-markdown.ts');
+      const chunks = [
+        'First paragraph.\r\n\r\n## Heading\r', '\n\r\nParagraph continued\r', '\non the next line.\r',
+        '\n\r\n- first item\r', '\n- second item\r', '\n```text\r', '\nalpha\r\nbe', 'ta\r', '\ngamma\r',
+        '\n```\r', '\n\r', '\nAfter the fence.\r\n',
+      ];
+      const host = document.body.appendChild(document.createElement('div'));
+      const cold = document.createElement('template');
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      const whole: number[] = [], mismatches: number[] = [];
+      let value = '', scan: ReturnType<typeof scanBlocks> | undefined;
+      let codePrefix: ChildNode | null | undefined, keptCodePrefix = false;
+      for (const [index, chunk] of chunks.entries()) {
+        value += chunk;
+        scan = scanBlocks(value, scan);
+        if (scan.whole) whole.push(index);
+        cold.innerHTML = await markdownHtml(value, false);
+        streamMarkdown(host, value);
+        for (let i = 0; i < 40 && host.innerHTML !== cold.innerHTML; i++) await frame();
+        if (host.innerHTML !== cold.innerHTML) mismatches.push(index);
+        const code = host.querySelector('pre code');
+        if (value.endsWith('alpha\r\nbe') && code?.childNodes.length === 2) codePrefix = code.firstChild;
+        if (value.endsWith('gamma\r')) keptCodePrefix = Boolean(codePrefix && code?.firstChild === codePrefix);
+      }
+      return { whole, mismatches, keptCodePrefix, savedMatches: (await markdownCache.settle(value)) === await markdownHtml(value, false) };
+    });
+    expect(result).toEqual({ whole: [], mismatches: [], keptCodePrefix: true, savedMatches: true });
+  });
+
+  for (const [name, chunks] of [
+    ['a bare CR before a fence close', ['```text\nalpha\n', 'beta\rgamma\r```\n', 'This is prose.\n']],
+    ['a bare CR confirmed by the next chunk', ['Intro.\n\nfoo\r', 'bar\n\n', '## More prose\n']],
+    ['a terminal bare CR', ['Intro.\n\n```text\nalpha\n', '```\r']],
+    ['a fence line with trailing NBSP', ['```text\nalpha\n', '```\u00a0\ninside the fence\n', '\nStill in the fence.\n', '```\n\nNow prose.\n']],
+  ] as const) {
+    test(`${name} keeps streamed markdown equal to a full render`, async ({ page }) => {
+      const mismatches = await page.evaluate(async chunks => {
+        const { markdownHtml } = await import('/src/dom.ts');
+        const { streamMarkdown } = await import('/src/streaming-markdown.ts');
+        const host = document.createElement('div'), cold = document.createElement('template');
+        document.body.append(host);
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        const mismatches: { value: string; streamed: string; full: string }[] = [];
+        let value = '';
+        for (const chunk of chunks) {
+          value += chunk;
+          cold.innerHTML = await markdownHtml(value, false);
+          streamMarkdown(host, value);
+          for (let i = 0; i < 40 && host.innerHTML !== cold.innerHTML; i++) await frame();
+          if (host.innerHTML !== cold.innerHTML) mismatches.push({ value, streamed: host.innerHTML, full: cold.innerHTML });
+        }
+        return mismatches;
+      }, chunks);
+      expect(mismatches).toEqual([]);
+    });
+  }
+
   test('a reply streamed through agent events ends equal to a cold render and redraws from the cache', async ({ page }) => {
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch();
@@ -229,18 +474,20 @@ test.describe('streamed markdown', () => {
       for (const [from] of patches) expect(source).toContain(from);
       await route.fulfill({ response, body: patches.reduce((body, [from, to]) => body.replace(from, to), source) });
     });
-    await page.reload();
+    await page.goto('/?trace');
+    await expect(page.locator('.workspace')).toBeVisible({ timeout: 15_000 });
     await page.evaluate(reply => { (window as any).__markdownReply = reply; }, REPLY);
     await page.getByRole('button', { name: 'New task ⌘ N', exact: true }).click();
     // Type only once the New task page has drawn; before that the prompt still belongs to the thread that was open.
     await expect(page.getByRole('heading', { name: /^What should we build in/ })).toBeVisible();
     const prompt = page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
     await prompt.fill('Stream the Markdown reply');
+    await expect(prompt).not.toHaveAttribute('data-session-id', /^pending-draft:/);
     await prompt.press('Enter');
     const transcript = page.getByRole('log', { name: 'Conversation', exact: true });
     const reply = transcript.locator('.agent-message .message-content').filter({ hasText: 'End of reply.' });
-    await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeHidden({ timeout: 15_000 });
-    await expect(reply).toHaveCount(1);
+    await expect(reply).toHaveCount(1, { timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeHidden();
     const cold = () => page.evaluate(async value => {
       const { markdownHtml } = await import('/src/dom.ts');
       const template = document.createElement('template'); template.innerHTML = await markdownHtml(value, false);
@@ -259,7 +506,11 @@ test.describe('streamed markdown', () => {
     }, REPLY);
     expect(cached).toBe(expected);
     const task = await page.locator('.task-item.selected').getAttribute('data-id');
-    await page.locator('.task-item:not(.selected)').first().click();
+    // Visit three other non-empty threads to evict leftRowsCache (limit 2), so returning redraws from markdownCache.
+    for (const [id, marker] of [['session-1', 'Search feels a little slow'], ['session-7', 'Show every kind of tool you can run.'], ['session-5', 'Make search ignore case and accents']] as const) {
+      await page.locator(`.task-item[data-id="${id}"]`).click();
+      await expect(transcript).toContainText(marker);
+    }
     await expect(reply).toHaveCount(0);
     await page.locator(`.task-item[data-id="${task}"]`).click();
     await expect.poll(() => reply.evaluate(node => node.innerHTML)).toBe(`${expected}<!--from-cache-->`);

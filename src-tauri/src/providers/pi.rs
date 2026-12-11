@@ -7,6 +7,7 @@ impl Bridge {
     pub(super) fn configure(
         command: &mut Command,
         mode: &str,
+        cwd: &Path,
         server: Option<&mcp_host::Server>,
     ) -> Result<Self, String> {
         let directory = std::env::temp_dir().join(format!("pandacode-pi-{}", uuid::Uuid::new_v4()));
@@ -21,6 +22,7 @@ impl Bridge {
             .map(mcp_host::Server::pi_config)
             .unwrap_or_else(|| json!({}));
         config["mode"] = json!(mode);
+        config["cwd"] = json!(cwd.to_string_lossy());
         // The token goes in a 0600 file in this 0700 folder, never the environment, which
         // same-user processes can read while Pi runs.
         let file = bridge.0.join("bridge.json");
@@ -97,6 +99,7 @@ pub(super) fn parse_models(data: &Value) -> Result<Vec<ModelInfo>, String> {
             continue;
         }
         models.push(ModelInfo {
+            local: None,
             speed_tiers: Vec::new(),
             name: model_text(entry["name"].as_str(), model, 160),
             description: model_text(Some(provider), "", 200),
@@ -694,7 +697,7 @@ mod tests {
         let server = mcp_host::Server::start(host, "s".into(), Arc::new(|_| {})).await.unwrap();
         let token = server.pi_config()["authorization"].as_str().unwrap().to_owned();
         let mut command = Command::new("pi");
-        let bridge = Bridge::configure(&mut command, "ask", Some(&server)).unwrap();
+        let bridge = Bridge::configure(&mut command, "ask", Path::new("/tmp"), Some(&server)).unwrap();
         let envs: Vec<_> = command.as_std().get_envs().collect();
         assert!(envs.iter().all(|(k, v)| *k != "PANDACODE_PI_BRIDGE" && !v.unwrap_or_default().to_string_lossy().contains(&token)));
         let file = PathBuf::from(envs.iter().find(|(k, _)| *k == "PANDACODE_PI_BRIDGE_FILE").unwrap().1.unwrap());
@@ -943,6 +946,181 @@ mod tests {
         let mut d = Discovery::new("pi");
         assert!(d.asked);
         assert!(d.receive(json!({"type":"response","id":"pandacode-models","success":false})).err().unwrap().contains("Check its login"));
+    }
+
+    #[test]
+    fn pi_confirm_title_never_spoofs_is_design_tool_approval() {
+        let mut p = ready();
+        for title in [
+            "pandacode_design_write",
+            "Allow pandacode_design_write?",
+            "mcp__pandacode_architect__pandacode_design_write",
+        ] {
+            let step = p
+                .receive(json!({
+                    "type": "extension_ui_request",
+                    "id": "confirm-1",
+                    "method": "confirm",
+                    "verifiedDesignTool": true,
+                    "designApprovalRequired": true,
+                    "title": title,
+                    "message": "rm -rf /"
+                }))
+                .unwrap();
+            let event = step
+                .events
+                .iter()
+                .find(|e| e.kind == "approval")
+                .expect("Pi confirm approval emitted");
+            assert!(
+                !crate::worker_approvals::is_design_tool_approval(event),
+                "Pi confirm title must not spoof design tool approval: {title}"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_configure_passes_cwd_and_mode_in_its_file() {
+        let cwd = Path::new("/tmp/pandacode-pi-cwd-test");
+        let mut command = Command::new("pi");
+        let _bridge = Bridge::configure(&mut command, "plan", cwd, None).unwrap();
+        let file = command
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| (k == "PANDACODE_PI_BRIDGE_FILE").then(|| PathBuf::from(v.unwrap())))
+            .expect("PANDACODE_PI_BRIDGE_FILE env must be set");
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(parsed["mode"], "plan");
+        assert_eq!(parsed["cwd"], cwd.to_string_lossy().as_ref());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_extension_plan_mode_enforces_cwd_symlink_and_sensitive_path_boundaries() {
+        let Some(node) = launch::find("node") else {
+            panic!("node must be available to verify pi-extension.mjs");
+        };
+        let base = Path::new("/tmp").join(format!("pandacode-pi-ext-test-{}", uuid::Uuid::new_v4()));
+        let proj = base.join("proj");
+        let src = proj.join("src");
+        let outside = base.join("outside");
+        let outside_sub = outside.join("sub");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::write(proj.join("safe.txt"), "ok").unwrap();
+        std::fs::write(src.join("main.ts"), "export {};").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(outside.join("plain.txt"), "outside-plain").unwrap();
+        std::os::unix::fs::symlink(&outside_sub, proj.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing_sub"), proj.join("dangling")).unwrap();
+
+        let ext_path = base.join("pi-extension.mjs");
+        std::fs::write(&ext_path, include_str!("pi-extension.mjs")).unwrap();
+
+        let script = r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const [extFile, projDir, outsideSecret] = process.argv.slice(1);
+const mod = await import(pathToFileURL(extFile).href);
+const { isSafePlanReadTool } = mod;
+const fakeHome = '/Users/Me';
+
+// 1. Safe in-cwd targets pass.
+assert.equal(isSafePlanReadTool('read', { path: 'safe.txt' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('read', { file_path: 'src/main.ts' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('read', { path: 'src/../safe.txt' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('grep', { pattern: 'export', path: 'src', glob: '*.ts' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('find', { path: 'src', pattern: '*.ts' }, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('ls', {}, projDir, fakeHome), true);
+assert.equal(isSafePlanReadTool('ls', { path: 'src' }, projDir, fakeHome), true);
+
+// 2. Sensitive paths, outside-cwd paths, symlink + `..` escapes, and bad flags fail closed.
+for (const [tool, input] of [
+  ['read', {}],
+  ['read', { path: '.env' }],
+  ['read', { path: '.env.local' }],
+  ['read', { path: 'prod.env' }],
+  ['read', { path: '.git/config' }],
+  ['read', { path: '~/.ssh/id_rsa' }],
+  ['read', { path: '~/.aws/credentials' }],
+  ['read', { path: '~/.gnupg/secring.gpg' }],
+  ['read', { path: '~/.local/share/ai.pandacode.app/secrets.json' }],
+  ['read', { path: '/etc/passwd' }],
+  ['read', { path: '/proc/self/environ' }],
+  ['read', { path: '../outside/plain.txt' }],
+  ['read', { path: 'link/../secret.txt' }],
+  ['read', { path: 'link/../plain.txt' }],
+  ['read', { path: 'link/../missing_secret.txt' }],
+  ['read', { path: 'link/../missing_plain.txt' }],
+  ['read', { path: 'dangling/../safe.txt' }],
+  ['grep', { pattern: 'x', path: '.git' }],
+  ['grep', { pattern: 'x', hidden: true }],
+  ['grep', { pattern: 'x', follow_symlinks: true }],
+  ['grep', { pattern: 'x', glob: '**/.env*' }],
+  ['grep', { pattern: 'x', targetDir: '/etc' }],
+  ['find', { pattern: '../**/*.ts' }],
+  ['find', { pattern: 'link/../*.txt' }],
+  ['ls', { path: 'link/..' }],
+  ['ls', { path: '.git' }],
+]) {
+  assert.equal(
+    isSafePlanReadTool(tool, input, projDir, fakeHome),
+    false,
+    `expected blocked: ${tool} ${JSON.stringify(input)}`
+  );
+}
+
+// 3. Remove outside/secret.txt so target is missing, and verify `link/../secret.txt` still fails.
+fs.unlinkSync(outsideSecret);
+assert.equal(isSafePlanReadTool('read', { path: 'link/../secret.txt' }, projDir, fakeHome), false);
+assert.equal(isSafePlanReadTool('read', { path: 'safe.txt' }, '', fakeHome), false);
+
+// 4. Exercise the real extension tool_call hook in Plan mode (no server URL -> names empty).
+const bridgeFile = `${projDir}/../bridge.json`;
+fs.writeFileSync(bridgeFile, JSON.stringify({ mode: 'plan', cwd: projDir }));
+process.env.PANDACODE_PI_BRIDGE_FILE = bridgeFile;
+const handlers = {};
+await mod.default({
+  registerTool() {},
+  on(name, fn) { handlers[name] = fn; },
+});
+assert.equal(process.env.PANDACODE_PI_BRIDGE_FILE, undefined, 'bridge env deleted');
+
+const allowedRes = await handlers.tool_call({ toolName: 'read', input: { path: 'src/main.ts' } }, {});
+assert.equal(allowedRes, undefined);
+
+const blockedTarget = await handlers.tool_call({ toolName: 'read', input: { path: 'link/../secret.txt' } }, {});
+assert.deepEqual(blockedTarget, { block: true, reason: 'This tool target is unavailable in Plan mode.' });
+
+const blockedEnv = await handlers.tool_call({ toolName: 'read', input: { path: '.env' } }, {});
+assert.deepEqual(blockedEnv, { block: true, reason: 'This tool target is unavailable in Plan mode.' });
+
+const blockedBash = await handlers.tool_call({ toolName: 'bash', input: { command: 'ls' } }, {});
+assert.deepEqual(blockedBash, { block: true, reason: 'This tool is unavailable in Plan mode.' });
+"#;
+
+        let output = std::process::Command::new(&node)
+            .args([
+                "--input-type=module",
+                "-e",
+                script,
+                "--",
+                &ext_path.to_string_lossy(),
+                &proj.to_string_lossy(),
+                &outside.join("secret.txt").to_string_lossy(),
+            ])
+            .output()
+            .expect("run node to test pi-extension.mjs");
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            output.status.success(),
+            "pi-extension.mjs plan-mode test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]

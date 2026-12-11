@@ -779,15 +779,24 @@ test('the title bar row keeps its on-screen height under interface zoom so it st
   await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
   const heights = () => page.evaluate(() => ['.workspace-header', '.sidebar>.brand'].map(selector => Math.round(document.querySelector(selector)!.getBoundingClientRect().height * 10) / 10));
-  // The conversation panel is inset 8px from the window's top, so its header is the title bar less
-  // 8px above and below: both rows centre on the same line as the window buttons.
+  // The frame gap is a native point, so the conversation panel sits 8pt inside the window's top at
+  // every interface size and its header is the title bar less 8pt above and below: both rows centre
+  // on the same line as the window buttons. The corner stays the card role, so it scales with the
+  // cards the panels hold instead of holding a point size.
   const middles = () => page.evaluate(() => ['.workspace-header', '.sidebar>.brand'].map(selector => { const box = document.querySelector(selector)!.getBoundingClientRect(); return Math.round((box.top + box.height / 2) * 10) / 10; }));
+  const frame = () => page.evaluate(() => { const style = getComputedStyle(document.querySelector('.main-pane')!); return [style.marginTop, style.borderTopLeftRadius].map(value => Math.round(parseFloat(value) * 100) / 100); });
   expect(await heights()).toEqual([39, 55]);
   expect(await middles()).toEqual([27.5, 27.5]);
-  // In the app, ⌘+ zooms the webview by --page-zoom; the row shrinks in CSS pixels by the same factor.
+  expect(await frame()).toEqual([8, 16]);
+  // In the app, ⌘+ zooms the webview by --page-zoom: CSS pixels shrink by that factor, points do not.
   await page.evaluate(() => document.documentElement.style.setProperty('--page-zoom', '1.25'));
-  expect(await heights()).toEqual([28, 44]);
+  expect((await heights()).map(value => Math.round(value * 1.25 * 10) / 10)).toEqual([39, 55]);
   expect(await middles()).toEqual([22, 22]);
+  expect(await frame()).toEqual([6.4, 16]);
+  await page.evaluate(() => document.documentElement.style.setProperty('--page-zoom', '1.6'));
+  expect(await frame()).toEqual([5, 16]);
+  await page.evaluate(() => document.documentElement.style.removeProperty('--page-zoom'));
+  expect(await frame()).toEqual([8, 16]);
 });
 
 for (const wallpaper of [false, true]) {
@@ -811,8 +820,10 @@ for (const wallpaper of [false, true]) {
         overflow: main.overflow,
       };
     });
+    // The scene (sky or wallpaper) lands after boot; until then the main pane keeps its solid fill.
+    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     const open_ = await shell();
-    expect(open_).toMatchObject({ mainRadius: '12px', mainBorder: '0px', inspectorRadius: '12px', mainTop: 8, mainBottom: 8, mainLeft: 0, inspectorTop: 8, inspectorRight: 8, inspectorBottom: 8, overflow: 'hidden' });
+    expect(open_).toMatchObject({ mainRadius: '16px', mainBorder: '0px', inspectorRadius: '16px', mainTop: 8, mainBottom: 8, mainLeft: 0, inspectorTop: 8, inspectorRight: 8, inspectorBottom: 8, overflow: 'hidden' });
     // The inspector is its own inset panel, a gap to the right of the main pane.
     expect(open_.gap).toBe(8);
     // The sidebar has no fill: it is the window frame's tone, which the panels sit on.
@@ -823,7 +834,6 @@ for (const wallpaper of [false, true]) {
     // The thread is a window: the main pane is clear over its scene (the sky, or the wallpaper); the inspector stays solid.
     expect(open_.main).toBe('rgba(0, 0, 0, 0)');
     expect(open_.inspector).not.toBe('rgba(0, 0, 0, 0)');
-    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     if (wallpaper) await expect(page.locator('.workspace')).toHaveAttribute('data-wallpaper');
 
     // Closed, the inspector fades out where it stood (out of the grid at once) and the pane takes the right inset.
@@ -873,7 +883,7 @@ test('layout preferences run the main pane full-bleed at the top left while the 
   await page.locator('#sidebar-toggle').click();
   await expect(page.locator('.sidebar')).toBeVisible();
   await expect.poll(async () => (await geometry()).top).toBe(8);
-  expect((await geometry()).radii).toEqual(['12px', '12px', '12px', '12px']);
+  expect((await geometry()).radii).toEqual(['16px', '16px', '16px', '16px']);
 });
 
 test('layout preferences hand focus to the inspector toggle when the inspector is closed from inside it', async ({ page }) => {
@@ -885,6 +895,118 @@ test('layout preferences hand focus to the inspector toggle when the inspector i
   await expect(page.locator('#inspector-toggle')).toBeFocused();
   await expect(page.locator('#inspector')).toBeHidden();
   await expect(page.locator('#inspector-toggle')).toBeFocused();
+});
+
+/** Horizontal overflow of the page and the shell grid (0 when everything fits the window). */
+const overflow = (page: Page) => page.evaluate(() => Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, (document.querySelector('.workspace') as HTMLElement).scrollWidth - (document.querySelector('.workspace') as HTMLElement).clientWidth));
+/** Thread rows whose box reaches into the floating action dock's column (it floats from 651px up). */
+const rowsUnderDock = (page: Page) => page.evaluate(() => {
+  const dock = document.querySelector('#action-dock')!.getBoundingClientRect();
+  return [...document.querySelectorAll<HTMLElement>('#transcript > *')].filter(row => {
+    const box = row.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && !['absolute', 'fixed'].includes(getComputedStyle(row).position) && box.right > dock.left;
+  }).map(row => row.className);
+});
+
+test('layout preferences never overflow the window or slide thread rows under the floating dock at narrow widths', async ({ page }) => {
+  await open(page);
+  await openInspector(page);
+  // A docked inspector narrows the thread: rows keep clear of the dock's lane.
+  for (const width of [1440, 1100, 1000]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(page.locator('#inspector')).toBeVisible();
+    await expect.poll(() => overflow(page)).toBe(0);
+    await expect.poll(() => rowsUnderDock(page)).toEqual([]);
+  }
+  // The browser view stays docked down to the shell's 920px overlay breakpoint, so it never covers the composer.
+  await openInspectorTab(page, 'Browser');
+  await page.getByRole('tab', { name: 'Browser', exact: true }).click();
+  await expect(page.locator('.workspace')).toHaveClass(/browser-open/);
+  await expect(page.locator('#inspector')).toHaveCSS('position', 'relative');
+  await expect.poll(() => overflow(page)).toBe(0);
+  const composer = (await page.locator('#composer').boundingBox())!, inspector = (await page.locator('#inspector').boundingBox())!;
+  expect(composer.x + composer.width).toBeLessThanOrEqual(inspector.x);
+  for (const width of [920, 800, 700, 500]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(() => overflow(page)).toBe(0);
+    if (width > 650) await expect.poll(() => rowsUnderDock(page)).toEqual([]);
+  }
+  // The overlay inspector of a narrow window floats inside it too.
+  await page.locator('#inspector-toggle').click();
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect.poll(() => overflow(page)).toBe(0);
+});
+
+test('layout preferences close the thread pane so the inspector fills the main area, and bring it back', async ({ page }) => {
+  await open(page);
+  await openInspector(page);
+  await prompt(page).fill('Draft kept while the thread is closed');
+  const workspace = page.locator('.workspace'), thread = page.locator('#main-pane');
+  // Hide thread sits in the dock beside the inspector toggle; Show thread in the inspector strip, only while it is closed.
+  const toggle = page.getByRole('toolbar', { name: 'Workspace actions' }).getByRole('button', { name: 'Hide thread', exact: true });
+  const show = page.locator('#inspector').getByRole('button', { name: 'Show thread', exact: true });
+  await expect(show).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-controls', 'main-pane');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toHaveAttribute('aria-keyshortcuts', 'Meta+\\ Control+\\');
+  await expect(toggle).toHaveAttribute('data-dock-tip', 'Hide thread (⌘ \\)');
+  await expect(page.locator('#action-dock [data-action]').nth(1)).toHaveId('thread-pane-toggle');
+  const sidebarBefore = await sidebarWidth(page);
+  await toggle.click();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(thread).toBeHidden();
+  await expect(show).toBeVisible();
+  await expect(show).toHaveAttribute('aria-controls', 'main-pane');
+  await expect(show).toHaveAttribute('aria-expanded', 'false');
+  await expect(show).toHaveAttribute('title', 'Show thread (⌘ \\)');
+  await expect(show).toBeFocused();
+  await expect(inspectorSeparator(page)).toBeHidden();
+  // The inspector spans the whole main area: from the sidebar's edge to the window's, past the 8px frame gaps.
+  const fills = async () => {
+    const sidebar = (await page.locator('.sidebar').boundingBox())!, inspector = (await page.locator('#inspector').boundingBox())!;
+    return [Math.round(inspector.x - sidebar.x - sidebar.width), Math.round(page.viewportSize()!.width - inspector.x - inspector.width)];
+  };
+  await expect.poll(fills).toEqual([8, 8]);
+  // The sidebar keeps its width: the wide inspector never squeezes it to its minimum.
+  expect(await sidebarWidth(page)).toBe(sidebarBefore);
+  // Kept across launches.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.task-item.selected')).toBeVisible();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(thread).toBeHidden();
+  // Show thread brings it back as it was, handing focus to the dock's toggle.
+  await show.click();
+  await expect(workspace).not.toHaveClass(/thread-closed/);
+  await expect(thread).toBeVisible();
+  await expect(show).toBeHidden();
+  await expect(page.locator('#thread-pane-toggle')).toBeFocused();
+  await expect(prompt(page)).toHaveValue('Draft kept while the thread is closed');
+  await expect(page.locator('#inspector')).toBeVisible();
+  // Hiding the inspector never leaves an empty window: the thread comes back and stays.
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await page.locator('#inspector .inspector-hide').click();
+  await expect(page.locator('#inspector')).toBeHidden();
+  await expect(workspace).not.toHaveClass(/thread-closed/);
+  await expect(thread).toBeVisible();
+  await page.keyboard.press('Meta+Shift+B');
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect(thread).toBeVisible();
+  // Closing the thread while the inspector is hidden opens the inspector to fill the area.
+  await page.keyboard.press('Meta+Shift+B');
+  await expect(page.locator('#inspector')).toBeHidden();
+  await page.keyboard.press('Meta+Backslash');
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  // A narrow window: the inspector fills the area in flow, never the floating overlay.
+  await page.setViewportSize({ width: 700, height: 800 });
+  await expect(page.locator('#inspector')).toBeHidden();
+  await expect(thread).toBeVisible();
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(page.locator('#inspector')).toHaveCSS('position', 'relative');
+  await expect.poll(fills).toEqual([8, 8]);
+  await expect.poll(() => overflow(page)).toBe(0);
 });
 
 // A window drag restyles and reflows every transcript row per step; rows off screen skip that

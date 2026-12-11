@@ -17,6 +17,52 @@ export type CouncilState = 'waiting' | 'reviewing' | 'dispatch' | 'fixing' | 'pa
 /** `accepted`: the user accepted this cycle's result (Council stays on). `notice`: a plain sentence for the user whenever `team.error`
  *  holds a Council refusal written for the lead (asking or paused), which is then never shown; null otherwise. */
 export interface CouncilStatus { state: CouncilState; round: number; lowest: number | null; target: number; stale: boolean; notice?: string | null }
+export type DesignPhase = 'philosophy' | 'system' | 'variation' | 'critique' | 'implement';
+export interface DesignModeConfig {
+  /** Distinct variation agents per exploration round (2-6, default 3). */
+  variations: number;
+  /** Multi-model exploration & philosophy refinement rounds before converging (1-5, default 2). */
+  rounds: number;
+  /** Implement the finalized design in project code before finishing (default true). */
+  implement: boolean;
+}
+export interface DesignSeat {
+  phase: DesignPhase;
+  round: number;
+  label?: string | null;
+}
+export type DesignModeStage = 'waiting' | 'philosophy' | 'exploring' | 'refining' | 'implementing' | 'complete' | 'accepted';
+export interface DesignModeStatus {
+  stage: DesignModeStage;
+  hasDesignDoc: boolean;
+  designDocValid: boolean;
+  designDocRefined: boolean;
+  hasTokens: boolean;
+  artboardCount: number;
+  hasCycleArtboards?: boolean;
+  round: number;
+  roundsCompleted: number;
+  roundsTarget: number;
+  variationsCompleted: number;
+  variationsTarget: number;
+  distinctModels: number;
+  modelsReady?: boolean;
+  implemented: boolean;
+  implementRequired: boolean;
+  skippedToImplement?: boolean;
+  notice?: string | null;
+}
+
+/** Snapshot returned by the document-only DESIGN.md IPC commands. */
+export interface DesignDocPayload {
+  checkoutId?: string;
+  hasDesignDoc: boolean;
+  designDoc?: string;
+  designDocModified: number;
+  designDocValid: boolean;
+  designDocUnverified: boolean;
+  designDocWarning?: string;
+}
 export interface TeamConfig {
   /** The task's own model leads and picks each worker's model (from `workers`, a roster of
    * installed models, or as the prompt asks). Configured teams name fixed worker profiles. */
@@ -41,6 +87,8 @@ export interface TeamConfig {
   leadGuidance?: string | null;
   /** Independent reviewers score the work until they all reach the target. Off on each new thread. */
   council?: CouncilConfig | null;
+  /** Structured multi-model design workflow: DESIGN.md & tokens, parallel variations, philosophy refinement, then code. */
+  designMode?: DesignModeConfig | null;
 }
 export type ModelSelection = Pick<WorkerProfile, 'provider' | 'model' | 'reasoningEffort'>;
 export interface TeamSetup { architect: ModelSelection; config: TeamConfig }
@@ -87,12 +135,14 @@ export interface TeamWorker extends WorkerProfile {
   startedAt?: number | null;
   dependsOn: string[];
   files: string[];
+  filesTruncated?: boolean;
   /** Advisory no-edit assignment; legacy workers reserve their declared edit scope. */
   readOnly?: boolean;
   attempt: number;
   abandoned?: boolean;
   checkpoint?: WorkerCheckpoint | null;
   council?: CouncilSeat | null;
+  design?: DesignSeat | null;
   /** When a writing run last started or ended; 0 or absent for one that never ran. */
   wroteAt?: number;
   createdAt: number;
@@ -117,11 +167,17 @@ export interface TeamSnapshot {
   councilSince?: number;
   /** Native's reading, the only source of the council's state: the webview never derives it (a host that sends none reads as waiting). */
   councilStatus?: CouncilStatus | null;
+  /** When the user's latest design cycle began: design workers created before it belong to an earlier cycle. */
+  designSince?: number;
+  /** Native's reading of Design Mode progress; the webview never derives gate state. */
+  designStatus?: DesignModeStatus | null;
   updatedAt: number;
 }
 /** The note on a team whose failed lead turn PandaCode is retrying. */
 export const LEAD_RETRY = /^The lead's turn failed:/;
 export const teamActive = (team?: TeamSnapshot | null): boolean => team?.status === 'running' || team?.status === 'waiting';
+/** One definition of a worker still at work (unknown counts as active): only such a worker can need the user. */
+export const workerActive = (worker?: TeamWorker | null): boolean => !worker || (!worker.abandoned && ['running', 'waiting', 'parked', 'queued'].includes(worker.status));
 /** The reset a working team's retry is waiting for, while it is still ahead. A paused or stopped team retries nothing. */
 export const teamHeldUntil = (team?: TeamSnapshot | null, now = Date.now()): number | null => {
   const until = team?.leadFailure?.heldUntil;

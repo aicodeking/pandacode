@@ -1,7 +1,7 @@
 import './agent-input.css';
 import { call } from './bridge';
-import { richMarkdown, type RichContext } from './rich-markdown';
-import type { AgentInputResponse, AgentQuestion } from './types';
+import type { RichContext } from './rich-markdown';
+import type { AgentInputResponse, AgentQuestion, Session } from './types';
 
 export interface AgentInput { element: HTMLFormElement; dispose(): void; }
 type ObjectValue = Record<string, unknown>;
@@ -13,8 +13,16 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', con
   const result = document.createElement(tag); result.className = className; result.textContent = content; return result;
 }
 
+export async function readAgentImageCheckout(sessionId: string, projectId?: string): Promise<string> {
+  const owner = projectId ?? (await call<Session>('get_task', { sessionId })).projectId;
+  if (!owner) throw new Error('This task has no local checkout.');
+  const checkoutId = await call<string>('workspace_checkout_id', { projectId: owner, sessionId });
+  if (!checkoutId) throw new Error('Could not verify the task checkout.');
+  return checkoutId;
+}
+
 /** One retained form per request; answers stay local and are never written to storage. */
-export function createAgentInput(sessionId: string, requestId: string, data: unknown, resolved: () => void, remote = false): AgentInput {
+export function createAgentInput(sessionId: string, requestId: string, data: unknown, resolved: () => void, remote = false, readCheckout = () => readAgentImageCheckout(sessionId)): AgentInput {
   const request = object(data) ? data : {};
   const element = node('form', 'agent-input');
   element.dataset.requestId = requestId;
@@ -34,7 +42,12 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
   let response: () => AgentInputResponse;
   const fail = (message: string) => { error.textContent = message; error.hidden = false; };
   // Questions may carry Markdown, images from this task's workspace, charts and HTML views.
-  const richContext: RichContext = { image: path => call<string>(remote ? 'remote_workspace_image' : 'workspace_image', { sessionId, path }) };
+  let checkout: Promise<string> | undefined;
+  const richContext: RichContext = { image: async path => {
+    if (remote) return call<string>('remote_workspace_image', { sessionId, path });
+    const expectedCheckout = await (checkout ??= readCheckout());
+    return call<string>('workspace_image', { sessionId, path, expectedCheckout });
+  } };
 
   try {
     if (request.kind === 'questions') {
@@ -110,7 +123,7 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
 /** Renders Markdown into `target`, keeping the plain text if rendering fails. */
 function rich(target: HTMLElement, source: string, context: RichContext): void {
   target.textContent = source;
-  void richMarkdown(target, source, context).catch(() => { target.textContent = source; });
+  void import('./rich-markdown').then(({ richMarkdown }) => richMarkdown(target, source, context)).catch(() => { target.textContent = source; });
 }
 
 function renderQuestion(host: HTMLElement, question: AgentQuestion, context: RichContext): () => string[] {

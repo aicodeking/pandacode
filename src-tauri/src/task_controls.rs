@@ -253,8 +253,12 @@ pub(super) async fn set_task_preference(
     if state.store.lock().map_err(|e| e.to_string())?.session(&session_id)?.provider == "claude" {
         // Claude reads fast mode at launch, so the choice applies from the next turn.
         let delta = json!({"serviceTier": claude_tier(request)?});
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        return save_preference(&store, &session_id, &delta);
+        let session = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            save_preference(&store, &session_id, &delta)?
+        };
+        crate::providers::discard_warm_agent(&session_id);
+        return Ok(session);
     }
     let running = state
         .agents
@@ -309,10 +313,8 @@ fn save_preference(store: &Store, sid: &str, delta: &Value) -> Result<Session> {
     let settings = merge_preference(store.session(sid)?.codex_settings, delta)?;
     store
         .db
-        .execute(
-            "UPDATE sessions SET codex_settings=?2 WHERE id=?1",
-            rusqlite::params![sid, settings.to_string()],
-        )
+        .prepare_cached("UPDATE sessions SET codex_settings=?2 WHERE id=?1")
+        .and_then(|mut update| update.execute(rusqlite::params![sid, settings.to_string()]))
         .map_err(|e| e.to_string())?;
     store.session(sid)
 }
@@ -382,6 +384,7 @@ impl TaskLease {
                     .into(),
             );
         }
+        crate::refuse_worktree_op(sid)?;
         {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             crate::architect::check_manual(&store, sid)?;
@@ -410,6 +413,24 @@ impl Drop for TaskLease {
     }
 }
 
+pub(crate) fn fork_saved_task(
+    store: &std::sync::Mutex<Store>,
+    session_id: &str,
+    message_id: i64,
+    exclusive: bool,
+) -> Result<Session> {
+    let _mode_gate = crate::task_mode_gate::write();
+    let paths = {
+        let store = store.lock().map_err(|error| error.to_string())?;
+        let source = store.session(session_id)?;
+        store.message_content(session_id, message_id)?;
+        store.workspace_paths(&source.project_id, Some(session_id))?
+    };
+    Store::resolve_workspace_paths(paths)?;
+    let store = store.lock().map_err(|error| error.to_string())?;
+    crate::conversation_fork::copy(&store, session_id, message_id, exclusive)
+}
+
 #[tauri::command]
 pub(super) async fn fork_session_at_message(
     app: tauri::AppHandle,
@@ -420,12 +441,7 @@ pub(super) async fn fork_session_at_message(
 ) -> Result<Session> {
     let store = state.store.clone();
     let task = blocking(move || {
-        let store = store.lock().map_err(|e| e.to_string())?;
-        if exclusive == Some(true) {
-            crate::conversation_fork::before_message(&store, &session_id, message_id)
-        } else {
-            crate::conversation_fork::at_message(&store, &session_id, message_id)
-        }
+        fork_saved_task(&store, &session_id, message_id, exclusive.unwrap_or(false))
     })
     .await?;
     let _ = app.emit("sessions-changed", ());
@@ -481,7 +497,7 @@ async fn fork_codex(state: &AppState, session_id: String, remote_id: Option<Stri
     } else {
         Vec::new()
     };
-    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let store = crate::task_mode_gate::write_then_lock(&state.store)?;
     if adopting {
         if let Some(existing) = existing_codex_task(&store, &fork.id)? {
             return store.session(&existing);
@@ -507,8 +523,8 @@ async fn fork_codex(state: &AppState, session_id: String, remote_id: Option<Stri
         &mode,
     )?;
     store.db.execute("UPDATE sessions SET resume_id=?2,worktree_path=?3,reasoning_effort=?4,title=?5,codex_settings=?6,task_stage='in_progress' WHERE id=?1",rusqlite::params![task.id,fork.id,source.worktree_path,fork.reasoning_effort.or(source.reasoning_effort),if adopting {"Resumed Codex task".into()}else{format!("{} (fork)",source.title).chars().take(200).collect::<String>()},source.codex_settings.map(|v|v.to_string())]).map_err(|e|e.to_string())?;
-    for (role, content) in history {
-        store.message(&task.id, &role, &content)?;
+    for (role, content) in &history {
+        store.message(&task.id, role, content)?;
     }
     if !adopting {
         copy_task_messages(&store, &source.id, &task.id)?;
@@ -524,7 +540,13 @@ pub(crate) fn copy_task_messages(store: &Store, source: &str, target: &str) -> R
     if source == target {
         return Err("A task cannot be forked into itself.".into());
     }
-    let mut query = store.db.prepare("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id").map_err(|e|e.to_string())?;
+    // One transaction for the whole copy, unless the caller already holds one.
+    store.in_transaction(|| copy_task_message_rows(store, source, target))
+}
+
+fn copy_task_message_rows(store: &Store, source: &str, target: &str) -> Result<()> {
+    let mut query = store.db.prepare_cached("SELECT id,role,content,created_at,turn_duration_ms FROM messages WHERE session_id=?1 ORDER BY id").map_err(|e|e.to_string())?;
+    let mut insert = store.db.prepare_cached("INSERT INTO messages(session_id,role,content,created_at,turn_duration_ms) VALUES(?1,?2,?3,?4,?5)").map_err(|e|e.to_string())?;
     let messages = query
         .query_map([source], |row| {
             Ok((
@@ -536,24 +558,24 @@ pub(crate) fn copy_task_messages(store: &Store, source: &str, target: &str) -> R
             ))
         })
         .map_err(|e| e.to_string())?;
+    // Team facts for legacy prompts are read at most once for the whole copy, as in a fork.
+    let mut legacy = crate::architect::internal_turns::LegacyScan::new(&store.db, source);
     for message in messages {
         let (id, mut role, mut content, created_at, duration) =
             message.map_err(|e| e.to_string())?;
         if role == "user" {
-            if let Some(kind) =
-                crate::architect::internal_turns::legacy_kind(store, source, id, &content)?
-            {
+            if let Some(kind) = legacy.kind(id, &content)? {
                 content = crate::architect::internal_turns::encode(kind, &content)?;
                 role = "coordination".into();
             }
         }
-        store.db.execute("INSERT INTO messages(session_id,role,content,created_at,turn_duration_ms) VALUES(?1,?2,?3,?4,?5)",rusqlite::params![target,role,content,created_at,duration]).map_err(|e|e.to_string())?;
+        insert.execute(rusqlite::params![target,role,content,created_at,duration]).map_err(|e|e.to_string())?;
     }
     Ok(())
 }
 
 fn existing_codex_task(store: &Store, remote_id: &str) -> Result<Option<String>> {
-    store.db.query_row("SELECT id FROM sessions WHERE provider='codex' AND resume_id=?1 ORDER BY updated_at DESC LIMIT 1",[remote_id],|row|row.get(0)).optional().map_err(|e|e.to_string())
+    store.db.prepare_cached("SELECT id FROM sessions WHERE provider='codex' AND resume_id=?1 ORDER BY updated_at DESC LIMIT 1").and_then(|mut query|query.query_row([remote_id],|row|row.get(0)).optional()).map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -571,24 +593,52 @@ pub(super) async fn archive_codex_task(
         )
         .await?;
     }
-    state
-        .store
+    mark_archived(&state.store, &session_id)
+}
+
+fn mark_archived(store: &Mutex<Store>, session_id: &str) -> Result<()> {
+    let _gate = crate::task_mode_gate::write();
+    store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(&session_id, None, Some(true), None, None)
+        .update(session_id, None, Some(true), None, None)
 }
 
 #[tauri::command]
 pub(super) async fn export_task(state: State<'_, AppState>, session_id: String) -> Result<String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    let task = store.session(&session_id)?;
+    export_task_text(&store, &session_id)
+}
+
+/// The raw error text of a saved `turn_failure` envelope (version 1, lib.rs
+/// `turn_failure_content`), or `None` for anything else: plain rows, malformed JSON, another
+/// version. Mirrors the window's reader (src/thread-errors.ts `parseTurnFailure`).
+fn turn_failure_text(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        version: u32,
+        text: &'a str,
+    }
+    let envelope = serde_json::from_str::<Envelope>(trimmed).ok()?;
+    (envelope.kind == "turn_failure" && envelope.version == 1).then_some(envelope.text)
+}
+
+fn export_task_text(store: &Store, session_id: &str) -> Result<String> {
+    const MAX_EXPORT: usize = 8 * 1024 * 1024;
+    let task = store.session(session_id)?;
     let mut output = format!("# {}\n\n", task.title);
     let mut query = store
         .db
-        .prepare("SELECT id,role,content FROM messages WHERE session_id=?1 ORDER BY id")
+        .prepare_cached("SELECT id,role,content FROM messages WHERE session_id=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = query
-        .query_map([&session_id], |r| {
+        .query_map([session_id], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -599,18 +649,85 @@ pub(super) async fn export_task(state: State<'_, AppState>, session_id: String) 
     for row in rows {
         let (id, role, content) = row.map_err(|e| e.to_string())?;
         let (role, content, _) = crate::architect::internal_turns::project_text(
-            &store,
-            &session_id,
+            store,
+            session_id,
             id,
             &role,
             &content,
         )?;
-        if output.len() + content.len() > 8 * 1024 * 1024 {
+        // A classified failure's error row saves the `turn_failure` envelope (lib.rs
+        // `turn_failure_content`); the export carries its raw text — what the window reads off
+        // the row (src/thread-errors.ts `parseTurnFailure`) — not the one-line JSON.
+        let content = if role == "error" {
+            turn_failure_text(&content).unwrap_or(&content)
+        } else {
+            &content
+        };
+        let section = format!("## {role}\n\n{content}\n\n");
+        if output.len() + section.len() > MAX_EXPORT {
             return Err("This transcript exceeds the 8 MiB export limit.".into());
         }
-        output.push_str(&format!("## {role}\n\n{content}\n\n"));
+        output.push_str(&section);
     }
+    store.append_model_export(session_id, &mut output, MAX_EXPORT)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod model_export_tests {
+    use super::*;
+
+    #[test]
+    fn export_separates_requested_and_reported_models_for_this_task_and_its_workers() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+        let worker = store.create_session(&project.id, "codex", "default", "auto").unwrap();
+        let unrelated = store.create_session(&project.id, "claude", "another-model", "auto").unwrap();
+        store.db.execute(
+            "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES (?1,'reviewer',?2)",
+            [&lead.id, &worker.id],
+        ).unwrap();
+        let turn = store.insert_message(&lead.id, "user", "Lead prompt").unwrap();
+        let review = store.insert_message(&worker.id, "coordination", "Review request").unwrap();
+        let other = store.insert_message(&unrelated.id, "user", "Unrelated prompt").unwrap();
+        store.record_requested_model(turn, "claude", "sonnet", Some("high")).unwrap();
+        store.record_reported_model(turn, "claude-sonnet-5-5").unwrap();
+        store.record_requested_model(review, "codex", "default", None).unwrap();
+        store.record_requested_model(other, "claude", "another-model", None).unwrap();
+        let export = export_task_text(&store, &lead.id).unwrap();
+        assert!(export.contains("## Model selections"));
+        assert!(export.contains("Lead · `claude` · requested `sonnet` · reported `claude-sonnet-5-5` · effort `high`"));
+        assert!(export.contains("Worker `reviewer` · `codex` · requested `default` · model unreported"));
+        assert!(!export.contains("another-model"));
+        assert!(!export.contains("Review request"));
+        assert!(export_task_text(&store, &worker.id).unwrap().contains("Worker `reviewer`"));
+        store.db.execute("DELETE FROM messages WHERE id=?1", [review]).unwrap();
+        assert!(!export_task_text(&store, &lead.id).unwrap().contains("reviewer"));
+    }
+
+    #[test]
+    fn export_unwraps_a_failed_turns_envelope_and_keeps_plain_rows() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
+        let text = "API Error: 529 Overloaded";
+        let envelope = serde_json::json!({
+            "type": "turn_failure",
+            "version": 1,
+            "failure": "transient",
+            "text": text,
+        })
+        .to_string();
+        store.insert_message(&task.id, "error", &envelope).unwrap();
+        store.insert_message(&task.id, "error", "prompt is too long").unwrap();
+        store.insert_message(&task.id, "assistant", "Working on it").unwrap();
+        let export = export_task_text(&store, &task.id).unwrap();
+        assert!(export.contains(text), "a classified failure exports its raw text");
+        assert!(!export.contains("turn_failure"), "the envelope JSON must not leak into the export");
+        assert!(export.contains("prompt is too long"), "a plain error row exports as itself");
+        assert!(export.contains("Working on it"), "other rows are unchanged");
+    }
 }
 
 #[tauri::command]
@@ -632,6 +749,48 @@ pub(super) async fn save_task_export(
         return Err("Choose a regular file for the export.".into());
     }
     let text = export_task(state, session_id).await?;
+    blocking(move || std::fs::write(path, text).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+pub(super) async fn export_debug_bundle(
+    state: State<'_, AppState>,
+    session_id: String,
+    note: Option<String>,
+    include_output: Option<bool>,
+    include_changes: Option<bool>,
+) -> Result<String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let options = crate::debug_bundle::Options {
+        note,
+        include_output: include_output.unwrap_or(true),
+        include_changes: include_changes.unwrap_or(true),
+    };
+    crate::debug_bundle::build(&store, &session_id, &options)
+}
+
+#[tauri::command]
+pub(super) async fn save_debug_bundle(
+    state: State<'_, AppState>,
+    session_id: String,
+    note: Option<String>,
+    include_output: Option<bool>,
+    include_changes: Option<bool>,
+    path: String,
+) -> Result<()> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute()
+        || !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("md" | "txt")
+        )
+    {
+        return Err("Choose a Markdown or text file for the export.".into());
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
+        return Err("Choose a regular file for the export.".into());
+    }
+    let text = export_debug_bundle(state, session_id, note, include_output, include_changes).await?;
     blocking(move || std::fs::write(path, text).map_err(|e| e.to_string())).await
 }
 
@@ -679,42 +838,72 @@ pub(super) async fn start_harness_terminal(
             ensure_console_goal_inactive(goal.as_ref())?;
         }
     }
+    // Stop any lingering ACP process (e.g. `agy acp`) before opening an interactive console so
+    // the resumed CLI does not contend on the harness's SQLite/conversation store.
+    crate::providers::end_lingering(&session_id).await;
     blocking(move || {
-        let active = crate::run_requests::lock_agents(&lease.agents).map_err(|error| error.to_string())?;
-        if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
-            return Err("PandaCode is shutting down.".into());
-        }
-        if active
-            .get(&session_id)
-            .is_none_or(|agent| agent.run_id != lease.run_id)
-            || terminal::harness_running(&terms, &session_id)?
-        {
+        // Prepare the checkout pin and harness command before acquiring any global lock.
+        let expected_paths = {
+            let db = store.lock().map_err(|error| error.to_string())?;
+            let current = verify_console_task(&db, &task)?;
+            ensure_console_goal_inactive(current.goal_state.as_ref())?;
+            db.workspace_paths(&current.project_id, Some(&session_id))?
+        };
+        if Store::resolve_workspace_paths(expected_paths.clone())? != cwd {
             return Err(
-                "This task changed ownership while its console was opening. Try again.".into(),
+                "This task changed checkout while its console was opening. Try again.".into(),
             );
         }
-        let current = {
-            let db = store.lock().map_err(|error| error.to_string())?;
-            verify_console_task(&db, &task)?
-        };
-        ensure_console_goal_inactive(current.goal_state.as_ref())?;
-        // Keep the reservation until the terminal is in the registry. The new
-        // console becomes its owner before the lease releases the agent slot.
-        terminal::start_harness(
-            app,
-            terms,
-            &cwd,
-            terminal::HarnessContext {
+        let pinned = crate::checkout::open_checkout_dir(&cwd)?;
+        let cmd = terminal::prepare_harness_command(
+            &terminal::HarnessContext {
                 session_id: &session_id,
-                provider: &current.provider,
-                resume_id: current.resume_id.as_deref(),
-                model: Some(&current.model),
-                reasoning_effort: current.reasoning_effort.as_deref(),
-                mode: &current.mode,
+                provider: &task.provider,
+                resume_id: task.resume_id.as_deref(),
+                model: Some(&task.model),
+                reasoning_effort: task.reasoning_effort.as_deref(),
+                mode: &task.mode,
             },
-            cols,
-            rows,
-        )
+            &cwd,
+        )?;
+        // Register the pending live harness under a brief `agents` -> `task_mode_gate::write`
+        // -> `store` -> `terms` -> `LIVE_HARNESSES` critical section so Connect fail-closes
+        // immediately with zero TOCTOU window, then drop every global lock before spawning
+        // the PTY or verifying the child's cwd.
+        let reserved = {
+            let active = crate::run_requests::lock_agents(&lease.agents)
+                .map_err(|error| error.to_string())?;
+            if app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
+                return Err("PandaCode is shutting down.".into());
+            }
+            if active
+                .get(&session_id)
+                .is_none_or(|agent| agent.run_id != lease.run_id)
+            {
+                return Err(
+                    "This task changed ownership while its console was opening. Try again.".into(),
+                );
+            }
+            crate::refuse_worktree_op(&session_id)?;
+            let _mode_gate = crate::task_mode_gate::write();
+            let current = {
+                let db = store.lock().map_err(|error| error.to_string())?;
+                let current = verify_console_task(&db, &task)?;
+                ensure_console_goal_inactive(current.goal_state.as_ref())?;
+                let paths = db.workspace_paths(&current.project_id, Some(&session_id))?;
+                if paths != expected_paths {
+                    return Err(
+                        "This task changed checkout while its console was opening. Try again."
+                            .into(),
+                    );
+                }
+                current
+            };
+            terminal::reserve_live_harness(&terms, &session_id, &current.mode, &cwd, pinned)?
+        };
+        // Keep the task lease alive until the terminal is in the registry, with no global
+        // locks held across PTY spawn, `verify_child_cwd`, or error-path kill/reap.
+        terminal::start_reserved_harness(app, terms, &cwd, cmd, reserved, cols, rows)
     })
     .await
 }
@@ -729,7 +918,11 @@ fn console_task(state: &AppState, session_id: &str) -> Result<(TaskLease, Sessio
     if crate::context_recovery::pending(&db, &task)? {
         return Err(crate::context_recovery::RECOVERY_REQUIRED.into());
     }
-    let cwd = db.workspace_root(&task.project_id, Some(session_id))?;
+    let paths = db.workspace_paths(&task.project_id, Some(session_id))?;
+    drop(db);
+    let cwd = Store::resolve_workspace_paths(paths)?;
+    // The lease already owns this conversation. Retire its spare before the console can resume it.
+    crate::providers::discard_warm_agent(session_id);
     Ok((lease, task, cwd))
 }
 
@@ -769,6 +962,55 @@ mod command_tests {
             shutdown: AtomicU8::new(0),
         }
     }
+    #[test]
+    fn archive_waits_for_design_mutation_authorization() {
+        let state = state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            store
+                .create_session(&project.id, "codex", "default", "ask")
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let gate = crate::task_mode_gate::read();
+            let (started, ready) = std::sync::mpsc::channel();
+            let (finished, result) = std::sync::mpsc::channel();
+            let store = &state.store;
+            let session_id = &task.id;
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                finished.send(mark_archived(store, session_id)).unwrap();
+            });
+            ready.recv().unwrap();
+            assert!(matches!(
+                result.recv_timeout(std::time::Duration::from_millis(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(
+                !state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .session(&task.id)
+                    .unwrap()
+                    .archived
+            );
+            drop(gate);
+            worker.join().unwrap();
+            result.recv().unwrap().unwrap();
+        });
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .session(&task.id)
+                .unwrap()
+                .archived
+        );
+    }
+
     /// A team with one worker session in full access under an "ask" lead.
     fn worker_state() -> (AppState, String, String) {
         let state = state();
@@ -803,6 +1045,21 @@ mod command_tests {
         assert!(error.contains("managed by its architect"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_console_ownership_discards_the_warm_spare_and_pending_prewarm() {
+        let state = state();
+        let task = {
+            let store = state.store.lock().unwrap();
+            let project = store.add_project(&std::env::temp_dir()).unwrap();
+            store.create_session(&project.id, "claude", "default", "ask").unwrap()
+        };
+        crate::providers::test_archive_discards_warm_spare(&task.id, || {
+            let (_lease, leased, _) = console_task(&state, &task.id).unwrap();
+            assert_eq!(leased.id, task.id);
+        }).await;
+    }
+
     #[tokio::test]
     async fn a_worker_session_cannot_be_forked_into_a_users_task() {
         let (state, _lead, worker) = worker_state();
@@ -810,6 +1067,30 @@ mod command_tests {
         assert!(error.contains("managed by its architect"), "{error}");
         let tasks: i64 = state.store.lock().unwrap().db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(tasks, 2, "no new task was created");
+    }
+
+    #[test]
+    fn live_full_console_refuses_a_mode_change_or_worktree_attach() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store
+            .create_session(&project.id, "codex", "default", "full")
+            .unwrap();
+        let live = terminal::register_test_harness(&task.id, "full", Path::new(&project.path));
+        let mode = || store.update(&task.id, None, None, None, Some("ask".into()));
+        {
+            let _gate = crate::task_mode_gate::write();
+            assert!(mode().unwrap_err().contains("Close the harness console"));
+            assert!(store
+                .attach_canonical_worktree(&task.id, Path::new(&project.path), "test")
+                .unwrap_err()
+                .contains("Close the harness console"));
+            assert_eq!(store.session(&task.id).unwrap().mode, "full");
+        }
+        drop(live);
+        let _gate = crate::task_mode_gate::write();
+        mode().unwrap();
+        assert_eq!(store.session(&task.id).unwrap().mode, "ask");
     }
 
     #[test]

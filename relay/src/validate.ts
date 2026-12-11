@@ -8,7 +8,24 @@ export interface DeviceInput {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CONTROL = /[\u0000-\u001f\u007f]/;
+/**
+ * Characters a device name or platform may not hold: C0 and C1 controls (U+0000-U+001F, U+007F-U+009F) and the
+ * bidi/format controls that can reorder or hide text where it is shown (U+061C ALM, U+200E LRM, U+200F RLM,
+ * U+202A-U+202E embeddings and overrides, U+2066-U+2069 isolates). An approval page or an admin listing that
+ * shows "evil\u202Eyppah" must not read as another device's name.
+ */
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const CONTROL_ALL = new RegExp(CONTROL.source, "g");
+
+/** Whether `s` holds a character `parseDevice` refuses in a name or platform. */
+export const hasUnsafeText = (s: string): boolean => CONTROL.test(s);
+
+/**
+ * `s` for a terminal or log line: every character `parseDevice` refuses becomes a visible `\u{XXXX}`, so a
+ * record stored before this check (or any other untrusted text) cannot reorder or hide what is printed.
+ */
+export const displayText = (s: unknown): string =>
+  String(s ?? "").replace(CONTROL_ALL, (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}}`);
 
 export const isUuid = (v: unknown): v is string => typeof v === "string" && UUID.test(v);
 

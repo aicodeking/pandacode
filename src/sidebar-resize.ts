@@ -64,7 +64,11 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
   }
 
   function refreshConstraints(): void {
-    const unavailable = sidebar.hidden || (!right && (compact.matches || workspace.classList.contains('board-view')));
+    // Design Studio Full View covers both tracks: its handles go inert, so the widths come back untouched on Escape.
+    // A closed thread pane (thread-pane.ts) leaves the inspector the flexible column: nothing to trade its width with.
+    const unavailable = sidebar.hidden || workspace.classList.contains('design-studio-full')
+      || (right && workspace.classList.contains('thread-closed'))
+      || (!right && (compact.matches || workspace.classList.contains('board-view')));
     separator.hidden = unavailable;
     if (unavailable && drag) finishDrag(false);
     if (unavailable) return;
@@ -73,7 +77,7 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
     const conversationMinimum = parseFloat(style.getPropertyValue('--conversation-min-width')) || 420;
     const defaultWidth = parseFloat(style.getPropertyValue('--sidebar-default-width')) || 235;
     let inspectorWidth = 0;
-    if (inspector && !inspector.hidden && (right || !workspace.classList.contains('inspector-closed'))) {
+    if (inspector && !inspector.hidden && !workspace.classList.contains('thread-closed') && (right || !workspace.classList.contains('inspector-closed'))) {
       const inspectorStyle = getComputedStyle(inspector);
       if (inspectorStyle.display !== 'none' && inspectorStyle.position !== 'absolute') inspectorWidth = trackWidth(inspector);
     }
@@ -102,8 +106,11 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
     refreshConstraints();
   }
 
+  /** Hidden, or under Design Studio Full View (checked directly too: the class observer runs a microtask later). */
+  const inert = () => separator.hidden || workspace.classList.contains('design-studio-full');
+
   function pointerDown(event: PointerEvent): void {
-    if (event.button !== 0 || !event.isPrimary || separator.hidden || drag) return;
+    if (event.button !== 0 || !event.isPrimary || inert() || drag) return;
     event.preventDefault();
     refreshConstraints();
     drag = { id: event.pointerId, startX: event.clientX, startWidth: trackWidth(sidebar), moved: false };
@@ -128,7 +135,7 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
   }
 
   function keyDown(event: KeyboardEvent): void {
-    if (separator.hidden || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (inert() || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === 'Escape' && drag) {
       event.preventDefault();
       finishDrag(false);
@@ -147,7 +154,7 @@ export function initializeSidebarResizing(workspace: HTMLElement, sidebar: HTMLE
   }
 
   function reset(): void {
-    if (separator.hidden) return;
+    if (inert()) return;
     finishDrag(false);
     preferredWidth = undefined;
     persist();

@@ -1,19 +1,47 @@
 // Warm paths for the inspector's Changes view: the viewer module, its worker pool and
-// themes start after the app's first paint, and the pool warms the grammars of the
-// files in the current git status first. The patch splitting here is shared with
-// mounting, so every viewer derives the same pool cache keys.
+// themes start only on real intent (preloadDiffsWhenWanted: a diff target hovered or focused, or
+// preloadDiffsAfterPaint when a diff or code view is about to mount), never on a timer or because a
+// panel is visible: the engine (worker JSC heap, Shiki WASM, grammars) costs hundreds of MB in
+// WebContent. diff-viewer retires it again once no diff or code view has been mounted for a while,
+// and forgets this preload so the next intent starts it afresh. The patch splitting here is shared
+// with mounting, so every viewer derives the same pool cache keys.
 
 let preloaded: Promise<unknown> | undefined;
-/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once. */
+/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once per engine life. */
 export function preloadDiffs(): Promise<unknown> {
   preloaded ??= import('./diff-viewer').then(viewer => viewer.preloadDiffViewer()).catch(() => { preloaded = undefined; });
   return preloaded;
 }
+/** Called by diff-viewer when it retires the engine: the next intent or mount starts a new one. */
+export function forgetDiffPreload(): void { preloaded = undefined; }
 
+let afterPaint = false;
 /** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
 export function preloadDiffsAfterPaint(): void {
-  if (preloaded) return;
-  requestAnimationFrame(() => setTimeout(() => void preloadDiffs(), 0));
+  if (preloaded || afterPaint) return;
+  afterPaint = true;
+  requestAnimationFrame(() => setTimeout(() => { afterPaint = false; void preloadDiffs(); }, 0));
+}
+
+/** Pointing at or focusing one of these is a diff about to be opened: change rows, Open diff, the Changes tab. */
+export const DIFF_INTENT = '.turn-changes, [data-action="open-turn-diff"], [data-action="tab-changes"], .cv-file, .change-review-files';
+let watching: Pick<Document, 'addEventListener'> | undefined;
+
+/**
+ * Starts the engine only when a diff is likely: something matching DIFF_INTENT is hovered or
+ * focused (keyboard focus counts). The listeners stay for the app's life, so intent after the engine
+ * retired starts it again. There is no idle preload: a diff opened without any intent still renders,
+ * since mounting starts the engine itself.
+ */
+export function preloadDiffsWhenWanted(doc: Pick<Document, 'addEventListener'> = document): void {
+  if (watching === doc) return;
+  watching = doc;
+  const near = (event: Event) => {
+    if (preloaded || afterPaint) return;
+    if ((event.target as Element | null)?.closest?.(DIFF_INTENT)) preloadDiffsAfterPaint();
+  };
+  doc.addEventListener('pointerover', near, { passive: true });
+  doc.addEventListener('focusin', near);
 }
 
 let changedNames: string[] = [];

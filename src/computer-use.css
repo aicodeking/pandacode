@@ -1,9 +1,9 @@
 /* Computer use: Settings → Tools → Computer use, the per-app approval prompt and the handoff panel. Imported by
-   computer-approval.ts and computer-handoff.ts, which main.ts loads at startup, so the prompt is styled the first time it opens. */
+   computer-approval.ts, computer-handoff.ts and computer-busy.ts, which main.ts loads lazily at startup; the styles arrive with them. */
 
 /* Settings */
 .computer-settings-body>*+*{margin-top:12px}
-.computer-unsupported,.computer-apps-empty{margin:0;font-size:var(--ds-text-sub);color:var(--muted)}
+.computer-unsupported,.computer-apps-empty{margin:0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
 .computer-unsupported{padding:0 var(--ds-row-pad-x)}
 .computer-settings .setting-row>div{display:flex}
 .computer-permission-icon{display:inline-flex;flex:none}
@@ -17,7 +17,7 @@
 .computer-activity-text{display:flex;flex-direction:column;min-width:0}
 .computer-activity-text>strong{white-space:normal;overflow-wrap:anywhere}
 .computer-activity-text>small{white-space:normal;overflow-wrap:anywhere}
-.computer-activity-row>time{flex:none;font-size:var(--text-xs);color:var(--faint);font-variant-numeric:tabular-nums}
+.computer-activity-row>time{flex:none;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--faint);font-variant-numeric:tabular-nums}
 
 /* Approval prompt: its own modal dialog, transparent like #dialog; the sheet is a child behind the content,
    never a backdrop-filter or transform on the dialog itself. The sheet matches the real modal surface, `.dialog-plate`
@@ -29,20 +29,20 @@ dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(
 .computer-approval-glass{position:absolute;inset:0;z-index:-1;pointer-events:none;box-sizing:border-box;border:1px solid transparent;border-radius:inherit;background:var(--panel);
   box-shadow:0 40px 100px -30px var(--glass-shadow-deep),0 16px 36px -20px var(--glass-shadow-near)}
 /* Time left to answer: quiet, tabular so the digits do not jitter as they tick. */
-.computer-countdown{margin:0 0 8px;font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
-.computer-approval-note{margin:0;font-size:var(--text-sm);line-height:1.5;color:var(--text)}
+.computer-countdown{margin:0 0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);font-variant-numeric:tabular-nums}
+.computer-approval-note{margin:0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 /* The agent's stated purpose: its own words, quoted, so it never reads as PandaCode's. */
-.computer-approval-purpose{margin:0 0 6px;font-size:var(--text-sm);line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+.computer-approval-purpose{margin:0 0 6px;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted);overflow-wrap:anywhere}
 .computer-approval-purpose q{color:var(--text)}
 /* Which app a grant goes to: the bundle id, quiet, under the title. */
-.computer-approval-bundle{margin:-4px 0 8px;font-size:var(--text-xs);color:var(--muted);overflow-wrap:anywhere}
+.computer-approval-bundle{margin:-4px 0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);overflow-wrap:anywhere}
 .computer-approval-error{margin:10px 0 0}
 /* Missing Accessibility: the warning tone sits on the leading icon (data-state-tone), the sentence stays body text. */
 .computer-approval-stop-row{margin:8px 0 0}
-.computer-approval-access{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:var(--text-sm);line-height:1.5;color:var(--text)}
+.computer-approval-access{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 .computer-approval-access[hidden]{display:none}
 .computer-approval-grant{flex:none;align-self:center;margin-left:auto}
-.computer-approval-paused,.computer-apps-paused{margin:10px 0 0;font-size:var(--text-sm);line-height:1.5;color:var(--muted)}
+.computer-approval-paused,.computer-apps-paused{margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
 .computer-apps-paused{margin:0 0 8px}
 .computer-approval-access>.computer-permission-icon{margin-top:3px}
 .computer-approval-actions{flex-wrap:wrap;justify-content:flex-end}
@@ -72,10 +72,10 @@ dialog.computer-handoff:focus{outline:none}
 .computer-handoff .dialog-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
 .computer-handoff-collapse{flex:none;margin:-4px -6px 0 0}
 dialog.computer-handoff:not([data-chip])>.computer-handoff-chip{display:none}
-dialog.computer-handoff[data-chip]{width:auto;max-width:var(--handoff-max-w,calc(100vw - 32px));border-radius:999px;overflow:visible}
+dialog.computer-handoff[data-chip]{width:auto;max-width:var(--handoff-max-w,calc(100vw - 32px));border-radius:var(--radius-full);overflow:visible}
 dialog.computer-handoff[data-chip]>:not(.computer-handoff-chip,.computer-approval-glass){display:none}
 .computer-handoff-chip{display:flex;align-items:center;gap:8px;max-width:100%;min-height:var(--control);padding:0 12px;border-radius:inherit;
-  font-size:var(--text-sm);font-weight:var(--weight-medium);color:var(--text);white-space:nowrap}
+  font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-medium);color:var(--text);white-space:nowrap}
 .computer-handoff-chip>span:nth-child(2){min-width:0;overflow:hidden;text-overflow:ellipsis}
 .computer-handoff-chip:hover{background:var(--ds-row-hover)}
 .computer-handoff-chip:active{scale:var(--ds-press)}
@@ -88,7 +88,7 @@ dialog.computer-handoff[data-chip]>:not(.computer-handoff-chip,.computer-approva
 /* Focus parks on the approval body while a swapped-in request's buttons are briefly off. */
 .computer-approval-body:focus{outline:none}
 .computer-activity-neutral{color:var(--muted);font-weight:var(--weight-medium)}
-.computer-handoff-reason{margin:0 0 8px;font-size:var(--text-sm);line-height:1.5;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.computer-handoff-reason{margin:0 0 8px;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
 .computer-handoff-reason-label{color:var(--muted)}
 .computer-handoff-error{margin:10px 0 0}
 @media(prefers-contrast:more){.computer-approval-glass{background:var(--panel);border:1px solid var(--text);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}}
@@ -96,20 +96,20 @@ dialog.computer-handoff[data-chip]>:not(.computer-handoff-chip,.computer-approva
 /* Busy chip (computer-busy.ts): an agent is driving an app. Docked bottom right of the conversation, above the composer
    (the handoff docks bottom left); in Settings at the foot of the section list. computer-busy.ts sets the position. Same glass and dot as the handoff chip. */
 .computer-busy{position:fixed;right:16px;bottom:16px;z-index:90;isolation:isolate;display:flex;align-items:center;gap:8px;
-  max-width:var(--busy-max-w,min(360px,calc(100vw - 32px)));min-height:var(--control);padding:0 4px 0 12px;border-radius:999px;
-  font-size:var(--text-sm);font-weight:var(--weight-medium);color:var(--text);white-space:nowrap}
+  max-width:var(--busy-max-w,min(360px,calc(100vw - 32px)));min-height:var(--control);padding:0 4px 0 12px;border-radius:var(--radius-full);
+  font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-medium);color:var(--text);white-space:nowrap}
 .computer-busy[hidden]{display:none}
 html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms var(--ds-ease-out)}
 @keyframes computer-busy-in{from{opacity:0}}
 @media(prefers-reduced-motion:reduce){html[data-ready] .computer-busy:not([hidden]){animation:none}}
 .computer-busy-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
 /* Settings: the short line gets the whole width, the buttons wrap below it (computer-busy.ts `computer-busy-narrow`). */
-.computer-busy.computer-busy-narrow{flex-wrap:wrap;row-gap:4px;padding:6px 6px 6px 12px;border-radius:var(--ds-radius-card)}
+.computer-busy.computer-busy-narrow{flex-wrap:wrap;row-gap:4px;padding:6px 6px 6px 12px;border-radius:var(--ds-card-radius)}
 .computer-busy-narrow .computer-busy-text{flex:1 1 calc(100% - 24px)}
 /* Held apps while another batch runs: both sentences wrap on their own lines, the buttons wrap below, right-aligned. */
-.computer-busy.computer-busy-mixed{flex-wrap:wrap;justify-content:flex-end;row-gap:4px;padding:6px 6px 6px 12px;border-radius:var(--ds-radius-card)}
+.computer-busy.computer-busy-mixed{flex-wrap:wrap;justify-content:flex-end;row-gap:4px;padding:6px 6px 6px 12px;border-radius:var(--ds-card-radius)}
 .computer-busy-mixed .computer-busy-text{flex:1 1 calc(100% - 24px);white-space:normal}
-.computer-busy-stop{flex:none;min-height:calc(var(--control) - 8px);padding:0 10px;border:1px solid var(--ds-border);border-radius:999px;
+.computer-busy-stop{flex:none;min-height:calc(var(--control) - 8px);padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full);
   background:var(--ds-raised);color:var(--text);font:inherit;cursor:pointer;transition:background-color 120ms var(--ds-ease-out)}
 .computer-busy-stop:hover:not(:disabled){background:var(--ds-row-hover)}
 .computer-busy-stop:active:not(:disabled){scale:var(--ds-press)}
@@ -118,6 +118,3 @@ html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms v
 @media(prefers-reduced-motion:reduce){.computer-busy-stop{transition:none}}
 @media(prefers-contrast:more){.computer-busy-stop{border-color:var(--text)}}
 @media(forced-colors:active){.computer-busy-stop{border-color:ButtonText}}
-/* The `@` picker's "Turn on computer use" row (file-mentions.ts): muted, so it never reads as a file. */
-.file-mention-option.file-mention-hint{color:var(--muted)}
-.file-mention-option.file-mention-hint strong{font-weight:var(--weight-regular,400);white-space:normal;color:var(--muted)}

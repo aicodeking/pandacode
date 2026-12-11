@@ -1,5 +1,10 @@
 import { captureFileLinkContext, decorateFileLinks, fileReference } from './file-links.ts';
 import { preserveTranscriptPosition } from './transcript-scroll.ts';
+// Code-block scrolling and the clamped-reply inert rules live in clamp-inert.ts. Its public
+// names are re-exported here, so no importer changes; markdown() and morphChildren() use the two they call.
+import { pruneCodeScroll, syncCodeScrollIn, unobserveCodeScrollIn } from './clamp-inert.ts';
+export { CODE_SCROLL_ATTRIBUTES, setCodeScrollStreaming, unobserveCodeScrollInAll, unobserveCodeScrollIn, scheduleUnobserveCodeScrollIn, pruneCodeScroll, syncCodeScroll, isCodeScrollObserved, observedCodeScrollCount, syncCodeScrollIn } from './clamp-inert.ts';
+export { isImeKey } from './ime-key.ts';
 export function escape(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
 }
@@ -57,6 +62,7 @@ const paths: Record<string, string> = {
   forward: '<path d="m13 5 7 7-7 7M20 12H4"/>',
   camera: '<path d="m8 5 2-2h4l2 2h4v15H4V5Z"/><circle cx="12" cy="12" r="4"/>',
   select: '<path d="m5 3 14 10-7 1-3 7Z"/><path d="m14 15 4 5"/>',
+  chip: '<rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
   server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
   issue: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>',
   monitor: '<rect x="3" y="4" width="18" height="12.5" rx="2.2"/><path d="M8.5 20.5h7M12 16.5v4"/>',
@@ -72,6 +78,10 @@ const paths: Record<string, string> = {
   circle: '<circle cx="12" cy="12" r="8"/>',
   line: '<path d="m5 19 14-14"/>',
   minimize: '<path d="M5 12h14"/>',
+  expand: '<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/>',
+  collapse: '<path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/>',
+  maximize: '<path d="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5"/>',
+  restore: '<path d="M9 3v6H3M15 3v6h6M3 15h6v6M21 15h-6v6"/>',
   pin: '<path d="m16 3 5 5-4 2-3 5-2-2-6 6m3-9L7 8l5-3Z"/>',
   'arrow-right': '<path d="M5 12h14m-6-6 6 6-6 6"/>',
   text: '<path d="M5 6h14M12 6v14m-4 0h8"/>',
@@ -103,8 +113,6 @@ export function fileIcon(name: string, isDir: boolean): string {
 }
 /** `tip` (default: the label) is the visible tooltip; a shortcut belongs there and in `aria-keyshortcuts`, never in the name. */
 export function button(action: string, label: string, symbol: string, cls = '', extra = '', tip = label): string { return `<button class="icon-button ${cls}" data-action="${action}" title="${escape(tip)}" aria-label="${escape(label)}" ${extra}>${icon(symbol)}</button>`; }
-/** A keydown the IME owns: WKWebView sends the Enter committing a conversion after compositionend, with isComposing false and keyCode 229. */
-export function isImeKey(event: KeyboardEvent): boolean { return event.isComposing || event.keyCode === 229; }
 export function $(selector: string): HTMLElement { const el = document.querySelector<HTMLElement>(selector); if (!el) throw new Error(`Missing element ${selector}`); return el; }
 // Local file URLs become inert workspace candidates before the sanitizer strips their
 // scheme. The later resolver is the only route to opening them.
@@ -112,13 +120,12 @@ function workspaceHref(href: string): string {
   const path = /^file:/i.test(href) ? fileReference(href) : undefined;
   return path ? encodeURI(/^[a-z]:[\\/]/i.test(path) ? `/${path}` : path) : href;
 }
-// Compile the parser as soon as the app starts, so the first message renders formatted
-// rather than as raw text that reflows. A microtask, not a timer, so nothing delays it.
-void Promise.resolve().then(() => import('./enriched-markdown')).then(engine => engine.parseMarkdown('')).catch(() => { /* markdownHtml falls back when it is needed. */ });
 /* Formatted Markdown by source text. Reopening a thread draws its final layout in one
  * frame instead of raw text that reflows once the parser answers. An LRU bounded by size:
- * source plus HTML, in UTF-16 code units (about 4 M characters, 8 MB). */
-const RENDERED_LIMIT = 4 * 1024 * 1024;
+ * source plus HTML, in UTF-16 code units (1 M characters, 2 MB). Only finished text is
+ * kept: a stream registers its latest value with `defer` (no HTML is built per frame) and
+ * passes `cache = false` for anything still growing, so no prefix of a reply ever lands here. */
+const RENDERED_LIMIT = 1024 * 1024;
 const rendered = new Map<string, string>();
 let renderedSize = 0;
 function forget(value: string): void {
@@ -148,20 +155,38 @@ function settle(value: string): Promise<string | undefined> | undefined {
   deferred.delete(value);
   return build().then(html => { remember(value, html); return html; }, () => undefined);
 }
+let prepared: { source: string; html: string } | undefined;
+function preparedHtml(source: string): string | undefined {
+  return prepared?.source === source ? prepared.html : undefined;
+}
+/** Gives a synchronous saved-reply paint its prepared HTML, even when it exceeds the cache budget. */
+export function withPreparedMarkdown(source: string, html: string, paint: () => void): void {
+  const previous = prepared;
+  prepared = { source, html };
+  try { paint(); } finally { prepared = previous; }
+}
 /** The formatted-Markdown cache, for the streaming painter (which registers its stream's latest
  * value, so a finished reply draws without parsing it whole) and tests. */
 export const markdownCache = {
-  get: (value: string) => rendered.get(value), set: remember, defer, settle, forgo: (value: string) => deferred.delete(value), size: () => renderedSize, limit: RENDERED_LIMIT,
+  get: (value: string) => preparedHtml(value) ?? rendered.get(value), set: remember, defer, settle, forgo: (value: string) => deferred.delete(value), size: () => renderedSize, limit: RENDERED_LIMIT,
   delete: (value: string) => { deferred.delete(value); forget(value); },
+  /** Active streams keep their deferred final paint; finished replies can be parsed again on demand. */
+  shed(streaming: Iterable<string>): void {
+    const keep = new Set(streaming);
+    for (const value of deferred.keys()) if (!keep.has(value)) deferred.delete(value);
+    rendered.clear(); renderedSize = 0;
+    pruneCodeScroll();
+  },
 };
-const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio'], FORBID_ATTR: ['style', 'id', 'name'] };
+const PURIFY = { ADD_TAGS: ['pandacode-ui', 'pandacode-code'], ALLOW_DATA_ATTR: false, FORBID_TAGS: ['style', 'img', 'iframe', 'form', 'input', 'button', 'textarea', 'select', 'option', 'video', 'audio', 'dialog', 'foreignObject', 'animate', 'animateMotion', 'animateTransform', 'set', 'image', 'feImage', 'use', 'picture', 'source', 'track', 'object', 'embed', 'base', 'link', 'meta', 'script'], FORBID_ATTR: ['style', 'id', 'name', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'closedby'] };
 type Modules = { purify: typeof import('dompurify').default; enriched: typeof import('./enriched-markdown') };
 // Resolved once: after that a render awaits only the parser's own (already settled) promise, so a
 // paint started in an animation frame lands in that frame, not in a later task.
 let modules: Modules | undefined;
 let loading: Promise<Modules> | undefined;
 function loadModules(): Promise<Modules> {
-  // generative-ui defines <pandacode-ui> (generative UI views) before any HTML that holds one is used.
+  // Loaded lazily on the first Markdown render/parse to keep the startup bundle under budget;
+  // generative-ui defines <pandacode-ui> and <pandacode-code> before any HTML that holds them is used.
   loading ??= Promise.all([import('dompurify'), import('./enriched-markdown'), import('./generative-ui')])
     .then(([purify, enriched]) => (modules = { purify: purify.default, enriched }), error => { loading = undefined; throw error; });
   return loading;
@@ -186,15 +211,43 @@ async function unsafeHtml(enriched: Modules['enriched'], value: string): Promise
     return (await fallback)(value);
   }
 }
+async function renderMarkdownHtml(value: string, cache = true): Promise<string> {
+  const result = (await markdownNodes(value)).innerHTML;
+  if (cache) remember(value, result);
+  return result;
+}
+
 /** Markdown to safe HTML through the Enriched Markdown engine (md4c), with `marked` as a
  * fallback if its WebAssembly cannot start. Math is typeset after sanitizing, from KaTeX.
  * Pass `cache = false` for text that is still changing, so passing prefixes never fill the cache. */
 export async function markdownHtml(value: string, cache = true): Promise<string> {
-  const { purify, enriched } = modules ?? await loadModules();
-  const result = pendingView(value, await enriched.typesetMath(purify.sanitize(await unsafeHtml(enriched, value), PURIFY)));
-  if (cache) remember(value, result);
-  return result;
+  return renderMarkdownHtml(value, cache);
 }
+
+/** Prepares Find's replies in slices. The consumer sees the HTML before another reply can evict it. */
+export async function prepareFindMarkdown(
+  sources: Iterable<string>,
+  onFormatted?: (source: string, html: string) => void,
+  shouldCancel?: () => boolean,
+): Promise<void> {
+  let sliceStart = performance.now();
+  for (const source of sources) {
+    if (shouldCancel?.()) return;
+    let html = markdownCache.get(source);
+    if (html !== undefined && !onFormatted) continue;
+    if (html === undefined) {
+      if (!modules) await loadModules();
+      if (shouldCancel?.()) return;
+      html = await renderMarkdownHtml(source);
+      if (shouldCancel?.()) return;
+    }
+    onFormatted?.(source, html);
+    if (performance.now() - sliceStart < 8) continue;
+    await new Promise(resolve => setTimeout(resolve));
+    sliceStart = performance.now();
+  }
+}
+
 /** markdownHtml's output as a template's inert content; its `innerHTML` is the HTML, serialized
  * only if read. Without math or an open view, the sanitizer's own nodes are kept instead of
  * serializing and parsing them again. */
@@ -203,13 +256,16 @@ export async function markdownNodes(value: string): Promise<HTMLTemplateElement>
   const unsafe = await unsafeHtml(enriched, value), template = document.createElement('template');
   if (unsafe.includes('md-math') || openViewFence(value)) {
     template.innerHTML = pendingView(value, await enriched.typesetMath(purify.sanitize(unsafe, PURIFY)));
-    return template;
+  } else {
+    template.content.append(purify.sanitize(unsafe, { ...PURIFY, RETURN_DOM_FRAGMENT: true }));
+    // Removed tags leave their text beside its neighbours; parsing the HTML would have joined them.
+    template.content.normalize();
   }
-  template.content.append(purify.sanitize(unsafe, { ...PURIFY, RETURN_DOM_FRAGMENT: true }));
-  // Removed tags leave their text beside its neighbours; parsing the HTML would have joined them.
-  template.content.normalize();
   return template;
 }
+
+// Code-block scrolling and clamped-reply inerting: clamp-inert.ts, re-exported at the top of this file.
+
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*)/;
 /** Whether the text ends inside an open generative-UI fence (a reply still streaming). */
 export function openViewFence(value: string): boolean {
@@ -217,7 +273,7 @@ export function openViewFence(value: string): boolean {
   for (const line of value.split('\n')) {
     const fence = line.match(FENCE_LINE);
     if (!fence) continue;
-    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid)$/i.test(fence[2]) };
+    if (!open) open = { mark: fence[1], view: /^(?:ui|chart|svg|html|mermaid|board)$/i.test(fence[2]) };
     else if (fence[1][0] === open.mark[0] && fence[1].length >= open.mark.length && !fence[2] && !line.slice(line.indexOf(fence[1]) + fence[1].length).trim()) open = undefined;
   }
   return Boolean(open?.view);
@@ -228,18 +284,45 @@ function pendingView(value: string, html: string): string {
   const at = html.lastIndexOf('<pandacode-ui>');
   return at < 0 ? html : `${html.slice(0, at)}<pandacode-ui class="pending">${html.slice(at + 14)}`;
 }
-export async function markdown(target: HTMLElement, value: string, scroll?: HTMLElement): Promise<void> {
+/** `deferRaw`: no raw-text flash before the HTML (a long folded reply formatted as it nears the reader, whose raw text
+ *  would lay out unclamped above them); `afterWrite`: runs right after the HTML is written, inside the held place (the
+ *  reply's clamp, turn-card.ts syncReplyClamp), so the row lands at its final height in one anchored write. */
+export type MarkdownOptions = { deferRaw?: boolean; afterWrite?: () => void };
+/** The latest paint asked of each target: an older one finishing late writes nothing. */
+const paints = new WeakMap<HTMLElement, symbol>();
+export async function markdown(target: HTMLElement, value: string, scroll?: HTMLElement, options?: MarkdownOptions): Promise<void> {
   captureFileLinkContext(target);
-  const known = rendered.get(value);
-  if (known !== undefined) { remember(value, known); target.innerHTML = known; decorateFileLinks(target, target); return; }
-  // A reply that just streamed is built from its stream's settled HTML, not parsed whole again.
-  const settling = settle(value);
-  target.textContent = value;
-  const html = (settling && await settling) ?? await markdownHtml(value);
-  if (target.isConnected && target.textContent === value) {
-    const restore = scroll ? preserveTranscriptPosition(scroll, target) : undefined;
+  const token = Symbol('paint');
+  paints.set(target, token);
+  const write = (html: string): void => {
+    unobserveCodeScrollIn(target);
     target.innerHTML = html;
     decorateFileLinks(target, target);
+    if (html.includes('<pre')) syncCodeScrollIn(target);
+    options?.afterWrite?.();
+  };
+  const ready = preparedHtml(value), known = ready ?? rendered.get(value);
+  if (known !== undefined) {
+    if (ready === undefined) remember(value, known);
+    const restore = scroll && target.isConnected ? preserveTranscriptPosition(scroll, target) : undefined;
+    write(known);
+    restore?.();
+    return;
+  }
+  // A reply that just streamed is built from its stream's settled HTML, not parsed whole again.
+  const settling = settle(value);
+  if (!options?.deferRaw) {
+    // Raw text first: in a row above a paused reader it would move their line on WebKit (no scroll anchoring) until the HTML lands.
+    const restoreRaw = scroll ? preserveTranscriptPosition(scroll, target) : undefined;
+    unobserveCodeScrollIn(target);
+    target.textContent = value;
+    restoreRaw?.();
+  }
+  const html = (settling && await settling) ?? await renderMarkdownHtml(value);
+  const current = options?.deferRaw ? paints.get(target) === token : target.textContent === value;
+  if (target.isConnected && current) {
+    const restore = scroll ? preserveTranscriptPosition(scroll, target) : undefined;
+    write(html);
     restore?.();
   }
 }
@@ -266,10 +349,11 @@ function morphChildren(from: Element, to: ParentNode, depth: number): void {
   // A list that only grew or shrank at its end keeps the shared start (a section's heading while its rows open or close).
   const shared = Math.min(before.length, after.length);
   if (depth <= 0 || !shared || before.slice(0, shared).some((node, i) => node.nodeName !== after[i].nodeName)) {
+    for (const node of before) if (node instanceof Element) unobserveCodeScrollIn(node);
     from.replaceChildren(...after);
     return;
   }
-  before.slice(shared).forEach(node => node.remove());
+  before.slice(shared).forEach(node => { if (node instanceof Element) unobserveCodeScrollIn(node); node.remove(); });
   from.append(...after.slice(shared));
   before.slice(0, shared).forEach((node, i) => {
     const next = after[i];
@@ -277,7 +361,7 @@ function morphChildren(from: Element, to: ParentNode, depth: number): void {
       if (node.outerHTML === next.outerHTML) return;
       // An element never changes what it stands for: a row whose task moved is replaced, so a
       // click landing during a background update still reaches the row under the pointer.
-      if (node.id !== next.id || node.getAttribute('data-id') !== next.getAttribute('data-id')) { node.replaceWith(next); return; }
+      if (node.id !== next.id || node.getAttribute('data-id') !== next.getAttribute('data-id')) { unobserveCodeScrollIn(node); node.replaceWith(next); return; }
       // data-armed is the switch's own memory that the user touched it (palette.ts), not rendered state.
       for (const { name } of [...node.attributes]) if (!next.hasAttribute(name) && name !== 'data-armed') node.removeAttribute(name);
       for (const { name, value } of [...next.attributes]) if (node.getAttribute(name) !== value) node.setAttribute(name, value);

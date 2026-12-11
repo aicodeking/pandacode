@@ -81,7 +81,7 @@ export const luminance = (c: Rgb): number => .2126 * linear(c[0]) + .7152 * line
  * full night: a pale moonlit periwinkle, night by its hue, stars and moon), dark compresses Y onto [0, 0.06] and pulls
  * daytime toward a saturated dusk blue; in dark the sun, moon and stars are held to the ceiling too. Thread text sits on
  * the bare sky, so these bounds are what keep it readable: dark ink on Y >= the floor, light ink on Y <= the ceiling
- * (tests/sky.spec.ts measures the worst pixel). */
+ * (tests/sky/readability.spec.ts measures the worst pixel). */
 export const LIGHT_FLOOR = .46, LIGHT_NIGHT_FLOOR = .44, DARK_CEILING = .06;
 /** The light floor for a night factor (0 day, 1 night). */
 export const lightFloor = (night: number): number => LIGHT_FLOOR + (LIGHT_NIGHT_FLOOR - LIGHT_FLOOR) * night;

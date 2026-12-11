@@ -56,10 +56,23 @@ fn tail(text: &str, limit: usize) -> String {
     }
 }
 
+/// Cleanup lines a provider prints on every exit, never the cause of a failure:
+/// Muse's sandbox-profile warning under `--disable-sandbox`, and its record that
+/// `muse serve` exited because the host closed stdin after the turn.
+fn benign(line: &str) -> bool {
+    (line.contains("sandbox flags (")
+        && line.contains("do not override the configured permission profile"))
+        || line.contains("exit reason recorded: stdin_closed")
+}
+
 /// Caller redacts transport credentials before passing either value here.
 pub(super) fn failure(error: &str, diagnostic: &str) -> String {
     let error = clean(error);
-    let diagnostic = clean(diagnostic);
+    let diagnostic = clean(diagnostic)
+        .lines()
+        .filter(|line| !benign(line))
+        .collect::<Vec<_>>()
+        .join("\n");
     let lines: Vec<_> = diagnostic
         .lines()
         .map(str::trim)
@@ -93,6 +106,51 @@ pub(super) fn failure(error: &str, diagnostic: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_profile_warnings_are_omitted() {
+        for flags in ["--disable-sandbox", "--disable-write --disable-shell"] {
+            // Include an error keyword to prove the warning cannot become the cause.
+            let warning = format!("muse: sandbox flags ({flags}) do not override the configured permission profile. Error context");
+            assert_eq!(failure("Provider failed", &warning), "Provider failed");
+        }
+    }
+
+    #[test]
+    fn muse_stdin_closed_exit_records_are_not_shown_as_the_cause() {
+        // Recorded in issue #562: the auth error must not carry cleanup noise as Details.
+        let noise = "muse: sandbox flags (--disable-sandbox) do not override the configured permission profile.\nmuse serve: exit reason recorded: stdin_closed";
+        assert_eq!(failure("Muse Code is not signed in.", noise), "Muse Code is not signed in.");
+        assert_eq!(
+            failure("Provider exited", &format!("runtime context\nError: real failure\n{noise}")),
+            "Provider exited\nError: real failure\nDetails:\nruntime context\nError: real failure"
+        );
+    }
+
+    #[test]
+    fn sandbox_profile_warning_does_not_hide_real_error() {
+        let result = failure(
+            "Provider exited",
+            "runtime context\nError: real failure\nmuse: sandbox flags (--disable-sandbox) do not override the configured permission profile.",
+        );
+        assert_eq!(
+            result,
+            "Provider exited\nError: real failure\nDetails:\nruntime context\nError: real failure"
+        );
+    }
+
+    #[test]
+    fn partial_sandbox_profile_warning_fragments_are_preserved() {
+        for line in [
+            "Error: sandbox flags (--disable-sandbox) are invalid",
+            "Error: options do not override the configured permission profile",
+        ] {
+            assert_eq!(
+                failure("Provider exited", &format!("runtime context\n{line}")),
+                format!("Provider exited\n{line}\nDetails:\nruntime context\n{line}")
+            );
+        }
+    }
 
     #[test]
     fn startup_warnings_never_hide_the_final_exception() {

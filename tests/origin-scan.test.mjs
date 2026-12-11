@@ -14,15 +14,12 @@ import test from 'node:test';
 const COMMANDS = ['send_message', 'architect_start', 'queue_add', 'steer_task'];
 /** `file:function` of senders whose text a person at this Mac just typed or clicked. */
 const ATTENDED = new Set([
-  'src/main.ts:selection', // Ask the model about a selection in the editor.
-  'src/main.ts:enqueue', // Workflow recipe the user runs.
-  'src/main.ts:enqueueDraft', // Composer while a run is busy.
-  'src/main.ts:requeueSteer', // The user's own steer; native re-queues unattended ones itself.
-  'src/main.ts:steer', // Composer steer; a queued entry's steer takes the entry's native origin.
-  'src/main.ts:steerOrQueue', // Composer steer.
-  'src/main.ts:sendDraft', // Composer send.
-  'src/main.ts:btwPanelQueue', // Typed into the /btw panel.
+  'src/main.ts:dispatchDraft', // Composer send.
   'src/main.ts:deliverBtw', // Typed into the /btw panel.
+  // Its callers (an editor selection, a recipe run, the composer while busy, the /btw panel, a steer of the
+  // user's own that did not land) are all the person at this Mac; native re-queues unattended steers itself.
+  'src/message-queue-ops.ts:addQueueEntry',
+  'src/message-queue-ops.ts:steer', // Composer steer; a queued entry's steer takes the entry's native origin.
   'src/main.ts:continueOnConnection', // Banner click: continue on another connection.
   'src/main.ts:limitAction', // Banner click: continue after a limit.
   'src/main.ts:councilKeepFixing', // The asking card's Keep fixing button.
@@ -127,8 +124,8 @@ test('the board Start, turn-check repairs and queued deliveries pass their flags
   const found = sites(scanSources());
   assert.ok(found.some(site => site.at === 'src/main.ts:startBoardTask' && site.command === 'architect_start' && /fromTask:\s*true/.test(site.text)));
   assert.ok(found.some(site => site.at === 'src/turn-checks.ts:afterRun' && site.command === 'queue_add' && /followUp:\s*true/.test(site.text)));
-  assert.ok(found.some(site => site.at === 'src/main.ts:deliverQueued' && /queueEntryId:\s*entry\.id/.test(site.text)));
-  assert.ok(found.some(site => site.at === 'src/main.ts:dispatchQueue' && site.command === 'deliverQueued'), 'wrapper callers are scanned');
+  assert.ok(found.some(site => site.at === 'src/message-queue-ops.ts:deliverQueued' && /queueEntryId:\s*entry\.id/.test(site.text)));
+  assert.ok(found.some(site => site.at === 'src/message-queue-ops.ts:dispatchQueue' && site.command === 'deliverQueued'), 'wrapper callers are scanned');
   assert.ok(found.some(site => site.command === 'continueAfterLimit' && /followUp:\s*true/.test(site.text)), 'the timer resume is scanned');
 });
 

@@ -15,12 +15,9 @@
   --glass-line:rgb(20 18 8 / .08);
   /* The hairline every floating glass carries (menus, tooltips, toast, dialog plate). */
   --glass-border:rgb(0 0 0 / .08);
-  /* The blur behind every glass sheet (.dialog-plate, the computer-use panels). Never animated. */
+  /* The computer-use panels' blur: the same as .dialog-plate's (keep the two in step). Never animated. */
   --glass-backdrop:blur(54px) saturate(1.9) brightness(1.04);
   --scrim:rgb(24 21 12 / .14);
-  --sheet-radius:16px;
-  /* One radius for every small floating glass (toast, dock popover, pinned dock). */
-  --glass-radius:12px;
   --press:.97;
 }
 html[data-theme="dark"]{
@@ -39,11 +36,11 @@ html[data-theme="dark"]{
 /* Modal glass. The scrim dims and blurs the workspace; the plate is the sheet. */
 .dialog-scrim{position:fixed;inset:0;z-index:90;pointer-events:none;background:var(--scrim);backdrop-filter:blur(5px) saturate(1.05);-webkit-backdrop-filter:blur(5px) saturate(1.05)}
 /* The sheet: heavy blur and saturation do the work, so the tint can stay light. */
-.dialog-plate{position:fixed;z-index:91;pointer-events:none;box-sizing:border-box;border:1px solid var(--glass-border);border-radius:var(--sheet-radius);
+.dialog-plate{position:fixed;z-index:91;pointer-events:none;box-sizing:border-box;border:1px solid var(--glass-border);border-radius:var(--ds-card-radius);
   background:var(--glass-warm);
-  backdrop-filter:var(--glass-backdrop);-webkit-backdrop-filter:var(--glass-backdrop);
+  backdrop-filter:blur(54px) saturate(1.9) brightness(1.04);-webkit-backdrop-filter:blur(54px) saturate(1.9) brightness(1.04);
   box-shadow:0 40px 100px -30px var(--glass-shadow-deep),0 16px 36px -20px var(--glass-shadow-near)}
-html[data-theme="dark"] .dialog-plate{backdrop-filter:var(--glass-backdrop);-webkit-backdrop-filter:var(--glass-backdrop)}
+html[data-theme="dark"] .dialog-plate{backdrop-filter:blur(54px) saturate(1.7) brightness(.92);-webkit-backdrop-filter:blur(54px) saturate(1.7) brightness(.92)}
 /* Every dialog variant hands its material to the plate; the ghost is the departing copy. */
 html[data-theme] dialog:is(#dialog,.dialog-ghost){background:transparent;border-color:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
 html[data-theme] dialog:is(#dialog,.dialog-ghost)::backdrop{background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
@@ -51,49 +48,43 @@ html[data-theme] dialog:is(#dialog,.dialog-ghost)::backdrop{background:transpare
 .dialog-ghost::-webkit-scrollbar{display:none}
 /* Content sits on the glass as frosted fills, not solid boxes. */
 dialog .settings-group{background:var(--glass-fill)}
-dialog .settings-tabs{background:var(--glass-fill)}
-dialog:is(#dialog,.dialog-ghost){border-radius:var(--sheet-radius)}
+dialog:is(#dialog,.dialog-ghost){border-radius:var(--ds-card-radius)}
 .dialog-heading{margin-bottom:14px}
-.dialog-heading h2{font-weight:var(--weight-strong)}
-.dialog-heading [data-action="close-dialog"]{width:28px;height:28px;border-radius:50%;background:var(--glass-fill);color:var(--muted);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.dialog-heading h2{font-size:var(--type-title);font-weight:var(--type-title-weight);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight)}
+.dialog-heading [data-action="close-dialog"]{width:28px;height:28px;border-radius:var(--ds-control-radius);background:var(--glass-fill);color:var(--muted);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 .dialog-heading [data-action="close-dialog"]:hover{background:var(--glass-fill-hover);color:var(--text)}
 .dialog-heading [data-action="close-dialog"] .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
 /* Low specificity on purpose: fields a component frames itself (search boxes) keep their own look. */
-html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)){background:var(--glass-fill);transition:border-color var(--ds-ease-out) ease-out,background-color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out}
-html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)):where(:hover){background:var(--glass-fill-hover)}
-html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)):where(:focus){background:var(--glass-fill-hover);box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)){background-color:var(--glass-fill);transition:border-color var(--ds-ease-out) ease-out,background-color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out}
+html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)):where(:hover){background-color:var(--glass-fill-hover)}
+html[data-theme] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)):where(:focus){background-color:var(--glass-fill-hover);box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
 html[data-theme][data-keyboard-focus] dialog :where(input,select,textarea):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)):where(:focus-visible){box-shadow:0 0 0 2px var(--focus)}
 dialog .secondary-button{background:var(--glass-fill);box-shadow:none}
 dialog .secondary-button:not(:disabled):hover{background:var(--glass-fill-hover)}
-dialog .primary-button{border-radius:var(--radius-sm)}
 dialog .dialog-footer{margin-top:20px}
 /* Go to anything: one frosted search field and soft, rounded results. */
-html[data-theme] dialog .command-search input{background:none;border:0;box-shadow:none;padding:9px 0;font-size:var(--text-lg)}
+html[data-theme] dialog .command-search input{background:none;border:0;box-shadow:none;padding:9px 0;font-size:var(--type-body)}
 dialog .command-search:focus-within{box-shadow:0 0 0 3.5px rgb(var(--accent-rgb) / .16)}
-dialog .command-results>button{border-radius:var(--radius-sm)}
 dialog .command-results>button:hover{background:var(--glass-fill-hover)}
 dialog .command-results>button.command-selected{background:color-mix(in srgb,var(--accent) 22%,transparent);box-shadow:none}
 
 /* Segmented controls: the selected option hands its highlight to one gliding pill. */
 [data-segmented]{position:relative;isolation:isolate}
 [data-segmented]>*{position:relative;z-index:1}
-[data-segmented]>.segment-thumb{position:absolute;z-index:0;left:0;top:0;width:var(--seg-w,0px);height:var(--seg-h,0px);translate:var(--seg-x,0px) var(--seg-y,0px);transform-origin:0 0;pointer-events:none;will-change:translate}
+[data-segmented]>.segment-thumb{position:absolute;z-index:0;left:0;top:0;width:var(--seg-w,0px);height:var(--seg-h,0px);translate:var(--seg-x,0px) var(--seg-y,0px);transform-origin:0 0;pointer-events:none}
 /* Size snaps; motion.ts carries it with a `scale` FLIP while the `translate` property glides
    (never `transform`, which `scale` would compose with and stretch the slide). */
 [data-segmented][data-segment-ready]>.segment-thumb{transition:translate var(--spring-fast-duration) var(--spring-fast)}
 [data-segmented]>button:is([aria-pressed="true"],[aria-selected="true"],.selected){background:transparent!important;box-shadow:none!important}
-.view-switch>.segment-thumb{border-radius:var(--radius-xs);background:var(--raised);box-shadow:0 1px 3px rgb(0 0 0 / .07)}
-.inspector-tabs>.segment-thumb{border-radius:var(--radius-xs);background:var(--bg);box-shadow:0 1px 3px rgb(0 0 0 / .08)}
-.settings-tabs>.segment-thumb{border-radius:var(--radius-sm);background:var(--panel);box-shadow:0 1px 4px rgb(0 0 0 / .09)}
+.inspector-tabs>.segment-thumb{border-radius:var(--ds-control-radius);background:var(--bg);box-shadow:0 1px 3px rgb(0 0 0 / .08)}
 html[data-theme="dark"] .inspector-tabs>.segment-thumb{background:#3a3a35;box-shadow:0 1px 3px rgb(0 0 0 / .25)}
-html[data-theme="dark"] :is(.view-switch,.settings-tabs)>.segment-thumb{box-shadow:0 1px 3px rgb(0 0 0 / .25)}
 html[data-theme] .workspace[data-wallpaper]>.inspector .inspector-tabs>.segment-thumb{background:color-mix(in srgb,var(--text) 12%,transparent)}
-.view-switch button,.inspector-tabs button,.settings-tabs button{transition:color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.inspector-tabs button{transition:color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 
 /* Respond on press: instant down, spring back on release. */
 /* `scale`, not `transform`: a pressed button keeps any transform that positions it. */
 button:not(:disabled):active{scale:var(--press)}
-.icon-button,.sidebar-bottom>button,.view-switch button,.inspector-tabs button,.settings-tabs button,.board-column>header .icon-button{--press:.9}
+.icon-button,.sidebar-bottom>button,.inspector-tabs button,.board-column>header .icon-button{--press:.9}
 .task-item,.board-card-open,.command-results>button,.command-list button,.model-menu-option,.project-menu-option,.choice-menu-option,.project-menu-open,.prompt-suggestions button,.file-row>button:first-child,.change-file{--press:.985}
 .welcome-project,.breadcrumb>button,.history-notice,.change-group-title button,.activity-heading,.activity-toggle,.message-actions button,.subagents-trigger,.team-progress-worker,.team-progress-more{--press:1}
 /* Menu anchors keep their geometry: a popover is positioned from the trigger's box on press. */
@@ -119,55 +110,280 @@ html[data-theme="dark"] .composer:focus-within{box-shadow:0 0 0 3px rgb(var(--ac
 .icon-button,.sidebar-bottom>button{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 /* The action dock springs its items itself (action-dock.ts), so CSS transitions stay off there. */
 .action-dock button{transition:none}
-
+/* Window inactive (scenes/page-state.ts: the document is hidden, not merely blurred): the infinite pulses and spinners hold their frame, so a hidden
+   window repaints nothing for them. Each already runs only while its thing is working; entrance
+   animations are not listed, so one that starts while the window is inactive still finishes. */
+html[data-window-inactive] :is(.task-indicator,.thinking-dots,.turn-card-skeleton,.trace-glyph,.tool-trace-verb,.thread-scroll-tick-bar,.pp-live,
+  .team-progress-spinner,.agents-dock-trigger>.icon,.agents-dock-orb .icon,.action-dock [data-action="run-project"]>.icon,.usage-refresh>.icon,
+  .cp-dot,.cp-icon>.icon,.council-glyph,.council-switch,.council-pulse,.support-spinner,.architect-glyph-pulse,.bots-dot,.account-pool-pulse,
+  .gh-ghost,.gh-stage,.pull-actions .icon,.pull-check-icon>.icon,.lineage-spinner,.bot-row-skeleton,.bot-badge i,.subagent-state,
+  :is(.new-task-button,.new-chat-button,.welcome .primary-button)>.icon,[data-sm-toggle],.skill-row-skeleton,.board-running,.voice-dot,.web-conn-dot),
+html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.running)::before,html[data-window-inactive] .saver-switch::after{animation-play-state:paused!important}
+/* Compositing layers. Every composited layer is flushed to the GPU process on each commit, a keystroke's included, so
+   a surface that is not on screen holds none. The voice waveform (voice-wave-canvas.ts, voice-dictation.css) is a 2D
+   canvas with a live context, sized to the composer: an accelerated canvas layer inside the composer even at opacity 0,
+   which also pushes what paints over it onto layers of their own. It leaves the tree while no dictation records, fades
+   in from @starting-style, and on Stop keeps its box for the opacity fade (display allow-discrete) before it leaves.
+   Reduced motion keeps voice-dictation.css's `transition:none`, so it shows and leaves at once. */
+#composer:not([data-voice-recording]) .voice-wave-canvas{display:none}
+@media(prefers-reduced-motion:no-preference){
+  html[data-ready][data-theme] #composer .voice-wave-canvas{transition:opacity var(--ds-ease-out) ease-out,display var(--ds-ease-out) allow-discrete}
+  @starting-style{html[data-ready] #composer[data-voice-recording] .voice-wave-canvas{opacity:0}}
+}
 @media(prefers-reduced-motion:reduce){
   [data-segmented][data-segment-ready]>.segment-thumb{transition:none}
 }
+/* Costly paint (#348, #351): the sky (sky-window.ts `paintVerdict`) sets html[data-costly-paint] after ~10 s of costly
+   canvas frames on a CPU-composited renderer, where every blur re-blurs its backdrop on each frame. The glass then takes
+   its reduced-transparency solid fill (mirrored from those rules, tokens only); a GPU-composited machine never sets it.
+   Streaming (scenes/page-state.ts) sets html[data-streaming] while a stream is on screen, for the same reason: each streamed
+   token changes what is behind the glass, so every blur would re-render on every frame (the WebKit GPU process at ~58% with
+   five agents). Visible thread and side-panel streams count, as do two or more background runs (the sky's crowd
+   threshold) or any run while the document is hidden. A single background run in a visible window keeps glass.
+   The glass comes back once none of these conditions holds.
+   Idle MEMORY_SHED (main.ts) sets html[data-idle-shed] until real user interaction; it changes nothing here (only the
+   running pulses stop, styles.css), so a shed a few seconds after a turn and the wake on the next click never flash the UI.
+   Blur order at the flat-look edges (flat-look-fade.ts): the blur is never animated, so it switches while the fill is opaque.
+   Going flat it holds through data-flat-fade="in" and drops once the fill has faded to solid; coming back it returns at
+   once, under the still-opaque fill that then fades to glass. A stream edge while costly paint already holds the glass
+   flat fades only the shadows (data-flat-fade="shadow"), so the blur stays dropped throughout. A switch at the start of the flatten fade would show sharp
+   scenery through the translucent fill for the whole fade.
+   The blur is dropped from the known glass surfaces only (every `src/` rule that sets a backdrop filter, named here), not
+   from `*`: a universal descendant rule makes a run's start and end restyle the whole document. A new glass surface
+   joins this list; tests/glass-list.test.mjs fails any `src/` rule with a backdrop filter that it does not cover. */
+html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) :is(.dialog-plate,.dialog-scrim,.toast,.computer-handoff-glass,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
+html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) :is(.desktop-brand-launch,.conversation-pane)::before,
+html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) .design-pin[data-preview]::after,
+html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) dialog::backdrop,
+html[data-solid-surfaces] :is(.dialog-plate,.dialog-scrim,.toast,.computer-handoff-glass,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
+html[data-solid-surfaces] :is(.desktop-brand-launch,.conversation-pane)::before,
+html[data-solid-surfaces] .design-pin[data-preview]::after,
+html[data-solid-surfaces] dialog::backdrop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+@media not (prefers-contrast:more){
+@media(forced-colors:none){
+:where(html:is([data-costly-paint],[data-streaming])) .tip-bubble,
+:where(html[data-solid-surfaces]) .tip-bubble{background:var(--panel)}
+/* Imported themes tune muted and faint text against the page background. */
+html:is([data-costly-paint],[data-streaming]) body :is(.dialog-plate,.toast),
+html[data-solid-surfaces] body :is(.dialog-plate,.toast){background:var(--bg)}
+html[data-solid-surfaces] dialog .settings-group{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) dialog :is(.settings-group,.settings-tabs),
+html[data-solid-surfaces] dialog .settings-tabs,
+html[data-vsix][data-solid-surfaces] dialog .settings-group{background:var(--bg)}
+html[data-solid-surfaces][data-theme] body .floating-menu{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming])[data-theme] body .floating-menu,
+html[data-vsix][data-solid-surfaces][data-theme] body .floating-menu{background:var(--bg)}
+@media(min-width:651px){html:is([data-costly-paint],[data-streaming]) .workspace .action-dock:not(:is(.board-view,.github-view) *),html[data-solid-surfaces] .workspace .action-dock:not(:is(.board-view,.github-view) *){background:var(--panel)}}
+html:is([data-costly-paint],[data-streaming]) .action-dock-tip,
+html[data-solid-surfaces] .action-dock-tip{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) .agents-flyout,
+html[data-solid-surfaces] .agents-flyout{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-scene] .conversation-pane .turn-card,
+html[data-solid-surfaces][data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg)}
+/* Set the composer's opaque page fill on the card itself, overriding the sky's inherited fill. --ds-card
+   is a translucent tint, so it cannot supply this backing. A single background-color (conversation.css)
+   can fade at both flat-look edges without a gradient image. The input,
+   model/mode triggers, state chips and attachment trays all sit inside this backing; their
+   translucent hover/state fills can stay intact without revealing sharp scenery. */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace .conversation-pane .composer-area .composer,
+html[data-solid-surfaces][data-theme] .workspace .conversation-pane .composer-area .composer{--composer-fill:var(--bg)}
+/* Streaming also drops the soft shadows: WebKit re-blurs a rounded box-shadow wherever a streamed repaint touches its box
+   (the GPU process at ~57% with agents streaming), so the inset panels, turn cards and composer keep only their --ds-border
+   hairline, with no blur radius, until the streams end. The composer's drop ring is spread-only. */
+html[data-streaming] .workspace>:is(.main-pane,.inspector),html[data-streaming] .workspace .settings-content,html[data-streaming] .turn-card{box-shadow:none}
+/* Thread tiles (thread-tiles.css) each paint a stream; the /btw composer (btw.css) is typed into while one runs. The
+   tile keeps its outline hairline, the composers their --ds-border edge. */
+html[data-streaming][data-theme] .workspace :is(.thread-tile,.btw-composer){box-shadow:none}
+html[data-streaming][data-theme] .workspace .thread-mirror-composer{box-shadow:inset 0 0 0 1px var(--ds-border,var(--border))}
+html[data-streaming] .composer-area.drop-active #composer{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}
+/* The shadow tokens go flat as well, so every surface that draws one keeps only its hairline: the action dock (its
+   --dock-edge) and its active item, the send pill, the reply's raised buttons, tray triggers, segment thumbs, primary
+   buttons, the header triggers, the selected inspector tab and segment thumbs (--ds-thumb-shadow, down to its hairline). A zero-length transparent layer rather than `none`, because the tokens sit in comma
+   lists beside inset hairlines. Increase Contrast and forced colours set their own shadows and are untouched. */
+html[data-streaming][data-theme]{--ds-shadow-card:0 0 0 0 transparent;--ds-shadow-raised:0 0 0 0 transparent;--ds-primary-shadow:0 0 0 0 transparent;--ds-seg-shadow:inset 0 0 0 0 transparent;--ds-toggle-knob-shadow:none;--ds-thumb-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+/* The prompt's inner card repaints on every key, and the reply's cards (tool results, changed files, approvals, agent
+   questions) on every streamed token: each keeps its --ds-border border alone. The input's box-shadow transition is
+   dropped, so the change never animates; a keyboard focus ring (conversation.css) stays, spread only. */
+html[data-streaming] .composer-input{box-shadow:none;transition-property:border-color}
+html[data-streaming] .conversation-pane :is(.turn-changes,.tool-trace-card,.approval-bar,.agent-input){box-shadow:none}
+/* The other surfaces that ease their shadow and can sit in a streaming thread: hold the swap still. */
+html[data-streaming] :is(.ds-btn,.ds-btn-primary){transition-property:background-color,color,scale}
+html[data-streaming] .tool-image-thumb{transition-property:opacity,scale}
+html[data-streaming] :is(.sidebar .task-item,.folder-more,.sidebar .sidebar-actions>button,.bot-row,.bot-row-add,.sidebar-bots-bar,.sidebar-bottom>button){transition-property:background-color,color,scale} /* redesign/sidebar.css */
+/* Literal blurred shadows on screen beside a stream: the inspector's selected tab (styles.css) and its segment thumb. */
+html[data-streaming][data-theme] :is(.inspector-tabs button.selected,.inspector-tabs>.segment-thumb){box-shadow:none}
+/* Flat-look fade (flat-look-fade.ts): for FLAT_FADE_MS after the flat look comes or goes, html carries data-flat-fade
+   and the surfaces it changes cross-fade their shadow and fill instead of snapping. Only at the edges: in between these
+   rules are off, so a stream never eases a shadow per frame. The backdrop blur is never animated: it switches while the
+   fill is opaque (see "Blur order" above). Reduced motion and hidden documents keep the instant swap; an unfocused but
+   visible window and a window with background runs still fade, so the look never snaps. */
+@media(prefers-reduced-motion:no-preference){
+  html[data-ready][data-flat-fade] :is(.workspace>.main-pane,.workspace>.inspector,.workspace .settings-content,.turn-card,#composer,.composer-input,.thread-tile,.btw-composer,.thread-mirror-composer,.thread-tile-bar,.conversation-pane :is(.turn-changes,.tool-trace-card,.approval-bar,.agent-input),.action-dock,.agents-dock-trigger,.inspector-tabs button.selected,.ds-btn,.ds-btn-primary,.composer-pill,.dialog-plate,.toast,.tip-bubble,.floating-menu,.file-window){transition-property:box-shadow,background-color,color,scale!important;transition-duration:var(--ds-ease-out)!important;transition-timing-function:ease-out!important;transition-delay:0s!important}
+  html[data-ready][data-flat-fade] .inspector-tabs[data-segment-ready]>.segment-thumb{transition:translate var(--spring-fast-duration) var(--spring-fast),box-shadow var(--ds-ease-out) ease-out}
+}
+html:is([data-costly-paint],[data-streaming]) .workspace :is(.thread-tile-bar,.thread-mirror-composer),
+html[data-solid-surfaces] .workspace :is(.thread-tile-bar,.thread-mirror-composer){background:var(--panel,var(--bg))}
+/* A scene sets --panel-surface to transparent inside the main pane, including detached file windows. */
+html:is([data-costly-paint],[data-streaming]) .file-window,
+html[data-solid-surfaces] .file-window{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .desktop-brand-launch::before,
+html[data-solid-surfaces] .desktop-brand-launch::before{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger,
+html[data-solid-surfaces][data-theme] .workspace-header .agents-dock-trigger{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace-header .agents-dock-trigger:hover,
+html[data-solid-surfaces][data-theme] .workspace-header .agents-dock-trigger:hover{background:linear-gradient(var(--ds-row-hover,transparent) 0 0),var(--bg)}
+/* The other glass surfaces. Use the page fill where the surface carries muted text. */
+html:is([data-costly-paint],[data-streaming]) :is(.pp-pill,.pp-card),
+html[data-solid-surfaces] :is(.pp-pill,.pp-card){--pp-fill:var(--bg)} /* progress-pip.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .pp-lb-plate,
+html[data-solid-surfaces][data-theme] .pp-lb-plate{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .pp-chip,
+html[data-solid-surfaces] .pp-chip{background:var(--pp-dark,var(--panel))}
+html:is([data-costly-paint],[data-streaming]) .colab-pip,
+html[data-solid-surfaces] .colab-pip{--cp-fill:var(--bg);--cp-ring:var(--bg)} /* colab-pip.css */
+html:is([data-costly-paint],[data-streaming]) :is(.agents-dock-popover,.agents-dock-window-panel),
+html[data-solid-surfaces] :is(.agents-dock-popover,.agents-dock-window-panel){background:var(--bg)} /* agents-dock.css */
+html:is([data-costly-paint],[data-streaming]) .agents-dock-orb,
+html[data-solid-surfaces] .agents-dock-orb{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) :is(.command-center-dialog,.goal-banner),
+html[data-solid-surfaces] :is(.command-center-dialog,.goal-banner){background:var(--bg)} /* command-center.css */
+html:is([data-costly-paint],[data-streaming]) .jev-activity button,
+html[data-solid-surfaces] .jev-activity button{background:var(--bg)} /* jev-activity.css */
+/* sidebar-tree.css: the row tint (often translucent, e.g. --ds-row-hover) laid over the opaque frame, floored by --sidebar
+   where the frame is itself translucent (native material), so the title under the actions never shows through. */
+html:is([data-costly-paint],[data-streaming]) .sidebar .task-actions,
+html[data-solid-surfaces] .sidebar .task-actions{background:linear-gradient(var(--row-bg,var(--raised)) 0 0),linear-gradient(var(--frame,var(--sidebar,var(--bg))) 0 0),var(--sidebar,var(--bg))}
+html:is([data-costly-paint],[data-streaming]) .skill-manager-float,
+html[data-solid-surfaces] .skill-manager-float{background:var(--bg)} /* skill-manager.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog),
+html[data-solid-surfaces][data-theme] :is(.jev-popover.floating-menu,dialog.jev-dialog){background:var(--bg)} /* jev.css */
+html:is([data-costly-paint],[data-streaming]) :is(.jev-live,.jev-live-screen figcaption),
+html[data-solid-surfaces] :is(.jev-live,.jev-live-screen figcaption){background:var(--bg)} /* jev-live.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .council-panel.floating-menu,
+html[data-solid-surfaces][data-theme] .council-panel.floating-menu{background:var(--bg)} /* council.css */
+html:is([data-costly-paint],[data-streaming]) .workspace :is(.architect-panel,.subagents-panel).floating-menu,
+html[data-solid-surfaces] .workspace :is(.architect-panel,.subagents-panel).floating-menu{background:var(--bg)} /* wallpapers.css */
+html:is([data-costly-paint],[data-streaming]):root .workspace.side-thread[data-wallpaper] .conversation-pane,
+html[data-solid-surfaces]:root .workspace.side-thread[data-wallpaper] .conversation-pane{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .workspace.side-thread[data-wallpaper] .conversation-pane::before,
+html[data-solid-surfaces] .workspace.side-thread[data-wallpaper] .conversation-pane::before{content:none}
+html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card,
+html[data-solid-surfaces]:root .workspace[data-wallpaper] .board-card{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]):root .workspace[data-wallpaper] .board-card.selected,
+html[data-solid-surfaces]:root .workspace[data-wallpaper] .board-card.selected{background:color-mix(in srgb,var(--accent) 5%,var(--bg))}
+html:is([data-costly-paint],[data-streaming]) .file-mention-menu.floating-menu,
+html[data-solid-surfaces] .file-mention-menu.floating-menu{background:var(--surface-3,var(--launcher-bg,var(--panel)))} /* file-mentions.css */
+html:is([data-costly-paint],[data-streaming]) .architect-worker-meta,
+html[data-solid-surfaces] .architect-worker-meta{background:var(--bg)} /* architect.css */
+html:is([data-costly-paint],[data-streaming]) .tool-trace-tip,
+html[data-solid-surfaces] .tool-trace-tip{background:var(--panel)} /* tool-trace.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .tool-image-viewer-plate,
+html[data-solid-surfaces][data-theme] .tool-image-viewer-plate{background:var(--bg)} /* tool-images.css */
+html:is([data-costly-paint],[data-streaming]) .pairing-prompt,
+html[data-solid-surfaces] .pairing-prompt{background:var(--raised)} /* remote-pairing-prompt.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] body .voice-pill:is([data-floating],:not([data-floating])),
+html[data-solid-surfaces][data-theme] body .voice-pill:is([data-floating],:not([data-floating])){background:var(--bg)} /* voice-dictation.css */
+html:is([data-costly-paint],[data-streaming]) .drag-ghost,
+html[data-solid-surfaces] .drag-ghost{background:var(--raised)} /* thread-order.css */
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose),
+html[data-solid-surfaces] .workspace[data-wallpaper] :is(.gh-repos,.gh-tabs,.gh-compose){background:var(--bg)} /* github-hub.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace.browser-open>.inspector:has(.browser-panel),
+html[data-solid-surfaces][data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--bg)} /* browser.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])),
+html[data-solid-surfaces][data-theme] .workspace[data-wallpaper]>.inspector:has(>.simulator-panel:not([hidden])){background:var(--bg)} /* simulator.css */
+html:is([data-costly-paint],[data-streaming]) :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel),
+html[data-solid-surfaces] :is(.simulator-panel,.workspace[data-wallpaper] .simulator-panel){--sim-glass:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .sim-actions,
+html[data-solid-surfaces] .sim-actions{background:var(--panel)}
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .sim-device,
+html[data-solid-surfaces] .workspace[data-wallpaper] .sim-device{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) :is(.vm-panel,.workspace[data-wallpaper] .vm-panel),
+html[data-solid-surfaces] :is(.vm-panel,.workspace[data-wallpaper] .vm-panel){--vm-glass:var(--bg)} /* vm-panel.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog),
+html[data-solid-surfaces][data-theme] :is(dialog.change-review-dialog,dialog.moodboards-dialog){background:var(--bg)} /* change-review.css, moodboards.css */
+html:is([data-costly-paint],[data-streaming]) .moodboard-lightbox,
+html[data-solid-surfaces] .moodboard-lightbox{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) body :is(.bp-menu,.bp-avatar-pop),
+html[data-solid-surfaces] body :is(.bp-menu,.bp-avatar-pop){background:var(--bg)} /* bots-settings.css */
+html:is([data-costly-paint],[data-streaming]) .bot-create-menu,
+html[data-solid-surfaces] .bot-create-menu{background:var(--panel)} /* bot-shared-channels.css */
+html:is([data-costly-paint],[data-streaming]) .workspace[data-wallpaper] .bots .bs-group,
+html[data-solid-surfaces] .workspace[data-wallpaper] .bots .bs-group{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) .wallpaper-preview-sidebar,
+html[data-solid-surfaces] .wallpaper-preview-sidebar{background:var(--panel)} /* wallpaper-settings.css */
+html:is([data-costly-paint],[data-streaming]) :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption),
+html[data-solid-surfaces] :is(.wallpaper-preview-composer,.wallpaper-settings-preview figcaption){background:var(--bg)}
+html:where([data-solid-surfaces]) .thread-scroll-preview{background:var(--bg)} /* thread-scroll-indicator.css */
+html:is([data-costly-paint],[data-streaming])[data-theme] :is(.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-panel .design-stage-toast,.design-name-field,.design-row-menu),
+html[data-solid-surfaces][data-theme] :is(.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-panel .design-stage-toast,.design-name-field,.design-row-menu){background:var(--bg)} /* design-canvas.css */
+html:is([data-costly-paint],[data-streaming]) .design-pin[data-preview]::after,
+html[data-solid-surfaces] .design-pin[data-preview]::after{background:var(--bg)}
+html:is([data-costly-paint],[data-streaming]) body .local-monitor-surface,
+html[data-solid-surfaces] body .local-monitor-surface{background:var(--panel)} /* local-monitor.css */
+html:is([data-costly-paint],[data-streaming]) .computer-handoff-glass,
+html[data-solid-surfaces] .computer-handoff-glass{background:var(--panel)} /* computer-use.css */
+/* web-bridge.css: the opaque card mix reduced transparency gives them (--ds-card stays translucent outside that query). */
+html:is([data-costly-paint],[data-streaming]) :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+html[data-solid-surfaces] :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
+}
+}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
-  .dialog-plate,.toast{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+  html[data-theme] body :is(.dialog-plate,.toast),.dialog-plate,.toast{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
   .dialog-scrim{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgb(35 35 30 / .32)}
-  html[data-theme="dark"] :is(.dialog-plate,.toast){background:#272724}
   html[data-theme="dark"] .dialog-scrim{background:rgb(0 0 0 / .5)}
   dialog .settings-group{background:var(--panel)}
-  dialog .settings-tabs{background:var(--raised)}
 }
+html[data-solid-surfaces]{--glass-warm:var(--panel);--glass-tint:var(--panel)}
+html[data-vsix][data-solid-surfaces]{--glass-warm:var(--bg);--glass-tint:var(--bg)}
+html[data-solid-surfaces] .workspace{--dock-fill:var(--panel)}
+html[data-vsix][data-solid-surfaces] .workspace{--dock-fill:var(--bg)}
+/* Settings → Appearance → Reduce animations: what the system's Reduce Motion asks for, applied by
+   choice. Layout, colours and states stay; motion does not play. */
+:is(html[data-reduce-motion],html[data-reduce-motion] *),
+:is(html[data-reduce-motion],html[data-reduce-motion] *)::before,
+:is(html[data-reduce-motion],html[data-reduce-motion] *)::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 @media(prefers-contrast:more){
-  .dialog-plate,.toast{border:1px solid var(--border)}
+  .dialog-plate,.toast{border:1px solid var(--text)}
   [data-segmented]>button:is([aria-pressed="true"],[aria-selected="true"],.selected){outline:1px solid var(--text);outline-offset:-1px}
 }
 
 /* Framed search fields share the sheet's frosted look. */
-html[data-theme] dialog .import-search{background:var(--glass-fill);border-radius:var(--radius-sm)}
+html[data-theme] dialog .import-search{background:var(--glass-fill)}
 html[data-theme] dialog .import-search:focus-within{box-shadow:0 0 0 3.5px rgb(var(--accent-rgb) / .16)}
 
 /* Slim controls in every modal: shorter fields and buttons, tighter rows and tabs. */
 html[data-theme] dialog{padding:18px 20px 16px}
 html[data-theme] dialog .dialog-heading{margin-bottom:12px}
-html[data-theme] dialog .dialog-heading h2{font-size:var(--text-lg)}
 html[data-theme] dialog .dialog-heading [data-action="close-dialog"]{width:24px;height:24px}
 html[data-theme] dialog .dialog-heading [data-action="close-dialog"] .icon{--icon-size:var(--icon-xs);--icon-stroke:var(--icon-stroke-xs)}
-html[data-theme] dialog .dialog-description{font-size:var(--text-xs);margin:-4px 0 12px}
-html[data-theme] dialog :where(input,select):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch)){padding:6px 10px;font-size:var(--text-sm);border-radius:var(--radius-sm);min-height:30px}
-html[data-theme] dialog :where(textarea){padding:7px 10px;font-size:var(--text-sm);border-radius:var(--radius-sm)}
-html[data-theme] dialog :is(.primary-button,.secondary-button){min-height:30px;padding:5px 12px;font-size:var(--text-xs);border-radius:var(--radius-sm);gap:6px}
+html[data-theme] dialog .dialog-description{font-size:var(--type-meta);margin:-4px 0 12px}
+html[data-theme] dialog :where(input,select):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch,[role=switch],.ds-toggle)){padding-block:6px;padding-inline-start:10px;font-size:var(--type-body);min-height:30px}
+html[data-theme] dialog :where(input,select):where(:not([type=checkbox],[type=radio],[type=range],.bots-switch,.settings-switch,[role=switch],.ds-toggle)):where(:not(select),[multiple],[size]:not([size="1"])){
+  padding-inline-end:10px;
+}
+html[data-theme] dialog :where(textarea){padding:7px 10px;font-size:var(--type-body)}
+html[data-theme] dialog :is(.primary-button,.secondary-button){min-height:30px;padding:5px 12px;font-size:var(--type-body);gap:6px}
 html[data-theme] dialog :is(.primary-button,.secondary-button)>.icon{width:12px;height:12px}
 html[data-theme] dialog .dialog-footer{margin-top:16px;gap:6px}
-html[data-theme] dialog .field-label{margin:10px 0 5px;font-size:var(--text-xs)}
-html[data-theme] dialog .settings-tabs{padding:3px;margin-bottom:1rem;border-radius:var(--radius-sm)}
-html[data-theme] dialog .settings-tabs button{padding:.32rem .8rem;font-size:var(--text-sm)}
+html[data-theme] dialog .field-label{margin:10px 0 5px;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);}
 html[data-theme] dialog .settings-home .setting-row{min-height:2.45rem;padding:.42rem .85rem}
-html[data-theme] dialog .settings-home .setting-row strong{font-size:var(--text-sm)}
-html[data-theme] dialog .settings-home .setting-row small{font-size:var(--text-xs)}
-html[data-theme] dialog .settings-home .secondary-button{min-height:1.75rem;padding:.25rem .6rem;font-size:var(--text-xs)}
-html[data-theme] dialog .settings-home .settings-select{padding:.35rem .6rem;font-size:var(--text-xs);min-width:9.5rem}
-html[data-theme] dialog .settings-home .text-size-controls button{padding:.25rem .45rem;font-size:var(--text-xs)}
-html[data-theme] dialog .settings-group{border-radius:var(--radius-md)}
-html[data-theme] dialog .bots-field :is(input,select){padding:6px 10px}
+html[data-theme] dialog .settings-home .setting-row strong{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);}
+html[data-theme] dialog .settings-home .setting-row small{font-size:var(--type-meta)}
+html[data-theme] dialog .settings-home .secondary-button{min-height:1.75rem;padding:.25rem .6rem;font-size:var(--type-body)}
+html[data-theme] dialog .settings-home .settings-select{padding-block:.35rem;padding-inline-start:.6rem;font-size:var(--type-body);min-width:9.5rem}
+html[data-theme] dialog .settings-home .settings-select:where(:not(select),[multiple],[size]:not([size="1"])){
+  padding-inline-end:.6rem;
+}
+html[data-theme] dialog .settings-home .text-size-controls button{padding:.25rem .45rem;font-size:var(--type-body)}
+html[data-theme] dialog .bots-field :is(input,select){padding-block:6px;padding-inline-start:10px}
+html[data-theme] dialog .bots-field :is(input,select):where(:not(select),[multiple],[size]:not([size="1"])){
+  padding-inline-end:10px;
+}
 html[data-theme] dialog .bots-field textarea{padding:7px 10px}
-html[data-theme] dialog :is(.bots-tabs,.usage-tabs)>button{padding:4px 10px;font-size:var(--text-xs)}
+html[data-theme] dialog .usage-tabs>button{padding:4px 10px;font-size:var(--type-body)}
 html[data-theme] dialog .bots-items>li{padding:7px 9px 7px 12px}
-html[data-theme] dialog .bots-items :is(.secondary-button,.primary-button){min-height:26px;padding:3px 10px;font-size:var(--text-xs)}
+html[data-theme] dialog .bots-items :is(.secondary-button,.primary-button){min-height:26px;padding:3px 10px;font-size:var(--type-body)}
 html[data-theme] dialog .command-search{padding:1px 12px}
-html[data-theme] dialog .command-search input{padding:8px 0;font-size:var(--text-md);min-height:0}
+html[data-theme] dialog .command-search input{padding:8px 0;min-height:0}
 html[data-theme] dialog .command-results>button{min-height:30px;padding:5px 10px}
 html[data-theme] dialog .import-search{height:30px}

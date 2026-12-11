@@ -311,7 +311,9 @@ fn running_team_and_worker_forks_preserve_preferences_without_execution_state() 
         .unwrap();
     store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker-1',?2)", params![source.id, child.id]).unwrap();
     store.db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES(?1,'native-child','{}',1)", [&source.id]).unwrap();
-    store.db.execute("UPDATE sessions SET status='running',resume_id='source-context',reasoning_effort='high',context_used_tokens=500,context_window=1000,goal_state='{}',codex_settings=?2,task_description='FUTURE_DESCRIPTION',task_stage='completed',completed_at=1,archived=1 WHERE id=?1", params![source.id, json!({"personality":"friendly"}).to_string()]).unwrap();
+    // A saved goal as the app writes it: the strict `session` read refuses an unreadable one.
+    let goal = json!({"threadId":"t","objective":"Ship","status":"active","tokenBudget":null,"tokensUsed":0,"timeUsedSeconds":0,"createdAt":1,"updatedAt":2}).to_string();
+    store.db.execute("UPDATE sessions SET status='running',resume_id='source-context',reasoning_effort='high',context_used_tokens=500,context_window=1000,goal_state=?3,codex_settings=?2,task_description='FUTURE_DESCRIPTION',task_stage='completed',completed_at=1,archived=1 WHERE id=?1", params![source.id, json!({"personality":"friendly"}).to_string(), goal]).unwrap();
     let source_before = serde_json::to_value(store.session(&source.id).unwrap()).unwrap();
     for (source_id, boundary) in [(&source.id, first), (&child.id, child_message)] {
         let original = store.session(source_id).unwrap();
@@ -420,4 +422,29 @@ fn worktree_forks_share_the_existing_checkout_and_reject_missing_metadata() {
         .unwrap_err()
         .contains("Worktree folder"));
     assert_eq!(store.sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn install_locked_sources_are_refused_before_any_copy_and_ordinary_forks_still_work() {
+    let (store, source) = fixture("claude");
+    append(&store, &source.id, "user", "Install PandaOS on the server");
+    let reply = append(&store, &source.id, "assistant", "Listing disks first.");
+    let next = append(&store, &source.id, "user", "Wipe /dev/sda");
+    store.mark_pandaos_install_locked(&source.id, "10.0.0.5", "install-remote").unwrap();
+    let count = |sql: &str| -> i64 { store.db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    let (sessions, messages) = (count("SELECT COUNT(*) FROM sessions"), count("SELECT COUNT(*) FROM messages"));
+    for result in [at_message(&store, &source.id, reply), before_message(&store, &source.id, next)] {
+        assert_eq!(result.unwrap_err(), INSTALL_LOCKED_FORK);
+        assert_eq!(count("SELECT COUNT(*) FROM sessions"), sessions, "no session row is created");
+        assert_eq!(count("SELECT COUNT(*) FROM messages"), messages, "no message is copied");
+        assert_eq!(count("SELECT COUNT(*) FROM context_recovery"), 0);
+    }
+    let plain = store.create_session(&source.project_id, "claude", "test-model", "ask").unwrap();
+    append(&store, &plain.id, "user", "Hello");
+    let boundary = append(&store, &plain.id, "assistant", "Hi");
+    let fork = at_message(&store, &plain.id, boundary).unwrap();
+    assert!(!store.is_pandaos_install_locked(&fork.id).unwrap());
+    assert_eq!(all_messages(&store, &fork.id).len(), 2);
+    let rewound = before_message(&store, &plain.id, boundary).unwrap();
+    assert_eq!(all_messages(&store, &rewound.id).len(), 1);
 }

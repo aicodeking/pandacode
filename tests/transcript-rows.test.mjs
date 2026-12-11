@@ -5,13 +5,16 @@ import { FILL_MARGIN, MIN_TAIL_TURNS, MIN_TRIM_MESSAGES, MIN_TRIM_TURNS, MORE_TU
 /** `count` turns of `size` messages each, with ids unique across the thread. */
 const turns = (count, size = 2) => Array.from({ length: count }, (_, turn) => Array.from({ length: size }, (_, message) => String(turn * size + message)));
 
+/** The most one-message turns a thread opens with: the turn limit, or the open budget when that is smaller. */
+const OPEN_TURNS = Math.min(TAIL_TURNS, OPEN_BUDGET);
+
 test('a thread opens from its newest turns', () => {
-  assert.equal(windowStart(turns(TAIL_TURNS + 10, 1), undefined), 10);
+  assert.equal(windowStart(turns(OPEN_TURNS + 10, 1), undefined), 10);
 });
 
 test('a short thread draws every turn', () => {
   assert.equal(windowStart(turns(3), undefined), 0);
-  assert.equal(windowStart(turns(TAIL_TURNS, 1), undefined), 0);
+  assert.equal(windowStart(turns(OPEN_TURNS, 1), undefined), 0);
   assert.equal(windowStart([], undefined), 0);
 });
 

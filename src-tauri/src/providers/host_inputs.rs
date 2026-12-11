@@ -95,14 +95,18 @@ fn questions(params: &Value) -> Result<Value, String> {
             }
             _ => return Err("Structured input has too many or invalid options".into()),
         };
-        normalized.push(json!({
+        let mut item = json!({
             "id":id,
             "header":text(&question["header"],128,false)?,
             "question":text(&question["question"],TEXT_LIMIT,true)?,
             "isOther":flag(question.get("isOther"))?,
             "isSecret":flag(question.get("isSecret"))?,
             "options":options
-        }));
+        });
+        if question["multiSelect"] == true {
+            item["multiSelect"] = json!(true);
+        }
+        normalized.push(item);
     }
     Ok(json!({"kind":"questions","questions":normalized}))
 }
@@ -402,20 +406,25 @@ pub(super) fn answer(request: &Value, response: Value) -> Result<Value, String> 
                 .iter()
                 .find(|question| question["id"] == id.as_str())
                 .ok_or("Response contains an unknown question ID")?;
-            let answers = value
+            let multiple = question["multiSelect"] == true;
+            let values = value
                 .as_array()
-                .filter(|answers| answers.len() == 1)
+                .filter(|values| values.len() == 1 || (multiple && !values.is_empty()))
                 .ok_or("Each question requires exactly one answer")?;
-            let answer = text(&answers[0], TEXT_LIMIT, true)?;
-            let options = question["options"].as_array();
-            if question["isOther"] != true
-                && options.is_some_and(|options| {
-                    !options.is_empty() && !options.iter().any(|option| option["label"] == answer)
-                })
-            {
-                return Err("Response contains an option that was not offered".into());
+            let mut answers = Vec::new();
+            for value in values {
+                let answer = text(value, TEXT_LIMIT, true)?;
+                let options = question["options"].as_array();
+                if question["isOther"] != true
+                    && options.is_some_and(|options| {
+                        !options.is_empty() && !options.iter().any(|option| option["label"] == answer)
+                    })
+                {
+                    return Err("Response contains an option that was not offered".into());
+                }
+                answers.push(answer);
             }
-            output.insert(id.clone(), json!({"answers":[answer]}));
+            output.insert(id.clone(), json!({"answers":answers}));
         }
         json!({"answers":output})
     } else {
@@ -495,6 +504,18 @@ mod tests {
         ] {
             assert!(answer(&request, response).is_err());
         }
+    }
+
+    #[test]
+    fn only_multi_select_questions_accept_several_answers() {
+        let mut request = questions();
+        let two = json!({"answers":{"choice":["Small change","Full revision"]}});
+        assert!(answer(&request, two.clone()).is_err());
+        request["params"]["questions"][0]["multiSelect"] = json!(true);
+        assert_eq!(
+            answer(&request, two).unwrap()["answers"]["choice"]["answers"],
+            json!(["Small change", "Full revision"])
+        );
     }
 
     #[test]

@@ -2,19 +2,19 @@
 //! over a project's (or a task's) checkout, and `files.write` (Full) to save one text file. See `methods/mod.rs`
 //! and docs/remote-access.md, "Adding a method".
 //!
-//! Every path goes through `path_param` (relative, no `..`, no `.git`) and then the desktop's
-//! own `workspace` readers, which resolve symlinks and refuse anything outside the root. A
-//! symlink inside the root that resolves into a `.git` folder is refused too ([`into_git`]).
+//! Paths go through `path_param` (relative, no `..`, no `.git`). Text and image reads check
+//! the opened file under a pinned checkout. Listings and search share the desktop's
+//! workspace helpers and filter their results for Connect.
 //!
 //! `files.read` text pages carry the whole file's `hash`; `files.write` saves only when its
 //! `baseHash` still matches the file on disk, else it answers [`WRITE_CONFLICT`].
-use super::{id_param, path_param, task_root, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
+use super::{id_param, path_param, Access, Ctx, Method, Reply, Run, PAGE_BUDGET};
 use crate::{AppState, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 
 /// Projects one `projects.list` returns; the desktop sidebar is far smaller in practice.
 const MAX_PROJECTS: usize = 300;
@@ -114,26 +114,23 @@ pub(crate) fn target_param(params: &Value) -> Result<Target> {
 
 /// The target's project id and checkout. Bot workspaces and mirrored tasks are refused.
 pub(crate) async fn resolve(state: &AppState, target: &Target) -> Result<(String, PathBuf)> {
-    match target {
-        Target::Task(session_id) => {
-            // Round 19: a bot task's workspace is refused by `sessionId` as by `projectId`.
-            let task = super::super::host::workspace_task(state, session_id).await?;
-            Ok((task.project_id, task_root(state, session_id).await?))
+    let (store, target) = (state.store.clone(), target.clone());
+    crate::blocking(move || resolve_from(&*store.lock().map_err(|e| e.to_string())?, &target)).await
+}
+
+pub(super) fn resolve_from(store: &crate::storage::Store, target: &Target) -> Result<(String, PathBuf)> {
+    let (project_id, session_id, bot_error) = match target {
+        Target::Task(id) => {
+            let task = super::super::host::task_reads::checkout(store, id)?;
+            (task.project_id, Some(id.as_str()), super::super::host::BOT_WORKSPACE_REFUSED)
         }
-        Target::Project(project_id) => {
-            let store = state.store.clone();
-            let project_id = project_id.clone();
-            crate::blocking(move || {
-                let store = store.lock().map_err(|e| e.to_string())?;
-                if crate::bots::project_ids(&store)?.contains(&project_id) {
-                    return Err("That project belongs to a bot.".into());
-                }
-                let root = store.workspace_root(&project_id, None)?;
-                Ok((project_id, root))
-            })
-            .await
-        }
+        Target::Project(id) => (id.clone(), None, "That project belongs to a bot."),
+    };
+    if crate::bots::project_ids(store)?.contains(&project_id) {
+        return Err(bot_error.into());
     }
+    let root = store.workspace_root(&project_id, session_id)?;
+    Ok((project_id, root))
 }
 
 /// A search query: 1 to 512 bytes, no NUL (the desktop's own bounds).
@@ -274,6 +271,16 @@ pub(crate) fn exposes_home(root: &Path, home: Option<&Path>) -> bool {
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else { return false };
     let homes = path_forms(home);
     roots.iter().any(|root| homes.iter().any(|home| home.starts_with(root)))
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                let (root, home) = (roots.last().unwrap(), homes.last().unwrap());
+                directory_in_ancestors(root, home, true, pin_directory)
+                    || directory_in_ancestors(home, root, false, pin_directory)
+            }
+            #[cfg(not(target_os = "linux"))]
+            false
+        }
 }
 
 /// A path as given and, when it resolves, canonicalized (symlinks, `..`).
@@ -292,11 +299,142 @@ pub(crate) fn touches_app_data(root: &Path, data: Option<&Path>) -> bool {
     let roots = path_forms(root);
     let datas = path_forms(data);
     roots.iter().any(|root| datas.iter().any(|data| data.starts_with(root) || root.starts_with(data)))
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                let (root, data) = (roots.last().unwrap(), datas.last().unwrap());
+                directory_in_ancestors(root, data, true, pin_directory)
+                    || directory_in_ancestors(data, root, true, pin_directory)
+            }
+            #[cfg(not(target_os = "linux"))]
+            false
+        }
 }
 
-/// The user's home folder (`HOME`), when set.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn pin_directory(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let flags = flags | libc::O_PATH;
+    std::fs::File::options().read(true).custom_flags(flags).open(path).ok()
+}
+
+/// Compares opened directory identities. A bind mount keeps the source directory's device
+/// and inode even when canonicalization leaves its mount path unchanged.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn directory_in_ancestors(
+    protected: &Path,
+    candidate: &Path,
+    include_named: bool,
+    pin: impl Fn(&Path) -> Option<std::fs::File>,
+) -> bool {
+    let Some(protected_handle) = pin(protected) else { return false };
+    let Ok(identity) = protected_handle.metadata() else { return false };
+    candidate.ancestors().any(|ancestor| {
+        // Ordinary projects inside home are allowed. An ancestor with a different path
+        // and home's identity is an alias, even if the alias also sits inside home.
+        (include_named || ancestor != protected)
+            && pin(ancestor).and_then(|handle| handle.metadata().ok())
+                .is_some_and(|metadata| crate::tool_images::same_directory_identity(&identity, &metadata))
+    })
+}
+
+/// Applies the root identity rule to pinned directories opened below the checkout as well.
+fn with_file_root_protection<T>(full: bool, action: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "linux")]
+    if !full {
+        return with_file_root_identities(home_dir().as_deref(), crate::secret_store::dir(), action);
+    }
+    let _ = full;
+    action()
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn with_file_root_identities<T>(
+    home: Option<&Path>,
+    data: Option<&Path>,
+    action: impl FnOnce() -> T,
+) -> T {
+    use crate::tool_images::ProtectedDirectory;
+
+    let home = home.filter(|path| !path.as_os_str().is_empty());
+    let data = data.filter(|path| !path.as_os_str().is_empty());
+    let attachments = data.map(|path| path.join("attachments"));
+    let directories = [
+        (home, true, HOME_ROOT_REFUSED),
+        (data, false, APP_DATA_ROOT_REFUSED),
+        (attachments.as_deref(), false, APP_DATA_ROOT_REFUSED),
+    ]
+    .into_iter()
+    .filter_map(|(path, home, refusal)| {
+        let path = path?.canonicalize().ok()?;
+        let identity = pin_directory(&path)?.metadata().ok()?;
+        Some(ProtectedDirectory { identity, allowed_ancestor: home.then_some(path), refusal })
+    })
+    .collect();
+    crate::tool_images::with_protected_directories(directories, action)
+}
+
+/// The filename APIs use the desktop's pathname-based index and listing. Check the requested
+/// folder and each returned name as well, including names from a cached search index.
+fn allow_file_name(root: &Path, path: &str, full: bool) -> Result<()> {
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    if !full {
+        let (Ok(root), Ok(target)) = (root.canonicalize(), root.join(path).canonicalize()) else {
+            return Ok(());
+        };
+        for ancestor in target.ancestors().take_while(|p| p.starts_with(&root)) {
+            if let Some(directory) = pin_directory(ancestor) {
+                crate::tool_images::check_protected_directory(&directory, None)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    let _ = (root, path, full);
+    Ok(())
+}
+
+fn home_dir_from_env(
+    windows: bool,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |value: Option<std::ffi::OsString>| value.filter(|v| !v.is_empty());
+    if windows {
+        if let Some(profile) = non_empty(userprofile) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(mut drive), Some(path)) = (non_empty(homedrive), non_empty(homepath)) {
+            drive.push(path);
+            return Some(PathBuf::from(drive));
+        }
+    }
+    non_empty(home).map(PathBuf::from)
+}
+
+/// The user's home folder (`USERPROFILE` or `HOMEDRIVE`+`HOMEPATH` on Windows, `HOME` fallback).
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
+    home_dir_from_env(
+        cfg!(windows),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+}
+
+#[cfg(test)]
+fn allow_root_with_home(root: &Path, home: Option<&Path>, full: bool) -> Result<()> {
+    if !full && exposes_home(root, home) {
+        return Err(HOME_ROOT_REFUSED.into());
+    }
+    if !full && touches_app_data(root, crate::secret_store::dir()) {
+        return Err(APP_DATA_ROOT_REFUSED.into());
+    }
+    Ok(())
 }
 
 /// Round 22: refuses a checkout that [`exposes_home`] to a device below Full, for `files.*`,
@@ -320,25 +458,6 @@ pub(crate) fn device_has_full(ctx: &Ctx<'_>) -> bool {
 /// `device_has_full` for callers outside the method table (`host.rs`), which hold `app` and `from`.
 pub(crate) fn device_from_has_full(app: &tauri::AppHandle, from: &str) -> bool {
     super::super::grants::check(app, from, FULL_PROBE).is_ok()
-}
-
-/// Refuses a secret file to a device below Full.
-fn allow_secret(root: &Path, path: &str, full: bool) -> Result<()> {
-    if !full && is_secret(root, path) {
-        return Err(SECRET_REFUSED.into());
-    }
-    Ok(())
-}
-
-/// Round 12: refuses a regular file under `root` with more than one hard link, to every device,
-/// for `files.read`, `files.image` and `files.write`. Follows symlinks (their target is what
-/// would be read); a missing file is left to the readers' own errors.
-/// The check itself is `workspace::hard_linked`, shared with the phone's diffs.
-fn refuse_hard_link(root: &Path, path: &str) -> Result<()> {
-    if crate::workspace::hard_linked(&root.join(path)) {
-        return Err(HARD_LINK_REFUSED.into());
-    }
-    Ok(())
 }
 
 /// Keeps the first `max_lines` matching lines across at most `max_files` files of a
@@ -365,14 +484,26 @@ fn bound_grep(result: Value, max_files: usize, max_lines: usize) -> Value {
     json!({"files": files, "truncated": truncated})
 }
 
+fn display_path_with_home(path: &str, home: Option<&Path>) -> String {
+    let home = home
+        .and_then(|h| h.to_str())
+        .map(|h| h.trim_end_matches(['/', '\\']))
+        .filter(|h| !h.is_empty());
+    match home.and_then(|home| path.strip_prefix(home)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => {
+            format!("~{rest}")
+        }
+        _ => Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
 /// A project's path as the phone shows it: `~/…` below the home folder, else only the folder's
 /// name (Round 20), so a checkout elsewhere (`/Volumes/<name>/…`) names no local path.
 fn display_path(path: &str) -> String {
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
-    match home.as_deref().and_then(|home| path.strip_prefix(home)) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-        _ => Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
-    }
+    display_path_with_home(path, home_dir().as_deref())
 }
 
 // ---- projects.list ----
@@ -384,32 +515,39 @@ impl Run for Projects {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             let store = ctx.state().store.clone();
-            crate::blocking(move || {
-                let (rows, bots) = {
-                    let store = store.lock().map_err(|e| e.to_string())?;
-                    (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
-                };
-                let projects: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|project| !bots.contains(&project.id))
-                    .take(MAX_PROJECTS)
-                    .map(|project| {
-                        let root = Path::new(&project.path);
-                        json!({
-                            "id": project.id,
-                            "name": project.name,
-                            "path": display_path(&project.path),
-                            "repo": crate::github_hub::project_repo(root),
-                            "chat": crate::chats::is_chat_folder(root),
-                            "addedOrder": project.added_order,
-                        })
-                    })
-                    .collect();
-                Ok(json!({"projects": projects}))
-            })
-            .await
+            crate::blocking(move || projects_list(&store)).await
         })
     }
+}
+
+pub(in crate::remote) fn project_display_name(project: &crate::storage::Project) -> &str {
+    project.display_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&project.name)
+}
+
+fn projects_list(store: &StdMutex<crate::storage::Store>) -> Result<Value> {
+    let (rows, bots) = {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        (store.projects()?, crate::bots::project_ids(&store)?.into_iter().collect::<HashSet<_>>())
+    };
+    let projects: Vec<Value> = rows
+        .into_iter()
+        .filter(|project| !bots.contains(&project.id))
+        .take(MAX_PROJECTS)
+        .map(|project| {
+            let root = Path::new(&project.path);
+            let display_name = project_display_name(&project);
+            json!({
+                "id": project.id,
+                "name": display_name,
+                "displayName": display_name,
+                "path": display_path(&project.path),
+                "repo": crate::github_hub::project_repo(root),
+                "chat": crate::chats::is_chat_folder(root),
+                "addedOrder": project.added_order,
+            })
+        })
+        .collect();
+    Ok(json!({"projects": projects}))
 }
 
 // ---- files.list ----
@@ -428,13 +566,18 @@ impl Run for List {
             let path = self.path;
             crate::blocking(move || {
                 allow_root(&root, full)?;
-                if let Some(path) = &path {
-                    outside_git(&root, path)?;
-                }
-                let entries = crate::workspace::list_files(&root, path.clone())?;
-                let truncated = entries.len() >= 500;
-                let entries: Vec<Value> = entries.into_iter().filter(|e| !into_git(&root, &e.path)).map(|e| json!({"name": e.name, "path": e.path, "dir": e.is_dir})).collect();
-                Ok(json!({"path": path.unwrap_or_default(), "entries": entries, "truncated": truncated}))
+                with_file_root_protection(full, || {
+                    if let Some(path) = &path {
+                        outside_git(&root, path)?;
+                    }
+                    allow_file_name(&root, path.as_deref().unwrap_or(""), full)?;
+                    let entries = crate::workspace::list_files(&root, path.clone())?;
+                    let truncated = entries.len() >= 500;
+                    let entries: Vec<Value> = entries.into_iter()
+                        .filter(|e| !into_git(&root, &e.path) && allow_file_name(&root, &e.path, full).is_ok())
+                        .map(|e| json!({"name": e.name, "path": e.path, "dir": e.is_dir})).collect();
+                    Ok(json!({"path": path.unwrap_or_default(), "entries": entries, "truncated": truncated}))
+                })
             })
             .await
         })
@@ -458,10 +601,8 @@ impl Run for Read {
             let (path, offset) = (self.path, self.offset);
             crate::blocking(move || {
                 allow_root(&root, full)?;
-                outside_git(&root, &path)?;
-                allow_secret(&root, &path, full)?;
-                refuse_hard_link(&root, &path)?;
                 if is_image(&path) {
+                    open_checked(&root, &path, full, IMAGE_UNAVAILABLE)?;
                     return Ok(json!({"kind": "image", "path": path}));
                 }
                 read_page(&root, path, offset, full)
@@ -514,9 +655,6 @@ impl Run for Image {
 /// back the raw bytes, so a `logo.png -> .env` symlink must never get this far.
 pub(crate) fn checked_image_data_url(root: &Path, path: &str, device_has_full: bool) -> Result<String> {
     allow_root(root, device_has_full)?;
-    outside_git(root, path)?;
-    allow_secret(root, path, device_has_full)?;
-    refuse_hard_link(root, path)?;
     image_data_url_checked(root, path, device_has_full)
 }
 
@@ -530,58 +668,493 @@ const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
 const IMAGE_UNAVAILABLE: &str = "The image is missing or larger than 8 MB";
 /// Why a read is refused when the file changed between the checks and the open.
 const FILE_CHANGED: &str = "This file changed while it was being opened. Try again.";
+/// Why a write to a symbolic link is refused (matches desktop explorer and Windows writes).
+#[cfg(unix)]
+const SYMLINK_WRITE_REFUSED: &str = "Symbolic links cannot be edited.";
 
-/// Round 16: opens `path` under `root` once for a remote read and checks the handle, so the
+/// Round 16+: opens `path` under `root` once for a remote read and checks the handle, so the
 /// file cannot be swapped (for a symlink, a hard link or another file) between the path checks
-/// and the read. The path resolves once to its canonical target, which must stay inside the
-/// canonical root, out of `.git` and (below Full) off the secret list; that target is opened without following a symlink at its
-/// last component, and the handle must be a regular file with one link whose device and inode
-/// match the target stat'ed beforehand. Returns the canonical target and the open file.
-fn open_checked(root: &Path, path: &str, full: bool, not_regular: &str) -> Result<(PathBuf, std::fs::File)> {
-    let base = root.canonicalize().map_err(|e| e.to_string())?;
-    let target = root.join(path).canonicalize().map_err(|e| e.to_string())?;
-    let inside = target.strip_prefix(&base).map_err(|_| "Symlink points outside the project")?;
-    if inside.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git"))) {
-        return Err("That file is not available.".into());
-    }
-    if !full && (is_secret_path(Path::new(path)) || is_secret_path(&target)) {
-        return Err(SECRET_REFUSED.into());
-    }
-    // Before opening: opening a FIFO blocks until a writer appears, and a device never ends.
-    let checked = std::fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
-    if !checked.is_file() {
-        return Err(not_regular.into());
-    }
-    if link_count(&checked) > 1 {
-        return Err(HARD_LINK_REFUSED.into());
-    }
-    let file = open_no_follow(&target).map_err(|_| FILE_CHANGED.to_owned())?;
-    let opened = file.metadata().map_err(|e| e.to_string())?;
-    if !opened.is_file() {
-        return Err(not_regular.into());
-    }
-    if link_count(&opened) > 1 {
-        return Err(HARD_LINK_REFUSED.into());
-    }
-    if !same_file(&opened, &checked) {
-        return Err(FILE_CHANGED.into());
-    }
-    Ok((target, file))
+/// and the read.
+///
+/// On Unix, traverses every directory component from a pinned checkout directory FD via
+/// `open_directory_at` (`O_NOFOLLOW | O_DIRECTORY`, plus `require_local_directory` unless the
+/// caller widened the [`crate::tool_images::MountPolicy`]: reads accept network mounts, writes
+/// do not), rejecting intermediate symlinks without calling `canonicalize()`, and opens the
+/// final component via `openat(..., O_NOFOLLOW | O_NONBLOCK)` (reads resolve final-component
+/// in-project symlinks in-memory via `readlinkat` and re-walk from the pinned root FD; writes
+/// pass `follow_leaf_symlink = false` and refuse final-component symlinks on `ELOOP`).
+///
+/// On Windows, pins the checkout via `open_checkout_dir`, opens with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (rejecting `FILE_ATTRIBUTE_REPARSE_POINT`), checks
+/// `nNumberOfLinks` and file identity (`dwVolumeSerialNumber`, `nFileIndexHigh`, `nFileIndexLow`)
+/// via `GetFileInformationByHandle`, and verifies `GetFinalPathNameByHandleW` stays inside the
+/// pinned checkout.
+#[cfg(unix)]
+fn open_checked(
+    root: &Path,
+    path: &str,
+    full: bool,
+    not_regular: &str,
+) -> Result<(PathBuf, std::fs::File)> {
+    // Reads confine like Design but accept network and FUSE mounts; writes keep the local rule.
+    let pinned = with_file_root_protection(full, || {
+        crate::checkout::with_any_mount(|| open_pinned_unix(root, path, full, not_regular, true))
+    })?;
+    Ok((pinned.resolved, pinned.file))
 }
 
-/// Opens without following a symlink at the last component, and without blocking on a FIFO.
+#[cfg(unix)]
+struct PinnedFile {
+    resolved: PathBuf,
+    file: std::fs::File,
+    parent: std::fs::File,
+    parent_parts: Vec<std::ffi::OsString>,
+    root_identity: crate::checkout::CheckoutIdentity,
+    file_name: std::ffi::CString,
+}
+
+#[cfg(unix)]
+fn open_pinned_unix(
+    root: &Path,
+    path: &str,
+    full: bool,
+    not_regular: &str,
+    follow_leaf_symlink: bool,
+) -> Result<PinnedFile> {
+    use std::ffi::{CString, OsString};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    let checkout = crate::checkout::open_checkout_dir(root)?;
+    let base = checkout.canonical_path();
+    let root_fd = checkout.child_cwd_fd();
+
+    let mut current_parts = parse_relative_parts(Path::new(path))?;
+    if !full && is_secret_path(Path::new(path)) {
+        return Err(SECRET_REFUSED.into());
+    }
+
+    let mut hops = 0usize;
+    loop {
+        if current_parts.is_empty() {
+            return Err(not_regular.into());
+        }
+        if has_git_component(&current_parts) {
+            return Err("That file is not available.".into());
+        }
+        let rel_path: PathBuf = current_parts.iter().collect();
+        if !full && is_secret_path(&base.join(&rel_path)) {
+            return Err(SECRET_REFUSED.into());
+        }
+
+        let mut parent_dir: Option<std::fs::File> = None;
+        let dir_count = current_parts.len() - 1;
+        for (idx, part) in current_parts[..dir_count].iter().enumerate() {
+            let c_name =
+                CString::new(part.as_bytes()).map_err(|_| "That file is not available.")?;
+            let dir_fd = parent_dir
+                .as_ref()
+                .map_or(root_fd.as_raw_fd(), |f| f.as_raw_fd());
+            let policy = crate::tool_images::mount_policy();
+            match crate::tool_images::open_directory_at(dir_fd, &c_name, policy) {
+                Ok(fd) => parent_dir = Some(std::fs::File::from(fd)),
+                Err(err) => {
+                    if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                        && is_symlink_at(dir_fd, &c_name)
+                    {
+                        let escapes = readlink_at(dir_fd, &c_name).ok().is_none_or(|target| {
+                            resolve_symlink_parts(base, &current_parts[..idx], &target).is_err()
+                        });
+                        return Err(if escapes {
+                            "Symlink points outside the project".into()
+                        } else {
+                            "Symlinked folders cannot be opened.".into()
+                        });
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        }
+
+        let last: &OsString = &current_parts[dir_count];
+        let c_name = CString::new(last.as_bytes()).map_err(|_| "That file is not available.")?;
+        let dir_fd = parent_dir
+            .as_ref()
+            .map_or(root_fd.as_raw_fd(), |f| f.as_raw_fd());
+        let flags =
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let raw = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                if !follow_leaf_symlink {
+                    return Err(SYMLINK_WRITE_REFUSED.into());
+                }
+                if hops >= MAX_SYMLINK_HOPS {
+                    return Err("Too many levels of symbolic links.".into());
+                }
+                let link_target =
+                    readlink_at(dir_fd, &c_name).map_err(|_| FILE_CHANGED.to_owned())?;
+                current_parts =
+                    resolve_symlink_parts(base, &current_parts[..dir_count], &link_target)?;
+                hops += 1;
+                continue;
+            }
+            return Err(err.to_string());
+        }
+
+        let file = unsafe { std::fs::File::from_raw_fd(raw) };
+        crate::tool_images::require_directory_mount(
+            file.as_raw_fd(),
+            crate::tool_images::mount_policy(),
+        )
+        .map_err(|e| e.to_string())?;
+        let opened = file.metadata().map_err(|e| e.to_string())?;
+        if !opened.is_file() {
+            return Err(not_regular.into());
+        }
+        if link_count(&opened) > 1 {
+            return Err(HARD_LINK_REFUSED.into());
+        }
+        let parent = match parent_dir {
+            Some(dir) => dir,
+            None => std::fs::File::from(root_fd.try_clone_to_owned().map_err(|e| e.to_string())?),
+        };
+        return Ok(PinnedFile {
+            resolved: base.join(&rel_path),
+            file,
+            parent,
+            parent_parts: current_parts[..dir_count].to_vec(),
+            root_identity: checkout.identity(),
+            file_name: c_name,
+        });
+    }
+}
+
+/// Re-walks the checkout-relative parent directory from `root` without following symlinks and
+/// verifies both the live checkout root and live parent directory still match the pinned FDs.
+#[cfg(unix)]
+fn revalidate_pinned_parent_unix(root: &Path, pinned: &PinnedFile) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let live_root = crate::checkout::open_checkout_dir(root).map_err(|_| WRITE_CONFLICT)?;
+    if !live_root.identity().same_directory(&pinned.root_identity) {
+        return Err(WRITE_CONFLICT.into());
+    }
+    let mut live_parent: Option<std::fs::File> = None;
+    for part in &pinned.parent_parts {
+        let c_name = CString::new(part.as_bytes()).map_err(|_| WRITE_CONFLICT)?;
+        let dir_fd = live_parent
+            .as_ref()
+            .map_or(live_root.child_cwd_fd().as_raw_fd(), |f| f.as_raw_fd());
+        let fd = crate::tool_images::open_local_directory_at(dir_fd, &c_name)
+            .map_err(|_| WRITE_CONFLICT)?;
+        live_parent = Some(std::fs::File::from(fd));
+    }
+    let pinned_parent_meta = pinned.parent.metadata().map_err(|_| WRITE_CONFLICT)?;
+    let live_parent_dev_ino = match &live_parent {
+        Some(dir) => {
+            let meta = dir.metadata().map_err(|_| WRITE_CONFLICT)?;
+            (meta.dev(), meta.ino())
+        }
+        None => {
+            let root_file = std::fs::File::from(
+                live_root
+                    .child_cwd_fd()
+                    .try_clone_to_owned()
+                    .map_err(|_| WRITE_CONFLICT)?,
+            );
+            let meta = root_file.metadata().map_err(|_| WRITE_CONFLICT)?;
+            (meta.dev(), meta.ino())
+        }
+    };
+    if (pinned_parent_meta.dev(), pinned_parent_meta.ino()) != live_parent_dev_ino {
+        return Err(WRITE_CONFLICT.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn parse_relative_parts(path: &Path) -> Result<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Symlink points outside the project".into());
+            }
+        }
+    }
+    Ok(parts)
+}
+
+#[cfg(any(unix, windows))]
+fn has_git_component(parts: &[std::ffi::OsString]) -> bool {
+    parts.iter().any(|part| {
+        part.to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    })
+}
+
+#[cfg(unix)]
+fn is_symlink_at(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return false;
+    }
+    let stat = unsafe { stat.assume_init() };
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn readlink_at(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut size = 256usize;
+    loop {
+        let mut buf = vec![0u8; size];
+        let n = unsafe {
+            libc::readlinkat(
+                dir_fd,
+                name.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            return Ok(PathBuf::from(OsStr::from_bytes(&buf[..n])));
+        }
+        if size >= 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Symlink target is too long.",
+            ));
+        }
+        size *= 2;
+    }
+}
+
+#[cfg(unix)]
+fn resolve_symlink_parts(
+    base: &Path,
+    parent_parts: &[std::ffi::OsString],
+    target: &Path,
+) -> Result<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+    if target.is_absolute() {
+        let mut abs = Vec::new();
+        for component in target.components() {
+            match component {
+                Component::RootDir => abs.clear(),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    abs.pop();
+                }
+                Component::Normal(part) => abs.push(part.to_os_string()),
+                Component::Prefix(_) => return Err("Symlink points outside the project".into()),
+            }
+        }
+        let mut normalized = PathBuf::from("/");
+        for part in abs {
+            normalized.push(part);
+        }
+        let rel = normalized.strip_prefix(base).map(Path::to_path_buf).ok();
+        #[cfg(target_os = "macos")]
+        let rel = rel.or_else(|| {
+            if base.starts_with("/private")
+                && (normalized.starts_with("/var")
+                    || normalized.starts_with("/tmp")
+                    || normalized.starts_with("/etc"))
+            {
+                if let Ok(tail) = normalized.strip_prefix("/") {
+                    return Path::new("/private")
+                        .join(tail)
+                        .strip_prefix(base)
+                        .map(Path::to_path_buf)
+                        .ok();
+                }
+            }
+            None
+        });
+        let rel = rel.ok_or("Symlink points outside the project")?;
+        return parse_relative_parts(&rel);
+    }
+
+    let mut parts = parent_parts.to_vec();
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err("Symlink points outside the project".into());
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("Symlink points outside the project".into());
+            }
+        }
+    }
+    Ok(parts)
+}
+
+#[cfg(windows)]
+struct PinnedFileWin {
+    resolved: PathBuf,
+    file: std::fs::File,
+    parent: crate::checkout::CheckoutDir,
+    file_name: std::ffi::OsString,
+    attributes: u32,
+}
+
+#[cfg(windows)]
+fn open_checked(
+    root: &Path,
+    path: &str,
+    full: bool,
+    not_regular: &str,
+) -> Result<(PathBuf, std::fs::File)> {
+    // Reads confine like Design but accept UNC paths and mapped drives; writes keep the local rule.
+    let pinned =
+        crate::checkout::with_any_mount(|| open_pinned_windows(root, path, full, not_regular))?;
+    Ok((pinned.resolved, pinned.file))
+}
+
+/// Walks every directory component from the pinned checkout root using delete-deny ancestor
+/// handles (`CheckoutDir::open_child`, which opens with `FILE_FLAG_BACKUP_SEMANTICS |
+/// FILE_FLAG_OPEN_REPARSE_POINT` without `FILE_SHARE_DELETE` and rejects reparse points), then
+/// opens the final file without following reparse points and verifies its final path stays inside
+/// the pinned parent directory. Never calls `canonicalize()`.
+#[cfg(windows)]
+fn open_pinned_windows(
+    root: &Path,
+    path: &str,
+    full: bool,
+    not_regular: &str,
+) -> Result<PinnedFileWin> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    let parts = parse_relative_parts(Path::new(path))?;
+    if parts.is_empty() {
+        return Err(not_regular.into());
+    }
+    // A colon can introduce a drive prefix when a component is joined, or an NTFS stream.
+    if has_git_component(&parts) || parts.iter().any(|part| part.to_string_lossy().contains(':')) {
+        return Err("That file is not available.".into());
+    }
+    let rel_path: PathBuf = parts.iter().collect();
+    if !full && (is_secret_path(Path::new(path)) || is_secret_path(&rel_path)) {
+        return Err(SECRET_REFUSED.into());
+    }
+
+    let checkout = crate::checkout::open_checkout_dir(root)?;
+    let base = checkout.canonical_path().to_path_buf();
+    let dir_count = parts.len() - 1;
+    let mut parent = checkout;
+    for part in &parts[..dir_count] {
+        parent = parent.open_child(part)?;
+    }
+
+    let file_name = parts[dir_count].clone();
+    let candidate = parent.canonical_path().join(&file_name);
+    let file = open_no_follow(&candidate).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            FILE_CHANGED.to_owned()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let info = windows_file_info(&file).map_err(|e| e.to_string())?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(FILE_CHANGED.into());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        || !file.metadata().map_err(|e| e.to_string())?.is_file()
+    {
+        return Err(not_regular.into());
+    }
+    if windows_link_count(&info) > 1 {
+        return Err(HARD_LINK_REFUSED.into());
+    }
+    let final_path =
+        crate::checkout::CheckoutDir::windows_final_path(&file).map_err(|e| e.to_string())?;
+    if final_path.parent() != Some(parent.canonical_path()) {
+        return Err("Symlink points outside the project".into());
+    }
+    let final_inside = final_path
+        .strip_prefix(&base)
+        .map_err(|_| "Symlink points outside the project")?;
+    if final_inside.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    }) {
+        return Err("That file is not available.".into());
+    }
+    if !full && is_secret_path(&final_path) {
+        return Err(SECRET_REFUSED.into());
+    }
+    Ok(PinnedFileWin {
+        resolved: final_path,
+        file,
+        parent,
+        file_name,
+        attributes: info.dwFileAttributes,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_checked(
+    _root: &Path,
+    _path: &str,
+    _full: bool,
+    _not_regular: &str,
+) -> Result<(PathBuf, std::fs::File)> {
+    Err("Unsupported platform.".into())
+}
+
+/// Opens without following a symlink or reparse point at the last component, and without
+/// blocking on a FIFO.
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
 fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        std::fs::File::open(path)
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -590,32 +1163,161 @@ fn link_count(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.nlink()
 }
-#[cfg(not(unix))]
-fn link_count(_meta: &std::fs::Metadata) -> u64 {
-    1
+
+#[cfg(windows)]
+fn windows_file_info(
+    file: &std::fs::File,
+) -> std::io::Result<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(info)
 }
 
-#[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
+#[cfg(windows)]
+fn windows_link_count(
+    info: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> u64 {
+    u64::from(info.nNumberOfLinks)
 }
-#[cfg(not(unix))]
-fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
-    true
+
+#[cfg(windows)]
+fn windows_set_file_information(
+    file: &std::fs::File,
+    class: i32,
+    data: *const std::ffi::c_void,
+    size: u32,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            class: i32,
+            data: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), class, data, size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_set_readonly_by_handle(
+    file: &std::fs::File,
+    current_attributes: u32,
+    readonly: bool,
+) -> std::io::Result<()> {
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    #[repr(C)]
+    struct BasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+    }
+    let attributes = if readonly {
+        current_attributes | FILE_ATTRIBUTE_READONLY
+    } else {
+        current_attributes & !FILE_ATTRIBUTE_READONLY
+    };
+    let info = BasicInfo {
+        creation_time: 0,
+        last_access_time: 0,
+        last_write_time: 0,
+        change_time: 0,
+        file_attributes: attributes,
+    };
+    windows_set_file_information(
+        file,
+        FILE_BASIC_INFO_CLASS,
+        (&info as *const BasicInfo).cast(),
+        std::mem::size_of::<BasicInfo>() as u32,
+    )
+}
+
+#[cfg(windows)]
+fn windows_rename_by_handle(
+    file: &std::fs::File,
+    parent: &crate::checkout::CheckoutDir,
+    name: &std::ffi::OsStr,
+    replace_if_exists: bool,
+) -> std::io::Result<()> {
+    use std::{
+        mem::{offset_of, size_of},
+        os::windows::ffi::OsStrExt,
+    };
+    const FILE_RENAME_INFO_CLASS: i32 = 3;
+    #[repr(C)]
+    struct RenameInfo {
+        replace_if_exists: u32,
+        root_directory: *mut std::ffi::c_void,
+        name_length: u32,
+        name: [u16; 32768],
+    }
+    let mut info = Box::new(RenameInfo {
+        replace_if_exists: u32::from(replace_if_exists),
+        root_directory: parent.windows_raw_handle(),
+        name_length: 0,
+        name: [0; 32768],
+    });
+    let mut length = 0usize;
+    for unit in name.encode_wide() {
+        if matches!(unit, 0 | 47 | 58 | 92) || length == info.name.len() - 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid destination file name.",
+            ));
+        }
+        info.name[length] = unit;
+        length += 1;
+    }
+    if length == 0 || name == "." || name == ".." {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid destination file name.",
+        ));
+    }
+    info.name_length = (length * size_of::<u16>()) as u32;
+    let size = offset_of!(RenameInfo, name) + (length + 1) * size_of::<u16>();
+    windows_set_file_information(
+        file,
+        FILE_RENAME_INFO_CLASS,
+        (&*info as *const RenameInfo).cast(),
+        size as u32,
+    )
+}
+
+#[cfg(windows)]
+fn windows_delete_by_handle(file: &std::fs::File) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{FileDispositionInfo, FILE_DISPOSITION_INFO};
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    windows_set_file_information(
+        file,
+        FileDispositionInfo.0,
+        (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+        std::mem::size_of_val(&disposition) as u32,
+    )
 }
 
 /// Reads up to `limit` bytes from the handle; None when the file is (or grew) larger.
-fn read_bounded(file: std::fs::File, limit: u64) -> Result<Option<Vec<u8>>> {
+fn read_bounded(file: impl std::io::Read, limit: u64) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
-/// `files.read`'s text, from the checked handle, with `workspace::read_file`'s rules.
-fn read_text_checked(root: &Path, path: &str, full: bool) -> Result<String> {
-    let (_, file) = open_checked(root, path, full, TEXT_NOT_REGULAR)?;
+fn read_text_from_file(file: &std::fs::File) -> Result<String> {
     if file.metadata().map_err(|e| e.to_string())?.len() > TEXT_LIMIT {
         return Err(TEXT_TOO_LARGE.into());
     }
@@ -626,21 +1328,27 @@ fn read_text_checked(root: &Path, path: &str, full: bool) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| "File is not UTF-8 text".into())
 }
 
+/// `files.read`'s text, from the checked handle, with `workspace::read_file`'s rules.
+fn read_text_checked(root: &Path, path: &str, full: bool) -> Result<String> {
+    let (_, file) = open_checked(root, path, full, TEXT_NOT_REGULAR)?;
+    read_text_from_file(&file)
+}
+
 /// A workspace image as a `data:` URL, from the checked handle, with `workspace::image_data_url`'s
 /// type and size rules (the type comes from the resolved file's extension).
 fn image_data_url_checked(root: &Path, path: &str, full: bool) -> Result<String> {
     use base64::Engine;
-    let target = root.join(path).canonicalize().map_err(|e| e.to_string())?;
-    let mime = image_mime(&target)?;
     let (opened, file) = open_checked(root, path, full, IMAGE_UNAVAILABLE)?;
-    if opened != target {
-        return Err(FILE_CHANGED.into());
-    }
+    let mime = image_mime(&opened)?;
     if file.metadata().map_err(|e| e.to_string())?.len() > IMAGE_LIMIT {
         return Err(IMAGE_UNAVAILABLE.into());
     }
     let bytes = read_bounded(file, IMAGE_LIMIT)?.ok_or(IMAGE_UNAVAILABLE)?;
-    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    let sniffed = crate::tool_images::validate_raster_bytes(&bytes, Some(mime))?;
+    Ok(format!(
+        "data:{sniffed};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
 }
 
 fn image_mime(target: &Path) -> Result<&'static str> {
@@ -649,8 +1357,7 @@ fn image_mime(target: &Path) -> Result<&'static str> {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        _ => return Err("Only PNG, JPEG, GIF, WebP and SVG images can be shown".into()),
+            _ => return Err("Only PNG, JPEG, GIF and WebP images can be shown".into()),
     })
 }
 
@@ -670,10 +1377,16 @@ impl Run for Search {
             let query = self.query;
             crate::blocking(move || {
                 allow_root(&root, full)?;
-                let entries = crate::workspace::search_files(&root, query, Some(MAX_SEARCH))?;
-                let shown = |path: &str| !into_git(&root, path) && (full || !is_secret(&root, path));
-                let entries: Vec<Value> = entries.into_iter().filter(|e| shown(&e.path)).take(MAX_SEARCH).map(|e| json!({"name": e.name, "path": e.path, "dir": e.is_dir})).collect();
-                Ok(json!({"entries": entries}))
+                with_file_root_protection(full, || {
+                    let entries = crate::workspace::search_files(&root, query, Some(MAX_SEARCH))?;
+                    let shown = |path: &str| {
+                        !into_git(&root, path)
+                            && (full || !is_secret(&root, path))
+                            && allow_file_name(&root, path, full).is_ok()
+                    };
+                    let entries: Vec<Value> = entries.into_iter().filter(|e| shown(&e.path)).take(MAX_SEARCH).map(|e| json!({"name": e.name, "path": e.path, "dir": e.is_dir})).collect();
+                    Ok(json!({"entries": entries}))
+                })
             })
             .await
         })
@@ -689,6 +1402,17 @@ struct Grep {
     regex: bool,
 }
 
+/// Pre-read path filter for `files.grep`: rejects `.git` components and secret paths (when not
+/// Full) before any file is opened or read.
+fn grep_path_allowed(rel: &str, full: bool) -> bool {
+    let rel_path = Path::new(rel);
+    !rel_path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+    }) && (full || !is_secret_path(rel_path))
+}
+
 impl Run for Grep {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
@@ -697,8 +1421,14 @@ impl Run for Grep {
             let Grep { query, match_case, whole_word, regex, .. } = *self;
             crate::blocking(move || {
                 allow_root(&root, full)?;
-                // Hard-linked files are never read for a phone, as `files.read` refuses them.
-                let result = crate::workspace::search_text_for_phone(&root, &query, match_case, whole_word, regex)?;
+                // Hard-linked files, `.git` paths and (below Full) secret paths are rejected
+                // before opening/reading any file, with post-filtering kept for defense in depth.
+                let result = with_file_root_protection(full, || {
+                    crate::workspace::search_text_for_phone(
+                        &root, &query, match_case, whole_word, regex,
+                        |rel| grep_path_allowed(rel, full),
+                    )
+                })?;
                 let mut result = serde_json::to_value(result).map_err(|e| e.to_string())?;
                 if let Some(files) = result["files"].as_array_mut() {
                     let hidden = |path: &str| into_git(&root, path) || (!full && is_secret(&root, path));
@@ -726,23 +1456,234 @@ struct Write {
     base_hash: String,
 }
 
+const DESIGN_DOC_HIDDEN: &str = "DESIGN.md cannot contain hidden or control characters.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectDesignChange {
+    kind: crate::design::ChangeKind,
+    board: Option<String>,
+    is_design_doc: bool,
+}
+
+fn normalized_relative_segments(path: &str) -> Option<Vec<String>> {
+    use std::path::Component;
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return None;
+    }
+    let normalized = path.replace('\\', "/");
+    let mut segments = Vec::new();
+    for part in Path::new(&normalized).components() {
+        match part {
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                #[cfg(windows)]
+                let name = name.trim_end_matches([' ', '.']);
+                if name.is_empty() {
+                    return None;
+                }
+                segments.push(name.to_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+fn connect_design_change_for_segments(segments: &[String]) -> ConnectDesignChange {
+    if segments.len() == 3 {
+        let file = segments[2].as_str();
+        if file.eq_ignore_ascii_case("tokens.json") || file.eq_ignore_ascii_case("system.md") {
+            return ConnectDesignChange {
+                kind: crate::design::ChangeKind::System,
+                board: None,
+                is_design_doc: false,
+            };
+        }
+        if file.eq_ignore_ascii_case("comments.json") {
+            return ConnectDesignChange {
+                kind: crate::design::ChangeKind::Comments,
+                board: None,
+                is_design_doc: false,
+            };
+        }
+        if file.eq_ignore_ascii_case("canvas.json") {
+            return ConnectDesignChange {
+                kind: crate::design::ChangeKind::Canvas,
+                board: None,
+                is_design_doc: false,
+            };
+        }
+        if file.to_ascii_lowercase().ends_with(".html") {
+            return ConnectDesignChange {
+                kind: crate::design::ChangeKind::Board,
+                board: Some(file.to_owned()),
+                is_design_doc: false,
+            };
+        }
+    }
+    ConnectDesignChange {
+        kind: crate::design::ChangeKind::Board,
+        board: None,
+        is_design_doc: false,
+    }
+}
+
+fn classify_connect_design_path(path: &str) -> Option<ConnectDesignChange> {
+    let segments = normalized_relative_segments(path)?;
+    if segments.len() == 1 && segments[0].eq_ignore_ascii_case(crate::design::DESIGN_DOC_FILE) {
+        return Some(ConnectDesignChange {
+            kind: crate::design::ChangeKind::System,
+            board: None,
+            is_design_doc: true,
+        });
+    }
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case(".pandacode")
+        && segments[1].eq_ignore_ascii_case("design")
+    {
+        return Some(connect_design_change_for_segments(&segments));
+    }
+    None
+}
+
+fn design_changed_payload(
+    project_id: &str,
+    session_id: Option<&str>,
+    change: &ConnectDesignChange,
+) -> Value {
+    let mut payload = json!({
+        "projectId": project_id,
+        "sessionId": session_id,
+        "kind": change.kind.as_str(),
+    });
+    if let Some(board) = &change.board {
+        payload["board"] = json!(board);
+    }
+    payload
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_text_for_target(
+    store: &StdMutex<crate::storage::Store>,
+    project_id: &str,
+    session_id: Option<&str>,
+    root: &Path,
+    path: &str,
+    text: &str,
+    base_hash: &str,
+    full: bool,
+) -> Result<(Value, Option<ConnectDesignChange>)> {
+    let lexical_design = classify_connect_design_path(path);
+    if let Some(change) = &lexical_design {
+        if let Some(session_id) = session_id {
+            let store = store.lock().map_err(|error| error.to_string())?;
+            crate::design::require_design_editable(&store.session(session_id)?)?;
+        }
+        if change.is_design_doc && crate::design::has_disallowed_invisible(text, true) {
+            return Err(DESIGN_DOC_HIDDEN.into());
+        }
+    }
+    // Lock order: Checkout -> (Gate -> Store, released before disk I/O) -> FILE_WRITE_LOCKS -> per-file lock.
+    crate::checkout::with_checkout_write_lock(root, || {
+        crate::checkout::in_checkout(root, |locked| {
+            let resolved_design_doc = crate::resolve_workspace_design_doc_in(locked, path)?;
+            let design_change = if resolved_design_doc {
+                Some(ConnectDesignChange {
+                    kind: crate::design::ChangeKind::System,
+                    board: None,
+                    is_design_doc: true,
+                })
+            } else {
+                let segments = normalized_relative_segments(path);
+                let normalized = segments.as_ref().map(|segs| segs.join("/"));
+                let check_path = normalized.as_deref().unwrap_or(path);
+                lexical_design.clone().or_else(|| {
+                    crate::design::names_design_entry(locked, Path::new(check_path)).then(|| {
+                        segments
+                            .as_deref()
+                            .map(connect_design_change_for_segments)
+                            .unwrap_or(ConnectDesignChange {
+                                kind: crate::design::ChangeKind::Board,
+                                board: None,
+                                is_design_doc: false,
+                            })
+                    })
+                })
+            };
+            if let Some(change) = &design_change {
+                if change.is_design_doc && crate::design::has_disallowed_invisible(text, true) {
+                    return Err(DESIGN_DOC_HIDDEN.into());
+                }
+                let reply = crate::checkout::with_local_only(|| {
+                    crate::checkout::require_local_mount_in(locked)?;
+                    let conflict = || crate::checkout::CHECKOUT_CHANGED.to_owned();
+                    let stored = {
+                        let store =
+                            crate::task_mode_gate::read_then_lock(store).map_err(|_| conflict())?;
+                        if let Some(session_id) = session_id {
+                            let session = store.session(session_id).map_err(|_| conflict())?;
+                            crate::design::require_design_editable(&session)?;
+                        }
+                        crate::checkout::StoredCheckout::from_store(&store, project_id, session_id)
+                            .map_err(|_| conflict())?
+                    };
+                    let active = stored
+                        .resolve()
+                        .and_then(|active| crate::checkout::open_checkout_dir(&active))
+                        .map_err(|_| conflict())?;
+                    if active.identity() != locked.identity() || active.token() != locked.token() {
+                        return Err(conflict());
+                    }
+                    write_text(locked.canonical_path(), path, text, base_hash, full)
+                })?;
+                Ok((reply, design_change))
+            } else {
+                let reply = write_text(locked.canonical_path(), path, text, base_hash, full)?;
+                Ok((reply, None))
+            }
+        })
+    })
+}
+
 impl Run for Write {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
             // Saving can plant hooks (`.claude/settings.json`, `.husky/*`) that run later as the
             // user, so it needs the host's Full access like a shell does.
             super::terminal::require_full_access_to(ctx.full_access, super::terminal::EDIT_FILES)?;
-            let (_, root) = resolve(&ctx.state(), &self.target).await?;
+            let (project_id, root) = resolve(&ctx.state(), &self.target).await?;
             refuse_running_in(&ctx, &root).await?;
             let full = device_has_full(&ctx);
-            let Write { path, text, base_hash, .. } = *self;
-            let reply = crate::blocking(move || {
-                allow_secret(&root, &path, full)?;
-                write_text(&root, &path, &text, &base_hash)
+            let store = ctx.state().store.clone();
+            let Write { target, path, text, base_hash } = *self;
+            let session_id = match &target {
+                Target::Task(id) => Some(id.clone()),
+                Target::Project(_) => None,
+            };
+            let project_id_for_write = project_id.clone();
+            let session_id_for_write = session_id.clone();
+            let (reply, design_change) = crate::blocking(move || {
+                write_text_for_target(
+                    &store,
+                    &project_id_for_write,
+                    session_id_for_write.as_deref(),
+                    &root,
+                    &path,
+                    &text,
+                    &base_hash,
+                    full,
+                )
             })
             .await?;
             use tauri::Emitter as _;
             let _ = ctx.app.emit("sessions-changed", ());
+            if let Some(change) = design_change {
+                let _ = ctx.app.emit(
+                    "design-changed",
+                    design_changed_payload(&project_id, session_id.as_deref(), &change),
+                );
+            }
             Ok(reply)
         })
     }
@@ -760,15 +1701,24 @@ async fn refuse_running_in(ctx: &Ctx<'_>, root: &Path) -> Result<()> {
 pub(super) async fn running_in(ctx: &Ctx<'_>, root: &Path) -> Result<bool> {
     let state = ctx.state();
     let running: Vec<String> = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.keys().cloned().collect();
-    let mut others = Vec::with_capacity(running.len());
-    for session_id in running {
-        if let Ok(other) = task_root(&state, &session_id).await {
-            others.push(other);
-        }
-    }
-    // Canonicalizing touches the file system (a slow or network volume can stall), so off the runtime.
+    let store = state.store.clone();
     let root = root.to_path_buf();
-    crate::blocking(move || Ok(any_same_checkout(&root, &others))).await
+    crate::blocking(move || {
+        let paths = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            let mut paths = Vec::with_capacity(running.len());
+            for id in &running {
+                let task = super::super::host::task_reads::checkout(&store, id)?;
+                if task.remote_device.is_none() {
+                    paths.push(store.workspace_paths(&task.project_id, Some(id))?);
+                }
+            }
+            paths
+        };
+        let others = paths.into_iter().map(|(project, worktree)| crate::storage::resolve_workspace_root(project, worktree))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(any_same_checkout(&root, &others))
+    }).await
 }
 
 /// Whether any of `others` is `root`, literally or once both are canonical.
@@ -779,38 +1729,245 @@ fn any_same_checkout(root: &Path, others: &[PathBuf]) -> bool {
 
 /// Saves `text` over an existing text file under `root` when it still hashes to `base_hash`.
 /// Writes go one at a time, through a temporary sibling renamed over the file (keeping its mode).
-fn write_text(root: &Path, path: &str, text: &str, base_hash: &str) -> Result<Value> {
-    static WRITES: StdMutex<()> = StdMutex::new(());
-    let _one = WRITES.lock().map_err(|e| e.to_string())?;
-    outside_git(root, path)?;
-    refuse_hard_link(root, path)?;
-    let current = crate::workspace::read_file(root, path.to_owned()).map_err(|error| match unreadable(path, &error) {
+fn write_text(root: &Path, path: &str, text: &str, base_hash: &str, full: bool) -> Result<Value> {
+    write_text_with_hook(root, path, text, base_hash, full, || {})
+}
+
+type FileWriteLocks = StdMutex<HashMap<PathBuf, Weak<StdMutex<()>>>>;
+static FILE_WRITE_LOCKS: LazyLock<FileWriteLocks> = LazyLock::new(StdMutex::default);
+
+fn write_text_with_hook(
+    root: &Path,
+    path: &str,
+    text: &str,
+    base_hash: &str,
+    full: bool,
+    before_publish: impl FnOnce(),
+) -> Result<Value> {
+    let map_read_error = |error: String| match unreadable(path, &error) {
         Some(_) if error.starts_with("File exceeds") => "This file is too large to edit on the phone.".to_owned(),
         Some(_) => "Only text files can be edited on the phone.".to_owned(),
         None => error,
-    })?;
-    if content_hash(&current) != base_hash {
-        // A retry of a save that already landed (the reply was lost): the file already holds
-        // exactly this text, so answer as the first save did instead of a conflict.
-        if current == text {
-            return Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}));
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (root, path, text, base_hash, full, map_read_error, before_publish);
+        Err("Unsupported platform.".into())
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+    #[cfg(unix)]
+    let key = open_pinned_unix(root, path, full, TEXT_NOT_REGULAR, false)
+        .map_err(map_read_error)?
+        .resolved;
+    #[cfg(windows)]
+    let key = open_pinned_windows(root, path, full, TEXT_NOT_REGULAR)
+        .map_err(map_read_error)?
+        .resolved;
+    let lock = {
+        let mut locks = FILE_WRITE_LOCKS.lock().map_err(|e| e.to_string())?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(key.clone()).or_default();
+        if let Some(lock) = entry.upgrade() {
+            lock
+        } else {
+            let lock = Arc::new(StdMutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
         }
-        return Err(WRITE_CONFLICT.into());
+    };
+    let _write = lock.lock().map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Write as _;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+
+        let pinned = open_pinned_unix(root, path, full, TEXT_NOT_REGULAR, false)
+            .map_err(map_read_error)?;
+        if pinned.resolved != key {
+            return Err(WRITE_CONFLICT.into());
+        }
+        let original = pinned.file.metadata().map_err(|e| e.to_string())?;
+        let orig_dev_ino = (original.dev(), original.ino());
+        #[allow(clippy::unnecessary_cast)]
+        let mode = (original.mode() & 0o7777) as libc::mode_t;
+        let current = read_text_from_file(&pinned.file).map_err(map_read_error)?;
+        if content_hash(&current) != base_hash {
+            // A retry of a save that already landed (the reply was lost): the file already holds
+            // exactly this text, so answer as the first save did instead of a conflict.
+            if current == text {
+                return Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}));
+            }
+            return Err(WRITE_CONFLICT.into());
+        }
+        let name = pinned
+            .file_name
+            .to_str()
+            .map_err(|_| "That file is not available.")?;
+        let tmp_name = CString::new(format!(
+            ".{name}.pandacode-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .map_err(|_| "That file is not available.")?;
+        let dir_fd = pinned.parent.as_raw_fd();
+        pinned.file.try_lock().map_err(|_| WRITE_CONFLICT)?;
+        let raw_tmp = unsafe {
+            libc::openat(
+                dir_fd,
+                tmp_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::c_uint::from(mode),
+            )
+        };
+        if raw_tmp < 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = pinned.file.unlock();
+            return Err(format!("Couldn't save {path}: {error}"));
+        }
+        let mut tmp_file = unsafe { std::fs::File::from_raw_fd(raw_tmp) };
+        let save_error = |error: std::io::Error| format!("Couldn't save {path}: {error}");
+        let saved = (|| {
+            tmp_file.write_all(text.as_bytes()).map_err(save_error)?;
+            if unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) } != 0 {
+                return Err(save_error(std::io::Error::last_os_error()));
+            }
+            before_publish();
+            revalidate_pinned_parent_unix(root, &pinned)?;
+            let raw_live = unsafe {
+                libc::openat(
+                    dir_fd,
+                    pinned.file_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if raw_live < 0 {
+                return Err(WRITE_CONFLICT.into());
+            }
+            let live = unsafe { std::fs::File::from_raw_fd(raw_live) };
+            let meta = live.metadata().map_err(|_| WRITE_CONFLICT)?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || (meta.dev(), meta.ino()) != orig_dev_ino
+                || content_hash(&read_text_from_file(&live).map_err(|_| WRITE_CONFLICT)?)
+                    != base_hash
+            {
+                return Err(WRITE_CONFLICT.into());
+            }
+            if unsafe {
+                libc::renameat(dir_fd, tmp_name.as_ptr(), dir_fd, pinned.file_name.as_ptr())
+            } != 0
+            {
+                return Err(save_error(std::io::Error::last_os_error()));
+            }
+            Ok(())
+        })();
+        let _ = pinned.file.unlock();
+        if let Err(error) = saved {
+            unsafe {
+                libc::unlinkat(dir_fd, tmp_name.as_ptr(), 0);
+            }
+            return Err(error);
+        }
+        Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}))
     }
-    let base = root.canonicalize().map_err(|e| e.to_string())?;
-    let file = root.join(path).canonicalize().map_err(|e| e.to_string())?;
-    if !file.starts_with(&base) || into_git(root, path) {
-        return Err("That file is not available.".into());
+
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+
+        let pinned =
+            open_pinned_windows(root, path, full, TEXT_NOT_REGULAR).map_err(map_read_error)?;
+        if pinned.resolved != key {
+            return Err(WRITE_CONFLICT.into());
+        }
+        let readonly = pinned.attributes & FILE_ATTRIBUTE_READONLY != 0;
+        let identity = |info: windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION| {
+            (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            )
+        };
+        let original = identity(windows_file_info(&pinned.file).map_err(|e| e.to_string())?);
+        let current = read_text_from_file(&pinned.file).map_err(map_read_error)?;
+        if content_hash(&current) != base_hash {
+            // A retry of a save that already landed (the reply was lost): the file already holds
+            // exactly this text, so answer as the first save did instead of a conflict.
+            if current == text {
+                return Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}));
+            }
+            return Err(WRITE_CONFLICT.into());
+        }
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(&pinned.file_name);
+        tmp_name.push(format!(".pandacode-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let tmp_path = pinned.parent.canonical_path().join(&tmp_name);
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|error| format!("Couldn't save {path}: {error}"))?;
+        let mut renamed = false;
+        let save_error = |error: std::io::Error| format!("Couldn't save {path}: {error}");
+        let saved = (|| {
+            let tmp_final =
+                crate::checkout::CheckoutDir::windows_final_path(&tmp_file).map_err(save_error)?;
+            let tmp_info = windows_file_info(&tmp_file).map_err(save_error)?;
+            if tmp_final.parent() != Some(pinned.parent.canonical_path())
+                || tmp_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            {
+                return Err(save_error(std::io::Error::other(FILE_CHANGED)));
+            }
+            tmp_file.write_all(text.as_bytes()).map_err(save_error)?;
+            drop(pinned.file);
+            before_publish();
+            let candidate = pinned.parent.canonical_path().join(&pinned.file_name);
+            let live = open_no_follow(&candidate).map_err(|_| WRITE_CONFLICT)?;
+            let info = windows_file_info(&live).map_err(|_| WRITE_CONFLICT)?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                || windows_link_count(&info) != 1
+                || identity(info) != original
+                || !live.metadata().map_err(|_| WRITE_CONFLICT)?.is_file()
+                || content_hash(&read_text_from_file(&live).map_err(|_| WRITE_CONFLICT)?)
+                    != base_hash
+            {
+                return Err(WRITE_CONFLICT.into());
+            }
+            drop(live);
+            windows_rename_by_handle(&tmp_file, &pinned.parent, &pinned.file_name, true)
+                .map_err(save_error)?;
+            renamed = true;
+            if readonly {
+                windows_set_readonly_by_handle(&tmp_file, tmp_info.dwFileAttributes, true)
+                    .map_err(save_error)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            if !renamed {
+                let _ = windows_delete_by_handle(&tmp_file);
+            }
+            return Err(error);
+        }
+        Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}))
     }
-    let name = file.file_name().and_then(|n| n.to_str()).ok_or("That file is not available.")?;
-    let temp = file.with_file_name(format!(".{name}.pandacode-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let permissions = std::fs::metadata(&file).map_err(|e| e.to_string())?.permissions();
-    let saved = std::fs::write(&temp, text).and_then(|()| std::fs::set_permissions(&temp, permissions)).and_then(|()| std::fs::rename(&temp, &file));
-    if let Err(error) = saved {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("Couldn't save {path}: {error}"));
     }
-    Ok(json!({"path": path, "hash": content_hash(text), "total": text.len()}))
 }
 
 /// The new text: at most [`WRITE_LIMIT`] bytes and no NUL (it must stay a text file). Empty is fine.
@@ -894,6 +2051,20 @@ pub(crate) const METHODS: &[Method] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_list_uses_the_saved_display_name_or_folder_name() {
+        let (state, project_id) = crate::concurrent_task_tests::test_state();
+        let folder = state.store.lock().unwrap().project(&project_id).unwrap().name;
+
+        for (saved, expected) in [("Workbench HQ", "Workbench HQ"), ("", folder.as_str())] {
+            state.store.lock().unwrap().set_project_display_name(&project_id, saved).unwrap();
+            let reply = projects_list(&state.store).unwrap();
+            assert_eq!(reply["projects"][0]["id"], project_id);
+            assert_eq!(reply["projects"][0]["name"], expected);
+            assert_eq!(reply["projects"][0]["displayName"], expected);
+        }
+    }
 
     #[test]
     fn running_checkouts_match_literally_or_canonically() {
@@ -1060,6 +2231,63 @@ mod tests {
         assert!(turn[..turn.find("\n}\n").unwrap()].contains("allow_root(root, full)?"), "turn.diff");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn protected_directory_identity_matches_an_alias_ancestor() {
+        let dir = std::env::temp_dir().join(format!("pandacode-files-identity-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("home");
+        let alias = home.join("mounted");
+        std::fs::create_dir_all(home.join("normal")).unwrap();
+        let pin = |path: &Path| pin_directory(if path == alias { &home } else { path });
+        assert!(directory_in_ancestors(&home, &alias, false, pin));
+        assert!(directory_in_ancestors(&home, &alias.join("nested"), false, pin));
+        assert!(!directory_in_ancestors(&home, &home.join("normal"), false, pin));
+        assert!(directory_in_ancestors(&home, &home.join("normal"), true, pin));
+        assert!(!directory_in_ancestors(&home, &dir, true, pin));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_child_reads_refuse_nested_protected_directory_identities() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("pandacode-child-identity-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let home = dir.join("home");
+        let root = home.join("checkout");
+        let data = home.join("app-data");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::create_dir_all(data.join("attachments/session")).unwrap();
+        fs::write(root.join("nested/plain.txt"), "needle").unwrap();
+        fs::write(data.join("state.txt"), "needle").unwrap();
+        fs::write(data.join("attachments/session/message.txt"), "needle").unwrap();
+        fs::write(data.join("attachments/session/picture.png"), tiny_png()).unwrap();
+        std::os::unix::fs::symlink("nested/state/state.txt", root.join("alias.txt")).unwrap();
+
+        with_file_root_identities(Some(&home), Some(&data), || {
+            // Moving the directories gives a new spelling for the same dev/inode without
+            // requiring Linux mount privileges. No symlink or hard link is involved.
+            fs::rename(data.join("attachments"), root.join("nested/media")).unwrap();
+            fs::rename(&data, root.join("nested/state")).unwrap();
+            assert_eq!(read_text_checked(&root, "nested/plain.txt", false).unwrap(), "needle");
+            for path in ["nested/state/state.txt", "nested/media/session/message.txt", "alias.txt"] {
+                assert_eq!(read_text_checked(&root, path, false).unwrap_err(), APP_DATA_ROOT_REFUSED);
+                assert_eq!(allow_file_name(&root, path, false).unwrap_err(), APP_DATA_ROOT_REFUSED);
+            }
+            assert_eq!(
+                image_data_url_checked(&root, "nested/media/session/picture.png", false).unwrap_err(),
+                APP_DATA_ROOT_REFUSED,
+            );
+            let found = crate::workspace::search_text_for_phone(&root, "needle", true, false, false, |_| true).unwrap();
+            let paths: Vec<_> = found.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(paths, ["nested/plain.txt"]);
+        });
+        assert_eq!(read_text_checked(&root, "nested/state/state.txt", true).unwrap(), "needle");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn secret_files_are_recognised_by_name() {
         for name in [".env", ".ENV", ".env.local", ".env.production", "server.pem", "tls.key", "id_rsa", "id_rsa.pub", "id_ed25519", ".npmrc", ".netrc", ".pypirc", "credentials.json", "credentials-prod.json", "cert.p12", "release.keystore", ".envrc", ".dev.vars", "credentials", ".git-credentials", ".pgpass", "prod.tfvars", ".htpasswd", "release.jks", "kubeconfig"] {
@@ -1134,6 +2362,7 @@ mod tests {
         assert_eq!(super::super::terminal::require_full_access_to(false, super::super::terminal::EDIT_FILES).unwrap_err(), "Turn on Full access for remote tasks on this computer to edit files.");
     }
 
+    #[cfg(any(unix, windows))]
     #[test]
     fn secret_files_need_full_access_even_through_a_symlink() {
         let dir = std::env::temp_dir().join(format!("pandacode-files-secret-{}", uuid::Uuid::new_v4().simple()));
@@ -1142,11 +2371,11 @@ mod tests {
         std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join(".env"), dir.join("src/config.txt")).unwrap();
-        assert_eq!(allow_secret(&dir, ".env", false).unwrap_err(), SECRET_REFUSED);
-        assert!(allow_secret(&dir, ".env", true).is_ok());
-        assert!(allow_secret(&dir, "src/main.rs", false).is_ok());
+        assert_eq!(read_text_checked(&dir, ".env", false).unwrap_err(), SECRET_REFUSED);
+        assert!(read_text_checked(&dir, ".env", true).is_ok());
+        assert!(read_text_checked(&dir, "src/main.rs", false).is_ok());
         #[cfg(unix)]
-        assert!(allow_secret(&dir, "src/config.txt", false).is_err(), "a symlink to a secret is a secret");
+        assert_eq!(read_text_checked(&dir, "src/config.txt", false).unwrap_err(), SECRET_REFUSED);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1165,29 +2394,57 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("notes.txt"), dir.join("via-link.txt")).unwrap();
         // The readers compare canonical paths (macOS temp dirs sit behind /var -> /private/var).
         let dir = dir.canonicalize().unwrap();
-        assert_eq!(refuse_hard_link(&dir, "notes.txt").unwrap_err(), HARD_LINK_REFUSED);
-        assert_eq!(refuse_hard_link(&dir, "via-link.txt").unwrap_err(), HARD_LINK_REFUSED, "a symlink to a linked file too");
-        assert!(refuse_hard_link(&dir, "plain.txt").is_ok());
-        assert!(refuse_hard_link(&dir, "missing.txt").is_ok(), "left to the reader's error");
-        assert!(refuse_hard_link(&dir, ".").is_ok(), "folders have many links; only files are refused");
+        assert_eq!(read_text_checked(&dir, "notes.txt", true).unwrap_err(), HARD_LINK_REFUSED);
+        assert_eq!(read_text_checked(&dir, "via-link.txt", true).unwrap_err(), HARD_LINK_REFUSED, "a symlink to a linked file too");
+        assert_eq!(read_text_checked(&dir, "plain.txt", true).unwrap(), "hello");
         let hash = content_hash("PRIVATE KEY");
-        assert_eq!(write_text(&dir, "notes.txt", "changed", &hash).unwrap_err(), HARD_LINK_REFUSED);
+        assert_eq!(write_text(&dir, "notes.txt", "changed", &hash, true).unwrap_err(), HARD_LINK_REFUSED);
         assert_eq!(std::fs::read_to_string(outside.join("id_rsa")).unwrap(), "PRIVATE KEY", "nothing written");
-        write_text(&dir, "plain.txt", "changed", &content_hash("hello")).unwrap();
+        write_text(&dir, "plain.txt", "changed", &content_hash("hello"), true).unwrap();
         let source = include_str!("files.rs");
-        for method in ["impl Run for Read", "fn checked_image_data_url"] {
-            let body = &source[source.find(method).unwrap()..];
-            let body = &body[..body.find("\n}\n").unwrap()];
-            let gate = body.find("refuse_hard_link(").unwrap_or_else(|| panic!("{method} checks links"));
-            assert!(gate < body.find("read_page(").or_else(|| body.find("image_data_url_checked(")).unwrap(), "{method}: before reading");
-        }
         // files.grep: a hard link named notes.txt pointing outside the project is never returned.
-        let found = crate::workspace::search_text_for_phone(&dir, "PRIVATE", true, false, false).unwrap();
+        let found =
+            crate::workspace::search_text_for_phone(&dir, "PRIVATE", true, false, false, |rel| {
+                grep_path_allowed(rel, true)
+            })
+            .unwrap();
         assert!(found.files.iter().all(|file| file.path != "notes.txt" && file.path != "via-link.txt"), "{:?}", found.files.iter().map(|f| &f.path).collect::<Vec<_>>());
         let grep = &source[source.find("impl Run for Grep").unwrap()..];
         assert!(grep[..grep.find("\n}\n").unwrap()].contains("search_text_for_phone("), "files.grep searches as a phone");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn grep_pre_read_filter_rejects_secrets_and_git_before_reading() {
+        let dir = std::env::temp_dir().join(format!(
+            "pandacode-files-grep-filter-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "API_TOKEN=needle\n").unwrap();
+        std::fs::write(dir.join(".git/config"), "needle\n").unwrap();
+        std::fs::write(dir.join("src/ok.txt"), "needle\n").unwrap();
+        let root = dir.canonicalize().unwrap();
+
+        let view_found =
+            crate::workspace::search_text_for_phone(&root, "needle", true, false, false, |rel| {
+                grep_path_allowed(rel, false)
+            })
+            .unwrap();
+        let view_paths: Vec<_> = view_found.files.into_iter().map(|f| f.path).collect();
+        assert_eq!(view_paths, ["src/ok.txt"]);
+
+        let full_found =
+            crate::workspace::search_text_for_phone(&root, "needle", true, false, false, |rel| {
+                grep_path_allowed(rel, true)
+            })
+            .unwrap();
+        let full_paths: Vec<_> = full_found.files.into_iter().map(|f| f.path).collect();
+        assert_eq!(full_paths, [".env", "src/ok.txt"]);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1347,6 +2604,105 @@ mod tests {
         assert_eq!(content_hash("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn phone_save_preserves_desktop_changes_during_staging() {
+        let dir =
+            std::env::temp_dir().join(format!("pandacode-write-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let target = root.join("note.txt");
+        for replace in [false, true] {
+            std::fs::write(&target, "base").unwrap();
+            let error =
+                write_text_with_hook(&root, "note.txt", "phone", &content_hash("base"), true, || {
+                    if replace {
+                        let desktop = root.join("desktop.tmp");
+                        std::fs::write(&desktop, "desktop").unwrap();
+                        std::fs::rename(desktop, &target).unwrap();
+                    } else {
+                        std::fs::write(&target, "desktop").unwrap();
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error, WRITE_CONFLICT);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "desktop");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_save_conflicts_when_parent_directory_moves_during_staging() {
+        for mode in ["missing", "replaced", "symlinked"] {
+            let base = std::env::temp_dir().join(format!(
+                "pandacode-write-parent-move-{mode}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let root = base.join("checkout");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(root.join("nested")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let root = root.canonicalize().unwrap();
+            let outside = outside.canonicalize().unwrap();
+
+            std::fs::write(root.join("nested/note.txt"), "base").unwrap();
+            let moved = outside.join("moved-nested");
+
+            let error = write_text_with_hook(
+                &root,
+                "nested/note.txt",
+                "phone",
+                &content_hash("base"),
+                true,
+                || {
+                    std::fs::rename(root.join("nested"), &moved).unwrap();
+                    match mode {
+                        "missing" => {}
+                        "replaced" => {
+                            std::fs::create_dir_all(root.join("nested")).unwrap();
+                            std::fs::write(root.join("nested/note.txt"), "replacement").unwrap();
+                        }
+                        "symlinked" => {
+                            std::os::unix::fs::symlink(&moved, root.join("nested")).unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(error, WRITE_CONFLICT, "{mode}");
+            assert_eq!(
+                std::fs::read_to_string(moved.join("note.txt")).unwrap(),
+                "base",
+                "{mode}: moved-away file must retain original content"
+            );
+            let moved_entries: Vec<_> = std::fs::read_dir(&moved)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                moved_entries,
+                ["note.txt"],
+                "{mode}: no stray .pandacode-*.tmp file should remain in moved directory"
+            );
+            if mode == "replaced" {
+                assert_eq!(
+                    std::fs::read_to_string(root.join("nested/note.txt")).unwrap(),
+                    "replacement"
+                );
+                let live_entries: Vec<_> = std::fs::read_dir(root.join("nested"))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(live_entries, ["note.txt"]);
+            }
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
     #[test]
     fn writes_need_the_current_hash_and_a_text_file() {
         let dir = std::env::temp_dir().join(format!("pandacode-files-write-{}", uuid::Uuid::new_v4().simple()));
@@ -1360,29 +2716,29 @@ mod tests {
         let page = read_page(&root, "src/a.txt".into(), 0, false).unwrap();
         let base = page["hash"].as_str().unwrap().to_owned();
         assert_eq!(base, content_hash("one\n"));
-        let saved = write_text(&root, "src/a.txt", "two\n", &base).unwrap();
+        let saved = write_text(&root, "src/a.txt", "two\n", &base, true).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("src/a.txt")).unwrap(), "two\n");
         assert_eq!(saved["hash"], content_hash("two\n"));
-        assert_eq!(write_text(&root, "src/a.txt", "three\n", &base).unwrap_err(), WRITE_CONFLICT, "a stale base is a conflict");
+        assert_eq!(write_text(&root, "src/a.txt", "three\n", &base, true).unwrap_err(), WRITE_CONFLICT, "a stale base is a conflict");
         // Round 7: the same save retried after its reply was lost succeeds instead of conflicting.
-        let retried = write_text(&root, "src/a.txt", "two\n", &base).unwrap();
+        let retried = write_text(&root, "src/a.txt", "two\n", &base, true).unwrap();
         assert_eq!(retried, saved, "a retry answers as the save that landed");
         assert_eq!(std::fs::read_to_string(root.join("src/a.txt")).unwrap(), "two\n");
-        assert!(write_text(&root, "bin.dat", "x", &content_hash("")).unwrap_err().contains("text"));
-        assert!(write_text(&root, "big.txt", "x", &content_hash("")).unwrap_err().contains("large"));
-        assert!(write_text(&root, "missing.txt", "x", &content_hash("")).is_err(), "only existing files");
+        assert!(write_text(&root, "bin.dat", "x", &content_hash(""), true).unwrap_err().contains("text"));
+        assert!(write_text(&root, "big.txt", "x", &content_hash(""), true).unwrap_err().contains("large"));
+        assert!(write_text(&root, "missing.txt", "x", &content_hash(""), true).is_err(), "only existing files");
         assert!(!std::fs::read_dir(root.join("src")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join(".git/config"), root.join("config.txt")).unwrap();
-            assert!(write_text(&root, "config.txt", "x", &content_hash("[core]")).is_err(), "a link into .git");
+            assert!(write_text(&root, "config.txt", "x", &content_hash("[core]"), true).is_err(), "a link into .git");
             let outside = std::env::temp_dir().join(format!("pandacode-write-outside-{}", uuid::Uuid::new_v4().simple()));
             std::fs::write(&outside, "keep").unwrap();
             std::os::unix::fs::symlink(&outside, root.join("escape.txt")).unwrap();
-            assert!(write_text(&root, "escape.txt", "x", &content_hash("keep")).is_err(), "a link out of the root");
+            assert!(write_text(&root, "escape.txt", "x", &content_hash("keep"), true).is_err(), "a link out of the root");
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
             std::fs::write(root.join(".env"), "TOKEN=x").unwrap();
-            assert_eq!(allow_secret(&root, ".env", false).unwrap_err(), SECRET_REFUSED);
+            assert_eq!(write_text(&root, ".env", "x", &content_hash("TOKEN=x"), false).unwrap_err(), SECRET_REFUSED);
             let _ = std::fs::remove_file(outside);
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -1402,6 +2758,15 @@ mod tests {
     }
 
     /// Round 15: `task.workspaceImage` (host.rs) and `files.image` both read through
+    #[cfg(unix)]
+    fn tiny_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
     /// `checked_image_data_url`, so a symlinked secret, a symlink into `.git` and a hard link
     /// are refused before any bytes are read.
     #[cfg(unix)]
@@ -1413,7 +2778,9 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(dir.join(".env"), "TOKEN=secret").unwrap();
         std::fs::write(dir.join(".git/config"), "[remote]").unwrap();
-        std::fs::write(dir.join("plain.png"), "png-bytes").unwrap();
+        std::fs::write(dir.join("plain.png"), tiny_png()).unwrap();
+        std::fs::write(dir.join("spoof.png"), "not-a-png").unwrap();
+        std::fs::write(dir.join("vector.svg"), "<svg/>").unwrap();
         std::fs::write(outside.join("id_rsa"), "PRIVATE KEY").unwrap();
         std::os::unix::fs::symlink(".env", dir.join("logo.png")).unwrap();
         std::os::unix::fs::symlink(".git/config", dir.join("git.png")).unwrap();
@@ -1422,6 +2789,8 @@ mod tests {
         assert_eq!(checked_image_data_url(&dir, "logo.png", false).unwrap_err(), SECRET_REFUSED);
         assert_eq!(checked_image_data_url(&dir, "git.png", true).unwrap_err(), "That file is not available.");
         assert_eq!(checked_image_data_url(&dir, "key.png", true).unwrap_err(), HARD_LINK_REFUSED);
+        assert!(checked_image_data_url(&dir, "spoof.png", false).is_err());
+        assert!(checked_image_data_url(&dir, "vector.svg", false).is_err());
         assert!(checked_image_data_url(&dir, "plain.png", false).unwrap().starts_with("data:image/png;base64,"));
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
@@ -1457,6 +2826,33 @@ mod tests {
         let arm = &host[host.find("Call::WorkspaceImage { session_id, path, variant, offset } =>").unwrap()..];
         assert!(arm[..arm.find("\n        }\n").unwrap()].contains("checked_image_data_url(&root, &path, full)"), "task.workspaceImage uses the helper");
     }
+    /// Connect reads confine like Design (pinned root, no-follow opens) but accept a network
+    /// or FUSE checkout; writes keep the local-mount rule.
+    #[cfg(unix)]
+    #[test]
+    fn reads_accept_network_mounts_but_writes_keep_the_local_rule() {
+        let dir = std::env::temp_dir().join(format!(
+            "pandacode-files-remote-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "one\n").unwrap();
+        let root = dir.canonicalize().unwrap();
+        crate::tool_images::with_simulated_remote_mounts(|| {
+            let page = read_page(&root, "src/a.txt".into(), 0, false).unwrap();
+            assert_eq!(
+                read_text_checked(&root, "src/a.txt", false).unwrap(),
+                "one\n"
+            );
+            let base = page["hash"].as_str().unwrap().to_owned();
+            assert!(write_text(&root, "src/a.txt", "two\n", &base, true).is_err());
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
+            "one\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
     /// Round 16: `files.read`, `files.image` (and `task.workspaceImage`) open the resolved target
     /// once and check the handle, so the reply comes from the file the checks saw.
     #[cfg(unix)]
@@ -1467,8 +2863,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        let png = tiny_png();
         std::fs::write(dir.join("src/a.txt"), "hello\n").unwrap();
-        std::fs::write(dir.join("logo.png"), "png-bytes").unwrap();
+        std::fs::write(dir.join("logo.png"), &png).unwrap();
         std::fs::write(dir.join("bin.dat"), [0u8, 1, 2]).unwrap();
         std::fs::write(dir.join("latin1.txt"), [0xffu8, 0xfe]).unwrap();
         std::fs::write(dir.join("big.txt"), "x".repeat(200 * 1024)).unwrap();
@@ -1500,9 +2897,21 @@ mod tests {
         assert_eq!((page["text"].as_str(), page["hash"].as_str()), (Some("hello\n"), Some(content_hash("hello\n").as_str())));
         assert_eq!(read_page(&root, "big.txt".into(), 0, true).unwrap()["kind"], "tooLarge", "reply shapes unchanged");
         let url = image_data_url_checked(&root, "logo.png", false).unwrap();
-        assert_eq!(url, format!("data:image/png;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"png-bytes")));
-        assert_eq!(image_data_url_checked(&root, "out/pic.png", true).unwrap_err(), "Symlink points outside the project");
-        assert_eq!(image_data_url_checked(&root, "src/a.txt", true).unwrap_err(), "Only PNG, JPEG, GIF, WebP and SVG images can be shown");
+        assert_eq!(
+            url,
+            format!(
+                "data:image/png;base64,{}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png)
+            )
+        );
+        assert_eq!(
+            image_data_url_checked(&root, "out/pic.png", true).unwrap_err(),
+            "Symlink points outside the project"
+        );
+        assert_eq!(
+            image_data_url_checked(&root, "src/a.txt", true).unwrap_err(),
+            "Only PNG, JPEG, GIF and WebP images can be shown"
+        );
         // The handle check itself: a FIFO is refused before it is opened, and a file whose inode
         // differs from the one checked (a swap between check and open) is refused.
         let fifo = root.join("pipe.png");
@@ -1510,9 +2919,620 @@ mod tests {
         assert_eq!(image_data_url_checked(&root, "pipe.png", true).unwrap_err(), IMAGE_UNAVAILABLE);
         let a = std::fs::metadata(root.join("src/a.txt")).unwrap();
         let b = std::fs::metadata(root.join("logo.png")).unwrap();
-        assert!(same_file(&a, &a) && !same_file(&a, &b));
+        use crate::tool_images::same_directory_identity;
+        assert!(same_directory_identity(&a, &a) && !same_directory_identity(&a, &b));
         assert!(open_no_follow(&root.join("escape.txt")).is_err(), "the final component is never followed");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_opens_reject_intermediate_symlinks_and_hard_links_while_serving_nested_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pandacode-files-pinned-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "pandacode-files-pinned-out-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let png = tiny_png();
+        std::fs::write(dir.join("nested/sub/note.txt"), "initial\n").unwrap();
+        std::fs::set_permissions(
+            dir.join("nested/sub/note.txt"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        std::fs::write(dir.join("nested/sub/pic.png"), &png).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(outside.join("secret.png"), &png).unwrap();
+
+        // Hard link to an outside file (both text and image) and a symlink to that hard link.
+        std::fs::hard_link(outside.join("secret.txt"), dir.join("nested/hard.txt")).unwrap();
+        std::fs::hard_link(outside.join("secret.png"), dir.join("nested/hard.png")).unwrap();
+        std::os::unix::fs::symlink("nested/hard.txt", dir.join("hard-alias.txt")).unwrap();
+
+        // Intermediate directory symlinks: one pointing inside the project, one pointing outside.
+        std::os::unix::fs::symlink("nested/sub", dir.join("link-sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link-out")).unwrap();
+        std::os::unix::fs::symlink("link-sub/note.txt", dir.join("via-link-sub.txt")).unwrap();
+
+        let root = dir.canonicalize().unwrap();
+
+        // Pinned reads and writes on normal nested files succeed and preserve permissions.
+        assert_eq!(
+            read_text_checked(&root, "nested/sub/note.txt", false).unwrap(),
+            "initial\n"
+        );
+        let url = image_data_url_checked(&root, "nested/sub/pic.png", false).unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
+        let saved = write_text(
+            &root,
+            "nested/sub/note.txt",
+            "updated\n",
+            &content_hash("initial\n"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved["hash"], content_hash("updated\n"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("nested/sub/note.txt")).unwrap(),
+            "updated\n"
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("nested/sub/note.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "pinned atomic write preserves file mode"
+        );
+
+        // Hard links are rejected on text read, image read, symlink-to-hardlink, and write.
+        assert_eq!(
+            read_text_checked(&root, "nested/hard.txt", true).unwrap_err(),
+            HARD_LINK_REFUSED
+        );
+        assert_eq!(
+            read_text_checked(&root, "hard-alias.txt", true).unwrap_err(),
+            HARD_LINK_REFUSED
+        );
+        assert_eq!(
+            image_data_url_checked(&root, "nested/hard.png", true).unwrap_err(),
+            HARD_LINK_REFUSED
+        );
+        assert_eq!(
+            write_text(
+                &root,
+                "nested/hard.txt",
+                "overwrite",
+                &content_hash("top-secret"),
+                true,
+            )
+            .unwrap_err(),
+            HARD_LINK_REFUSED
+        );
+
+        // Intermediate directory symlinks are rejected even when pointing inside the project.
+        assert!(read_text_checked(&root, "link-sub/note.txt", true).is_err());
+        assert!(image_data_url_checked(&root, "link-sub/pic.png", true).is_err());
+        assert!(read_text_checked(&root, "via-link-sub.txt", true).is_err());
+        assert!(write_text(
+            &root,
+            "link-sub/note.txt",
+            "overwrite",
+            &content_hash("updated\n"),
+            true,
+        )
+        .is_err());
+
+        // Intermediate directory symlink pointing outside the project is rejected.
+        assert_eq!(
+            read_text_checked(&root, "link-out/secret.txt", true).unwrap_err(),
+            "Symlink points outside the project"
+        );
+        assert_eq!(
+            image_data_url_checked(&root, "link-out/secret.png", true).unwrap_err(),
+            "Symlink points outside the project"
+        );
+        assert!(write_text(
+            &root,
+            "link-out/secret.txt",
+            "overwrite",
+            &content_hash("top-secret"),
+            true,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn windows_home_dir_resolves_userprofile_and_homedrive_and_refuses_home_root() {
+        use std::ffi::OsString;
+
+        let os = |value: &str| Some(OsString::from(value));
+        assert_eq!(
+            home_dir_from_env(true, None, os(r"C:\Users\Alice"), None, None),
+            Some(PathBuf::from(r"C:\Users\Alice"))
+        );
+        assert_eq!(
+            home_dir_from_env(
+                true,
+                os("/ignored"),
+                os(r"C:\Users\Alice"),
+                os("D:"),
+                os(r"\Users\Bob")
+            ),
+            Some(PathBuf::from(r"C:\Users\Alice")),
+            "USERPROFILE takes precedence on Windows"
+        );
+        assert_eq!(
+            home_dir_from_env(true, None, None, os("C:"), os(r"\Users\Bob")),
+            Some(PathBuf::from(r"C:\Users\Bob")),
+            "HOMEDRIVE + HOMEPATH fallback on Windows"
+        );
+        assert_eq!(
+            home_dir_from_env(true, os("/fallback/home"), os(""), os(""), os("")),
+            Some(PathBuf::from("/fallback/home")),
+            "HOME fallback when Windows profile vars are empty"
+        );
+        assert_eq!(
+            home_dir_from_env(
+                false,
+                os("/Users/unix"),
+                os(r"C:\Users\Win"),
+                os("C:"),
+                os(r"\Users\Bob")
+            ),
+            Some(PathBuf::from("/Users/unix")),
+            "non-Windows uses HOME"
+        );
+
+        let win_home = home_dir_from_env(true, None, os(r"C:\Users\Alice"), None, None);
+        assert_eq!(
+            display_path_with_home(r"C:\Users\Alice\code\app", win_home.as_deref()),
+            r"~\code\app"
+        );
+        assert_eq!(
+            display_path_with_home(r"C:\Users\Alice", win_home.as_deref()),
+            "~"
+        );
+
+        // Real filesystem check: a home folder resolved from USERPROFILE / HOMEDRIVE+HOMEPATH
+        // is refused under View/Control scope (`full = false`) while a nested project is allowed.
+        let base = std::env::temp_dir().join(format!(
+            "pandacode-win-home-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = base.join("Users").join("Alice");
+        let project = home.join("code").join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let resolved = home_dir_from_env(
+            true,
+            None,
+            Some(home.as_os_str().to_os_string()),
+            None,
+            None,
+        );
+        assert_eq!(
+            allow_root_with_home(&home, resolved.as_deref(), false).unwrap_err(),
+            HOME_ROOT_REFUSED
+        );
+        assert_eq!(
+            allow_root_with_home(&base, resolved.as_deref(), false).unwrap_err(),
+            HOME_ROOT_REFUSED
+        );
+        assert!(allow_root_with_home(&home, resolved.as_deref(), true).is_ok());
+        assert!(allow_root_with_home(&project, resolved.as_deref(), false).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn connect_files_write_enforces_design_editable_hidden_text_locking_and_change_events() {
+        let root = std::env::temp_dir().join(format!(
+            "pandacode-connect-design-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let other_root = std::env::temp_dir().join(format!(
+            "pandacode-connect-design-other-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join(".pandacode/design")).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let other_root = other_root.canonicalize().unwrap();
+
+        let design_v1 = "# Design System\n\nInitial spec.\n";
+        let tokens_v1 = r##"{"color":{"bg":"#fff"}}"##;
+        let home_v1 = "<main>Home v1</main>";
+        let comments_v1 = "[]";
+        let canvas_v1 = r#"{"boards":{}}"#;
+        let note_v1 = "plain note\n";
+        std::fs::write(root.join("DESIGN.md"), design_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/tokens.json"), tokens_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/home.html"), home_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/comments.json"), comments_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/canvas.json"), canvas_v1).unwrap();
+        std::fs::write(root.join("notes.txt"), note_v1).unwrap();
+
+        let store = StdMutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap());
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let other_project = store.lock().unwrap().add_project(&other_root).unwrap();
+        let active_sid = store
+            .lock()
+            .unwrap()
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap()
+            .id;
+        let archived_sid = store
+            .lock()
+            .unwrap()
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap()
+            .id;
+        let completed_sid = store
+            .lock()
+            .unwrap()
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap()
+            .id;
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .db
+                .execute("UPDATE sessions SET archived=1 WHERE id=?1", [&archived_sid])
+                .unwrap();
+            guard
+                .db
+                .execute(
+                    "UPDATE sessions SET task_stage='completed' WHERE id=?1",
+                    [&completed_sid],
+                )
+                .unwrap();
+        }
+
+        // Archived and completed tasks are refused for DESIGN.md (case-insensitive) and .pandacode/design/*.
+        for (sid, expected_err) in [(&archived_sid, "archived"), (&completed_sid, "completed")] {
+            for (path, current) in [
+                ("DESIGN.md", design_v1),
+                ("design.md", design_v1),
+                ("./DESIGN.md", design_v1),
+                (".pandacode/design/tokens.json", tokens_v1),
+                (".pandacode/design/home.html", home_v1),
+                (".pandacode/design/comments.json", comments_v1),
+                (".pandacode/design/canvas.json", canvas_v1),
+                (".PANDACODE/DESIGN/tokens.json", tokens_v1),
+            ] {
+                let err = write_text_for_target(
+                    &store,
+                    &project.id,
+                    Some(sid),
+                    &root,
+                    path,
+                    "blocked",
+                    &content_hash(current),
+                    true,
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains(expected_err),
+                    "expected {expected_err} refusal for {path}, got: {err}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(root.join("DESIGN.md")).unwrap(), design_v1);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".pandacode/design/tokens.json")).unwrap(),
+            tokens_v1
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".pandacode/design/home.html")).unwrap(),
+            home_v1
+        );
+
+        // Hidden / invisible control characters are rejected in DESIGN.md even on active tasks.
+        for bad_text in [
+            "# Design\u{200B} hidden zero-width\n",
+            "# Design \u{202E}bidi override\n",
+            "# Design \u{0007}bell control\n",
+        ] {
+            for doc_path in ["DESIGN.md", "design.md", "./DESIGN.md"] {
+                let err = write_text_for_target(
+                    &store,
+                    &project.id,
+                    Some(&active_sid),
+                    &root,
+                    doc_path,
+                    bad_text,
+                    &content_hash(design_v1),
+                    true,
+                )
+                .unwrap_err();
+                assert_eq!(err, DESIGN_DOC_HIDDEN, "{doc_path}: {bad_text:?}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(root.join("DESIGN.md")).unwrap(), design_v1);
+
+        // Checkout identity mismatch is rejected under the checkout write lock.
+        let mismatch = write_text_for_target(
+            &store,
+            &other_project.id,
+            None,
+            &root,
+            ".pandacode/design/tokens.json",
+            r##"{"color":{"bg":"#000"}}"##,
+            &content_hash(tokens_v1),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch, crate::checkout::CHECKOUT_CHANGED);
+
+        // Active task writes to DESIGN.md and .pandacode/design/* succeed and report design-changed.
+        let design_v2 = "# Design System\n\nUpdated with emoji 👩\u{200D}💻 and newlines.\n";
+        let (reply, change) = write_text_for_target(
+            &store,
+            &project.id,
+            Some(&active_sid),
+            &root,
+            "DESIGN.md",
+            design_v2,
+            &content_hash(design_v1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply["hash"], content_hash(design_v2));
+        let change = change.expect("DESIGN.md must report a design change");
+        assert_eq!(
+            design_changed_payload(&project.id, Some(&active_sid), &change),
+            json!({
+                "projectId": project.id,
+                "sessionId": active_sid,
+                "kind": "system",
+            })
+        );
+
+        let tokens_v2 = r##"{"color":{"bg":"#111"}}"##;
+        let (_, change) = write_text_for_target(
+            &store,
+            &project.id,
+            Some(&active_sid),
+            &root,
+            ".pandacode/design/tokens.json",
+            tokens_v2,
+            &content_hash(tokens_v1),
+            true,
+        )
+        .unwrap();
+        let change = change.expect("tokens.json must report a design change");
+        assert_eq!(
+            design_changed_payload(&project.id, Some(&active_sid), &change),
+            json!({
+                "projectId": project.id,
+                "sessionId": active_sid,
+                "kind": "system",
+            })
+        );
+
+        let home_v2 = "<main>Home v2</main>";
+        let (_, change) = write_text_for_target(
+            &store,
+            &project.id,
+            Some(&active_sid),
+            &root,
+            ".pandacode/design/home.html",
+            home_v2,
+            &content_hash(home_v1),
+            true,
+        )
+        .unwrap();
+        let change = change.expect("home.html must report a design change");
+        assert_eq!(
+            design_changed_payload(&project.id, Some(&active_sid), &change),
+            json!({
+                "projectId": project.id,
+                "sessionId": active_sid,
+                "board": "home.html",
+                "kind": "board",
+            })
+        );
+
+        // Non-design file succeeds without emitting design-changed (even on archived thread).
+        let (reply, non_design_change) = write_text_for_target(
+            &store,
+            &project.id,
+            Some(&archived_sid),
+            &root,
+            "notes.txt",
+            "updated note\n",
+            &content_hash(note_v1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply["hash"], content_hash("updated note\n"));
+        assert_eq!(non_design_change, None);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("DESIGN.md", root.join("alias.md")).unwrap();
+            let err = write_text_for_target(
+                &store,
+                &project.id,
+                Some(&active_sid),
+                &root,
+                "alias.md",
+                "# via symlink\n",
+                &content_hash(design_v2),
+                true,
+            )
+            .unwrap_err();
+            assert!(err.contains("symbolic link"), "symlink to DESIGN.md refused: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_files_write_refuses_leaf_symlinks_and_enforces_local_design_mount() {
+        let root = std::env::temp_dir().join(format!(
+            "pandacode-connect-leaf-symlink-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join(".pandacode/design")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        let other_v1 = "# Other markdown\n";
+        let home_v1 = "<main>Home v1</main>";
+        let tokens_v1 = r##"{"color":{"bg":"#fff"}}"##;
+        let target_v1 = "regular target\n";
+        std::fs::write(root.join("other.md"), other_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/home.html"), home_v1).unwrap();
+        std::fs::write(root.join(".pandacode/design/tokens.json"), tokens_v1).unwrap();
+        std::fs::write(root.join("target.txt"), target_v1).unwrap();
+
+        std::os::unix::fs::symlink("other.md", root.join("DESIGN.md")).unwrap();
+        std::os::unix::fs::symlink(".pandacode/design/home.html", root.join("alias.html")).unwrap();
+        std::os::unix::fs::symlink(".pandacode/design/tokens.json", root.join("alias.json"))
+            .unwrap();
+        std::os::unix::fs::symlink("target.txt", root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("../target.txt", root.join("sub/nested-link.txt")).unwrap();
+
+        let store = StdMutex::new(crate::storage::Store::open(Path::new(":memory:")).unwrap());
+        let project = store.lock().unwrap().add_project(&root).unwrap();
+        let active_sid = store
+            .lock()
+            .unwrap()
+            .create_session(&project.id, "claude", "default", "ask")
+            .unwrap()
+            .id;
+
+        // 1. Symlinked DESIGN.md -> other.md is refused and leaves other.md untouched.
+        for sid in [Some(active_sid.as_str()), None] {
+            let err = write_text_for_target(
+                &store,
+                &project.id,
+                sid,
+                &root,
+                "DESIGN.md",
+                "# Overwritten\n",
+                &content_hash(other_v1),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, SYMLINK_WRITE_REFUSED);
+            assert!(!err.contains(&root_str), "error must not leak host path: {err}");
+        }
+        assert_eq!(
+            write_text(&root, "DESIGN.md", "# Overwritten\n", &content_hash(other_v1), true)
+                .unwrap_err(),
+            SYMLINK_WRITE_REFUSED
+        );
+        assert_eq!(std::fs::read_to_string(root.join("other.md")).unwrap(), other_v1);
+        assert!(
+            std::fs::symlink_metadata(root.join("DESIGN.md"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 2. Leaf symlinks into .pandacode/design/* are refused and leave targets untouched.
+        for (link, target_path, current) in [
+            ("alias.html", ".pandacode/design/home.html", home_v1),
+            ("alias.json", ".pandacode/design/tokens.json", tokens_v1),
+        ] {
+            let err = write_text_for_target(
+                &store,
+                &project.id,
+                Some(&active_sid),
+                &root,
+                link,
+                "overwritten",
+                &content_hash(current),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, SYMLINK_WRITE_REFUSED, "{link}");
+            assert!(!err.contains(&root_str), "error must not leak host path: {err}");
+            assert_eq!(
+                write_text(&root, link, "overwritten", &content_hash(current), true).unwrap_err(),
+                SYMLINK_WRITE_REFUSED,
+                "direct write_text must refuse {link}"
+            );
+            assert_eq!(std::fs::read_to_string(root.join(target_path)).unwrap(), current);
+        }
+
+        // 3. Regular in-project leaf symlinks are refused for writes (while reads still work).
+        assert_eq!(read_text_checked(&root, "link.txt", true).unwrap(), target_v1);
+        for link in ["link.txt", "sub/nested-link.txt"] {
+            let err = write_text_for_target(
+                &store,
+                &project.id,
+                Some(&active_sid),
+                &root,
+                link,
+                "overwritten\n",
+                &content_hash(target_v1),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, SYMLINK_WRITE_REFUSED, "{link}");
+            assert!(!err.contains(&root_str), "error must not leak host path: {err}");
+            assert_eq!(
+                write_text(&root, link, "overwritten\n", &content_hash(target_v1), true)
+                    .unwrap_err(),
+                SYMLINK_WRITE_REFUSED,
+                "direct write_text must refuse {link}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(root.join("target.txt")).unwrap(), target_v1);
+
+        // 4. Design writes enforce local-only mount even when a caller enters under with_any_mount.
+        std::fs::remove_file(root.join("DESIGN.md")).unwrap();
+        let design_v1 = "# Real Design\n";
+        std::fs::write(root.join("DESIGN.md"), design_v1).unwrap();
+        crate::tool_images::with_simulated_remote_mounts(|| {
+            crate::checkout::with_any_mount(|| {
+                for (path, current) in [
+                    ("DESIGN.md", design_v1),
+                    (".pandacode/design/home.html", home_v1),
+                ] {
+                    assert!(
+                        write_text_for_target(
+                            &store,
+                            &project.id,
+                            Some(&active_sid),
+                            &root,
+                            path,
+                            "remote overwrite",
+                            &content_hash(current),
+                            true,
+                        )
+                        .is_err(),
+                        "remote mount design write must be refused for {path}"
+                    );
+                }
+            });
+        });
+        assert_eq!(std::fs::read_to_string(root.join("DESIGN.md")).unwrap(), design_v1);
+        assert_eq!(
+            std::fs::read_to_string(root.join(".pandacode/design/home.html")).unwrap(),
+            home_v1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,10 +1,11 @@
 import type { ProviderId } from './types';
-import { escape } from './dom';
+import { escape, icon } from './dom';
 import githubCopilotLogo from './assets/providers/github-copilot.svg?raw';
 import clineLogo from './assets/providers/cline.svg?raw';
 import devinLogo from './assets/providers/devin.svg?raw';
 import kiloLogo from './assets/providers/kilo.svg?raw';
 import zcodeLogo from './assets/providers/zcode.svg?raw';
+import vibeLogo from './assets/providers/mistral-vibe.svg?raw';
 
 // Original provider assets; see docs/brand-assets.md for provenance.
 // A harness without an asset shows a neutral lettered tile at the logo size.
@@ -19,7 +20,7 @@ const logos: Partial<Record<ProviderId, string>> = {
   mimo: new URL('./assets/providers/mimo.png', import.meta.url).href,
   alibaba: new URL('./assets/providers/alibaba.svg', import.meta.url).href,
   pi: new URL('./assets/providers/pi.png', import.meta.url).href,
-  deepseek: new URL('./assets/providers/deepseek.png', import.meta.url).href,
+  deepseek: new URL('./assets/providers/deepseek.svg', import.meta.url).href,
   commandcode: new URL('./assets/providers/commandcode.png', import.meta.url).href,
   muse: new URL('./assets/providers/muse.svg', import.meta.url).href,
   omp: new URL('./assets/providers/omp.svg', import.meta.url).href,
@@ -31,7 +32,8 @@ const logos: Partial<Record<ProviderId, string>> = {
 export function providerLogo(id: ProviderId, cls = ''): string {
   const className = `provider-logo${cls ? ` ${escape(cls)}` : ''}`;
   // Monochrome marks are inlined and drawn in the theme's text color.
-  const inline = id === 'github-copilot' ? githubCopilotLogo : id === 'cline' ? clineLogo.replaceAll('#1C1C24', 'currentColor') : id === 'devin' ? devinLogo.replace('fill="black"', 'fill="currentColor"') : id === 'kilo' ? kiloLogo : id === 'zcode' ? zcodeLogo.replace('fill="black"', 'fill="currentColor"') : '';
+  if (id === 'local') return icon('chip').replace('class="icon "', `class="${className}" data-provider="local"`);
+  const inline = id === 'github-copilot' ? githubCopilotLogo : id === 'cline' ? clineLogo.replaceAll('#1C1C24', 'currentColor') : id === 'devin' ? devinLogo.replace('fill="black"', 'fill="currentColor"') : id === 'kilo' ? kiloLogo : id === 'zcode' ? zcodeLogo.replace('fill="black"', 'fill="currentColor"') : id === 'vibe' ? vibeLogo.replaceAll('fill="black"', 'fill="currentColor"') : '';
   if (inline) {
     return inline.replace('<svg ', `<svg class="${className}" data-provider="${id}" aria-hidden="true" focusable="false" `);
   }

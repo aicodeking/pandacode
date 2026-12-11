@@ -147,6 +147,32 @@ fn patches_are_immutable_scoped_persisted_and_survive_restart() {
     assert!(!patch.contains("later edit"));
 }
 #[test]
+fn persisting_a_capture_waits_for_a_wal_writer_before_reading() {
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<rusqlite::Connection>> = const { std::cell::RefCell::new(None) };
+    }
+    let f = Fixture::new(false);
+    let path = f.base.join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    let project = store.add_project(&f.root).unwrap();
+    let task = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+    let change = capture(&f, || f.write("added.txt", "saved\n"));
+    let id = change.summary.id.clone();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer.execute("UPDATE sessions SET title='Concurrent edit' WHERE id=?1", [&task.id]).unwrap();
+    WRITER.with(|slot| slot.replace(Some(writer)));
+    store.db.busy_handler(Some(|_| {
+        WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
+    })).unwrap();
+
+    persist_dated(&store, &task.id, change, 123).unwrap();
+    assert_eq!(store.session(&task.id).unwrap().title, "Concurrent edit");
+    assert!(detail(&store, &task.id, &id, "added.txt").unwrap().patch.contains("+saved"));
+    assert_eq!(store.messages(&task.id, None).unwrap().len(), 1);
+}
+
+#[test]
 fn concurrent_checkout_leases_mark_both_runs_but_separate_worktrees_do_not() {
     let f = Fixture::new(false);
     let first = Lease::start(&f.root);

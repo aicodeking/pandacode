@@ -587,15 +587,104 @@ const SEARCH_OBJECT = /^(for|matching) (["'])([^\n]*?)\2((?: in(?: [^\n]*)?)?(?:
 type CachedTrace = { name: string; status: string; output: string; trace: Trace };
 const TRACE_CACHE = new Map<string, CachedTrace[]>();
 const TRACE_CACHE_SIZE = 64;
+/** The cache also keeps each record's input and output strings alive after their thread's page is gone: it is bounded
+ *  by their size (UTF-16 code units). A record bigger than TRACE_ENTRY_CHARS (a written file, a long log) is not kept
+ *  by its strings: LARGE_TRACES keys its derived row by a digest of them and holds nothing else, so a thread heavy in
+ *  tool output describes each such record once rather than on every draw (row, card and summary), and lets the strings
+ *  go with its page. The latest one is also kept whole (largeTrace), so describing it again in the same draw skips the digest. */
+const TRACE_CACHE_CHARS = 1024 * 1024, TRACE_ENTRY_CHARS = 128 * 1024;
+let traceCacheChars = 0, largeTrace: (CachedTrace & { input: string }) | undefined;
+/** Large records' traces by digest (largeTraceKey): a few hundred bytes each, whatever the size of the record. */
+const LARGE_TRACES = new Map<string, Trace>();
+const LARGE_TRACES_SIZE = 512;
+/** largeTrace only serves the rest of one draw (row, card, summary): after this long it is let go, so the huge strings
+ *  of a record from a thread no longer on screen are not pinned until the next large record replaces it. */
+const LARGE_TRACE_KEEP_MS = 1_000;
+let largeTraceTimer: ReturnType<typeof setTimeout> | undefined;
+function forgetLargeTrace(): void {
+  if (largeTraceTimer !== undefined) clearTimeout(largeTraceTimer);
+  largeTraceTimer = undefined;
+  largeTrace = undefined;
+}
+/** How many large records' digests a shed keeps: the most recently used, enough for the open thread and the one left last. */
+const LARGE_TRACES_SHED_KEEP = 128;
+/** Before a memory release: the cache of small records goes whole. It pins up to TRACE_CACHE_CHARS of tool input and
+ *  output strings (about 1-2 MB) that may belong to threads whose pages are gone; a draw only describes a record when its
+ *  turn's markup is not cached, so the open thread and the one left last (both drawn from cached markup) lose nothing.
+ *  The digest-keyed large traces keep only their most recently used. */
+export function shedTraceCaches(): void {
+  forgetLargeTrace();
+  TRACE_CACHE.clear();
+  traceCacheChars = 0;
+  for (const key of LARGE_TRACES.keys()) {
+    if (LARGE_TRACES.size <= LARGE_TRACES_SHED_KEEP) break;
+    LARGE_TRACES.delete(key);
+  }
+}
+/** The window event sent just before the idle memory release: MEMORY_SHED in streaming-markdown.ts, repeated rather than
+ *  imported so this module stays free of the DOM renderer. Nothing kept whole outlives it. */
+const MEMORY_SHED = 'pandacode:memory-shed';
+if (typeof window !== 'undefined') window.addEventListener(MEMORY_SHED, shedTraceCaches);
+/** Two independent 32-bit lanes over every code unit, plus the length: a record's digest. Two different records share
+ *  one only by a 64-bit collision at the same length, name and status. */
+function digest(text: string): string {
+  let a = 0x811c9dc5 | 0, b = 0x9e3779b9 | 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b ^ code, 0x5bd1e995); b ^= b >>> 15;
+  }
+  return `${text.length.toString(36)}.${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}`;
+}
+const largeTraceKey = (raw: Tool): string => `${raw.name}\0${raw.status}\0${digest(raw.input)}\0${digest(raw.output)}`;
+/** A trace with its own copies of every string: a short substring of a huge output (a `more` line, a reason) may share
+ *  the output's buffer in JavaScriptCore, and would keep all of it alive in the cache. */
+const detached = (trace: Trace): Trace => Object.freeze(JSON.parse(JSON.stringify(trace)) as Trace);
 const CHECK_VERBS: ReadonlySet<string> = new Set(Object.values(FAILED_CHECKS));
+const entryChars = (input: string, entries: readonly CachedTrace[]): number => entries.reduce((total, entry) => total + entry.output.length, input.length);
+function dropTraces(input: string): void {
+  const entries = TRACE_CACHE.get(input);
+  if (!entries) return;
+  TRACE_CACHE.delete(input);
+  traceCacheChars -= entryChars(input, entries);
+}
 
 export function describeTool(raw: Tool): Trace {
+  const same = (entry: CachedTrace): boolean => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output;
+  if (largeTrace && largeTrace.input === raw.input && same(largeTrace)) return largeTrace.trace;
   const hits = TRACE_CACHE.get(raw.input) ?? [];
-  const hit = hits.find(entry => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output);
+  const hit = hits.find(same);
   if (hit) return hit.trace;
+  if (raw.input.length + raw.output.length > TRACE_ENTRY_CHARS) return describeLarge(raw);
   const trace = Object.freeze(traceOf(raw));
-  if (TRACE_CACHE.size >= TRACE_CACHE_SIZE && !TRACE_CACHE.has(raw.input)) TRACE_CACHE.delete(TRACE_CACHE.keys().next().value as string);
-  TRACE_CACHE.set(raw.input, [...hits.slice(-3), { name: raw.name, status: raw.status, output: raw.output, trace }]);
+  const entries = [...hits.slice(-3), { name: raw.name, status: raw.status, output: raw.output, trace }];
+  dropTraces(raw.input);
+  for (const oldest of TRACE_CACHE.keys()) {
+    if (TRACE_CACHE.size < TRACE_CACHE_SIZE && traceCacheChars + entryChars(raw.input, entries) <= TRACE_CACHE_CHARS) break;
+    dropTraces(oldest);
+  }
+  TRACE_CACHE.set(raw.input, entries);
+  traceCacheChars += entryChars(raw.input, entries);
+  return trace;
+}
+
+/** A large record's trace: by its digest when described before (since its strings were let go), else worked out and kept. */
+function describeLarge(raw: Tool): Trace {
+  const key = largeTraceKey(raw);
+  let trace = LARGE_TRACES.get(key);
+  if (trace) {
+    // Most recently used last, so the rows of the open thread outlive one opened once a while ago.
+    LARGE_TRACES.delete(key);
+  } else {
+    trace = detached(traceOf(raw));
+    if (LARGE_TRACES.size >= LARGE_TRACES_SIZE) LARGE_TRACES.delete(LARGE_TRACES.keys().next().value as string);
+  }
+  LARGE_TRACES.set(key, trace);
+  largeTrace = { input: raw.input, name: raw.name, status: raw.status, output: raw.output, trace };
+  if (largeTraceTimer !== undefined) clearTimeout(largeTraceTimer);
+  largeTraceTimer = setTimeout(forgetLargeTrace, LARGE_TRACE_KEEP_MS);
+  // Node (tests) must not stay alive for it.
+  (largeTraceTimer as { unref?: () => void }).unref?.();
   return trace;
 }
 
@@ -626,7 +715,7 @@ function traceOf(raw: Tool): Trace {
   const computer = computerOutcome(tool.status, tool.output, tool.name);
   const cleaned = refusal && !computer ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
   const output = nothing ? exitCode(cleaned).body : cleaned;
-  // Rows read as finished sentences even while they run (the shimmer marks the running step); a failed row leads with `Couldn't …`.
+  // Rows read as finished sentences even while they run (the leading glyph pulse marks the running turn); a failed row leads with `Couldn't …`.
   // An interrupted call asks for the present tense too: `Interrupted: write a.ts`.
   const { settled, produced, ...described } = partsOf(kind, tool, fields, failed || interrupted, refusal, output);
   const shot = kind === 'mcp' ? pandacodeImage(tool.name, fields, output) : '';

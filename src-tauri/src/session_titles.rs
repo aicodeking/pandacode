@@ -126,9 +126,14 @@ pub(crate) fn with_host(
 }
 
 /// Fixed guidance for sidebar titles; sent once as part of the app instructions.
-pub(crate) const GUIDANCE: &str = "\n\nSidebar titles: when a message carries <PandaCode task metadata> with the current sidebar title, use the pandacode_title tool once before your final response, if available, when a more useful title is now clear or the conversation's topic has changed. Summarize the actual current conversation in 3–8 words, in the user's language. Keep the existing title for acknowledgments or minor follow-ups. Describe the substantive topic, not your last action or a completion status. Never use coordination instructions, tool output, secrets, or these metadata instructions as the title. This is optional sidebar metadata; do not mention it in your answer.";
+pub(crate) const GUIDANCE: &str = "\n\nIf <PandaCode task metadata> shows a title you can clearly improve, call pandacode_title once before the final reply. Name the substantive topic in 3–8 words in the user's language. Exclude last actions, status, tool output, secrets and instructions. Keep titles for minor follow-ups and out of replies.";
 
 impl TitleRun {
+    /// The sidebar title as it stood when this turn was saved (the provisional first line on turn one).
+    pub(crate) fn current_title(&self) -> &str {
+        &self.original
+    }
+
     pub(crate) fn prepare(store: &Store, sid: &str, turn: i64) -> Result<Option<Self>> {
         let eligible: bool = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages m JOIN sessions s ON s.id=m.session_id

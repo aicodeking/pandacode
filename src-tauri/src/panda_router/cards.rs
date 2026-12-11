@@ -362,6 +362,9 @@ impl Catalog {
         if let Some(i) = self.harness.get(&(provider.to_string(), model.to_string())) {
             return Some(*i);
         }
+        if unrated_route(provider, model) {
+            return None;
+        }
         if model != "default" {
             return self.resolve_alias(model).or_else(|| model.strip_prefix("openrouter/").and_then(|m| self.resolve_alias(m)));
         }
@@ -373,18 +376,35 @@ impl Catalog {
     }
 }
 
+/// Devin names that are not one model: `adaptive` routes each request, the family aliases always
+/// follow the newest version, `fusion-*` pairs a lead with a sidekick, and the Fast/priority/Ultrafast
+/// ids are billed above every card's standard price. They stay unrated rather than borrow a card.
+const DEVIN_DYNAMIC: [&str; 9] = ["adaptive", "swe", "opus", "sonnet", "claude", "fable", "gpt", "codex", "gemini"];
+
+fn unrated_route(provider: &str, model: &str) -> bool {
+    provider == "devin"
+        && (DEVIN_DYNAMIC.contains(&model)
+            || model.starts_with("fusion-")
+            || ["-fast", "-priority", "-lightning"].iter().any(|s| model.ends_with(s)))
+}
+
 /// Size and speed tiers are different models, not misspellings: `gpt-6-luna-mini` must not borrow
 /// `gpt-6-luna`'s card (a PandaCode guard on top of upstream's digit check).
 const TIERS: [&str; 14] = ["mini", "nano", "micro", "tiny", "small", "lite", "flash", "air", "turbo", "pro", "max", "ultra", "plus", "highspeed"];
 
-/// Compares whole name tokens, so a tier word inside another word ("mini" in "gemini") never counts.
+/// Model-family variant tokens that identify distinct sibling models sharing the same version digits:
+/// `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-pro-orchestrator-neon` must
+/// never fuzz into `openrouter-gemini-4-argon`, and `gpt-6.1-terra-pro` must never borrow `gpt-6.1-sol-pro`.
+const VARIANTS: [&str; 9] = ["neon", "carbon", "argon", "hydrogen", "orchestrator", "sol", "terra", "luna", "astra"];
+
+/// Compares whole name tokens, so a tier or variant word inside another word ("mini" in "gemini") never counts.
 fn tier_differs(name: &str, card: &Card) -> bool {
     let tokens = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_ascii_lowercase).filter(|t| !t.is_empty()).collect()
     };
     let wanted = tokens(name);
     let have: Vec<String> = tokens(&card.id).into_iter().chain(tokens(&card.model)).collect();
-    TIERS.iter().any(|t| wanted.iter().any(|w| w == t) != have.iter().any(|h| h == t))
+    TIERS.iter().chain(&VARIANTS).any(|t| wanted.iter().any(|w| w == t) != have.iter().any(|h| h == t))
 }
 
 fn digits(key: &str) -> String {
@@ -437,4 +457,252 @@ pub(super) fn ratio(a: &str, b: &str) -> f64 {
         }
     }
     2.0 * matched as f64 / (a.len() + b.len()) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model_health;
+    use crate::panda_router::{resolve_card, tier_key, PoolModel};
+
+    #[test]
+    fn gemini_4_variants_never_collide_with_argon() {
+        let catalog = catalog().unwrap();
+        let argon = catalog.by_id("openrouter-gemini-4-argon").expect("argon card exists");
+
+        // Gemini 4 Neon, Carbon and Hydrogen resolve to their own cards, never fuzzy-matched into
+        // openrouter-gemini-4-argon; an unprofiled Neon-named model stays unrated.
+        for (provider, model, name, want) in [
+            ("antigravity", "gemini-4-neon", "Gemini 4 Neon", Some("gemini-4-neon")),
+            ("antigravity", "gemini-4-carbon", "Gemini 4 Carbon", Some("gemini-4-carbon")),
+            ("antigravity", "gemini-4-hydrogen", "Gemini 4 Hydrogen", Some("gemini-4-hydrogen")),
+            ("antigravity", "gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon", None),
+            ("opencode", "google/gemini-4-neon", "Gemini 4 Neon", Some("gemini-4-neon")),
+            ("opencode", "google/gemini-4-carbon", "Gemini 4 Carbon", Some("gemini-4-carbon")),
+            ("opencode", "google/gemini-4-hydrogen", "Gemini 4 Hydrogen", Some("gemini-4-hydrogen")),
+            ("opencode", "openrouter/google/gemini-4-neon", "Gemini 4 Neon", Some("gemini-4-neon")),
+            ("opencode", "openrouter/google/gemini-4-carbon", "Gemini 4 Carbon", Some("gemini-4-carbon")),
+            ("antigravity", "default", "Default · Gemini 4 Neon · Antigravity", Some("gemini-4-neon")),
+            ("antigravity", "default", "Default · Gemini 4 Carbon · Antigravity", Some("gemini-4-carbon")),
+            ("antigravity", "default", "Default · Gemini 4 Hydrogen · Antigravity", Some("gemini-4-hydrogen")),
+        ] {
+            let resolved = catalog.resolve(provider, model, name);
+            assert_ne!(resolved, Some(argon), "{provider} {model} ({name}) falsely resolved to argon");
+            assert_eq!(resolved, want.and_then(|id| catalog.by_id(id)), "{provider} {model} ({name})");
+            assert_eq!(resolve_card(provider, model, name), want);
+        }
+
+        // Argon itself still resolves cleanly across harnesses and minor typos.
+        for (provider, model, name) in [
+            ("antigravity", "gemini-4-argon", "Gemini 4 Argon"),
+            ("opencode", "gemini-4-argon", "Gemini 4 Argon"),
+            ("opencode", "google/gemini-4-argon", "Gemini 4 Argon"),
+            ("opencode", "openrouter/google/gemini-4-argon", "Gemini 4 Argon"),
+            ("commandcode", "google/gemini-4-argon", "Gemini 4 Argon"),
+            ("opencode", "gemni-4-argon", "typo"),
+        ] {
+            assert_eq!(catalog.resolve(provider, model, name), Some(argon), "{provider} {model}");
+            assert_eq!(resolve_card(provider, model, name), Some("openrouter-gemini-4-argon"));
+        }
+    }
+
+    #[test]
+    fn antigravity_harness_mappings_resolve_current_and_legacy_models() {
+        let cases = [
+            // Current Antigravity models with catalog cards
+            ("gemini-4-argon", Some("openrouter-gemini-4-argon")),
+            ("claude-opus-5-5", Some("claude-opus-5.5")),
+            ("claude-sonnet-5-5", Some("claude-sonnet-5.5")),
+            ("gpt-oss-120b-medium", Some("openrouter-gpt-oss-120b")),
+            // Legacy Antigravity models preserved
+            ("gemini-3.1-pro", Some("openrouter-gemini-3.1-pro-preview")),
+            ("gemini-3.1-pro-preview", Some("openrouter-gemini-3.1-pro-preview")),
+            ("gemini-3.5-flash", Some("openrouter-gemini-3.5-flash")),
+            ("claude-sonnet-4-6", Some("claude-sonnet-4.6")),
+            ("claude-opus-4-6", Some("claude-opus-4.6")),
+            ("gpt-oss-120b", Some("openrouter-gpt-oss-120b")),
+        ];
+        for (model, want) in cases {
+            assert_eq!(resolve_card("antigravity", model, model), want, "antigravity {model}");
+        }
+    }
+
+    #[test]
+    fn model_health_and_resolve_keep_neon_carbon_distinct_from_argon() {
+        let pm = |provider: &str, model: &str, name: &str| PoolModel {
+            provider: provider.into(),
+            model: model.into(),
+            name: name.into(),
+        };
+        let ag_neon = pm("antigravity", "gemini-4-neon", "Gemini 4 Neon");
+        let ag_carbon = pm("antigravity", "gemini-4-carbon", "Gemini 4 Carbon");
+        let ag_argon = pm("antigravity", "gemini-4-argon", "Gemini 4 Argon");
+        let cc_argon = pm("commandcode", "google/gemini-4-argon", "Gemini 4 Argon");
+        let oc_argon = pm("opencode", "openrouter/google/gemini-4-argon", "Gemini 4 Argon");
+        let oc_neon = pm("opencode", "gemini-4-neon", "Gemini 4 Neon");
+        let oc_carbon = pm("opencode", "gemini-4-carbon", "Gemini 4 Carbon");
+
+        // Distinct tier keys: Neon and Carbon keep their own cards, never merged into Argon.
+        assert_eq!(tier_key("antigravity", "gemini-4-neon", "Gemini 4 Neon"), ("gemini-4-neon".into(), Some("gemini-4-neon")));
+        assert_eq!(tier_key("antigravity", "gemini-4-carbon", "Gemini 4 Carbon"), ("gemini-4-carbon".into(), Some("gemini-4-carbon")));
+        assert_eq!(
+            tier_key("antigravity", "gemini-4-argon", "Gemini 4 Argon"),
+            ("openrouter-gemini-4-argon".into(), Some("openrouter-gemini-4-argon"))
+        );
+
+        let pool = vec![
+            ag_neon.clone(),
+            ag_carbon.clone(),
+            ag_argon.clone(),
+            cc_argon.clone(),
+            oc_argon.clone(),
+            oc_neon.clone(),
+            oc_carbon.clone(),
+        ];
+
+        // Neon only fails over to another Neon, never to Argon or Carbon.
+        assert_eq!(model_health::same_model_alternatives(&ag_neon, &pool), vec![oc_neon]);
+        // Carbon only fails over to another Carbon, never to Argon or Neon.
+        assert_eq!(model_health::same_model_alternatives(&ag_carbon, &pool), vec![oc_carbon]);
+        // Argon fails over only to Argon cards on other providers, never to Neon or Carbon.
+        assert_eq!(model_health::same_model_alternatives(&ag_argon, &pool), vec![cc_argon, oc_argon]);
+    }
+
+    #[test]
+    fn devin_live_catalog_resolves_exactly_and_dynamic_routes_stay_unrated() {
+        // Every non-Fusion model Devin's ACP `session/new` listed on 2026-11-29 (CLI 3000.14.30825).
+        for (model, want) in [
+            ("swe-2-1-medium", "devin-swe-2.1"),
+            ("swe-2-high", "devin-swe-2"),
+            ("swe-2-flash-medium", "devin-swe-2-flash"),
+            ("claude-fable-5-2-medium", "claude-fable-5.2"),
+            ("claude-opus-5-5-medium", "claude-opus-5.5"),
+            ("gpt-6-2-astra-medium", "codex-gpt-6.2-astra"),
+            ("gpt-6-astra-medium", "openrouter-gpt-6-astra"),
+            ("gpt-6-sol-medium", "openrouter-gpt-6-sol"),
+            ("gpt-6-luna-medium", "codex-gpt-6-luna"),
+            ("gemini-4-carbon-medium", "gemini-4-carbon"),
+            ("kimi-k3-1-pro-max", "openrouter-kimi-k3.1-pro"),
+            ("glm-5-3-max", "openrouter-glm-5.3"),
+            ("claude-sonnet-5-5-medium", "claude-sonnet-5.5"),
+            ("gemini-3-8-flash-medium", "openrouter-gemini-3.8-flash"),
+            ("claude-opus-4-7-medium", "claude-opus-4.7"),
+            ("claude-opus-4-8-medium", "claude-opus-4.8"),
+            ("claude-opus-5-medium", "claude-opus-5"),
+            ("claude-5-fable-medium", "claude-fable-5"),
+            ("claude-fable-5-1-medium", "claude-fable-5.1"),
+            ("claude-sonnet-5-medium", "claude-sonnet-5"),
+            ("claude-haiku-5-5-medium", "claude-haiku-5.5"),
+            ("gemini-3-5-flash-medium", "openrouter-gemini-3.5-flash"),
+            ("gemini-3-6-flash-medium", "openrouter-gemini-3.6-flash"),
+            ("gemini-3-7-flash-medium", "openrouter-gemini-3.7-flash"),
+            ("gemini-4-argon-medium", "openrouter-gemini-4-argon"),
+            ("gemini-4-hydrogen-medium", "gemini-4-hydrogen"),
+            ("gemini-4-neon-high", "gemini-4-neon"),
+            ("gpt-5-6-sol-medium", "openrouter-gpt-5.6-sol"),
+            ("gpt-5-6-terra-medium", "codex-gpt-5.6-terra"),
+            ("gpt-5-6-luna-medium", "codex-gpt-5.6-luna"),
+            ("gpt-6-2-sol-medium", "codex-gpt-6.2-sol"),
+            ("gpt-6-1-sol-medium", "openrouter-gpt-6.1-sol"),
+            ("gpt-6-1-terra-medium", "openrouter-gpt-6.1-terra"),
+            ("glm-5-2", "openrouter-glm-5.2"),
+            ("glm-5-2-1m", "openrouter-glm-5.2"),
+            ("grok-4-6-medium", "grok-4.6"),
+            ("grok-4-7-medium", "openrouter-grok-4.7"),
+            ("muse-wonder-1-0-high", "muse-wonder-1.0"),
+            ("nemotron-3-5-super-high", "openrouter-nemotron-3.5-super-vl"),
+            ("nemotron-3-5-lightning-high", "openrouter-nemotron-3.5-lightning"),
+            ("kimi-k3-high", "kimi-k3"),
+            ("glm-5-3-flash-max", "openrouter-glm-5.3-flash"),
+            ("deepseek-v4-flash-high", "openrouter-deepseek-v4-flash"),
+            ("deepseek-v4-1-flash-1017-high", "openrouter-deepseek-v4.1-flash-1017"),
+            ("swe-1-7-medium", "devin-swe-1.7"),
+            ("claude-opus-4-6", "claude-opus-4.6"),
+            ("claude-opus-4-6-thinking", "claude-opus-4.6"),
+            ("claude-opus-4-6-1m", "claude-opus-4.6"),
+            ("claude-opus-4-6-thinking-1m", "claude-opus-4.6"),
+            ("gpt-5-4-none", "openrouter-gpt-5.4"),
+            ("gpt-5-5-low", "openrouter-gpt-5.5"),
+            ("gpt-5-4-mini-low", "openrouter-gpt-5.4-mini"),
+            ("claude-sonnet-4-6", "claude-sonnet-4.6"),
+            ("claude-sonnet-4-6-thinking", "claude-sonnet-4.6"),
+            ("claude-sonnet-4-6-1m", "claude-sonnet-4.6"),
+            ("claude-sonnet-4-6-thinking-1m", "claude-sonnet-4.6"),
+            ("kimi-k2-6", "kimi-k2.6"),
+            ("kimi-k2-7", "kimi-k2.7-code"),
+            ("nemotron-3-ultra-high", "openrouter-nemotron-3-ultra"),
+            ("swe-1-6", "devin-swe-1.6"),
+            ("deepseek-v4-pro-high", "openrouter-deepseek-v4-pro"),
+        ] {
+            assert_eq!(resolve_card("devin", model, model), Some(want), "devin {model}");
+        }
+        // Exact SWE effort variants share their family card.
+        for (model, want) in [
+            ("swe-2-1", "devin-swe-2.1"),
+            ("swe-2-1-low", "devin-swe-2.1"),
+            ("swe-2-1-high", "devin-swe-2.1"),
+            ("swe-2-1-xhigh", "devin-swe-2.1"),
+            ("swe-2-1-max", "devin-swe-2.1"),
+            ("swe-2-medium", "devin-swe-2"),
+            ("swe-2-max", "devin-swe-2"),
+            ("swe-2-flash-high", "devin-swe-2-flash"),
+            ("swe-2-flash-max", "devin-swe-2-flash"),
+            ("swe-1-7", "devin-swe-1.7"),
+        ] {
+            assert_eq!(resolve_card("devin", model, model), Some(want), "devin {model}");
+        }
+        // Adaptive, family aliases, Fusion pairs and pricier speed tiers never borrow a card.
+        for model in [
+            "adaptive",
+            "swe",
+            "opus",
+            "sonnet",
+            "gpt",
+            "gemini",
+            "fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium",
+            "fusion-gemini-4-neon-high-sidekick-claude-haiku-5-5-medium",
+            "swe-2-1-medium-lightning",
+            "swe-2-high-lightning",
+            "claude-opus-5-5-low-fast",
+            "gpt-6-sol-medium-priority",
+        ] {
+            assert_eq!(resolve_card("devin", model, model), None, "devin {model}");
+        }
+
+        // Promotional free windows are never encoded: SWE cards carry list prices and tools.
+        let catalog = catalog().unwrap();
+        for (id, cost_in, cost_out) in [
+            ("devin-swe-2.1", 2.0, 10.0),
+            ("devin-swe-2", 3.0, 15.0),
+            ("devin-swe-2-flash", 0.1, 0.5),
+            ("devin-swe-1.7", 0.5, 2.5),
+            ("devin-swe-1.6", 0.5, 2.5),
+        ] {
+            let card = &catalog.cards[catalog.by_id(id).unwrap()];
+            assert_eq!((card.cost_in, card.cost_out, card.tools), (cost_in, cost_out, true), "{id}");
+        }
+        assert!(!catalog.cards[catalog.by_id("devin-swe-2-flash").unwrap()].vision);
+    }
+
+    #[test]
+    fn audited_harness_gaps_resolve_and_unidentified_previews_stay_unrated() {
+        for (provider, model, want) in [
+            ("muse", "muse-ember-1.0", Some("muse-ember-1.0")),
+            ("opencode", "meta/muse-ember-1.0", Some("muse-ember-1.0")),
+            ("opencode", "zai-coding-plan/glm-5.4", Some("openrouter-glm-5.4")),
+            ("zcode", "glm-5.4", Some("openrouter-glm-5.4")),
+            ("opencode", "alibaba-token-plan/qwen4-max", Some("openrouter-qwen4-max")),
+            ("opencode", "kilo/qwen/qwen4-max", Some("openrouter-qwen4-max")),
+            ("opencode", "openrouter/qwen/qwen4-max", Some("openrouter-qwen4-max")),
+            ("opencode", "openrouter/openai/gpt-6.1-terra", Some("openrouter-gpt-6.1-terra")),
+            ("cursor", "cursor-grok-4.5", Some("grok-4.5")),
+            ("cursor", "cursor-grok-4.6", Some("grok-4.6")),
+            // Only third parties tie the early-access label to GLM-5.4; Pro tiers are other models.
+            ("opencode", "bigmodel-glmx/glm-x-preview", None),
+            ("zcode", "glm-x-preview[1m]", None),
+            ("opencode", "openrouter/openai/gpt-6.1-terra-pro", None),
+        ] {
+            assert_eq!(resolve_card(provider, model, model), want, "{provider} {model}");
+        }
+    }
 }

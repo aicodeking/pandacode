@@ -6,6 +6,7 @@ fn main() {
     if pandacode_lib::handle_disclaim_exec() {
         return;
     }
+    pandacode_lib::boot_mark("main");
     // The crash guard (crash_guard.rs): no GUI, watches the app and relaunches it after a crash.
     if pandacode_lib::handle_crash_guard() {
         return;
@@ -30,6 +31,10 @@ fn main() {
     }
     // The headless host (docs/headless.md): `pandacode serve` never returns on its own.
     if pandacode_lib::handle_serve() {
+        return;
+    }
+    // `pandacode --version`: answers over SSH without starting the GUI or needing a display.
+    if pandacode_lib::handle_version() {
         return;
     }
     pandacode_lib::run()

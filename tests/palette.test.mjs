@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { contrast, fromOklch, mix, parseHex, toHex, toOklch } from '../src/color.ts';
 import { ACCENT_CLEARANCE, INFO, STATUS, STATUS_CLEARANCE, TONE_FLOOR, TONE_HUES, WARNING, accentTokens, warnClearOf, dominantColor, vsixTokens } from '../src/palette-core.ts';
+import { splitTop } from './design-tokens/parser-values.mjs';
 
 const rgb = hex => parseHex(hex).rgb;
 const ratio = (a, b) => contrast(rgb(a), rgb(b));
@@ -54,6 +55,40 @@ test('real VS Code themes map to readable PandaCode surfaces and keep their own 
   // Dracula's buttons are gray; the accent comes from its own vivid highlights.
   const dracula = themes.find(theme => theme.name === 'Dracula Theme');
   assert.ok(['#ff79c6', '#bd93f9'].includes(vsixTokens({ ...dracula, id: 'd', extension: 'd' }).tokens['--accent']));
+});
+
+test('streaming, costly-paint and solid-surfaces solid fills keep text readable in default and recorded themes', () => {
+  const flatStyles = ['motion.css', 'thread-scroll-indicator.css']
+    .map(file => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8'))
+    .join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+  const fills = [...flatStyles.matchAll(/([^{}]+)\{(?:background|--composer-fill):var\((--[\w-]+)\)\}/g)];
+  const palettes = [
+    ['PandaCode light', { '--bg': '#ffffff', '--panel': '#fbfbfa', '--raised': '#f1f1ef', '--text': '#242423', '--muted': '#5a5a55', '--faint': '#5f5f5a' }, false],
+    ['PandaCode dark', { '--bg': '#151515', '--panel': '#191919', '--raised': '#262626', '--text': '#e2e2e2', '--muted': '#959595', '--faint': '#8a8a8a' }, false],
+    ...themes.map(theme => [theme.name, vsixTokens({ ...theme, id: 'x', extension: 'x' }).tokens, true]),
+  ];
+  const surfaces = ['dialog-plate', 'tip-bubble', 'toast', 'floating-menu', 'action-dock-tip', 'agents-flyout', 'settings-group', 'settings-tabs', 'composer', 'turn-card', 'architect-worker-meta', 'thread-scroll-preview'];
+  const failures = [];
+  for (const state of ['data-streaming', 'data-costly-paint', 'data-solid-surfaces']) {
+    for (const surface of surfaces) {
+      const selector = new RegExp(`\\[${state}\\][^{}]*\\.${surface}(?=[\\s,)]|$)`);
+      const findFill = vsix => fills.find(([, selectors]) => splitTop(selectors, /,/).some(part => {
+        const trimmed = part.trim();
+        return selector.test(trimmed) && trimmed.includes('[data-vsix]') === vsix;
+      }))?.[2];
+      const baseFill = findFill(false);
+      const vsixFill = findFill(true) ?? baseFill;
+      assert.ok(baseFill, `${state}: missing .${surface} solid fill`);
+      // The two tips show primary text. Other surfaces can hold secondary copy.
+      const foregrounds = surface.endsWith('tip') || surface === 'tip-bubble' ? ['--text'] : ['--text', '--muted', '--faint'];
+      for (const [name, tokens, vsix] of palettes) for (const foreground of foregrounds) {
+        const fill = vsix ? vsixFill : baseFill;
+        const value = ratio(tokens[foreground], tokens[fill]);
+        if (value < 4.5) failures.push(`${name} ${state} .${surface}: ${foreground} on ${fill} = ${value.toFixed(3)}:1`);
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
 });
 
 test('a wallpaper accent is its most present vivid hue, and gray scenes have none', () => {
@@ -262,4 +297,105 @@ test('toast Undo text clears 4.5:1 on the glass toast, resting and hovered, in e
     const { tokens } = vsixTokens({ id: 'x', name: theme.name, extension: 'x', kind: theme.kind, colors: theme.colors });
     check(theme.name, theme.kind === 'dark' ? 'dark' : 'light', tokens['--text'], [tokens['--bg']], [tokens['--accent']]);
   }
+});
+
+test('motion.css flat-state rules for .dialog-plate, .bp-menu, and .colab-pip beat styles.css specificity', () => {
+  const stylesCss = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const motionCss = readFileSync(new URL('../src/motion.css', import.meta.url), 'utf8');
+
+  // Compute CSS selector specificity [ids, classes/attrs/pseudos, types], treating :where() as 0 and :is() as max.
+  const compareSpec = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+  const splitTop = (str, sep) => {
+    const out = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      else if (ch === sep && depth === 0) { out.push(str.slice(start, i).trim()); start = i + 1; }
+    }
+    out.push(str.slice(start).trim());
+    return out.filter(Boolean);
+  };
+  const specificity = sel => {
+    let a = 0, b = 0, c = 0;
+    let i = 0;
+    while (i < sel.length) {
+      if (sel.startsWith(':where(', i) || sel.startsWith(':is(', i)) {
+        const isWhere = sel.startsWith(':where(', i);
+        const open = sel.indexOf('(', i);
+        let depth = 0, close = open;
+        for (; close < sel.length; close++) {
+          if (sel[close] === '(') depth++;
+          else if (sel[close] === ')' && --depth === 0) break;
+        }
+        if (!isWhere) {
+          let best = [0, 0, 0];
+          for (const arg of splitTop(sel.slice(open + 1, close), ',')) {
+            const s = specificity(arg);
+            if (compareSpec(s, best) > 0) best = s;
+          }
+          a += best[0]; b += best[1]; c += best[2];
+        }
+        i = close + 1;
+        continue;
+      }
+      const ch = sel[i];
+      if (ch === '#') { a++; i++; while (i < sel.length && /[\w-]/.test(sel[i])) i++; }
+      else if (ch === '.') { b++; i++; while (i < sel.length && /[\w-]/.test(sel[i])) i++; }
+      else if (ch === '[') { b++; const end = sel.indexOf(']', i); i = end < 0 ? sel.length : end + 1; }
+      else if (ch === ':') {
+        const pseudoEl = sel[i + 1] === ':';
+        if (pseudoEl) { c++; i += 2; } else { b++; i++; }
+        while (i < sel.length && /[\w-]/.test(sel[i])) i++;
+      } else if (/[a-zA-Z]/.test(ch)) {
+        c++; while (i < sel.length && /[\w-]/.test(sel[i])) i++;
+      } else { i++; }
+    }
+    return [a, b, c];
+  };
+
+  const stylesDialog = stylesCss.match(/html\[data-theme\] body \.dialog-plate\{[^}]*background:var\(--panel\)/);
+  const stylesBpMenu = stylesCss.match(/html\[data-theme\] body \.bp-menu\{[^}]*background:var\(--panel\)/);
+  assert.ok(stylesDialog, 'styles.css sets html[data-theme] body .dialog-plate background');
+  assert.ok(stylesBpMenu, 'styles.css sets html[data-theme] body .bp-menu background');
+  const stylesDialogSpec = specificity('html[data-theme] body .dialog-plate');
+  const stylesBpMenuSpec = specificity('html[data-theme] body .bp-menu');
+  assert.deepEqual(stylesDialogSpec, [0, 2, 2]);
+  assert.deepEqual(stylesBpMenuSpec, [0, 2, 2]);
+
+  // Verify motion.css flat-state rules for .dialog-plate and .bp-menu beat styles.css.
+  const dialogFlat = motionCss.match(/([^{}\n]+:is\(\.dialog-plate,\.toast\)[^{}]*)\{background:var\(--bg\)\}/);
+  assert.ok(dialogFlat, 'motion.css defines flat-state background:var(--bg) for .dialog-plate');
+  for (const sel of splitTop(dialogFlat[1], ',')) {
+    assert.ok(
+      compareSpec(specificity(sel), stylesDialogSpec) >= 0,
+      `motion.css selector "${sel}" (${specificity(sel)}) must be >= styles.css (${stylesDialogSpec})`,
+    );
+  }
+
+  const bpMenuFlat = motionCss.match(/([^{}\n]+:is\(\.bp-menu,\.bp-avatar-pop\)[^{}]*)\{background:var\(--bg\)\}/);
+  assert.ok(bpMenuFlat, 'motion.css defines flat-state background:var(--bg) for .bp-menu');
+  for (const sel of splitTop(bpMenuFlat[1], ',')) {
+    assert.ok(
+      compareSpec(specificity(sel), stylesBpMenuSpec) >= 0,
+      `motion.css selector "${sel}" (${specificity(sel)}) must be >= styles.css (${stylesBpMenuSpec})`,
+    );
+  }
+
+  // Verify prefers-reduced-transparency / prefers-contrast .dialog-plate rule also beats styles.css.
+  const reducedTrans = motionCss.match(/@media\(prefers-reduced-transparency:reduce\),\(prefers-contrast:more\)\{[\s\S]*?([^{}\n]+:is\(\.dialog-plate,\.toast\)[^{}]*)\{background:var\(--bg\)/);
+  assert.ok(reducedTrans, 'motion.css defines reduced-transparency background:var(--bg) for .dialog-plate');
+  const reducedSpecs = splitTop(reducedTrans[1], ',').map(specificity);
+  assert.ok(
+    reducedSpecs.some(spec => compareSpec(spec, stylesDialogSpec) >= 0),
+    `motion.css reduced-transparency .dialog-plate selector must be >= styles.css (${stylesDialogSpec})`,
+  );
+
+  // Verify .colab-pip keeps --cp-fill:var(--bg) and --cp-ring:var(--bg) under data-solid-surfaces.
+  assert.match(
+    motionCss,
+    /html\[data-solid-surfaces\] \.colab-pip\{--cp-fill:var\(--bg\);--cp-ring:var\(--bg\)\}/,
+    'motion.css overrides .colab-pip --cp-fill and --cp-ring under data-solid-surfaces',
+  );
 });

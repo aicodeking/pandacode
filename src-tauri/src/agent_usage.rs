@@ -371,6 +371,10 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "commandcode",
             "cline",
             "kilo",
+            "goose",
+            "qwen",
+            "letta",
+            "fx",
             "omp",
             "github-copilot",
             "muse",
@@ -378,6 +382,8 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "zcode",
             "hermes",
             "cursor",
+            "vibe",
+            "local",
         ]
         .into_iter()
         .map(|id| (id, CacheSlot::default()))
@@ -646,8 +652,8 @@ const WAITING_LIMIT: usize = 64;
 /// setup's last check noted: no login files, Keychain, connection secrets or
 /// network per poll, only PandaCode's small saved-reading file.
 #[tauri::command]
-pub(crate) async fn agent_usage_asking_claude(window: tauri::WebviewWindow, connections: Vec<String>) -> crate::Result<HashMap<String, ClaudeWaiting>> {
-    if window.label() != "main" {
+pub(crate) async fn agent_usage_asking_claude(webview: tauri::Webview, connections: Vec<String>) -> crate::Result<HashMap<String, ClaudeWaiting>> {
+    if !crate::is_main_webview(webview.label()) {
         return Err("Usage limits are available only in the main application window.".into());
     }
     if connections.len() > WAITING_LIMIT || connections.iter().any(|id| id.len() > 200) {
@@ -676,12 +682,12 @@ pub(crate) fn asking_claude(connection: Option<&str>) -> bool {
 /// environment; without it the global setup is read, as before.
 #[tauri::command]
 pub(crate) async fn agent_usage(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     provider: String,
     refresh: bool,
     connection: Option<String>,
 ) -> crate::Result<Usage> {
-    if window.label() != "main" {
+    if !crate::is_main_webview(webview.label()) {
         return Err("Usage limits are available only in the main application window.".into());
     }
     match connection {
@@ -800,24 +806,30 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             let env = crate::agent_usage_claude_env::ClaudeEnv::launch(env);
             crate::agent_usage_claude::fetch_claude(&env, refresh, owner).await
         }
+        "commandcode" => crate::agent_usage_providers::fetch(provider, env).await,
         _ if !env.is_empty() => Usage::empty(provider, "unsupported", "Limits are read for each Claude Code and Codex connection. This harness's limits are shown for its global setup only."),
         "kimi" | "glm" | "opencode" | "antigravity" | "deepseek" => {
-            crate::agent_usage_providers::fetch(provider).await
+            crate::agent_usage_providers::fetch(provider, env).await
         }
+        "vibe" => Usage::empty(provider, "unsupported", "Mistral Vibe does not expose account usage through ACP. Check your usage in Mistral AI Studio."),
         "grok" => Usage::empty(provider, "unsupported", "Grok does not expose subscription usage through this agent. Check your account dashboard."),
         "mimo" => Usage::empty(provider, "unsupported", "MiMo does not expose account limits through this agent. View your Token Plan dashboard."),
         "alibaba" => Usage::empty(provider, "unsupported", "Alibaba Token Plan does not expose plan usage through this agent. Check your Model Studio subscription page."),
         "omp" => Usage::empty(provider, "unsupported", "omp uses the model provider you configured for it. Check that provider's dashboard for limits."),
         "pi" => Usage::empty(provider, "unsupported", "Pi uses the model provider you configured for it. Check that provider's dashboard for limits."),
-        "commandcode" => Usage::empty(provider, "unsupported", "Command Code does not expose credits or limits through this agent. Check Command Code Studio."),
         "cline" => Usage::empty(provider, "unsupported", "Cline does not expose credits or limits through this agent. Check your Cline account."),
         "kilo" => Usage::empty(provider, "unsupported", "Kilo Code does not expose credits or limits through this agent. Check your Kilo account or the model provider's dashboard."),
+        "goose" => Usage::empty(provider, "unsupported", "Goose does not expose credits or limits through this agent. Check your Goose provider account or dashboard."),
+        "qwen" => Usage::empty(provider, "unsupported", "Qwen Code does not expose credits or limits through this agent. Check your Qwen account or the model provider's dashboard."),
+        "letta" => Usage::empty(provider, "unsupported", "Letta Code does not expose credits or limits through this agent. Run `letta usage` or check your Letta account."),
+        "fx" => Usage::empty(provider, "unsupported", "fx does not expose credits or limits through this agent. Check your Vercel AI Gateway account or the model provider's dashboard."),
         "github-copilot" => Usage::empty(provider, "unsupported", "GitHub Copilot CLI does not expose usage limits through this agent. Check your GitHub Copilot settings."),
         "muse" => Usage::empty(provider, "unsupported", "Muse Code reports its usage windows only inside a running session. Check them with /usage in Muse Code."),
         "devin" => Usage::empty(provider, "unsupported", "Devin does not expose plan limits through its ACP server. Check usage in your Devin account settings."),
         "zcode" => Usage::empty(provider, "unsupported", "ZCode does not expose plan usage. Check usage in ZCode itself."),
         "hermes" => Usage::empty(provider, "unsupported", "Hermes Agent does not expose usage limits through its ACP server. Check your LLM provider's dashboard."),
         "cursor" => Usage::empty(provider, "unsupported", "Cursor does not expose plan usage through its ACP server. Check usage in your Cursor dashboard."),
+        "local" => Usage::empty(provider, "unsupported", "Local model hosts do not report subscription limits to PandaCode."),
         _ => Usage::empty(provider, "unsupported", "Usage limits are not available for this agent."),
     };
     if provider == "claude" && result.status != "signedOut" {
@@ -834,6 +846,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             "alibaba" => Some("https://modelstudio.console.alibabacloud.com/subscription/token-plan"),
             "deepseek" => Some("https://platform.deepseek.com/usage"),
             "commandcode" => Some("https://commandcode.ai/studio"),
+            "vibe" => Some("https://console.mistral.ai/"),
             "cline" => Some("https://app.cline.bot"),
             "kilo" => Some("https://app.kilo.ai"),
             _ => None,

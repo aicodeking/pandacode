@@ -16,6 +16,9 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         goal: None,
         codex_settings: None,
         images: Vec::new(),
+        no_fresh_resume_fallback: false,
+        install_lock: None,
+        auto_retry: false,
     }
 }
 

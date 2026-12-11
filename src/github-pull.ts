@@ -1,5 +1,5 @@
 import './github-pull.css';
-import { escape, icon, markdownHtml } from './dom';
+import { escape, icon, markdownHtml, syncCodeScrollIn, unobserveCodeScrollIn } from './dom';
 import { trackSegment } from './motion';
 import type { DiffViewerController } from './diff-viewer';
 import type { Session } from './types';
@@ -35,6 +35,20 @@ type Section = 'overview' | 'files' | 'commits';
 type MergeMethod = 'squash' | 'merge' | 'rebase';
 const MERGE_LABEL: Record<MergeMethod, string> = { squash: 'Squash and merge', merge: 'Create a merge commit', rebase: 'Rebase and merge' };
 const FRESH_FOR = 60_000;
+const DETAIL_CACHE_COUNT = 20, PATCH_CACHE_BYTES = 16 * 1024 * 1024;
+/** Map insertion order is recency; the mounted PR remains usable even when oversized. Exported for tests. */
+export function trimPullCaches(details: Map<string, unknown>, diffs: Map<string, { bytes: number }>, shown?: string): void {
+  for (const key of details.keys()) {
+    if (details.size <= DETAIL_CACHE_COUNT) break;
+    if (key !== shown) details.delete(key);
+  }
+  let bytes = 0;
+  for (const diff of diffs.values()) bytes += diff.bytes;
+  for (const [key, diff] of diffs) {
+    if (bytes <= PATCH_CACHE_BYTES && diffs.size <= DETAIL_CACHE_COUNT) break;
+    if (key !== shown) { diffs.delete(key); bytes -= diff.bytes; }
+  }
+}
 /* Status marks are circled glyphs, as in the reference's checks card. */
 const MARK: Record<string, string> = { check: 'm8.5 12.2 2.4 2.3 4.6-5', close: 'm9.5 9.5 5 5m0-5-5 5', pending: 'M12 8v4l2.5 1.5', info: 'M12 11v5M12 8v.01', alert: 'M12 7.5v5M12 16v.01' };
 const circled = (glyph: string) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="${MARK[glyph] ?? MARK.info}"/></svg>`;
@@ -68,24 +82,44 @@ function checksSummary(checks: PullCheck[]): { tone: string; text: string } {
   return { tone: 'success', text: `${plural(checks.length, 'check')} passed` };
 }
 
+/** Pull requests kept per view (details and diffs each): the most recently used ones, so long sessions stay bounded. */
+export const PULL_CACHE_LIMIT = 3;
+/** Stores `value` as the newest entry of `cache`, dropping the least recently used beyond `limit`. */
+export function rememberRecent<K, V>(cache: Map<K, V>, key: K, value: V, limit = PULL_CACHE_LIMIT): void {
+  cache.delete(key);
+  cache.set(key, value);
+  for (const oldest of cache.keys()) { if (cache.size <= limit) break; cache.delete(oldest); }
+}
+/** Reads `key` from `cache` and marks it most recently used. */
+function recall<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) rememberRecent(cache, key, value);
+  return value;
+}
+
 export function createPullView(host: PullHost) {
   const details = new Map<string, { at: number; detail: PullDetail }>();
-  const diffs = new Map<string, Promise<PullDiff>>();
+  const diffs = new Map<string, { pending: Promise<PullDiff>; bytes: number }>();
   let mounted: { key: string; session: Session; root: HTMLElement; section: Section; viewers: Map<string, DiffViewerController>; request: number; merge: 'idle' | 'confirm' | 'merging'; method: MergeMethod; checks: boolean } | undefined;
   let requests = 0;
+  let closeMergeMenu: (() => void) | undefined;
 
   function dispose(): void {
+    if (mounted) unobserveCodeScrollIn(mounted.root);
+    closeMergeMenu?.(); closeMergeMenu = undefined;
     mounted?.viewers.forEach(viewer => viewer.dispose());
     mounted = undefined;
+    trimPullCaches(details, diffs);
   }
 
   /** Show the task's PR in `target`; a repeat call for the same PR keeps the view as it is. */
   function show(target: HTMLElement, session: Session): void {
     const link = session.pullRequest;
-    if (!link) { dispose(); target.innerHTML = `<div class="inspector-empty">${icon('pull')}<h3>No pull request</h3><p>Link one from the branch menu.</p></div>`; return; }
+    if (!link) { dispose(); unobserveCodeScrollIn(target); target.innerHTML = `<div class="inspector-empty">${icon('pull')}<h3>No pull request</h3><p>Link one from the branch menu.</p></div>`; return; }
     const key = `${session.id}:${link.number}`;
     if (mounted?.key === key && mounted.root.parentElement === target) { mounted.session = session; return; }
     dispose();
+    unobserveCodeScrollIn(target);
     const root = document.createElement('div');
     root.className = 'pull-view';
     root.addEventListener('click', event => void onClick(event));
@@ -96,19 +130,21 @@ export function createPullView(host: PullHost) {
 
   async function load(force: boolean): Promise<void> {
     const view = mounted; if (!view) return;
-    const hit = details.get(view.key);
+    const hit = recall(details, view.key);
     if (hit && !force && Date.now() - hit.at < FRESH_FOR) { await render(view, hit.detail); return; }
     const request = view.request = ++requests;
     if (hit) { await render(view, hit.detail); view.root.setAttribute('aria-busy', 'true'); }
-    else view.root.innerHTML = `<div class="inspector-empty" role="status">${icon('pull')}<p>Loading pull request #${view.session.pullRequest?.number ?? ''}…</p></div>`;
+    else { unobserveCodeScrollIn(view.root); view.root.innerHTML = `<div class="inspector-empty" role="status">${icon('pull')}<p>Loading pull request #${view.session.pullRequest?.number ?? ''}…</p></div>`; }
     try {
       const detail = await host.call<PullDetail>('github_pull_request', { sessionId: view.session.id });
-      details.set(view.key, { at: Date.now(), detail });
+      rememberRecent(details, view.key, { at: Date.now(), detail });
       if (force) diffs.delete(view.key);
+      trimPullCaches(details, diffs, mounted?.key);
       if (mounted === view && view.request === request) await render(view, detail);
     } catch (error) {
       if (mounted !== view || view.request !== request) return;
       const url = view.session.pullRequest?.url ?? '';
+      unobserveCodeScrollIn(view.root);
       view.root.innerHTML = `<div class="inspector-empty" role="alert">${icon('alert')}<h3>Unable to load the pull request</h3><p class="pull-error">${escape(errorText(error))}</p><div class="pull-error-actions"><button class="secondary-button" data-pull-action="refresh">${icon('refresh')}Retry</button>${url ? `<button class="secondary-button" data-pull-action="open" data-url="${escape(url)}">${icon('globe')}Open on GitHub</button>` : ''}</div></div>`;
     } finally { if (mounted === view && view.request === request) view.root.removeAttribute('aria-busy'); }
   }
@@ -225,16 +261,22 @@ export function createPullView(host: PullHost) {
     trackSegment(tabs, tabs.querySelector<HTMLElement>('[aria-selected="true"]'));
     const content = await sectionHtml(view, detail);
     if (mounted !== view || view.section !== section) return;
+    closeMergeMenu?.(); closeMergeMenu = undefined;
     view.viewers.forEach(viewer => viewer.dispose()); view.viewers.clear();
+    unobserveCodeScrollIn(panel);
     panel.innerHTML = content;
+    if (content.includes('<pre')) syncCodeScrollIn(panel);
   }
 
   async function render(view: NonNullable<typeof mounted>, detail: PullDetail): Promise<void> {
     const content = await sectionHtml(view, detail);
     if (mounted !== view) return;
+    closeMergeMenu?.(); closeMergeMenu = undefined;
     view.viewers.forEach(viewer => viewer.dispose()); view.viewers.clear();
     const tab = (id: Section, label: string, count?: number) => `<button role="tab" data-pull-action="section" data-section="${id}" aria-selected="${view.section === id}"${count === undefined ? '' : ` title="${escape(`${label}: ${count}`)}"`}>${label}</button>`;
+    unobserveCodeScrollIn(view.root);
     view.root.innerHTML = `${header(detail)}<div class="pull-tabs ds-seg" role="tablist" aria-label="Pull request sections">${tab('overview', 'Summary')}${tab('commits', 'Commits', detail.commits.length)}${tab('files', 'Files', detail.files.length)}</div><div class="pull-content" role="tabpanel">${content}</div>`;
+    if (content.includes('<pre')) syncCodeScrollIn(view.root);
     const tabs = view.root.querySelector<HTMLElement>('.pull-tabs')!;
     trackSegment(tabs, tabs.querySelector<HTMLElement>('[aria-selected="true"]'));
   }
@@ -247,9 +289,20 @@ export function createPullView(host: PullHost) {
     button.setAttribute('aria-expanded', 'true');
     diffHost.hidden = false; diffHost.innerHTML = '<p class="pull-muted pull-pad" role="status">Loading diff…</p>';
     try {
-      let pending = diffs.get(view.key);
-      if (!pending) { pending = host.call<PullDiff>('github_pull_request_diff', { sessionId: view.session.id }); diffs.set(view.key, pending); pending.catch(() => diffs.delete(view.key)); }
-      const [{ patch, truncated }, { mountDiffViewer }] = await Promise.all([pending, import('./diff-viewer')]);
+      const key = view.key;
+      let cached = recall(diffs, key);
+      if (!cached) {
+        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { sessionId: view.session.id }), bytes: 0 };
+        cached = entry;
+        void entry.pending.then(diff => {
+          if (diffs.get(key) !== entry) return;
+          entry.bytes = diff.patch.length * 2;
+          trimPullCaches(details, diffs, mounted?.key);
+        }, () => { if (diffs.get(key) === entry) diffs.delete(key); });
+      }
+      rememberRecent(diffs, key, cached);
+      trimPullCaches(details, diffs, mounted?.key);
+      const [{ patch, truncated }, { mountDiffViewer }] = await Promise.all([cached.pending, import('./diff-viewer')]);
       if (mounted !== view || !diffHost.isConnected || button.getAttribute('aria-expanded') !== 'true') return;
       const section = fileSection(patch, path);
       if (!section) { diffHost.innerHTML = `<p class="pull-muted pull-pad">${truncated ? 'This diff is too large to show here; open it on GitHub.' : 'No textual changes (binary or renamed file).'}</p>`; return; }
@@ -267,7 +320,7 @@ export function createPullView(host: PullHost) {
       case 'open': if (target.dataset.url) await host.openUrl(target.dataset.url); break;
       case 'unlink': await host.unlink(view.session); break;
       case 'merge-start': if (detail) { view.merge = 'confirm'; await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-cancel"]')?.focus(); } break;
-      case 'merge-method': { const { openChoiceMenu } = await import('./choice-menu'); if (mounted !== view || !target.isConnected) break; openChoiceMenu({ anchor: target, title: 'Merge method', items: (Object.keys(MERGE_LABEL) as MergeMethod[]).map(method => ({ id: method, label: MERGE_LABEL[method], icon: 'merge', selected: method === view.method })), onSelect: async id => { view.method = id as MergeMethod; if (detail && mounted === view) { await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-method"]')?.focus(); } }, onClose: () => { if (target.isConnected) target.focus(); } }); break; }
+      case 'merge-method': { if (closeMergeMenu) { closeMergeMenu(); break; } const { openChoiceMenu } = await import('./choice-menu'); if (mounted !== view || !target.isConnected || closeMergeMenu) break; closeMergeMenu = openChoiceMenu({ anchor: target, title: 'Merge method', items: (Object.keys(MERGE_LABEL) as MergeMethod[]).map(method => ({ id: method, label: MERGE_LABEL[method], icon: 'merge', selected: method === view.method })), onSelect: async id => { view.method = id as MergeMethod; if (detail && mounted === view) { await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-method"]')?.focus(); } }, onClose: () => { closeMergeMenu = undefined; } }); break; }
       case 'merge-cancel': if (detail) { view.merge = 'idle'; await render(view, detail); view.root.querySelector<HTMLElement>('[data-pull-action="merge-start"]')?.focus(); } break;
       case 'merge-confirm': await merge(view); break;
       case 'section': if (detail && target.dataset.section !== view.section) { view.section = target.dataset.section as Section; await showSection(view, detail); } break;
@@ -276,7 +329,7 @@ export function createPullView(host: PullHost) {
     }
   }
 
-  /** Forget a task's cached PR, e.g. after relinking. */
+  /** Forget a task's cached PR, e.g. after relinking or deleting the task. */
   function forget(sessionId: string): void {
     for (const key of [...details.keys()]) if (key.startsWith(`${sessionId}:`)) details.delete(key);
     for (const key of [...diffs.keys()]) if (key.startsWith(`${sessionId}:`)) diffs.delete(key);

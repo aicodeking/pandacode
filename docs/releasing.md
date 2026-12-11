@@ -51,8 +51,9 @@ returns false and the app only reports new versions.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
-and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; without them the installers still build but
-the release updates nobody. The matching public key is in `tauri.conf.json`.
+and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Forks without these secrets can still
+publish installers without automatic updates. The matching public key is in
+`tauri.conf.json`.
 
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
@@ -68,16 +69,29 @@ release (it never blocks publishing; a failed job just means they are missing):
 - `<asset>.cdx.json`: a CycloneDX SBOM that syft generates from each installer
   (`.dmg`, `-setup.exe`, `.AppImage`) and macOS updater archive;
 - `pandacode-npm.cdx.json` and `pandacode-rust.cdx.json`: inventories of
-  `package-lock.json` and `Cargo.lock` at the release commit. The website, relay and
-  npx package are not shipped in the app and are excluded;
+  `package-lock.json` and `Cargo.lock` at the release commit. The mobile app
+  (`mobile/`), website, relay and npx package are excluded from the npm inventory;
+  none of them is shipped in the desktop app;
 - `SBOM-COVERAGE.json` and `SBOM-COVERAGE.md`: scanner names and versions, the
   vulnerability database build time, the commit, the version, each artifact's SHA-256
   and platform, the component count, grype's finding counts by severity, and the limits.
+  `SBOM-COVERAGE.json` also lists each subject's `advisories` (Critical and High
+  advisories by ID, severity, package and version), and `SBOM-COVERAGE.md` adds a
+  `Critical and High advisories` section when any are found. If grype's database build
+  time cannot be read, it is reported as `unknown` and the job logs a warning.
 
 An inventory that errors or finds no components is listed as **incomplete** and its scan
 as `not-scanned`; it is never reported as clean. Compressed installers often end up
-incomplete, which is why the lockfile SBOMs are published beside them. The WebView and
-other operating-system libraries are supplied by the host, not bundled, and not scanned.
+incomplete, which is why the lockfile SBOMs are published beside them.
+
+On macOS and Windows, the host supplies the WebView (`WKWebView` or `WebView2`) and
+other operating-system libraries. These libraries are not bundled or scanned.
+Linux AppImages bundle `WebKitGTK`, `JavaScriptCoreGTK`, `GTK`, and supporting shared
+libraries under `usr/lib`. The host supplies `glibc`, Wayland/EGL, and GPU drivers.
+Syft finds no identifiable package inventory inside the compressed AppImages, so
+both Linux AppImages remain `incomplete` / `not-scanned` and their bundled shared
+libraries are not scanned.
+
 The same summary appears on the workflow run page. Findings are reported, not gating;
 record any reviewed exception (scope, reason, owner, expiry) in the release notes.
 If the report is missing or empty, the job summary explicitly says coverage is
@@ -147,14 +161,70 @@ npx playwright test    # or a focused subset; see AGENTS.md
 
 Local checks are not enough. Push the release commit to `main` first and wait
 for CI to pass on it before tagging (step 3): every row, including the per-platform
-clippy rows. CI installs the floating stable Rust toolchain, so a new clippy lint can
-appear on any push, even one that changes no Rust, and fail a row your local toolchain
-passes. The Release workflow installs floating stable Rust too, so a release built
-later can use a newer `rustc` than the CI run that passed: if a new stable Rust
-lands between CI passing and tagging, re-run CI on the commit first. The Release
+clippy rows. CI, Release, Release smoke and the Prices workflow all pin Rust `1.100.1` through
+the same `dtolnay/rust-toolchain` commit, so a new stable Rust cannot change a run
+between CI passing and the tag building. To move to a newer Rust, change the
+`toolchain:` of every pinned step in `.github/workflows/` together (and the action
+commit, if it moves) in one commit, then let CI pass on it;
+`scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
+step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
-## 3. Commit, wait for CI, preflight, then tag
+`ci.yml`'s real-audio smoke builds pandacode with 16 codegen units on the darwin-aarch64
+row only (slow Apple silicon runners took over 120 minutes for one unit), so that row does
+not test cpal's callback code as shipped; Intel Mac, Windows x64 and both Linux rows use
+the exact shipped profile. `release-smoke.yml` runs the same smoke on the unmodified
+release profile on macOS arm64 every week, with dependencies restored from the
+darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+release commit, run it on that exact commit before tagging. `main` can move while you
+wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
+
+```sh
+SHA=<full 40-character commit to tag>
+git push origin "$SHA:refs/heads/release-smoke-$SHA"
+gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
+# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
+RUN=
+for _ in $(seq 24); do
+  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
+    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
+  [ -n "$RUN" ] && break
+  sleep 5
+done
+if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
+else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
+git push origin --delete "release-smoke-$SHA"   # after the run finishes
+```
+
+Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
+counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
+`scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
+its command drifts from `ci.yml`'s smoke or the override reaches another row.
+
+### The database-evidence pin gate
+
+A release whose notes cite the InstaBox storage measurements in
+[db-benchmarks.md](db-benchmarks.md) is held to its evidence. `tests/release-notes-pins.test.mjs`
+names one release (`PINNED_VERSION`) and checks that `db-benchmarks.md` and
+`releases/X.Y.Z.md` quote the measured src-tauri subtree, commit and host.
+
+On every push to `main`, CI runs that test with `PANDACODE_CHECK_PINS=1`. That mode
+also replays the documented comparison with `--check-src-tauri`, which requires the
+pushed tree's `src-tauri` subtree to be the one InstaBox measured, including the
+files Rust embeds. The step runs only while `package.json`'s version equals
+`PINNED_VERSION` and tag `vX.Y.Z` does not exist yet; otherwise it is skipped, so a
+later release never fails on the previous release's pin.
+
+A release with storage evidence must therefore set `PINNED_VERSION` to its own version
+when it re-measures, and re-measure (re-pin) after **any** `src-tauri` change,
+including a version bump in `Cargo.toml`, `Cargo.lock` or `tauri.conf.json`, before it
+is pushed to `main` and tagged. Run the strict check locally first:
+
+```sh
+PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
+```
+
+## 3. Commit, wait for CI, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -172,42 +242,8 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-For an **official release**, freeze this final commit on `main`. Before creating
-or pushing any tag, inspect the newest exact-SHA `ci.yml` main-push run and require
-success across all jobs. Then run the existing artifact-only workflow:
-
-```sh
-# Stop if remote main differs from the frozen release commit.
-test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
-  gh workflow run release.yml --ref main -f publish=false
-gh run list --workflow release.yml --event workflow_dispatch --commit "$release_commit" --limit 5
-# Set preflight_run to this dispatch's run ID; do not reuse an older run.
-gh run watch --exit-status "$preflight_run"
-gh run view "$preflight_run" --json headSha,status,conclusion,jobs
-```
-
-Require `run.headSha` to equal `$release_commit`, all six build jobs to succeed,
-and `main` to remain at that SHA. Download that run's six
-`pandacode-X.Y.Z-<target>` artifacts with `gh run download` into a fresh directory
-and collect their contents into one assets directory. Before tagging, require:
-
-- All six installers in the table above, each matching its `.sha256`.
-- Developer ID signing and successful notarization, stapling and Gatekeeper
-  assessment in both macOS build logs. **Do not tag while Apple's legal-agreement
-  HTTP 403 remains unresolved.**
-- All six updater files with valid `.sig` signatures, cryptographically verified
-  against `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` (the existing
-  `verifyMinisign(data, sigFile, pubkey)` export in `packages/npx/installer.mjs`
-  supports this; presence of `.sig` alone is insufficient).
-- Generate `latest.json` from those downloaded files with
-  `node scripts/release/updater-manifest.mjs ASSETS_DIR "$release_version" "releases/$release_version.md"`.
-  Inspect the version, all six platform entries, signatures and versioned asset
-  URLs; the generator permits partial manifests, so explicitly require all six.
-
-These are official-release gates; local and fork signing remains optional.
-If `main` drifts or the release commit changes, repeat CI and this preflight for
-the new final commit. Once all gates pass, recheck remote `main` immediately
-before tagging the frozen commit (the tag workflow rebuilds and publishes):
+Tag only the commit CI passed on. Recheck remote `main` immediately before
+tagging it (the tag workflow builds and publishes):
 
 ```sh
 test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
@@ -244,9 +280,15 @@ version.
 
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow) and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Checking
-**publish** on a manual run requires the same green CI run, then creates the
-release and the `vX.Y.Z` tag at the selected commit.
+as workflow artifacts for 14 days, and the CI check is skipped. Its
+`verify_preflight` job downloads all six platform artifacts and the SBOM artifact
+and checks the installer checksums and, when an updater signing key is set, the
+updater signatures and `latest.json`. This dry run is optional: a release does
+not need one, because the tag run builds, signs, notarizes and verifies the same
+way before `publish` creates the GitHub Release. Checking
+**publish** on a manual run requires green CI for that commit. The workflow then
+creates the release and the
+`vX.Y.Z` tag at the selected commit.
 
 ## 4. Watch and verify
 
@@ -270,6 +312,13 @@ were not tested (see [platform support](platform-support.md)).
 If a build fails after the tag was pushed, fix it on `main`, bump to the next
 patch version, and tag again. If only the publish job failed, re-run it from the
 Actions page; the build artifacts are reused.
+
+If a build job failed for an external infrastructure reason (for example Apple's
+codesign timestamp service, or a runner that never started) before anything was
+published (no GitHub Release, no npm package, no `latest.json`), and the commit
+already passed CI, re-run only the failed jobs with
+`gh run rerun RUN_ID --failed` instead of bumping the version. A real code or
+config failure still needs a fix and a higher version.
 
 ## Local builds
 
@@ -299,8 +348,10 @@ raw `tauri build` output.
 
 ## Optional signing
 
-Signing is optional for local and fork builds: without Apple credentials, macOS
-gets an ad-hoc signature. The official
+Official macOS builds require a Developer ID Application certificate and Apple
+notarization credentials. Both official macOS runners check for
+`APPLE_CERTIFICATE` and `APPLE_SIGNING_IDENTITY` before compiling.
+Local and fork builds without Apple credentials use ad-hoc signing. The official
 [v0.3.103 macOS release builds](https://github.com/aicodeking/pandacode/actions/runs/42462913784)
 passed Apple notarization and Gatekeeper assessment as `Notarized Developer ID` on
 both Apple silicon and Intel. Notarization does not suppress macOS's normal

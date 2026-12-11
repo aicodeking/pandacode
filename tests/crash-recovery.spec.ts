@@ -572,8 +572,9 @@ test.describe('crash recovery notice placement', () => {
     await ready(page);
     await clearOfComposer(page);
     const transcript = page.locator('#transcript'), toast = page.locator('#toast');
-    const room = () => transcript.evaluate(element => (element as HTMLElement).style.getPropertyValue('--toast-room'));
-    await expect.poll(room).not.toBe('');
+    const room = () => transcript.locator(':scope > .transcript-tail-spacer').evaluate(element => (element as HTMLElement).style.height);
+    await expect(transcript.locator(':scope > .transcript-tail-spacer')).toHaveCount(1);
+    await expect.poll(async () => parseFloat(await room())).toBeGreaterThan(0);
     // Pinned: a transcript at its bottom stays there when the room arrives.
     await expect.poll(() => transcript.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(2);
     await transcript.evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -584,7 +585,7 @@ test.describe('crash recovery notice placement', () => {
     }).toBeLessThanOrEqual(0);
     await toast.getByRole('button', { name: 'Dismiss' }).click();
     await expect(toast).toBeHidden();
-    await expect.poll(room).toBe('');
+    await expect.poll(room).toBe('0px');
   });
 
   test('in a narrow window the persistent notice sits above the composer', async ({ page }) => {

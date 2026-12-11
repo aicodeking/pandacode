@@ -1,9 +1,10 @@
 import type { Project, Session, TaskStage } from './types';
 import { button, escape, icon } from './dom';
 import { providerLogo } from './provider-logos';
-import { linkChip } from './worktrees';
+import { linkChip } from './github-links';
 import './task-board.css';
 
+export { TASK_DESCRIPTION_PREVIEW_LENGTH } from './types';
 export const stageNames: Record<TaskStage, string> = { pending: 'Pending', in_progress: 'In progress', review: 'Review', completed: 'Settled' };
 /** Archived tasks (older data, mirrors) count as settled: there is no archive any more. */
 export function taskStage(task: Session): TaskStage {
@@ -13,7 +14,11 @@ export function taskStage(task: Session): TaskStage {
 function patch(target: HTMLElement, markup: string): void {
   if (target.dataset.markup === markup) return;
   const focused = target.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
-  const selector = focused?.dataset.id ? `[data-id="${CSS.escape(focused.dataset.id)}"][data-action="${CSS.escape(focused.dataset.action ?? '')}"]` : '';
+  const selector = focused?.dataset.id
+    ? `[data-id="${CSS.escape(focused.dataset.id)}"][data-action="${CSS.escape(focused.dataset.action ?? '')}"]`
+    : focused?.dataset.action
+      ? `[data-action="${CSS.escape(focused.dataset.action)}"]`
+      : '';
   target.innerHTML = markup; target.dataset.markup = markup;
   if (selector) target.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
 }
@@ -41,10 +46,46 @@ export function renderTaskBoard(host: HTMLElement, tasks: Session[], projects: P
     }).join('') || `<div class="board-empty">${({ pending: 'Ideas waiting to begin', in_progress: 'Work happens here', review: 'Ready for your feedback', completed: 'Settled and done' })[stage]}</div>`);
   }
 }
-export function renderTaskDetails(host: HTMLElement, task: Session | undefined, project: Project | undefined, running: boolean, loading = false): void {
-  if (!task) { patch(host, ''); return; }
+export function renderTaskDetails(host: HTMLElement, task: Session | undefined, project: Project | undefined, running: boolean, loading = false, hydratingDescription = false, descriptionError = ''): void {
+  if (!task) { delete host.dataset.detailTaskId; delete host.dataset.detailShell; patch(host, ''); return; }
   const stage = taskStage(task);
   const action = loading ? '<span>Loading task details…</span>' : stage === 'completed' ? '<button class="secondary-button" data-action="board-reopen">Reopen task</button>' : running ? '<span class="board-detail-working"><span class="board-running"></span>Agent working</span>' : stage === 'review' ? '<button class="primary-button" data-action="board-complete">'+icon('check')+'Settle</button>' : '<button class="primary-button" data-action="board-start" aria-label="Start task">'+icon('play')+(stage === 'pending' ? 'Start task' : 'Retry task')+'</button>';
   const links = [task.issue, task.pullRequest].filter(Boolean).map(link => linkChip(link!)).join('');
-  patch(host, `<header class="task-detail-toolbar"><span class="task-stage" data-stage="${stage}"><span class="stage-dot"></span>${stageNames[stage]}</span><span class="task-detail-actions">${button('board-edit', 'Edit task details', 'edit', '', running || loading ? 'disabled' : '')}${button('board-close', 'Close task details', 'close')}</span></header><div class="task-detail-summary"><h1>${escape(task.title)}</h1><div class="task-detail-project">${icon(task.worktreePath ? 'worktree' : 'folder')}${escape(project?.name ?? 'Project')}<span>·</span>${providerLogo(task.provider)}<span>${({claude:'Claude Code',codex:'Codex',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI'})[task.provider]}</span>${links}</div>${task.taskDescription ? `<p class="task-description">${escape(task.taskDescription)}</p>` : ''}<div class="task-detail-stage-action">${action}</div></div><div class="task-comments-label">Comments</div>`);
+  const shell = `<header class="task-detail-toolbar"><span class="task-stage" data-stage="${stage}"><span class="stage-dot"></span>${stageNames[stage]}</span><span class="task-detail-actions">${button('board-edit', 'Edit task details', 'edit', '', running || loading ? 'disabled' : '')}${button('board-close', 'Close task details', 'close')}</span></header><div class="task-detail-summary"><h1>${escape(task.title)}</h1><div class="task-detail-project">${icon(task.worktreePath ? 'worktree' : 'folder')}${escape(project?.name ?? 'Project')}<span>·</span>${providerLogo(task.provider)}<span>${({claude:'Claude Code',codex:'Codex',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',goose:'Goose',qwen:'Qwen Code',letta:'Letta Code',fx:'fx',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI',vibe:'Mistral Vibe',local:'Local Models'})[task.provider]}</span>${links}</div><div class="task-detail-stage-action">${action}</div></div><div class="task-comments-label">Comments</div>`;
+  if (host.dataset.detailTaskId !== task.id || host.dataset.detailShell !== shell) {
+    patch(host, shell);
+    host.dataset.detailTaskId = task.id;
+    host.dataset.detailShell = shell;
+  }
+  const summary = host.querySelector<HTMLElement>('.task-detail-summary');
+  const stageAction = summary?.querySelector<HTMLElement>('.task-detail-stage-action');
+  if (!summary || !stageAction) return;
+  let description = summary.querySelector<HTMLParagraphElement>('.task-description');
+  const existingError = summary.querySelector<HTMLElement>('.task-description-error');
+  if (task.taskDescription) {
+    if (!description) {
+      description = document.createElement('p');
+      description.className = 'task-description';
+      summary.insertBefore(description, existingError ?? stageAction);
+    }
+    if (description.textContent !== task.taskDescription) description.textContent = task.taskDescription;
+    if (hydratingDescription) description.setAttribute('aria-busy', 'true');
+    else description.removeAttribute('aria-busy');
+  } else {
+    description?.remove();
+  }
+  if (descriptionError) {
+    const errorMarkup = `<div class="error-row-head"><span class="error-row-icon" data-state-tone="danger" aria-hidden="true">${icon('alert')}</span><span class="error-row-summary" role="alert">${escape(descriptionError)}</span><button type="button" class="secondary-button" data-action="board-description-retry">Retry</button></div>`;
+    let notice = existingError;
+    if (!notice) {
+      notice = document.createElement('div');
+      notice.className = 'task-description-error message-error error-row';
+      summary.insertBefore(notice, stageAction);
+    }
+    patch(notice, errorMarkup);
+  } else if (existingError) {
+    const returnFocus = existingError.contains(document.activeElement);
+    existingError.remove();
+    if (returnFocus) host.querySelector<HTMLElement>('[data-action="board-close"]')?.focus({ preventScroll: true });
+  }
 }

@@ -115,8 +115,8 @@ async fn recipes_for(ctx: &Ctx<'_>, target: &Target) -> Result<Vec<crate::recipe
     let store = ctx.state().store.clone();
     let global = global_recipes(ctx.app)?;
     crate::blocking(move || {
-        let root = store.lock().map_err(|e| e.to_string())?.workspace_root(&project_id, None).ok();
-        Ok(crate::recipes::list(root.as_deref(), &global))
+        let root = store.lock().map_err(|e| e.to_string())?.workspace_root(&project_id, None)?;
+        Ok(crate::recipes::list(Some(&root), &global))
     })
     .await
 }

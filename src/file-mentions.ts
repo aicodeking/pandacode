@@ -1,7 +1,7 @@
 import './file-mentions.css';
 import { fileIcon, icon, isImeKey } from './dom';
 import { hidePopover, showPopover } from './popover-motion';
-import { APPS_AVAILABLE_EVENT, appMentions, appsAvailable } from './app-mentions';
+import { APPS_AVAILABLE_EVENT, appsAvailable } from './app-mentions';
 import type { FileEntry } from './types';
 
 /** A row in the picker: a project file, or another reference with its own insertion text. */
@@ -62,7 +62,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   panel.innerHTML = `<header>${icon('file')}<strong>Project files</strong><span>@</span></header><div class="file-mention-list" id="file-mentions-${++pickerId}" role="listbox" aria-label="Project files"></div><p class="file-mention-status" role="status" aria-live="polite"></p><footer><span>↑ ↓ navigate</span><span>Tab or ↵ mention</span></footer>`;
   const list = panel.querySelector<HTMLElement>('.file-mention-list')!;
   const status = panel.querySelector<HTMLElement>('.file-mention-status')!;
-  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, textarea.getAttribute(name)]));
+  const controlled = textarea.getAttribute('aria-controls');
+  const ownedByOther = Boolean(controlled && /^(?:slash-commands|file-mentions)-\d+$/.test(controlled));
+  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, ownedByOther ? null : textarea.getAttribute(name)]));
   const listeners = new AbortController(), signal = listeners.signal;
   const rows = new Map<string, HTMLButtonElement>();
   // Only a handful of queries from the current composer are retained; native discovery
@@ -184,7 +186,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     const current = () => !disposed && opened && ticket === generation && key === options.contextKey();
     // Running apps join only while host computer use is on. Both lookups settle before the list renders, so apps
     // never slide in under the pointer, and a failed file search still lists them; an older query is dropped by the ticket.
-    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? appMentions(value) : null]);
+    const [result, looked] = await Promise.allSettled([options.search(value), options.apps?.() ? import('./app-mention-search').then(module => module.appMentions(value)) : null]);
     if (!current()) return;
     const apps = looked.status === 'fulfilled' ? looked.value?.apps ?? [] : [];
     let found: MentionEntry[] = [];
@@ -213,9 +215,11 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   // drops it there: a panel closed by a blur still opens again on the refocus that restores the same text and caret.
   function refresh(): void {
     if (disposed) return;
+    const value = textarea.value;
+    if (!opened && !value.includes('@')) { reread(); return; }
     const key = options.contextKey();
     if (key !== context) { close(); context = key; cache.clear(); files = []; active = ''; error = ''; dismissed = ''; }
-    const now: Read = { value: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
+    const now: Read = { value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
       composing, focused: document.activeElement === textarea, editable: !textarea.disabled && !textarea.readOnly, dismissed };
     if (read && sameRead(read, now)) return;
     read = now;

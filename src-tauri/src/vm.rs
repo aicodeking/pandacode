@@ -31,6 +31,15 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 const BOOT: Duration = Duration::from_secs(90);
 const CONNECT: Duration = Duration::from_secs(5);
 
+/// The shown machine, mirrored for callers without the app state (the Colab host deadline
+/// resolves an unnamed `pandacode_vm_exec` the way the tool does).
+static SHOWN: Mutex<Option<String>> = Mutex::new(None);
+
+/// The machine PandaCode shows, which tools without a `name` target first.
+pub fn shown_machine() -> Option<String> {
+    SHOWN.lock().ok().and_then(|shown| shown.clone())
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
@@ -130,6 +139,9 @@ impl Vms {
         self.shown.lock().ok().and_then(|shown| shown.clone())
     }
     pub fn show(&self, name: Option<String>) {
+        if let Ok(mut mirror) = SHOWN.lock() {
+            mirror.clone_from(&name);
+        }
         if let Ok(mut shown) = self.shown.lock() {
             *shown = name;
         }

@@ -384,7 +384,11 @@ mod tests {
             let calls: Vec<_> = source.split("crate::send_prompt(").skip(1).filter(|call| !call.starts_with('"')).collect();
             assert!(!calls.is_empty(), "{file}");
             for call in calls {
-                let args = call[..call.find(").await").unwrap_or_else(|| panic!("{file}: {call:.80}"))].trim_end_matches(',');
+                // The call's own closing parenthesis: a schedule passes the future on instead of awaiting it here.
+                let mut depth = 1;
+                let end = call.find(|c| { depth += match c { '(' => 1, ')' => -1, _ => 0 }; depth == 0 })
+                    .unwrap_or_else(|| panic!("{file}: {call:.80}"));
+                let args = call[..end].trim_end_matches(',');
                 assert!(args.ends_with(",crate::turn_origin::Origin::Unattended"), "{file}: {call:.80}");
             }
         }

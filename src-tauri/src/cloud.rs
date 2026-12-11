@@ -1,6 +1,7 @@
 //! Cloud sandboxes for agents, beside the local VMs: Daytona (desktop sandboxes with
 //! computer use), Cloudflare (container sandboxes behind a Worker in your account), and
-//! AWS (EC2 desktops for Linux and Windows, and AgentCore code interpreters).
+//! AWS (EC2 desktops for Linux and Windows, and AgentCore code interpreters), Google Colab
+//! (GPU/TPU notebook runtimes) and the rest.
 //!
 //! Every machine has an ID `provider:native-id`, so the VM tools and panel address local
 //! and cloud machines the same way. Keys live in the OS secure store; settings that are
@@ -12,6 +13,8 @@ pub mod blaxel;
 pub mod boat;
 pub mod cloudflare;
 pub mod codesandbox;
+pub mod colab;
+pub mod colab_tools;
 pub mod commands;
 pub mod daytona;
 pub mod deploy;
@@ -34,11 +37,12 @@ pub mod vercel_sandbox;
 pub mod vultr;
 
 use serde::{Deserialize, Serialize};
+use std::{sync::Mutex, time::Duration};
 
 use crate::secret_store;
 
 const SERVICE: &str = "app.pandacode.cloud";
-pub const PROVIDERS: [&str; 21] = ["daytona", "docker", "digitalocean", "vultr", "hetzner", "runpod", "cloudflare", "aws", "agentcore", "gcloud", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake", "freestyle", "railway", "boat", "instabox"];
+pub const PROVIDERS: [&str; 22] = ["daytona", "docker", "digitalocean", "vultr", "hetzner", "runpod", "cloudflare", "aws", "agentcore", "gcloud", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake", "freestyle", "railway", "boat", "instabox", "colab"];
 
 /// A cloud machine as the panel and tools see it.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -95,11 +99,32 @@ pub struct Settings {
     pub providers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 pub fn settings() -> Settings {
-    secret_store::get(SERVICE, "settings").and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+    load_settings().unwrap_or_default()
+}
+
+fn load_settings() -> Option<Settings> {
+    secret_store::get(SERVICE, "settings").and_then(|json| serde_json::from_str(&json).ok())
 }
 pub fn save_settings(settings: &Settings) -> crate::Result<()> {
     secret_store::set(SERVICE, "settings", &serde_json::to_string(settings).map_err(|e| e.to_string())?)
 }
+/// Serialize read-modify-write of the whole settings record across threads and app instances.
+pub(super) fn update_settings<R>(change: impl FnOnce(&mut Settings) -> crate::Result<R>) -> crate::Result<R> {
+    static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+    let _local = SETTINGS_LOCK.lock().map_err(|_| "Could not lock cloud settings.")?;
+    let dir = secret_store::dir().ok_or("Cloud settings storage is not available yet.")?;
+    let path = dir.join("cloud-settings.lock");
+    let _file = crate::pandaos::lock_file(&path, &path, Duration::from_secs(3))
+        .map_err(|error| format!("Could not lock cloud settings: {error}"))?;
+    let mut settings = settings();
+    let previous = settings.clone();
+    let result = change(&mut settings)?;
+    if settings != previous {
+        save_settings(&settings)?;
+    }
+    Ok(result)
+}
+
 pub fn secret(name: &str) -> Option<String> {
     secret_store::get(SERVICE, name)
 }

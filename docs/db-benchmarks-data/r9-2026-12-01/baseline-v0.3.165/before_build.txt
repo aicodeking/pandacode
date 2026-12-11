@@ -1,0 +1,17 @@
+SRC=/tmp/r9/wt-0165
+REV=v0.3.165
+BEFORE_REV=v0.3.165
+BEFORE_FULL=b83127129b9bd1da7380d6694352c45b0fbbf285
+PATCHES=none (v0.3.165 ships the same storage_bench harness and fixture byte for byte)
+RUSTC=rustc 1.93.0 (254b59607 2026-01-19)
+CMD=CARGO_TARGET_DIR=/tmp/r9/target-fr CARGO_INCREMENTAL=0 cargo test --locked --manifest-path /tmp/r9/wt-0165/src-tauri/Cargo.toml --profile fast-release --lib --no-run --message-format=json
+START_UTC=2026-12-01T07:56:02Z
+START_LOAD={ 24.32 41.41 57.53 }
+EXIT=0
+END_UTC=2026-12-01T07:59:04Z
+END_LOAD={ 20.60 31.68 50.32 }
+EXECUTABLE=/tmp/r9/target-fr/fast-release/deps/pandacode_lib-5ca51119b98e7013
+c1b6b2ff5fdd3537e5d67226d722c8de744543417d1b6bca4b3f29125f5238d4 /tmp/r9/bins/before165_bin
+c1b6b2ff5fdd3537e5d67226d722c8de744543417d1b6bca4b3f29125f5238d4 /tmp/r9/art-165/before_bin
+LABEL=v0.3.165
+NOTE=Built from the tag's own tree, which ships the same harness and fixture as AFTER byte for byte, so no patch was applied.

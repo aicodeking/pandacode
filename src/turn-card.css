@@ -3,17 +3,23 @@
  * lines; the footer opens the turn's diff. Tokens only. Bot threads keep their chat rows. */
 
 .turn-card{position:relative;display:flex;flex-direction:column;gap:2px;min-width:0;margin:6px auto 22px;padding:var(--ds-card-pad);
-  border:1px solid var(--ds-border);border-radius:var(--ds-radius-card);background:var(--ds-card);box-shadow:var(--ds-shadow-card);color:var(--text)}
+  border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card);color:var(--text)}
+/* The live card carries no `contain`. Paint containment clips, and in WebKit a layer that clips a composited descendant (the
+ * skeleton's or a row's opacity pulse) is composited itself, with a backing store as tall as the card, kept for the whole
+ * stream. Layout containment alone buys nothing: WebKit takes an element as a relayout boundary only with size containment
+ * too, and the live card's height follows its reply. */
 html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.turn-activity{margin:0;padding:0}
+/* The live card's margins collapse through #stream-region. Skipped during a window resize (styles.css), the region would
+ * hold them inside it, and WebKit keeps that layout until the next paint of the reply, which then moves the reader. */
+#transcript[data-window-resizing]>#stream-region{content-visibility:visible}
 
-/* Blank room under the last card after its trace folds (main.ts `tailRoom`), so the thread above holds still. */
-/* Plus the room a toast takes over the end of the thread: `--toast-clear` for an ordinary toast over the live errors
-   (main.ts makeToastRoom), `--toast-room` for a lasting notice (toast-clearance.ts). Only one is ever set. */
-#transcript::after{content:"";display:block;flex:none;height:calc(var(--tail-room,0px) + var(--toast-clear,0px) + var(--toast-room,0px))}
+/* Blank room under the last card after a fold, plus clearance for an ordinary toast or a lasting notice.
+   main.ts and toast-clearance.ts write only this leaf's height, avoiding inherited style invalidations on every row. */
+#transcript>.transcript-tail-spacer{display:block;flex:none;height:0;pointer-events:none}
 
 /* ---------- Header ---------- */
 .turn-card>.turn-activity>.turn-activity-summary,.turn-card-head{display:flex;align-items:center;gap:8px;width:auto;max-width:none;min-height:38px;padding:2px var(--ds-row-pad-x);
-  border-radius:var(--ds-radius-inner);font-size:var(--ds-text-body);letter-spacing:var(--ds-row-tracking);line-height:20px;color:var(--muted)}
+  border-radius:var(--ds-control-radius);font-size:var(--type-body);letter-spacing:var(--tracking-none);line-height:var(--type-body-leading);color:var(--muted)}
 .turn-card>.turn-activity>.turn-activity-summary{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
 .turn-card>.turn-activity>.turn-activity-summary:hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .turn-card>.turn-activity>.turn-activity-summary:active{background:var(--ds-row-press)}
@@ -30,23 +36,30 @@ html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.
 .turn-card .turn-activity-label .tool-trace-stack{flex:0 1000 auto;min-width:0;overflow:hidden}
 .turn-card>.turn-activity>.turn-activity-summary>.icon{--icon-size:16px;color:var(--muted)}
 /* The total time since the prompt: tabular, so a ticking second never moves the row. */
-.turn-card-time{flex:none;font-size:var(--ds-text-sub);font-variant-numeric:tabular-nums;color:var(--faint);white-space:nowrap}
-.turn-card-thumb{flex:none;width:30px;height:20px;object-fit:cover;border-radius:4px;box-shadow:0 0 0 1px var(--ds-border)}
+.turn-card-time{flex:none;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums;color:var(--faint);white-space:nowrap}
+.turn-card-thumb{flex:none;width:30px;height:20px;object-fit:cover;border-radius:var(--radius-chip);box-shadow:0 0 0 1px var(--ds-border)}
 .turn-card>.turn-activity>.turn-activity-body{padding:2px var(--ds-row-pad-x) 8px}
 .turn-card>.thinking-block{margin:0 var(--ds-row-pad-x) 4px}
 /* A turn's spawned workers sit under its reply, inside the card (main.ts `workerSlot`). */
-.turn-card>.team-progress-slot>.team-progress{margin:0}
+.turn-card :is(.team-progress-slot,#team-progress-host)>.team-progress{margin:0}
 /* The running step the header mirrors is not repeated as the trace's newest row (main.ts sets data-mirrored). */
 .turn-card.is-live details.tool-trace[data-mirrored]{display:none}
-.turn-card.is-live>.turn-activity>.turn-activity-body:not(:has(details.tool-trace:not([data-mirrored]),.live-earlier:not(:empty),.live-message:not([hidden]),.activity-limit,.live-status:not([hidden]):not(:empty),.tool-group-summary)){display:none}
+.turn-card.is-live>.turn-activity>.turn-activity-body:not(:has(details.tool-trace:not([data-mirrored]),.live-earlier:not(:empty),.live-message:not([hidden]),.activity-limit,.live-status:not([hidden]):not(:empty),.tool-group-summary,#team-progress-host:not([hidden]))){display:none}
 
 /* A wake's earlier rows: one closed line at the top of the live trace, with the saved card's groups inside. */
+.live-earlier:not([open])>.tool-group-body{display:none}
 .live-earlier[open]>.tool-group-summary>.icon:last-child{rotate:90deg}
 .turn-card .live-earlier .tool-group>.tool-group-summary{display:flex}
 
 /* ---------- Reply (inner card) ---------- */
 .turn-card>.turn-card-reply{gap:0;padding:12px 14px 4px}
-.turn-card-reply-body{font-size:var(--thread-font)}
+.turn-card-reply-body{font-size:var(--thread-font);line-height:var(--type-prose-leading)}
+/* The live body clips its block axis during short reply growth (turn-card.ts startGrowth), so a constant
+ * clip means no overflow toggle (no scroll container made and dropped) per streamed chunk. The inline axis stays visible, so
+ * the action row's -6px end margin is never cut, and `clip` starts no formatting context, so the layout is unchanged. */
+.turn-card-reply.is-live>.turn-card-reply-body{overflow-y:clip}
+.turn-card-reply.is-live>.turn-card-reply-body:has(.stream-head-spacer){overflow-y:visible}
+.stream-head-spacer{pointer-events:none;overflow-anchor:none}
 .turn-card-reply .message{margin:0}
 .turn-card-reply .message-content{padding-left:0}
 .turn-card-reply .markdown>:first-child{margin-top:0}
@@ -54,53 +67,57 @@ html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.
 .turn-card-reply[data-overflow]:not([data-open])>.turn-card-reply-body{max-height:calc(1em * 1.6 * 6);overflow:clip;
   -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 3.2em),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 3.2em),transparent)}
 /* --reply-more-gap: what a shown Read more adds above the row; turn-card.ts measureReplies reads it to hold the scroll. */
-.turn-card-reply{--reply-more-gap:2px}
+.turn-card-reply{--reply-more-gap:2px;--gu-surface-radius:var(--ds-control-radius)}
+.turn-card-reply .markdown :is(pre,blockquote,.md-admonition){border-radius:var(--ds-control-radius)}
+.turn-card-reply.is-live .live-text.markdown pre:not([tabindex]){overflow:clip}
+.turn-card-reply :is(blockquote,.md-admonition){--code-copy-radius:var(--radius-hair)}
+.turn-card-reply :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition),.turn-card-reply .markdown :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition){border-radius:var(--radius-chip);--code-copy-radius:var(--radius-hair)}
+.turn-card-reply :is(blockquote,.md-admonition) :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition),.turn-card-reply .markdown :is(blockquote,.md-admonition) :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition){border-radius:var(--radius-hair);--code-copy-radius:var(--radius-hair)}
 .turn-card-reply-row{display:flex;align-items:center;gap:4px;min-height:34px;margin-top:var(--reply-more-gap)}
 .turn-card-reply-row>.message-actions,.turn-card-reply .live-message>.message-actions{margin:0 -6px 0 auto;padding:0}
 /* The live reply's own row sits in flow at the saved row's height, so the handoff swaps rows without a step. */
 html .turn-card-reply .live-message>.message-actions{position:static;justify-content:flex-end;min-height:34px;margin:2px -6px 0 auto}
 .turn-card-reply:not(:has(.turn-card-more:not([hidden]))) .turn-card-reply-row{margin-top:0}
-.turn-card-more{display:inline-flex;align-items:center;min-height:28px;padding:0 6px;margin-left:-6px;border:0;border-radius:var(--ds-radius-chip);background:transparent;color:var(--accent-ink);
-  font-size:var(--ds-text-ui);font-weight:var(--weight-medium);letter-spacing:var(--ds-row-tracking);cursor:pointer;transition:background-color var(--ds-ease-out) ease-out}
+.turn-card-more{display:inline-flex;align-items:center;min-height:28px;padding:0 6px;margin-left:-6px;border:0;border-radius:var(--ds-control-radius);background:transparent;color:var(--accent-ink);
+  font-size:var(--type-body);font-weight:var(--weight-medium);letter-spacing:var(--tracking-none);cursor:pointer;transition:background-color var(--ds-ease-out) ease-out}
 html[data-theme="dark"] .turn-card-more{color:color-mix(in srgb,var(--accent) 70%,var(--text))}
 .turn-card-more:hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .turn-card-more:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
 
 /* Loading: three lines breathe until the first token; the text then fades in over them. */
 .turn-card-skeleton{display:flex;flex-direction:column;gap:10px;padding:4px 0 12px}
-.turn-card-skeleton>i{display:block;height:10px;border-radius:5px;background:var(--ds-track-strong)}
+.turn-card-skeleton>i{display:block;height:10px;border-radius:var(--radius-full);background:var(--ds-track-strong)}
 .turn-card-skeleton>i:nth-child(1){width:88%}.turn-card-skeleton>i:nth-child(2){width:72%}.turn-card-skeleton>i:nth-child(3){width:46%}
-@media(prefers-reduced-motion:no-preference){.turn-card-skeleton>i{animation:state-pulse 1.6s ease-in-out infinite}}
+/* The three lines breathe as one: a single pulse on the group, not one animated layer per line. */
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .turn-card-skeleton{animation:state-pulse 1.6s ease-in-out infinite}}
 /* The live reply holds the skeleton's height (4 + 3×10 + 2×10 + 12 px), so the first token never shrinks the card. */
 .turn-card-reply.is-live .turn-card-reply-content{min-height:66px}
 .turn-card-reply-content:has(>.live-message:not([hidden]))>.turn-card-skeleton,.turn-card[data-done] .turn-card-skeleton{display:none}
 .turn-card[data-done]>.turn-card-reply:not(:has(.live-message:not([hidden]))){display:none}
-/* Streaming: the newest line rests a little dim and comes up as the reply grows past it (no re-animation of older text). */
-@media(prefers-reduced-motion:no-preference){
-  .turn-card:not([data-done])>.turn-card-reply .live-text{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 1.6em),rgb(0 0 0 / .4));mask-image:linear-gradient(to bottom,#000 calc(100% - 1.6em),rgb(0 0 0 / .4))}
-}
+/* Streaming text carries no mask: a gradient over the whole growing reply made WebKit keep (and re-render on every
+ * chunk) a mask backing as tall as the reply, so the newest line simply lands at full ink. */
 
 /* ---------- Errors and footer ---------- */
 .turn-card-errors:empty{display:none}
 .turn-card-errors{display:flex;flex-direction:column;gap:4px;padding:4px 0 0}
 .turn-card-errors.thread-errors{margin:0}
-.turn-card-errors .message-error{margin:0;border-radius:var(--ds-radius-inner);color:var(--ds-danger)}
+.turn-card-errors .message-error{margin:0;border-radius:var(--ds-inner-radius);color:var(--ds-danger)}
 .turn-card-errors .message-error.error-row{color:var(--text);background:var(--ds-card-inner)}
-html .turn-changes.turn-card-foot{display:flex;flex-direction:row;align-items:center;gap:4px;min-height:40px;margin:0;padding:4px 0 0;border:0;border-radius:0;background:none;box-shadow:none;container-type:normal;font-size:var(--ds-text-body)}
-.turn-card-foot-open{flex:1;display:flex;align-items:center;gap:10px;min-width:0;min-height:36px;padding:0 var(--ds-row-pad-x);border:0;border-radius:var(--ds-radius-inner);background:transparent;color:var(--text);text-align:left;cursor:pointer;
+html .turn-changes.turn-card-foot{display:flex;flex-direction:row;align-items:center;gap:4px;min-height:40px;margin:0;padding:4px 0 0;border:0;border-radius:0;background:none;box-shadow:none;container-type:normal;font-size:var(--type-body);line-height:var(--type-body-leading)}
+.turn-card-foot-open{flex:1;display:flex;align-items:center;gap:10px;min-width:0;min-height:36px;padding:0 var(--ds-row-pad-x);border:0;border-radius:var(--ds-control-radius);background:transparent;color:var(--text);text-align:left;cursor:pointer;
   transition:background-color var(--ds-ease-out) ease-out}
 .turn-card-foot-open:hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .turn-card-foot-open:active{background:var(--ds-row-press)}
 .turn-card-foot-open:focus-visible{outline:2px solid var(--focus);outline-offset:0}
 .turn-card-foot-open>.icon{--icon-size:18px;--icon-stroke:var(--icon-stroke-md);flex:none;color:var(--muted)}
-.turn-card-foot-open>strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:450;letter-spacing:var(--ds-row-tracking);color:var(--ds-row-ink,var(--text))}
-.turn-card-foot-open>.change-counts{margin-left:auto;gap:10px;font-size:var(--ds-text-sub)}
+.turn-card-foot-open>strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);color:var(--ds-row-ink,var(--text))}
+.turn-card-foot-open>.change-counts{margin-left:auto;gap:10px;font-size:var(--type-caption);line-height:var(--type-caption-leading)}
 /* The trailing chevron says the row opens something (the diff); it wakes with the row. */
 .turn-card-foot-chevron{display:inline-flex;flex:none;margin-left:-2px;color:var(--muted);transition:color var(--ds-ease-out) ease-out}
 .turn-card-foot-chevron>.icon{--icon-size:16px;--icon-stroke:var(--icon-stroke-sm)}
 .turn-card-foot-open:is(:hover,:focus-visible)>.turn-card-foot-chevron{color:var(--text);transition-duration:var(--ds-ease-in)}
 .turn-card-foot>.info-mark{flex:none;color:var(--muted)}
-.turn-card-foot>.turn-changes-run{flex:none;min-height:32px;margin-right:2px;border-radius:var(--ds-radius-control);background:transparent;color:var(--ds-success)}
+.turn-card-foot>.turn-changes-run{flex:none;min-height:32px;margin-right:2px;border-radius:var(--ds-control-radius);background:transparent;color:var(--ds-success)}
 .turn-card-foot>.turn-changes-run:hover{background:var(--ds-row-hover)}
 
 /* ---------- Over a scene (sky or wallpaper): the card itself is a dense glass, not the text behind it ----------
@@ -134,7 +151,7 @@ html[data-theme] .workspace[data-scene] .conversation-pane .turn-card .turn-acti
   .turn-card-time{color:var(--muted)}
 }
 @media(forced-colors:active){.turn-card,.turn-card>.turn-card-reply{border:1px solid CanvasText}.turn-card-skeleton>i{background:GrayText}.turn-card-more{color:LinkText}
-  /* System colours carry no fade: the clamped reply's last line and the streaming line stay at full ink. */
-  .turn-card-reply-body,.turn-card-reply .live-text{-webkit-mask-image:none!important;mask-image:none!important}}
+  /* System colours carry no fade: the clamped reply's last line stays at full ink. */
+  .turn-card-reply-body{-webkit-mask-image:none!important;mask-image:none!important}}
 @media(prefers-reduced-motion:reduce){.turn-card :is(.turn-activity-summary,.turn-card-more,.turn-card-foot-open){transition:none}}
 @media(max-width:650px){.turn-card>.turn-card-reply{padding:10px 12px 4px}}

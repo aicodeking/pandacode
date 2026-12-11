@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 const probe = String.raw`
   window.__assistCalls ??= []; window.__assistCalls.push({command,args:structuredClone(args)});
   window.__assistRules ??= ['No hardcoded service URLs.']; window.__assistHistory ??= [];
-  window.__assistConfig ??= {enabled:false,decisionsEnabled:true,pythonPath:'',chromePath:'',textModel:'inception/mercury-2.5',textBaseUrl:'https://openrouter.ai/api/v1',typesafeKeySaved:true,textKeySaved:false};
+  window.__assistConfig ??= {enabled:false,decisionsEnabled:true,decisionProvider:'typesafe',pythonPath:'',chromePath:'',textModel:'inception/mercury-2.5',textBaseUrl:'https://openrouter.ai/api/v1',typesafeKeySaved:true,textKeySaved:false};
   const evidence = {id:'change-1:file-1',label:'src/app.ts',text:'const host = "https://example.test";\n<img src=x onerror=alert(1)>',truncated:false,path:'src/app.ts',changeId:'change-1'};
   if(command === 'jev_configuration') return structuredClone(window.__assistConfig);
   if(command === 'jev_doctor') return {ready:false,issues:['Browser runtime is not installed.']};
@@ -11,7 +11,7 @@ const probe = String.raw`
   if(command === 'jev_assist_prepare') {
     const request = structuredClone(args.request);
     if(window.__assistDelayPrepare) await new Promise(resolve=>{window.__assistReleasePrepare=resolve;});
-    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence'};
+    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence',decisionProvider:window.__assistConfig.decisionProvider};
   }
   if(command === 'jev_assist_save_rules') {
     if(window.__assistDelayRules) await new Promise(resolve=>{window.__assistReleaseRules=resolve;});
@@ -28,6 +28,7 @@ const probe = String.raw`
   if(command === 'architect_worker_messages' && window.__assistTeam) return {messages:[{id:711,sessionId:'worker-1-session',role:'assistant',content:'Worker output ready.',createdAt:200}],hasOlder:false};
   if(command === 'architect_team_messages' && window.__assistTeam) return {messages:[],nextCursor:0,hasMore:false};
   if(command === 'jev_assist_run') {
+    if(args.request.expectedProvider && args.request.expectedProvider !== window.__assistConfig.decisionProvider) throw new Error('Decision provider changed. Preview the evidence again.');
     if(window.__assistDelayRun) await new Promise(resolve=>{window.__assistReleaseRun=resolve;});
     if(window.__assistFail) throw new Error('TypeSafe could not complete this request.');
     const result = {id:crypto.randomUUID(),sessionId:args.sessionId,kind:args.request.kind,title:args.request.kind==='route'?'Worker suggestion':'Work review',createdAt:Date.now(),model:'jev',durationMs:320,inputTokens:156,status:'uncertain',summary:'More evidence is needed before calling this finished.',findings:[{id:'one',label:'Implementation covers the requested behavior',result:'uncertain',probability:.54,confidence:.62},{id:'two',label:'<script>unsafe</script>',result:'unknown'}],matches:args.request.kind==='context'?[evidence]:[],recommendation:args.request.kind==='route'?{id:'worker-1',label:'Fast worker',detail:'Best match among the configured candidates.'}:undefined,evidence:[evidence],changeId:'change-1',truncated:false};
@@ -59,6 +60,18 @@ async function open(page: Page, options: Record<string, unknown> = {}) {
 async function calls(page: Page, command: string): Promise<any[]> { return page.evaluate(command => (window as any).__assistCalls.filter((entry: any) => entry.command===command),command); }
 async function prepared(page: Page) { await expect(page.locator('[data-assist-run]')).toBeEnabled(); }
 async function finish(page: Page) { await page.locator('[data-assist-run]').click(); await expect(page.locator('.jev-assist-advisory')).toHaveText('Needs judgment'); }
+
+test('Run keeps the provider shown in the prepared evidence when another window changes it', async ({ page }) => {
+  await setup(page);
+  await open(page);
+  await prepared(page);
+  await expect(page.locator('.jev-assist-disclosure')).toContainText('sent to TypeSafe');
+  await page.evaluate(() => { (window as any).__assistConfig.decisionProvider = 'openrouter'; });
+  await page.locator('[data-assist-run]').click();
+  await expect(page.locator('.jev-feedback')).toContainText('Decision provider changed.');
+  expect((await calls(page, 'jev_assist_run'))[0].args.request.expectedProvider).toBe('typesafe');
+  await expect(page.locator('.jev-assist-advisory')).toHaveCount(0);
+});
 
 test('decisions opt in independently and missing Jev keys do not block normal app use', async ({page}) => {
   await setup(page);

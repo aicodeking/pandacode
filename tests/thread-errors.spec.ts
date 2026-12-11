@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { pauseClock } from './page-clock-helper';
 import { openInspectorTab } from './inspector-tab-helper';
 
@@ -30,11 +30,13 @@ async function open(page: Page, seed: Seed[], others: Record<string, Seed[]> = {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
-    const marker = /case ["']dismiss_error_messages["']: \{/, pages = /case ["']get_messages["']: \{/;
+    const marker = /case ["']dismiss_error_messages["']: \{/, pages = /case ["']get_messages["']: \{/, retry = /case ["']retry_last_turn["']: \{/;
     expect(source).toMatch(marker);
     expect(source).toMatch(pages);
+    expect(source).toMatch(retry);
     const body = source.replace(marker, match => `${match} window.__dismissCalls = (window.__dismissCalls || []).concat([args]); if (window.__dismissHang) await new Promise(() => {}); if (window.__dismissFail) throw new Error('disk full');`)
       .replace(pages, match => `${match} window.__pageLoads = (window.__pageLoads || 0) + 1; if (window.__messagesFail) throw new Error('offline');`)
+      .replace(retry, match => `${match} window.__retryCalls = (window.__retryCalls || []).concat([args.sessionId]); if (window.__retryHang) await new Promise(() => {}); if (window.__retryFail) throw new Error(window.__retryFail);`)
       + `\nmessages[${JSON.stringify(SESSION)}] = ${JSON.stringify(fixture)};\n${extra}\nif (window.__remoteSession) sessions = sessions.map(task => task.id === ${JSON.stringify(SESSION)} ? { ...task, remoteDevice: { id: 'dev-studio', name: 'Studio iMac' } } : task);\nwindow.__previewMessages = messages;\nwindow.__pandacodePreviewUrl = import.meta.url;\n`;
     await route.fulfill({ response, body });
   });
@@ -56,6 +58,15 @@ const liveRows = (page: Page) => page.locator('#stream-region .live-errors .mess
 /** A live error saved first, as the backend does: its row joins the thread and the event carries its id (preview
  * `__previewError`); `saved: false` is an event the backend could not save. Returns the saved id. */
 const liveError = (page: Page, text: string, saved = true, sessionId = SESSION): Promise<number | undefined> => page.evaluate(([sessionId, text, saved]) => (window as any).__previewError(sessionId, text, { saved }), [sessionId, text, saved] as const);
+/** Passive writes (stream-priority.ts) run after a frame and a zero-delay timer, which the paused clock holds: give
+ *  them the frame, then the timer. */
+const flushPassive = async (page: Page, ms = 1): Promise<void> => {
+  await page.clock.runFor(ms);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await page.clock.runFor(1);
+};
+/** Polls `count` until it is `expected`, flushing passive writes between reads. */
+const settledCount = (page: Page, locator: Locator, expected: number) => expect.poll(async () => { await flushPassive(page); return locator.count(); }).toBe(expected);
 const closeToast = (page: Page) => page.locator('#toast').getByRole('button', { name: 'Dismiss', exact: true }).click();
 const emit = (page: Page, kind: string, text = '') => page.evaluate(([kind, text, sessionId]) => (window as any).__previewEmit('agent-event', { sessionId, kind, text }), [kind, text, SESSION]);
 
@@ -456,6 +467,9 @@ test.describe('thread errors', () => {
     const first = rows(page).first().getByRole('button', { name: 'Dismiss error', exact: true });
     await first.focus();
     await page.keyboard.press(tab);
+    // The last failed turn's Retry sits first among the last row's controls (errorRowHtml).
+    await expect(long.getByRole('button', { name: 'Retry the failed turn', exact: true })).toBeFocused();
+    await page.keyboard.press(tab);
     await expect(toggle).toBeFocused();
     const ring = await toggle.evaluate(node => getComputedStyle(node).outlineStyle);
     expect(ring).not.toBe('none');
@@ -782,22 +796,22 @@ test.describe('thread errors', () => {
     await expect(side.getByText('Side again', { exact: true })).toBeVisible();
     const dismissed = (await liveError(page, ENOTFOUND, true, sideId))!;
     const live = side.locator('.live-errors .message-error[data-error-key]');
-    await expect(live).toHaveCount(1);
+    await settledCount(page, live, 1);
     await live.getByRole('button', { name: 'Dismiss error', exact: true }).click();
-    await expect(live).toHaveCount(0);
+    await settledCount(page, live, 0);
     await closeToast(page);
     await expect.poll(() => dismissCalls(page)).toEqual([{ sessionId: sideId, ids: [dismissed] }]);
     const repeat = await liveError(page, ENOTFOUND, true, sideId);
-    await expect(live).toHaveCount(1);
+    await settledCount(page, live, 1);
     await page.evaluate(sideId => (window as any).__previewEmit('agent-event', { sessionId: sideId, kind: 'done', text: '' }), sideId);
-    await expect(side.locator('.message-error[data-error-key]')).toHaveCount(2);
+    await settledCount(page, side.locator('.message-error[data-error-key]'), 2);
     const left = await page.evaluate(sideId => (window as any).__previewMessages[sideId].map((message: { id: number }) => message.id), sideId);
     expect(left).toEqual(expect.arrayContaining([7001, repeat]));
     expect(left).not.toContain(dismissed);
     expect(await dismissCalls(page)).toEqual([{ sessionId: sideId, ids: [dismissed] }]);
     // Chat rows: dismissing a saved turn's only error drops just that row; its prompt stays.
     await side.locator('.message-error[data-error-key]').first().getByRole('button', { name: 'Dismiss error', exact: true }).click();
-    await expect(side.locator('.message-error[data-error-key]')).toHaveCount(1);
+    await settledCount(page, side.locator('.message-error[data-error-key]'), 1);
     await expect(side.getByText('Side question', { exact: true })).toBeVisible();
     await expect(side.locator('.thread-errors:empty')).toHaveCount(0);
     // The same quiet note as in a card stands where the error was.
@@ -843,8 +857,8 @@ test.describe('thread errors', () => {
     await expect(mirror).toBeVisible();
     await expect.poll(() => dismissCalls(page)).toEqual([{ sessionId: SESSION, ids: [301, 302, 303, 304] }]);
     // A tile redraws 250 ms after a change (thread-tiles.ts DRAW_MS), on the paused clock.
-    await page.clock.runFor(300);
-    await expect(mirror.locator('.message-error')).toHaveCount(1);
+    await flushPassive(page, 300);
+    await settledCount(page, mirror.locator('.message-error'), 1);
     await expect(mirror.locator('.error-row-summary')).toHaveText('Build failed in 3 packages');
     // A failed delete brings the row back in the tile too.
     await mirror.click();
@@ -854,12 +868,12 @@ test.describe('thread errors', () => {
     await expect(rows(page)).toHaveCount(0);
     await otherMirror.click();
     await expect(page.locator('#toast')).toContainText("Couldn't dismiss the error");
-    await page.clock.runFor(300);
-    await expect(mirror.locator('.message-error')).toHaveCount(1);
+    await flushPassive(page, 300);
+    await settledCount(page, mirror.locator('.message-error'), 1);
     await expect(mirror.locator('.error-row-summary')).toHaveText('Build failed in 3 packages');
   });
 
-  for (const width of [1280, 860]) {
+  for (const width of [1800, 1280, 860]) {
     test(`error controls stay clear of the action dock at ${width}px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 800 });
       // Earlier turns, so the thread scrolls and its error boxes can sit above, beside or below the dock.
@@ -876,10 +890,24 @@ test.describe('thread errors', () => {
         const inset = 6, points = [[box.left + box.width / 2, box.top + box.height / 2], [box.left + inset, box.top + inset], [box.right - inset, box.top + inset], [box.left + inset, box.bottom - inset], [box.right - inset, box.bottom - inset]];
         return points.flatMap(([x, y]) => { const hit = document.elementFromPoint(x, y); return hit && (hit === node || node.contains(hit)) ? [] : [`${node.className} at ${Math.round(x)},${Math.round(y)} hit ${hit?.className}`]; });
       }));
+      // Lets error-dock-overlap.ts measure the dock (it waits two frames, which run on the paused clock).
+      await page.clock.runFor(100);
       await page.screenshot({ path: test.info().outputPath(`errors-${width}.png`) });
       expect(await misses()).toEqual([]);
 
-      // Inside a turn card the error box runs the card's full width, like its reply; only the controls keep clear.
+      // A card's × sits at the card's right edge, like the card's other controls, unless the dock really reaches over the
+      // card; then it moves in by just that reach (plus a gap), never by a fixed clearance.
+      const reach = await page.locator('#transcript .turn-card-errors').last().evaluate(node => {
+        const dock = document.getElementById('action-dock')!.getBoundingClientRect(), card = node.closest('.turn-card')!.getBoundingClientRect();
+        const dismiss = node.querySelector('.error-row-dismiss')!.getBoundingClientRect(), row = node.querySelector('.message-error')!.getBoundingClientRect();
+        return { overlap: Math.max(0, Math.ceil(card.right - (dock.left - 10))), inset: Math.round(row.right - dismiss.right), clear: Math.round(dock.left - dismiss.right) };
+      });
+      // At 1800px the pane is wide enough that the dock sits clear of the card's column.
+      if (width === 1800) expect(reach.overlap).toBe(0);
+      if (reach.overlap === 0) expect(reach.inset).toBeLessThanOrEqual(4);
+      else expect(reach.clear).toBeGreaterThanOrEqual(10);
+
+      // Inside a turn card the error box runs the card's full width, like its reply; the controls move in only as far as the dock reaches.
       const edges = await page.locator('.turn-card:has(.turn-card-errors .message-error)').evaluateAll(cards => cards.map(card => {
         const box = card.querySelector('.turn-card-errors')!.getBoundingClientRect(), reply = card.querySelector('.turn-card-reply')?.getBoundingClientRect();
         return reply ? Math.round(reply.right - box.right) : 0;
@@ -896,7 +924,7 @@ test.describe('thread errors', () => {
       });
       await transcript(page).evaluate(node => { node.scrollTop = node.scrollHeight; });
       const atEnd = await geometry();
-      expect(atEnd.padding).not.toBe('3px');
+      if (reach.overlap > 0) expect(atEnd.padding).not.toBe('3px');
       const frames: unknown[] = [];
       for (let step = 0; step < 12; step++) {
         await transcript(page).evaluate(node => { node.scrollTop -= 60; });
@@ -914,6 +942,30 @@ test.describe('thread errors', () => {
     await open(page, Array.from({ length: 12 }, (_, index) => [{ role: 'user', content: `Step ${index}` }, { role: 'assistant', content: `Done with step ${index}.\n\nAll good.` }]).flat());
     for (const text of [ENOTFOUND, 'Second live failure', 'Third live failure']) await emit(page, 'error', text);
     await expect(liveRows(page)).toHaveCount(3);
+    await expect(transcript(page).locator(':scope > .transcript-tail-spacer')).toHaveCount(1);
+    const spacerHeights = await transcript(page).evaluate(async node => {
+      const { setTranscriptRoom } = await import('/src/toast-clearance.ts');
+      const spacer = node.lastElementChild as HTMLElement;
+      const height = () => getComputedStyle(spacer).height;
+      const before = height();
+      setTranscriptRoom(node as HTMLElement, 'tail', 12);
+      const tailOnly = height();
+      setTranscriptRoom(node as HTMLElement, 'toast', 20);
+      const combined = height();
+      const writes = new MutationObserver(() => {});
+      writes.observe(spacer, { attributes: true, attributeFilter: ['style'] });
+      setTranscriptRoom(node as HTMLElement, 'toast', 20);
+      const unchangedWrites = writes.takeRecords().length;
+      writes.disconnect();
+      setTranscriptRoom(node as HTMLElement, 'notice', 7);
+      const withNotice = height();
+      setTranscriptRoom(node as HTMLElement, 'notice', 0);
+      const scrollerClear = ['--tail-room', '--toast-clear', '--toast-room'].every(prop => !(node as HTMLElement).style.getPropertyValue(prop));
+      setTranscriptRoom(node as HTMLElement, 'tail', 0);
+      setTranscriptRoom(node as HTMLElement, 'toast', 0);
+      return { before, tailOnly, combined, withNotice, unchangedWrites, scrollerClear, cleared: height() };
+    });
+    expect(spacerHeights).toEqual({ before: '0px', tailOnly: '12px', combined: '32px', withNotice: '39px', unchangedWrites: 0, scrollerClear: true, cleared: '0px' });
     await transcript(page).evaluate(node => { node.scrollTop = node.scrollHeight; });
     const covered = () => page.locator('#stream-region .live-errors .error-row-button, #stream-region .live-errors .error-dismiss-all').evaluateAll(nodes => nodes.flatMap(node => {
       const box = node.getBoundingClientRect(), x = box.left + box.width / 2, y = box.top + box.height / 2;
@@ -932,5 +984,89 @@ test.describe('thread errors', () => {
     await expect(liveRows(page)).toHaveCount(4);
     await transcript(page).evaluate(node => { node.scrollTop = node.scrollHeight; });
     expect(await covered()).toEqual([]);
+  });
+});
+
+test.describe('failed turn retry and sign-in', () => {
+  // Cold page loads take several seconds on a busy machine, and these flows have many steps.
+  test.describe.configure({ timeout: 60_000 });
+
+  const MUSE = 'muse is not signed in. Run `muse login` in a terminal, then retry.';
+  const envelope = (failure: string, text: string, loginCommand?: string): string =>
+    JSON.stringify({ type: 'turn_failure', version: 1, failure, ...(loginCommand ? { loginCommand } : {}), text });
+  const failedTurn = (extra: Seed[] = []): Seed[] => [
+    { role: 'user', content: 'Deploy the service' },
+    { role: 'error', content: envelope('auth', MUSE, 'muse login') },
+    ...extra,
+  ];
+  const retryCalls = (page: Page): Promise<string[]> => page.evaluate(() => (window as any).__retryCalls ?? []);
+  const terminalWrites = (page: Page): Promise<string[]> => page.evaluate(() => (window as any).__terminalWrites ?? []);
+  const retryButton = (page: Page) => rows(page).getByRole('button', { name: 'Retry the failed turn', exact: true });
+  const signInButton = (page: Page) => rows(page).getByRole('button', { name: 'Sign in to fix this error', exact: true });
+
+  test('the last failed turn offers Retry and Sign in, and its envelope never shows as text', async ({ page }) => {
+    const errors = await open(page, failedTurn());
+    await expect(rows(page)).toHaveCount(1);
+    await expect(rows(page).locator('.error-row-summary')).toHaveText(MUSE);
+    await expect(rows(page).locator('.error-row-summary')).not.toContainText('turn_failure');
+    await expect(retryButton(page)).toBeVisible();
+    await expect(signInButton(page)).toBeVisible();
+    expect(errors).toEqual([]);
+  });
+
+  test('an older failed turn — a prompt came after it — offers neither button', async ({ page }) => {
+    await open(page, failedTurn([{ role: 'user', content: 'Never mind, moving on' }]));
+    await expect(rows(page)).toHaveCount(1);
+    await expect(retryButton(page)).toHaveCount(0);
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('an unclassified last error offers Retry but no Sign in', async ({ page }) => {
+    await open(page, [{ role: 'user', content: 'Deploy the service' }, { role: 'error', content: ENOTFOUND }]);
+    await expect(retryButton(page)).toBeVisible();
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('a mirrored task offers neither button', async ({ page }) => {
+    await page.addInitScript(() => { (window as any).__remoteSession = true; });
+    await open(page, failedTurn());
+    await expect(retryButton(page)).toHaveCount(0);
+    await expect(signInButton(page)).toHaveCount(0);
+  });
+
+  test('a live failed run offers Retry only once the run has ended', async ({ page }) => {
+    await open(page, [{ role: 'user', content: 'Deploy the service' }]);
+    await liveError(page, MUSE);
+    await expect(liveRows(page)).toHaveCount(1);
+    await expect(liveRows(page).getByRole('button', { name: 'Retry the failed turn' })).toHaveCount(0);
+    await emit(page, 'done');
+    await expect(liveRows(page)).toHaveCount(0);
+    await expect(retryButton(page)).toBeVisible();
+  });
+
+  test('Retry runs the failed turn again; a refusal lands in the toast', async ({ page }) => {
+    await open(page, failedTurn());
+    await retryButton(page).click();
+    expect(await retryCalls(page)).toEqual([SESSION]);
+    await open(page, failedTurn());
+    await page.evaluate(() => { (window as any).__retryFail = 'Nothing to retry.'; });
+    await retryButton(page).click();
+    await expect(page.locator('#toast')).toContainText('Nothing to retry.');
+  });
+
+  test('Sign in opens the terminal and runs the login command', async ({ page }) => {
+    await open(page, failedTurn());
+    await signInButton(page).click();
+    await expect(page.locator('#terminal-drawer')).toBeVisible();
+    // The tab mounts its PTY asynchronously after the drawer opens; the command goes in once it is up.
+    await expect.poll(async () => (await terminalWrites(page)).some(data => String(data).startsWith('muse login'))).toBeTruthy();
+  });
+
+  test('a transient auto-retry renders as the status line, not as an error row', async ({ page }) => {
+    const errors = await open(page, [{ role: 'user', content: 'Deploy the service' }, { role: 'assistant', content: 'Deployed.' }]);
+    await page.evaluate(([sessionId]) => (window as any).__previewEmit('agent-event', { sessionId, kind: 'status', text: 'Transient failure, retrying in 2 s (attempt 1 of 2)', data: { retryAttempt: 1, retryOf: 2 } }), [SESSION] as const);
+    await expect(page.locator('#stream-region .live-status')).toHaveText('Transient failure, retrying in 2 s (attempt 1 of 2)');
+    await expect(rows(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
   });
 });
