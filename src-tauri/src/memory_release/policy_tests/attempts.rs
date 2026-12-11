@@ -696,3 +696,17 @@ fn repeated_helper_timeouts_back_off_monotonically_to_max_attempts_despite_conti
     assert_eq!(recovering.failed_attempts, 0);
     assert!(recovering.retry_at.is_none());
 }
+
+#[test]
+fn a_page_on_screen_never_suspends_so_the_window_does_not_flash_white() {
+    // Visible, re-armed, suspend SPI present: GC when the scope allows it, never suspension.
+    assert_eq!(page_release_method(true, false, true, true, true, false), Ok(ReleaseMethod::Gc));
+    // Visible and main-only (no pool GC): wait until the window is hidden or covered.
+    assert_eq!(page_release_method(true, false, true, true, true, true), Err(Skip::Visible));
+    assert_eq!(page_release_method(true, false, true, true, false, false), Err(Skip::Visible));
+    assert_eq!(page_release_method(true, true, true, true, true, false), Err(Skip::Shutdown));
+    // Hidden or covered: unchanged.
+    assert_eq!(page_release_method(false, false, true, true, true, false), Ok(ReleaseMethod::Suspend));
+    assert_eq!(page_release_method(false, false, true, true, true, true), Ok(ReleaseMethod::Suspend));
+    assert_eq!(page_release_method(false, false, false, true, true, false), Ok(ReleaseMethod::Gc));
+}

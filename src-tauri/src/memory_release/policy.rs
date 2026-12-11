@@ -8,11 +8,11 @@ mod attempt;
 mod pace;
 
 pub(super) use attempt::{
-    combine, evict_label, pool_gc_allowed, release_method, release_scope, reserve_helper, run_attempt, view_can_release, Outcome,
+    combine, evict_label, page_release_method, pool_gc_allowed, release_scope, reserve_helper, run_attempt, view_can_release, Outcome,
     ReleaseMethod, Skip,
 };
 #[cfg(test)]
-use attempt::hold_reason;
+use attempt::{hold_reason, release_method};
 pub(super) use pace::{pace, pointer_idle_with, typing_idle_with, Handoff, Pace, OCCLUDED_TICK, WAKE};
 #[cfg(test)]
 use pace::POINTER_EVENTS;

@@ -4,7 +4,7 @@
 //! for why each piece exists.
 
 use super::{Handoff, Outcome, Skip, HELPER_WAIT, MAIN_WAIT};
-use super::policy::{evict_label, pool_gc_allowed, release_method, reserve_helper, view_can_release, ReleaseMethod};
+use super::policy::{evict_label, page_release_method, pool_gc_allowed, reserve_helper, view_can_release, ReleaseMethod};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -469,7 +469,9 @@ fn release_page(app: &tauri::AppHandle, view: &WKWebView, rearmed: bool, main_on
         let pool: Option<Retained<AnyObject>> = msg_send![&*configuration, processPool];
         let gc_pool = pool.filter(|pool| responds(pool, sel!(_garbageCollectJavaScriptObjectsForTesting)));
         let shutting_down = super::app_shutting_down(app);
-        let method = release_method(shutting_down, rearmed, suspend, gc_pool.is_some(), main_only)?;
+        // On screen, suspension would flash the window white (page_release_method).
+        let visible = !view_occluded(view);
+        let method = page_release_method(visible, shutting_down, rearmed, suspend, gc_pool.is_some(), main_only)?;
         // Queue collection before eviction and suspension so the latter can release pages
         // backing JavaScript objects that the shed just made unreachable.
         if let Some(pool) = gc_pool.filter(|_| pool_gc_allowed(shutting_down, main_only)) {
