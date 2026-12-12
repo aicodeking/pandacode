@@ -162,6 +162,12 @@ test('a failed computer_stop says so and leaves Stop enabled', async ({ page }) 
   await expect(page.locator('#toast')).toContainText('Couldn’t stop computer actions: ');
   await expect(stop).toBeEnabled();
   await expect(chip).toBeVisible();
+  // The chip docks bottom right like the toast: it moves above it, so the error stays readable.
+  await expect.poll(() => page.evaluate(() => {
+    const a = document.querySelector('.computer-busy')!.getBoundingClientRect(), b = document.querySelector('#toast')!.getBoundingClientRect();
+    const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+    return (a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top) && !!hit?.closest('#toast');
+  })).toBe(true);
 });
 
 test('the busy chip stays above a growing composer', async ({ page }) => {

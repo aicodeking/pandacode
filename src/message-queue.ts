@@ -1,6 +1,6 @@
 /** The queue above the composer: follow-ups typed while an agent works, delivered in order. */
 import { escape, icon } from './dom';
-import { appsAvailable } from './app-mentions';
+import { computerUseOn } from './app-mentions';
 
 export interface QueuedMessage {
   id: string;
@@ -42,7 +42,7 @@ export interface QueueView {
   agentName?: string;
 }
 /** Why an unattended entry is marked: native keeps it out of runs that use computer tools. */
-export const UNATTENDED_HELP = 'Sent by a schedule, bot, agent or paired device. It runs without computer tools.';
+export const UNATTENDED_HELP = 'PandaCode can’t confirm this was sent at this Mac, so it won’t get computer tools.';
 const SPINNER = '<span class="support-spinner" aria-hidden="true"></span>';
 
 function attachmentLabel(entry: QueuedMessage): string {
@@ -64,9 +64,10 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
   const failure = view.notSteered?.get(entry.id);
   // QueueView does not know whether the run uses computer tools, so Steer stays and its title says it may be refused,
   // until native has refused this entry once.
-  // Pre-upgrade rows read as unattended (column DEFAULT 1): the mark means something only while computer use is on.
+  // Pre-upgrade rows read as unattended (column DEFAULT 1): the mark means something only while computer use is on
+  // (the switch alone: computer tools are offered without Accessibility, and a steer into such a run is refused).
   // ponytail: read at render time, so a flip shows on the composer's next render, not at once.
-  const unattended = entry.unattended === true && appsAvailable();
+  const unattended = entry.unattended === true && computerUseOn();
   const refused = unattended && failure !== undefined;
   const steerTitle = unattended ? 'Steer message (refused if this run uses computer tools: it is not from this Mac)' : 'Steer message';
   const steer = !refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${steerTitle}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';

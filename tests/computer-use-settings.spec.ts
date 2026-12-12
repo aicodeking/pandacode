@@ -114,19 +114,65 @@ test('computer use settings keep a switch on while a slow save runs', async ({ p
   await expect(enable).not.toBeChecked();
   await page.evaluate(() => { (window as any).__computerDelay = { computer_set_settings: 400 }; });
   await enable.click();
-  // Mid-save: the switch shows the new value (disabled), not the old status.
-  await expect(enable).toBeDisabled();
+  // Mid-save: the switch shows the new value (pending: aria-disabled, still focusable), not the old status.
+  await expect(enable).toHaveAttribute('aria-disabled', 'true');
   await expect(enable).toBeChecked();
-  await expect(enable).toBeEnabled();
+  await expect(enable).not.toHaveAttribute('aria-disabled');
   await expect(enable).toBeChecked();
   // A slow failed save reverts.
   await page.evaluate(() => { (window as any).__computerFail = 'computer_set_settings'; });
   const terminals = panel.getByRole('switch', { name: 'Allow terminal apps' });
   await terminals.click();
-  await expect(terminals).toBeDisabled();
+  await expect(terminals).toHaveAttribute('aria-disabled', 'true');
   await expect(terminals).toBeChecked();
   await expect(panel.getByRole('alert')).toHaveText('Computer use isn’t responding.');
   await expect(terminals).not.toBeChecked();
+});
+
+test('a switch toggled with Space keeps focus and its node, slides its knob, and leaves the other switches usable', async ({ page }) => {
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  const isolate = panel.locator('#computer-isolate');
+  await expect(isolate).not.toBeChecked();
+  await isolate.focus();
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__computerDelay = { computer_set_settings: 600 };
+    const input = document.querySelector<HTMLInputElement>('#computer-isolate')!;
+    w.__isolateNode = input; w.__sawBody = false; w.__knob = [];
+    const tick = () => {
+      if (document.activeElement === document.body) w.__sawBody = true;
+      w.__knob.push(getComputedStyle(input, '::before').translate);
+      if (w.__knob.length < 40) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+  await page.keyboard.press('Space');
+  await expect(isolate).toBeChecked();
+  await expect(isolate).toHaveAttribute('aria-disabled', 'true');
+  // Only the toggled switch is pending; the others stay usable.
+  for (const name of ['Enable computer use', 'Allow terminal apps', 'Allow screenshots']) {
+    const other = panel.getByRole('switch', { name });
+    await expect(other).toBeEnabled();
+    await expect(other).not.toHaveAttribute('aria-disabled');
+  }
+  await expect(isolate).not.toHaveAttribute('aria-disabled');
+  await expect(isolate).toBeFocused();
+  await expect.poll(() => page.evaluate(() => (window as any).__knob.length)).toBe(40);
+  const result = await page.evaluate(() => {
+    const w = window as any;
+    return { same: w.__isolateNode === document.querySelector('#computer-isolate'), sawBody: w.__sawBody, knobs: new Set(w.__knob).size };
+  });
+  // More than two values: the knob passes through in-between positions, not a jump from off to on.
+  expect(result.same).toBe(true);
+  expect(result.sawBody).toBe(false);
+  expect(result.knobs).toBeGreaterThan(2);
+  // A failed save reverts only that switch, keeps focus on it, and shows the error.
+  await page.evaluate(() => { (window as any).__computerFail = 'computer_set_settings'; });
+  await page.keyboard.press('Space');
+  await expect(panel.getByRole('alert')).toHaveText('Computer use isn’t responding.');
+  await expect(isolate).toBeChecked();
+  await expect(isolate).toBeFocused();
 });
 
 test('computer use settings show a failed call inline and keep the old value', async ({ page }) => {

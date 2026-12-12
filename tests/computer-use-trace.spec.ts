@@ -126,7 +126,7 @@ test('an unattended queued entry is marked Not from this Mac, with why', async (
   await mark();
   const badge = rows.nth(0).getByText('Not from this Mac', { exact: true });
   await expect(badge).toBeVisible();
-  await expect(badge).toHaveAccessibleDescription('Sent by a schedule, bot, agent or paired device. It runs without computer tools.');
+  await expect(badge).toHaveAccessibleDescription('PandaCode can’t confirm this was sent at this Mac, so it won’t get computer tools.');
   await expect(rows.nth(1).getByText('Not from this Mac')).toHaveCount(0);
   await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
   await expect(rows.nth(1)).toHaveAccessibleName('Queued message 2: Mine');

@@ -136,6 +136,14 @@ pub fn stop_all() {
     cursor::hide();
 }
 
+/// Forgets one session's snapshots (refs, trees): its thread was deleted. No-op off macOS.
+pub(crate) fn forget_session(session_id: &str) {
+    #[cfg(target_os = "macos")]
+    mac::forget_session(session_id);
+    #[cfg(not(target_os = "macos"))]
+    let _ = session_id;
+}
+
 /// Whether the user stopped computer use since it was last turned on (`STOPPED_SINCE`).
 pub fn stopped_since_enabled() -> bool {
     STOPPED_SINCE.load(Ordering::SeqCst)

@@ -1250,6 +1250,14 @@ mod peer {
     const KIND: usize = 24 + 232;
     const FOREIGN_PORT: usize = 24 + 240;
     const LOCAL_PORT: usize = 24 + 244;
+    /// `in_sockinfo.insi_vflag`: `INI_IPV4` or `INI_IPV6`, which form `insi_faddr` holds.
+    const VFLAG: usize = 24 + 240 + 24;
+    const INI_IPV4: u8 = 0x1;
+    const INI_IPV6: u8 = 0x2;
+    /// `in_sockinfo.insi_faddr` (16 bytes): `in4in6_addr` (12 zero bytes, then the IPv4
+    /// address) when `INI_IPV4`, which a dual-stack AF_INET6 socket to 127.0.0.1 also uses;
+    /// `in6_addr` when `INI_IPV6`.
+    const FOREIGN_ADDR: usize = 24 + 240 + 32;
 
     /// Whether `root` or a process under it holds the TCP socket from `port` to our
     /// `server_port`. Anything unreadable counts as not: the caller refuses.
@@ -1315,10 +1323,20 @@ mod peer {
             let port_at = |at: usize| u16::from_be(int(at) as u16);
             // The listener is IPv4-only, but a dual-stack client reaches it from an AF_INET6
             // socket through ::ffff:127.0.0.1; `in_sockinfo` keeps its ports at the same offsets.
-            let family = int(FAMILY);
-            int(KIND) == SOCKINFO_TCP && (family == libc::AF_INET || family == libc::AF_INET6)
+            let foreign: [u8; 16] = bytes[FOREIGN_ADDR..FOREIGN_ADDR + 16].try_into().unwrap_or_default();
+            int(KIND) == SOCKINFO_TCP && loopback_peer(int(FAMILY), bytes[VFLAG], foreign)
                 && port_at(LOCAL_PORT) == port && port_at(FOREIGN_PORT) == server_port
         })
+    }
+
+    /// Whether a TCP socket's foreign address (`FOREIGN_ADDR`, in the form `vflag` names) is
+    /// our 127.0.0.1 listener, for an AF_INET or AF_INET6 socket. Anything else refuses.
+    pub(super) fn loopback_peer(family: i32, vflag: u8, foreign: [u8; 16]) -> bool {
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let mut in4 = [0u8; 16];
+        in4[12..].copy_from_slice(&loopback.octets());
+        (family == libc::AF_INET || family == libc::AF_INET6)
+            && ((vflag & INI_IPV4 != 0 && foreign == in4) || (vflag & INI_IPV6 != 0 && foreign == loopback.to_ipv6_mapped().octets()))
     }
 }
 
@@ -1371,6 +1389,27 @@ mod tests {
         let mut other = Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
         assert!(!caller(other.id().unwrap()).in_run(), "another process tree is refused");
         other.kill().await.unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_caller_check_wants_a_loopback_peer() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use libc::{AF_INET, AF_INET6, AF_UNIX};
+        // As the kernel reports them: an IPv4 peer (also a dual-stack AF_INET6 socket's) in
+        // `in4in6_addr` form with `INI_IPV4`, an IPv6 peer with `INI_IPV6`.
+        let v4 = |ip: Ipv4Addr| { let mut a = [0u8; 16]; a[12..].copy_from_slice(&ip.octets()); a };
+        let (lo, other) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 0, 1));
+        assert!(peer::loopback_peer(AF_INET, 1, v4(lo)));
+        assert!(peer::loopback_peer(AF_INET6, 1, v4(lo)), "a dual-stack client");
+        assert!(peer::loopback_peer(AF_INET6, 2, lo.to_ipv6_mapped().octets()));
+        assert!(!peer::loopback_peer(AF_INET, 1, v4(other)));
+        assert!(!peer::loopback_peer(AF_INET6, 1, v4(other)), "a non-loopback dual-stack peer");
+        assert!(!peer::loopback_peer(AF_INET6, 2, other.to_ipv6_mapped().octets()), "a non-loopback mapped peer");
+        assert!(!peer::loopback_peer(AF_INET6, 2, "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets()), "a non-loopback v6 peer");
+        assert!(!peer::loopback_peer(AF_INET6, 2, Ipv6Addr::LOCALHOST.octets()), "::1 is not our listener");
+        assert!(!peer::loopback_peer(AF_INET6, 2, v4(lo)), "the form must match the flag");
+        assert!(!peer::loopback_peer(AF_INET6, 0, v4(lo)), "no flag: unreadable");
+        assert!(!peer::loopback_peer(AF_UNIX, 1, v4(lo)), "another family");
     }
     #[tokio::test]
     async fn the_claude_config_is_a_private_file_not_an_argument() {

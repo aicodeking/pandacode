@@ -254,6 +254,9 @@ fn attach(base: Option<ToolHost>, enabled: bool, handler: impl FnOnce(Option<Too
 }
 
 fn handler(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>, generation: u64) -> ToolHandler {
+    // One handler per run: this run's first read of each app is whole, never a diff.
+    #[cfg(target_os = "macos")]
+    super::mac::new_run(&session_id);
     Arc::new(move |name, args| {
         let (base, app, session_id, stopped) = (base.clone(), app.clone(), session_id.clone(), stopped.clone());
         Box::pin(async move {

@@ -272,3 +272,22 @@ test('an unattended queued entry is marked Not from this Mac only while computer
   await expect(rows(page).first().getByText('Not from this Mac', { exact: true })).toBeVisible();
   await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
 });
+
+test('an unattended queued entry is marked Not from this Mac with computer use on but Accessibility missing', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  // Computer tools need only the switch: a steer into such a run is refused, so the badge says so without Accessibility.
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, accessibility: false }));
+  await expect(async () => {
+    await page.evaluate(() => {
+      const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+      localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+      (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+    });
+    await expect(rows(page).first().getByText('Not from this Mac', { exact: true })).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  await expect(prompt(page)).not.toHaveAttribute('aria-description', /running app/);
+});

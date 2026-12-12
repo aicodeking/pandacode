@@ -8,7 +8,12 @@ import { isMac } from './platform';
 export const APPS_AVAILABLE_EVENT = 'pandacode-computer-apps';
 /** Computer use runs on the macOS desktop only; a web-access tab's host never answers `computer_status`. */
 export const computerUseHost = !webMode && isMac;
-let available = false, started = false;
+let available = false, started = false, on = false;
+
+/** Whether the computer-use switch is on (Accessibility aside): computer-busy.ts sets it from its launch and
+ *  `computer-changed` status reads. Cheap enough for every composer render. */
+export const computerUseOn = (): boolean => on || available;
+export function setComputerUseOn(next: boolean): void { on = next; }
 
 /** Each status read's answer (app-mention-search.ts). */
 export function setAppsAvailable(next: boolean): void {

@@ -26,6 +26,9 @@ pub(super) struct Seen {
     pub tree: Option<baseline::Kept>,
     /// The web areas of the last remembered read, when it saw the whole window (`Read::areas`).
     pub web: Option<WebAreas>,
+    /// `last`, `tree` and `web` came from an earlier run of the session (`new_run`): that run's
+    /// agent may no longer hold them, so the next read is whole, never a diff. Refs stay.
+    pub stale: bool,
 }
 
 struct Slot {
@@ -100,7 +103,7 @@ fn slot_in(map: &mut Map, key: (String, String), cap: usize, now: Instant) -> Ar
     if !map.contains_key(&key) {
         tree::evict_oldest(map, cap, |slot| slot.used.load(Ordering::Relaxed));
     }
-    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), at: Mutex::new(now), seen: Mutex::new(Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None }) });
+    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), at: Mutex::new(now), seen: Mutex::new(Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None, stale: false }) });
     let slot = map.entry(key).or_insert_with(fresh).clone();
     use_slot(&slot, now);
     slot
@@ -142,6 +145,21 @@ fn sweep_kept(map: &mut Option<Map>, now: Instant) -> bool {
         sweep(map, now);
         !map.is_empty()
     })
+}
+
+/// A new run of `session` began: each app's last read is from before it (`Seen::stale`).
+pub(super) fn new_run(session: &str) {
+    let slots: Vec<Arc<Slot>> = map().as_ref().map_or_else(Vec::new, |map| map.iter().filter(|(key, _)| key.0 == session).map(|(_, slot)| slot.clone()).collect());
+    for slot in slots {
+        slot.seen.lock().unwrap_or_else(|p| p.into_inner()).stale = true;
+    }
+}
+
+/// Forgets one session's state (its thread was deleted).
+pub(super) fn forget_session(session: &str) {
+    if let Some(map) = map().as_mut() {
+        map.retain(|key, _| key.0 != session);
+    }
 }
 
 /// Forgets every session's state.

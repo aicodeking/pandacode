@@ -10,7 +10,8 @@
 //! - running tasks whose host has computer tools ([`computer_run`]),
 //! - accepted unattended steers awaiting their outcome ([`steer_sent`], [`steer_settled`]).
 //!
-//! Records are dropped when they settle, and [`forget_session`] drops a deleted task's.
+//! Records are dropped when they settle, and [`forget_session`] drops a deleted task's (and
+//! its remembered computer-use state).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -299,6 +300,7 @@ pub(crate) fn forget_session(session_id: &str) {
     lock(&RUN_ORIGINS).remove(session_id);
     lock(&ATTENDED_TEAMS).remove(session_id);
     lock(&UNATTENDED_WORKERS).remove(session_id);
+    crate::computer::forget_session(session_id);
 }
 
 #[cfg(test)]

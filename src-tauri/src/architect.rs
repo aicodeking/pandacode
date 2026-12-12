@@ -3845,6 +3845,12 @@ fn wake_lead(
     // Folded text nobody here wrote (computer use off) keeps this turn unattended even if the
     // switch is on by the time it launches or the watchdog relaunches it.
     let unattended = entries.iter().any(|entry| entry.unattended);
+    if unattended {
+        // The folded text stays in the lead's transcript, so the whole team is unattended from
+        // here (workers it dispatches, later wakes, relaunches) until someone at this Mac gives
+        // it a new objective (`architect_start_from`).
+        crate::turn_origin::set_team(&team.session_id, Origin::Unattended);
+    }
     let prompt = if queue_changed {
         for entry in &entries {
             store.message(&team.session_id, "user", &entry.text)?;
@@ -5535,7 +5541,7 @@ mod lead_wake_origin_tests {
         let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
         assert!(scheduled.launch.prompt.contains("from a phone"), "computer use off still folds everything");
         COMPUTER_USE.with(|on| on.set(Some(true)));
-        assert!(lead_gets_computer_tools(&lead), "the team itself is attended and the switch is on now");
+        assert!(!lead_gets_computer_tools(&lead), "the fold taints the team");
         let origin = |launch: &Launch| crate::turn_origin::queued_launch_origin(&launch.admission.parent, &launch.sid, launch.queued);
         assert_eq!(origin(&scheduled.launch), Origin::Unattended, "the first launch");
         // The watchdog's relaunch reads the saved turn back.
@@ -5543,6 +5549,20 @@ mod lead_wake_origin_tests {
         let pending = saved.pending_turn.as_ref().unwrap();
         assert!(pending.unattended);
         assert_eq!(origin(&Launch::pending(&lead, saved.generation, pending)), Origin::Unattended, "the relaunch");
+        // A worker the tainted lead dispatches launches with `queued: Attended`.
+        assert_eq!(crate::turn_origin::queued_launch_origin(&lead, "worker-after-fold", Origin::Attended), Origin::Unattended, "a worker dispatched after the fold");
+        // The lead's next wake folds nothing new but resumes the transcript holding the phone's text.
+        team.pending_turn = None;
+        let next = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::WorkerReview, &mut |_| {}).unwrap().unwrap();
+        assert!(!next.queue_changed);
+        assert_eq!(origin(&next.launch), Origin::Unattended, "the next empty-queue wake");
+        // A new objective from this Mac clears the taint, through `architect_start_from`'s reset.
+        crate::turn_origin::keep_workers_unattended(&lead, team.workers.iter().map(|w| w.session_id.as_str()));
+        set_team(&lead, Origin::Attended);
+        team.pending_turn = None;
+        let fresh = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::WorkerReview, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(origin(&fresh.launch), Origin::Attended, "attended again after a new objective");
+        assert_eq!(crate::turn_origin::queued_launch_origin(&lead, "worker-after-objective", Origin::Attended), Origin::Attended);
         crate::turn_origin::forget_session(&lead);
     }
 

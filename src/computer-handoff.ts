@@ -42,6 +42,10 @@ function requestHtml(request: ComputerHandoffRequest, line: string): string {
 
 /** Gap between the panel and what it docks against. */
 const GAP = 12;
+/** The shortest the panel gets before it scrolls. */
+const MIN_PANEL_H = 120;
+/** The narrowest the panel gets to stay beside the action dock; narrower, it stays below the dock instead. */
+const MIN_PANEL_W = 280;
 const visible = (element: Element | null): DOMRect | null => {
   const rect = element?.getBoundingClientRect();
   return rect && rect.width > 0 && rect.height > 0 ? rect : null;
@@ -119,9 +123,16 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
     dialog.style.left = `${Math.round(left)}px`;
     dialog.style.bottom = `${Math.round(innerHeight - floor)}px`;
     // In Settings an opened panel may grow past the narrow section list; the chip stays inside it.
-    const width = nav && !chip ? innerWidth - left - GAP : pane.right - left - (nav ? 8 : GAP);
+    let width = nav && !chip ? innerWidth - left - GAP : pane.right - left - (nav ? 8 : GAP);
+    let ceiling = pane.top + GAP;
+    // The action dock floats at the pane's right edge: in a narrow pane the panel stops short of it, or, with too little
+    // room beside it, stays below it (the busy chip moves the same way).
+    const dock = nav ? null : visible(document.querySelector('#action-dock'));
+    if (dock && dock.left < left + width && dock.bottom > ceiling && dock.top < floor) {
+      if (dock.left - GAP - left >= MIN_PANEL_W) width = dock.left - GAP - left; else ceiling = dock.bottom + GAP;
+    }
     dialog.style.setProperty('--handoff-max-w', `${Math.max(160, Math.round(width))}px`);
-    dialog.style.setProperty('--handoff-max-h', `${Math.max(120, Math.round(floor - pane.top - GAP))}px`);
+    dialog.style.setProperty('--handoff-max-h', `${Math.max(MIN_PANEL_H, Math.round(floor - ceiling))}px`);
     // Swapping views moves focus to the control that is now there.
     if (wasChip !== chip && dialog.contains(document.activeElement)) focusEntry();
   }

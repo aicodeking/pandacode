@@ -187,6 +187,20 @@ test('computer handoff scrolls a tall request inside its glass', async ({ page }
   await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeInViewport();
 });
 
+test('in a narrow pane a tall computer handoff panel stops clear of the action dock', async ({ page }) => {
+  // Just above the 650 px breakpoint the dock still floats at the pane's right edge, within the panel's width.
+  await page.setViewportSize({ width: 660, height: 800 });
+  await openComputerApp(page);
+  await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: Array.from({ length: 40 }, (_, i) => `Step ${i + 1}: do the thing in the app, then go on to the next step.`).join('\n') }));
+  const panel = handoff(page);
+  await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeVisible();
+  const dock = (await page.locator('#action-dock').boundingBox())!;
+  expect(dock.width).toBeGreaterThan(0);
+  await expect.poll(async () => overlaps((await panel.boundingBox())!, dock)).toBe(false);
+  const hit = await page.evaluate(() => { const r = document.querySelector('#action-dock')!.getBoundingClientRect(); return !!document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('#action-dock'); });
+  expect(hit).toBe(true);
+});
+
 test('computer handoff answered near its deadline closes without saying it timed out', async ({ page }) => {
   await openComputerApp(page);
   await watchTimedOut(page);

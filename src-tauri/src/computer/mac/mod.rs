@@ -350,7 +350,7 @@ fn record(session: &str, bundle: &str, node: &Node<Element>, max: usize, shape: 
         seen.refs.trim();
         seen::note_areas(node, &mut seen.areas);
         let (placed, dropped) = tree::assign(node, &mut seen.refs, if flat { usize::MAX } else { filter.offset.saturating_add(max) });
-        let last = (!narrowed && !seen.last.is_empty()).then(|| (seen.last.clone(), seen.last_partial));
+        let last = (!narrowed && !seen.last.is_empty() && !seen.stale).then(|| (seen.last.clone(), seen.last_partial));
         (placed, dropped, last)
     });
     let mut lines = tree::lines(&placed);
@@ -386,6 +386,7 @@ pub fn remember(session: &str, bundle: &str, read: &Read) {
         seen.last_partial = read.partial;
         seen.tree = read.tree.clone();
         seen.web = read.areas.clone();
+        seen.stale = false;
     });
 }
 
@@ -404,7 +405,7 @@ pub fn baseline_window(session: &str, bundle: &str) -> Option<Element> {
 /// The kept tree of this session's last read of `bundle`, when that read was not cut short
 /// (it may have stopped at the element budget: `Baseline::truncated`; `baseline::merged_read`).
 fn kept_tree(session: &str, bundle: &str) -> Option<baseline::Kept> {
-    seen::with(session, bundle, false, |seen| (!seen.last.is_empty() && !seen.last_partial).then(|| seen.tree.clone()).flatten()).flatten()
+    seen::with(session, bundle, false, |seen| (!seen.last.is_empty() && !seen.last_partial && !seen.stale).then(|| seen.tree.clone()).flatten()).flatten()
 }
 
 /// The element behind a ref from this session's snapshots of the app. A lookup counts as a
@@ -418,6 +419,17 @@ pub fn element(session: &str, bundle: &str, reference: &str) -> Result<Element, 
 /// use was stopped or turned off (otherwise refs carry across a session's turns; at most
 /// `seen::MAX_SEEN` are kept, least recently used first out, and one idle for `seen::IDLE`
 /// is swept). The next act asks for a new snapshot.
+/// A new run of `session` began (its tool handler was built): each app's first read in it is
+/// a whole tree, later ones diff. Refs carry over, so an old ref still resolves.
+pub fn new_run(session: &str) {
+    seen::new_run(session);
+}
+
+/// Forgets `session`'s refs, trees and web-area maps (its thread was deleted).
+pub fn forget_session(session: &str) {
+    seen::forget_session(session);
+}
+
 #[cfg_attr(test, allow(dead_code))]
 pub fn forget_all() {
     seen::forget_all();

@@ -339,3 +339,33 @@ fn an_objective_c_exception_becomes_an_error() {
     assert_eq!(raised, Err("macOS raised an error: NSRangeException: index 3 beyond bounds".into()));
     assert_eq!(guarded(|| 7), Ok(7), "no exception: the value");
 }
+
+#[test]
+fn a_runs_first_read_is_whole_and_later_reads_diff() {
+    let (session, bundle) = ("run-test", "com.example.app");
+    record(session, bundle, &rows(3), 50, Shape::default(), true, Filter::default());
+    let e1 = element(session, bundle, "e1").expect("run 1's ref");
+    new_run(session);
+    new_run("run-test-other");
+    assert!(kept_tree(session, bundle).is_none() && baseline_window(session, bundle).is_none(), "no baseline from run 1");
+    let whole = record(session, bundle, &rows(4), 50, Shape::default(), true, Filter::default());
+    let text = read_text(&whole, false, Default::default());
+    assert!(!text.starts_with("Changes since the last read"), "{text}");
+    assert!(text.contains("row 1") && text.contains("row 4"), "{text}");
+    assert!(element(session, bundle, "e1").ok() == Some(e1), "refs carry across runs");
+    let next = record(session, bundle, &rows(5), 50, Shape::default(), true, Filter::default());
+    let text = read_text(&next, false, Default::default());
+    assert!(text.starts_with("Changes since the last read"), "{text}");
+}
+
+#[test]
+fn forgetting_a_session_drops_only_it() {
+    for session in ["forget-a", "forget-b"] {
+        record(session, "com.example.app", &rows(2), 50, Shape::default(), true, Filter::default());
+    }
+    forget_session("forget-a");
+    assert!(element("forget-a", "com.example.app", "e1").is_err());
+    assert!(!has_baseline("forget-a", "com.example.app"));
+    assert!(element("forget-b", "com.example.app", "e1").is_ok());
+    assert!(has_baseline("forget-b", "com.example.app"));
+}

@@ -1,4 +1,4 @@
-import { launchComputerStatus } from './app-mentions';
+import { launchComputerStatus, setComputerUseOn } from './app-mentions';
 import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { isImeKey } from './dom';
@@ -128,6 +128,9 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     // A narrow pane: the chip would run into the handoff panel docked bottom left, so it sits above it instead.
     const handoff = rect(document.querySelector('dialog.computer-handoff[open]'));
     if (handoff && right - chip.offsetWidth < handoff.right + GAP && handoff.top < floor) floor = handoff.top - GAP;
+    // The app toast (an error from this chip's own Stop, say) docks bottom right too: the chip sits above it, so it stays readable.
+    const toast = rect(document.querySelector('#toast:not([hidden])'));
+    if (toast && toast.left < right && toast.right > right - chip.offsetWidth && toast.top < floor) floor = toast.top - GAP;
     // Raised that far it can reach the action dock on the pane's right edge: it moves left of the dock.
     const dock = rect(document.querySelector('#action-dock'));
     if (dock && dock.left < right && dock.top < floor && dock.bottom > floor - chip.offsetHeight) right = dock.left - GAP;
@@ -215,6 +218,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     try {
       const status = await call<{ enabled?: unknown; isolationActive?: unknown }>('computer_status', {});
       setIsolationActive(status?.isolationActive === true);
+      setComputerUseOn(status?.enabled === true);
       if (status?.enabled === false && heldApps.length) { heldApps = []; if (busyText(busy)) paint(); else hide(); }
     } catch (err) { console.error('computer busy: status', err); }
   }
@@ -309,6 +313,8 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   if (settings) watch.observe(settings, { attributes: true, attributeFilter: ['hidden'] });
   const handoffDialog = document.querySelector('dialog.computer-handoff');
   if (handoffDialog) watch.observe(handoffDialog, { attributes: true, attributeFilter: ['open', 'data-chip'] });
+  const toastElement = document.querySelector('#toast');
+  if (toastElement) { watch.observe(toastElement, { attributes: true, attributeFilter: ['hidden', 'style', 'class'] }); resized.observe(toastElement); }
 
   const unlisten: (() => void)[] = [];
   let disposed = false;
@@ -322,9 +328,10 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   const listening = ([['computer-busy', changed], ['computer-stopped', stopped], ['computer-changed', () => void changedSettings()]] as const).map(([name, callback]) =>
     listen(name, held(callback)).then(off => { if (disposed) off(); else unlisten.push(off); }).catch(err => console.error(`computer busy: ${name}`, err)));
   // `held` survives a reload the same way: the user still holds those apps, so the chip offers to let agents back in.
-  void launchComputerStatus<{ busy?: unknown; held?: unknown; isolationActive?: unknown }>(Promise.all(listening)).then(status => {
+  void launchComputerStatus<{ busy?: unknown; held?: unknown; isolationActive?: unknown; enabled?: unknown }>(Promise.all(listening)).then(status => {
     if (disposed) return;
     setIsolationActive(status?.isolationActive === true);
+    setComputerUseOn(status?.enabled === true);
     if (Array.isArray(status?.held)) heldApps = status.held.filter((name): name is string => typeof name === 'string' && name.trim() !== '');
     if (!Array.isArray(status?.busy)) return;
     busy = status.busy.filter((entry): entry is Busy => valid({ ...(entry as object), busy: true })).map(({ app, agent, id }) => ({ app, agent, id: idOf(id) }));
