@@ -535,10 +535,11 @@ fn hiding_with_no_new_output_never_arms_or_fires_a_release() {
     assert_eq!(policy.step(start + secs(200), reported_signals(&mut reports, start + secs(200), 1, Some(&none))), NotArmed);
     reports.note(r#"{"visible":[],"painting":false,"hidden":true}"#, start + secs(202)).unwrap();
     assert_eq!(policy.step(start + secs(202), reported_signals(&mut reports, start + secs(202), 1, Some(&none))), NotArmed);
-    assert_eq!(view_can_release(true, false, 1, 1), Err(Skip::Occluded));
-    assert_eq!(view_can_release(false, false, 1, 1), Ok(()));
-    assert_eq!(view_can_release(true, true, 5, 1), Err(Skip::Occluded));
-    assert_eq!(view_can_release(false, true, 5, 1), Ok(()));
+    assert_eq!(view_can_release(true, 1, 1), Err(Skip::Occluded));
+    assert_eq!(view_can_release(false, 1, 1), Ok(()));
+    // New output: a covered view releases what it added, whatever the scope.
+    assert_eq!(view_can_release(true, 5, 1), Ok(()));
+    assert_eq!(view_can_release(false, 5, 1), Ok(()));
 }
 
 #[test]
@@ -550,13 +551,13 @@ fn hiding_after_new_output_stays_armed_and_releases_once() {
     reports.note(r#"{"visible":["a"],"painting":false,"hidden":false}"#, start).unwrap();
     assert_eq!(policy.step(start, reported_signals(&mut reports, start, 0, Some(&none))), NotArmed);
 
-    // Quiet path: new output arrives, then the window is hidden; all-views GC fires directly without rearming and sleeps.
+    // Quiet path: new output arrives, then the window is hidden; the all-views release runs on the covered view and sleeps.
     reports.note(r#"{"visible":[],"painting":false,"hidden":true}"#, start + secs(2)).unwrap();
     assert_eq!(policy.step(start + secs(2), reported_signals(&mut reports, start + secs(2), 1, Some(&none))), Settling);
-    assert_eq!(view_can_release(true, false, 1, 0), Ok(()));
-    assert_eq!(release_method(false, false, true, true, false), Ok(ReleaseMethod::Gc));
+    assert_eq!(view_can_release(true, 1, 0), Ok(()));
+    assert_eq!(release_method(false, true, false), Ok(ReleaseMethod::PoolGc));
     assert_eq!(policy.step(start + secs(7), reported_signals(&mut reports, start + secs(7), 1, Some(&none))), Release);
-    assert_eq!(view_can_release(true, false, 1, 1), Err(Skip::Occluded));
+    assert_eq!(view_can_release(true, 1, 1), Err(Skip::Occluded));
     assert_eq!(policy.step(start + secs(30), reported_signals(&mut reports, start + secs(30), 1, Some(&none))), NotArmed);
 
     // Background path: hidden output continues after a background release, then the window hides.
@@ -627,11 +628,10 @@ fn switching_between_visible_threads_arms_and_releases_as_before() {
 fn occluded_skips_do_not_hide_visible_retries_and_disarm_when_all_views_are_occluded() {
     let occluded = Outcome::Skipped(Skip::Occluded);
     let typing = Outcome::Skipped(Skip::Typing);
-    let no_spi = Outcome::Skipped(Skip::NoSpi);
-    let ran = Outcome::Ran { method: "suspend", rearmed: true };
+    let ran = Outcome::Ran(ReleaseMethod::PoolGc);
     assert_eq!(combine(&[("tray".into(), occluded), ("main".into(), typing)]), typing);
     assert_eq!(combine(&[("tray".into(), occluded), ("main".into(), ran)]), ran);
-    assert_eq!(combine(&[("browser".into(), no_spi), ("main".into(), occluded)]), occluded);
+    assert_eq!(combine(&[("browser".into(), occluded), ("main".into(), occluded)]), occluded);
 
     let mut policy = Policy::default();
     let start = Instant::now();
@@ -663,7 +663,6 @@ fn occluded_background_stream_never_attempts_or_sheds_then_releases_when_visible
         seq += 1;
         let signals = reported_signals(&mut reports, now, seq, Some(&bg));
         assert!(signals.occluded && signals.streaming);
-        assert_eq!(view_can_release(true, true, seq, released_seq), Err(Skip::Occluded));
         let decision = policy.tick(now, signals);
         assert_eq!(decision, Occluded);
         assert_eq!(pace(decision, true), Pace::Occluded);
@@ -710,18 +709,14 @@ fn occluded_background_stream_never_attempts_or_sheds_then_releases_when_visible
                 || {},
                 |bg_scope| release_scope(false, bg_scope, Some(true), reports.foreground(now, Some(&bg)), IDLE, IDLE),
                 |bg_scope| {
-                    let outcome = match view_can_release(reports.is_hidden(), bg_scope, seq, released_seq) {
+                    let outcome = match view_can_release(reports.is_hidden(), seq, released_seq) {
                         Err(skip) => Outcome::Skipped(skip),
-                        Ok(()) => match release_method(false, !reports.is_hidden(), true, true, bg_scope) {
-                            Ok(ReleaseMethod::Suspend) => {
+                        Ok(()) => match release_method(false, true, bg_scope) {
+                            Ok(method) => {
+                                assert_eq!(method, ReleaseMethod::CacheOnly, "a main-only release never runs pool GC");
                                 releases += 1;
                                 released_seq = seq;
-                                Outcome::Ran { method: "suspend", rearmed: true }
-                            }
-                            Ok(ReleaseMethod::Gc) => {
-                                releases += 1;
-                                released_seq = seq;
-                                Outcome::Ran { method: "gc", rearmed: false }
+                                Outcome::Ran(method)
                             }
                             Err(skip) => Outcome::Skipped(skip),
                         },

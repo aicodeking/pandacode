@@ -1,8 +1,7 @@
-//! Unit tests for watcher pacing/wakes, release scope & SPI selection, native helper slots, shutdown and retry backoff.
+//! Unit tests for watcher pacing/wakes, release scope & SPI selection, shutdown and retry backoff.
 
 use super::super::pace::Wake;
 use super::*;
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 #[test]
@@ -26,7 +25,7 @@ fn hold_reasons_name_what_held_the_release_off() {
 }
 
 #[test]
-fn quiet_release_is_held_off_if_output_resumes_while_the_helper_attaches() {
+fn quiet_release_is_held_off_if_output_resumes_before_the_main_thread_check() {
     assert_eq!(hold_reason(false, false, Foreground::Idle, IDLE, IDLE), None);
     assert_eq!(hold_reason(false, false, Foreground::Active, IDLE, IDLE), Some(Skip::Visible));
 }
@@ -78,13 +77,14 @@ fn a_narrowed_quiet_release_preserves_the_release_after_hidden_output_finishes()
 
 #[test]
 fn a_release_over_several_views_ran_when_any_ran() {
-    let ran = Outcome::Ran { method: "suspend", rearmed: true };
-    let busy = Outcome::Skipped(Skip::HelperBusy);
+    let ran = Outcome::Ran(ReleaseMethod::PoolGc);
+    let busy = Outcome::Skipped(Skip::Audible);
     assert_eq!(combine(&[]), Outcome::Skipped(Skip::NoView));
     assert_eq!(combine(&[("a".into(), busy), ("main".into(), ran)]), ran);
     assert_eq!(combine(&[("a".into(), busy), ("b".into(), Outcome::Skipped(Skip::Expired))]), busy);
-    assert_eq!(ran.to_string(), "ran(suspend, rearmed=true)");
-    assert_eq!(busy.to_string(), "skipped(HelperBusy)");
+    assert_eq!(ran.to_string(), "ran(PoolGc)");
+    assert_eq!(Outcome::Ran(ReleaseMethod::CacheOnly).to_string(), "ran(CacheOnly)");
+    assert_eq!(busy.to_string(), "skipped(Audible)");
 }
 
 #[test]
@@ -215,32 +215,6 @@ fn output_wakes_the_watcher_only_when_a_burst_opens() {
 }
 
 #[test]
-fn muted_output_wakes_never_reach_the_watcher_but_page_reports_still_do() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
-    let wake = Arc::new(Wake::new());
-    assert!(!wake.output_muted());
-    wake.mute_output();
-    assert!(wake.output_muted());
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let watcher = {
-        let (wake, ticks) = (wake.clone(), ticks.clone());
-        std::thread::spawn(move || {
-            wake.wait();
-            ticks.fetch_add(1, Ordering::SeqCst);
-        })
-    };
-    for _ in 0..5 {
-        wake.wake_output();
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(ticks.load(Ordering::SeqCst), 0, "tokens must not wake a watcher that can no longer release");
-    wake.wake();
-    watcher.join().unwrap();
-    assert_eq!(ticks.load(Ordering::SeqCst), 1, "a page report or shutdown still wakes it");
-}
-
-#[test]
 fn a_settle_wait_ignores_tokens_and_ends_once_the_stream_settles() {
     use std::sync::Arc;
     let wake = Arc::new(Wake::new());
@@ -283,56 +257,43 @@ fn a_settle_wait_ignores_tokens_and_ends_once_the_stream_settles() {
 }
 
 #[test]
-fn a_helper_that_never_updates_times_out_and_scheduling_goes_on() {
-    assert!(HELPER_WAIT < crate::memory_release::MAIN_WAIT, "the helper gives up before the watcher withdraws the release");
-    let mut policy = Policy::default();
-    let start = Instant::now();
-    policy.at(start, true, IDLE);
-    policy.at(start + secs(2), false, IDLE);
-    assert_eq!(policy.sample(start + secs(8), plain(false, IDLE)), Release);
-    // The helper timed out: a real GC runs without the re-arm, which counts as ran.
-    assert_eq!(release_method(false, false, true, true, false), Ok(ReleaseMethod::Gc));
-    let timed_out = Outcome::Ran { method: "gc", rearmed: false };
-    assert!(combine(&[("main".into(), timed_out)]).ran());
-    policy.ran(start + secs(8), Release, policy.output_sequence);
-    assert_eq!(policy.at(start + secs(10), false, IDLE), NotArmed, "disarmed, not retried every tick");
-    assert_eq!(pace(NotArmed, false), Pace::UntilWoken);
-    // The next burst schedules normally, after MIN_INTERVAL.
-    policy.at(start + secs(12), true, IDLE);
-    policy.at(start + secs(14), false, IDLE);
-    assert_eq!(policy.at(start + secs(20), false, IDLE), TooSoon);
-    assert_eq!(policy.at(start + secs(8) + MIN_INTERVAL, false, IDLE), Release);
+fn only_all_views_releases_collect_the_pool_and_missing_gc_still_releases() {
+    use ReleaseMethod::*;
+    // (gc SPI present, main-only) -> method. Shutdown wins over everything.
+    for (gc, main_only, method) in [(true, false, PoolGc), (false, false, CacheOnly), (true, true, CacheOnly), (false, true, CacheOnly)] {
+        assert_eq!(release_method(false, gc, main_only), Ok(method), "gc={gc} main_only={main_only}");
+        assert_eq!(release_method(true, gc, main_only), Err(Skip::Shutdown));
+        assert_eq!(pool_gc_allowed(false, main_only), !main_only);
+        assert!(!pool_gc_allowed(true, main_only));
+        assert!(Outcome::Ran(method).ran());
+    }
 }
 
 #[test]
-fn suspension_requires_rearming_and_gc_covers_missing_suspend_spi() {
-    assert_eq!(release_method(false, true, true, true, false), Ok(ReleaseMethod::Suspend));
-    assert_eq!(release_method(false, true, true, false, false), Ok(ReleaseMethod::Suspend));
-    assert_eq!(release_method(false, false, true, true, false), Ok(ReleaseMethod::Gc));
-    assert_eq!(release_method(false, true, false, true, false), Ok(ReleaseMethod::Gc));
-    assert_eq!(release_method(false, false, false, true, false), Ok(ReleaseMethod::Gc));
-    assert_eq!(release_method(false, false, true, false, false), Err(Skip::HelperTimeout));
-    assert_eq!(release_method(false, false, false, false, false), Err(Skip::NoSpi));
-    assert_eq!(release_method(false, true, false, false, false), Err(Skip::NoSpi));
-    assert_eq!(release_method(true, true, true, true, false), Err(Skip::Shutdown));
-}
-
-#[test]
-fn a_helper_timeout_without_gc_stays_armed_for_retry() {
-    let mut policy = Policy::default();
-    let start = Instant::now();
-    policy.at(start, true, IDLE);
-    policy.at(start + secs(2), false, IDLE);
-    assert_eq!(policy.sample(start + secs(8), plain(false, IDLE)), Release);
-    // No re-arm and no GC SPI: even a present suspend pair cannot count as a release.
-    assert_eq!(release_method(false, false, true, false, false), Err(Skip::HelperTimeout));
-    let skipped = Outcome::Skipped(Skip::HelperTimeout);
-    assert!(!combine(&[("main".into(), skipped)]).ran());
-    assert_eq!(policy.finish(start + secs(8), Release, skipped), Pace::Tick);
-    assert!(policy.last_release.is_none());
-    assert_eq!(policy.sample(start + secs(10), plain(false, IDLE)), Release);
-    policy.ran(start + secs(10), Release, policy.output_sequence);
-    assert_eq!(policy.at(start + secs(12), false, IDLE), NotArmed);
+fn a_release_without_pool_gc_completes_in_both_scopes_instead_of_retrying() {
+    for background in [false, true] {
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        policy.sample(start, shown(true, Foreground::Active, false));
+        policy.sample(start + secs(2), shown(background, Foreground::Idle, false));
+        let decision = policy.sample(start + secs(8), shown(background, Foreground::Idle, false));
+        assert_eq!(decision, if background { ReleaseBackground } else { Release });
+        // WebKit without the GC SPI (all views), or a main-only release with it: the shed, cache
+        // drop and native cleanup ran.
+        let ran = combine(&[("main".into(), Outcome::Ran(release_method(false, background, background).unwrap()))]);
+        assert_eq!(ran, Outcome::Ran(ReleaseMethod::CacheOnly));
+        assert_eq!(policy.finish(start + secs(8), decision, ran), Pace::Tick);
+        assert_eq!(policy.last_release, Some((start + secs(8), decision)), "committed, starting the cooldown");
+        assert_eq!(policy.failed_attempts, 0);
+        assert!(policy.retry_at.is_none(), "no retry of a completed release");
+        let same_output = Signals { output_sequence: policy.output_sequence, ..shown(background, Foreground::Idle, false) };
+        let next = policy.sample(start + secs(10), same_output);
+        assert_eq!(next, if background { Background } else { NotArmed }, "no second release for the same output");
+        // Later output arms the next release as usual: a missing GC never stops the watcher.
+        policy.sample(start + secs(40), shown(true, Foreground::Active, false));
+        policy.sample(start + secs(42), shown(false, Foreground::Idle, false));
+        assert_eq!(policy.sample(start + secs(42) + QUIET, shown(false, Foreground::Idle, false)), Release);
+    }
 }
 
 #[test]
@@ -359,45 +320,14 @@ fn a_busy_registry_defers_without_blocking_and_retries_when_readable() {
 }
 
 #[test]
-fn permanent_missing_spi_allows_one_attempt_then_sleeps_despite_new_activity() {
-    for background in [false, true] {
-        let mut policy = Policy::default();
-        let start = Instant::now();
-        policy.sample(start, shown(true, Foreground::Active, false));
-        policy.sample(start + secs(2), shown(background, Foreground::Idle, false));
-        let decision = policy.sample(start + secs(8), shown(background, Foreground::Idle, false));
-        assert_eq!(decision, if background { ReleaseBackground } else { Release });
-        // The caller emits the JS cache shed for this first attempt before discovering NoSpi.
-        let unavailable = Outcome::Skipped(Skip::NoSpi);
-        assert_eq!(policy.finish(start + secs(8), decision, unavailable), Pace::UntilWoken);
-        assert!(policy.last_release.is_none(), "a JS shed alone is not a native release");
-        // Nothing output could arm is left, so output stops waking the watcher for good.
-        assert!(WAKE.output_muted(), "missing SPI mutes output wakes");
-        for (step, signals) in [
-            shown(false, Foreground::Idle, false),
-            shown(true, Foreground::Active, true),
-            shown(true, Foreground::Idle, false),
-            shown(false, Foreground::Idle, true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let decision = policy.sample(start + secs(20 + step as u64 * 20), signals);
-            assert_eq!(decision, NotArmed);
-            assert_eq!(pace(decision, signals.streaming), Pace::UntilWoken);
-        }
-    }
-}
-
-#[test]
-fn a_transient_skip_is_not_hidden_by_another_views_missing_spi() {
-    let unavailable = Outcome::Skipped(Skip::NoSpi);
-    let ran = Outcome::Ran { method: "suspend", rearmed: true };
-    for skip in [Skip::HelperTimeout, Skip::Expired, Skip::NoView, Skip::Webview, Skip::Visible] {
+fn a_transient_skip_is_not_hidden_by_another_views_occlusion() {
+    let occluded = Outcome::Skipped(Skip::Occluded);
+    let ran = Outcome::Ran(ReleaseMethod::PoolGc);
+    for skip in [Skip::Expired, Skip::NoView, Skip::Webview, Skip::Visible, Skip::Audible] {
         let retry = Outcome::Skipped(skip);
         for outcomes in [
-            vec![("a".into(), unavailable), ("main".into(), retry)],
-            vec![("main".into(), retry), ("a".into(), unavailable)],
+            vec![("a".into(), occluded), ("main".into(), retry)],
+            vec![("main".into(), retry), ("a".into(), occluded)],
         ] {
             assert_eq!(combine(&outcomes), retry);
             let mut policy = Policy::default();
@@ -408,8 +338,7 @@ fn a_transient_skip_is_not_hidden_by_another_views_missing_spi() {
             assert_eq!(policy.sample(start + secs(10), plain(false, IDLE)), Release);
         }
     }
-    assert_eq!(combine(&[("a".into(), unavailable), ("main".into(), unavailable)]), unavailable);
-    assert_eq!(combine(&[("a".into(), unavailable), ("main".into(), ran)]), ran);
+    assert_eq!(combine(&[("a".into(), occluded), ("main".into(), ran)]), ran);
 }
 
 #[test]
@@ -426,31 +355,17 @@ fn the_main_thread_and_the_watcher_never_both_settle_a_release() {
 }
 
 #[test]
-fn main_only_timeout_never_collects_the_process_pool() {
+fn hidden_output_during_the_grace_keeps_pool_gc_out_of_the_release() {
     let main_only = release_scope(false, false, Some(true), Foreground::Idle, IDLE, IDLE).unwrap();
     assert!(main_only, "hidden output narrows even a quiet release before pre-grace GC");
     assert!(!pool_gc_allowed(false, main_only), "no pool GC during the grace period");
-    let skipped = Outcome::Skipped(release_method(false, false, true, true, main_only).unwrap_err());
-    assert_eq!(skipped, Outcome::Skipped(Skip::HelperTimeout));
-    assert!(!skipped.ran());
-    assert_eq!(release_method(false, true, false, true, true), Err(Skip::HelperTimeout));
-    assert_eq!(release_method(false, false, false, true, true), Err(Skip::HelperTimeout));
+    assert_eq!(release_method(false, true, main_only), Ok(ReleaseMethod::CacheOnly));
     let mut policy = Policy::default();
     let start = Instant::now();
     policy.sample(start, plain(true, IDLE));
-    policy.finish(start, ReleaseBackground, skipped);
-    assert!(policy.armed);
-    assert!(policy.last_release.is_none());
-}
-
-#[test]
-fn full_pool_and_rearmed_main_view_releases_keep_their_eligible_methods() {
-    assert!(pool_gc_allowed(false, false), "full releases can pre-collect without rearming");
-    assert!(!pool_gc_allowed(true, false));
-    assert_eq!(release_method(false, false, true, true, false), Ok(ReleaseMethod::Gc));
-    assert_eq!(release_method(false, true, true, true, false), Ok(ReleaseMethod::Suspend));
-    assert_eq!(release_method(false, true, true, true, true), Ok(ReleaseMethod::Suspend));
-    assert!(!pool_gc_allowed(false, true), "scoped suspension must not also collect sibling views");
+    assert_eq!(policy.finish(start, ReleaseBackground, Outcome::Ran(ReleaseMethod::CacheOnly)), Pace::Tick);
+    assert_eq!(policy.last_release, Some((start, ReleaseBackground)));
+    assert_eq!(policy.failed_attempts, 0);
 }
 
 #[test]
@@ -465,7 +380,7 @@ fn failed_releases_back_off_exponentially_and_cap_the_delay() {
         for multiplier in [1, 2, 4, 8, 8] {
             let expected = if background { ReleaseBackground } else { Release };
             assert_eq!(policy.sample(now, idle), expected);
-            policy.finish(now, expected, Outcome::Skipped(Skip::HelperTimeout));
+            policy.finish(now, expected, Outcome::Skipped(Skip::Expired));
             let next = now + TICK * multiplier;
             assert_ne!(policy.sample(next - Duration::from_millis(1), idle), expected);
             assert_eq!(policy.sample(next, idle), expected);
@@ -486,7 +401,7 @@ fn failed_releases_stop_after_six_attempts_until_real_activity() {
     for attempt in 0..6 {
         let now = start + secs(100 * (attempt + 1));
         assert_eq!(policy.sample(now, idle), ReleaseBackground);
-        let next = policy.finish(now, ReleaseBackground, Outcome::Skipped(Skip::HelperTimeout));
+        let next = policy.finish(now, ReleaseBackground, Outcome::Skipped(Skip::Expired));
         // The sixth failure ends the episode; with the stream still running, the watcher waits it out.
         assert_eq!(next, if attempt == 5 { Pace::UntilSettled } else { Pace::Tick });
     }
@@ -513,14 +428,14 @@ fn new_output_resets_retry_backoff() {
     let idle = Signals { switched: false, ..idle };
     for at in [5, 7, 11, 19] {
         assert_eq!(policy.tick(start + secs(at), idle), Release);
-        policy.finish(start + secs(at), Release, Outcome::Skipped(Skip::HelperTimeout));
+        policy.finish(start + secs(at), Release, Outcome::Skipped(Skip::Expired));
     }
     assert_eq!(policy.tick(start + secs(20), idle), RetryBackoff);
     // New output restarts QUIET and the retry budget, even before the old backoff expires.
     let output = Signals { output_sequence: 2, ..idle };
     assert_eq!(policy.tick(start + secs(20), output), Settling);
     assert_eq!(policy.tick(start + secs(25), output), Release);
-    policy.finish(start + secs(25), Release, Outcome::Skipped(Skip::HelperTimeout));
+    policy.finish(start + secs(25), Release, Outcome::Skipped(Skip::Expired));
     assert_eq!(policy.tick(start + secs(27), output), Release);
 }
 
@@ -545,37 +460,7 @@ fn foreground_transitions_reset_exhausted_retries() {
 }
 
 #[test]
-fn an_in_flight_helper_reserves_its_label_until_the_timer_finishes() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    let mut pending = HashMap::new();
-    let first = Rc::new(Cell::new(Some(1)));
-    assert!(reserve_helper(&mut pending, "main", first.clone()));
-    assert!(!reserve_helper(&mut pending, "main", Rc::new(Cell::new(Some(2)))));
-    assert_eq!(first.take(), Some(1), "the in-flight job was not replaced");
-    // Callback completion or eviction takes the job, but the timer still owns the label.
-    assert!(!reserve_helper(&mut pending, "main", Rc::new(Cell::new(Some(3)))));
-    assert!(reserve_helper(&mut pending, "browser", Rc::new(Cell::new(Some(4)))));
-    pending.remove("main"); // The original timeout is serviced on the main thread.
-    assert!(reserve_helper(&mut pending, "main", Rc::new(Cell::new(Some(5)))));
-    assert_eq!(pending["browser"].take(), Some(4), "a sibling's slot is independent");
-}
-
-#[test]
-fn eviction_removes_only_the_closed_views_helper_and_disposes_it() {
-    let mut helpers = HashMap::from([("main".to_owned(), 1), ("browser".to_owned(), 2)]);
-    let mut disposed = Vec::new();
-    evict_label(&mut helpers, "browser", |helper| disposed.push(helper));
-    assert_eq!(helpers.len(), 1);
-    assert_eq!(helpers.get("main"), Some(&1));
-    assert!(!helpers.contains_key("browser"));
-    assert_eq!(disposed, [2]);
-    evict_label(&mut helpers, "browser", |helper| disposed.push(helper));
-    assert_eq!(disposed, [2]);
-}
-
-#[test]
-fn shutdown_before_or_during_attempt_prevents_suspend() {
+fn shutdown_before_or_during_attempt_prevents_any_webkit_call() {
     use std::sync::atomic::AtomicU8;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -583,21 +468,21 @@ fn shutdown_before_or_during_attempt_prevents_suspend() {
         BeforeAttempt,
         DuringGrace,
         InScopeCheck,
-        BeforeHelperAttach,
-        BeforeSuspend,
+        OnMainThread,
+        BeforeSpi,
     }
 
     for stage in [
         Stage::BeforeAttempt,
         Stage::DuringGrace,
         Stage::InScopeCheck,
-        Stage::BeforeHelperAttach,
-        Stage::BeforeSuspend,
+        Stage::OnMainThread,
+        Stage::BeforeSpi,
     ] {
         let shutdown = AtomicU8::new(u8::from(stage == Stage::BeforeAttempt));
         let mut shed_ran = false;
-        let mut helper_attached = false;
-        let mut suspended = false;
+        let mut checked = false;
+        let mut sent = false;
         let is_shutting_down = || shutdown.load(Ordering::SeqCst) != 0;
 
         let (_, outcomes) = run_attempt(
@@ -616,22 +501,21 @@ fn shutdown_before_or_during_attempt_prevents_suspend() {
                 release_scope(is_shutting_down(), bg, Some(false), Foreground::Idle, IDLE, IDLE)
             },
             |bg| {
-                if stage == Stage::BeforeHelperAttach {
+                if stage == Stage::OnMainThread {
                     shutdown.store(1, Ordering::SeqCst);
                 }
                 if let Some(skip) = hold_reason(is_shutting_down(), bg, Foreground::Idle, IDLE, IDLE) {
                     return vec![("main".into(), Outcome::Skipped(skip))];
                 }
-                helper_attached = true;
-                if stage == Stage::BeforeSuspend {
+                checked = true;
+                if stage == Stage::BeforeSpi {
                     shutdown.store(2, Ordering::SeqCst);
                 }
-                let outcome = match release_method(is_shutting_down(), true, true, true, bg) {
-                    Ok(ReleaseMethod::Suspend) => {
-                        suspended = true;
-                        Outcome::Ran { method: "suspend", rearmed: true }
+                let outcome = match release_method(is_shutting_down(), true, bg) {
+                    Ok(method) => {
+                        sent = true;
+                        Outcome::Ran(method)
                     }
-                    Ok(ReleaseMethod::Gc) => Outcome::Ran { method: "gc", rearmed: false },
                     Err(skip) => Outcome::Skipped(skip),
                 };
                 vec![("main".into(), outcome)]
@@ -639,12 +523,12 @@ fn shutdown_before_or_during_attempt_prevents_suspend() {
         );
         let combined = combine(&outcomes);
         assert_eq!(combined, Outcome::Skipped(Skip::Shutdown));
-        assert!(!suspended, "suspend never runs once shutdown is set");
+        assert!(!sent, "no GC or cache drop is sent once shutdown is set");
         if stage == Stage::BeforeAttempt {
             assert!(!shed_ran, "shutdown before attempt skips shedding too");
         }
-        if matches!(stage, Stage::BeforeAttempt | Stage::DuringGrace | Stage::InScopeCheck | Stage::BeforeHelperAttach) {
-            assert!(!helper_attached, "shutdown before helper attach never attaches the helper");
+        if stage != Stage::BeforeSpi {
+            assert!(!checked, "shutdown before the main-thread check stops there");
         }
         let mut policy = Policy::default();
         let now = Instant::now();
@@ -654,7 +538,7 @@ fn shutdown_before_or_during_attempt_prevents_suspend() {
 }
 
 #[test]
-fn repeated_helper_timeouts_back_off_monotonically_to_max_attempts_despite_continuous_output() {
+fn repeated_failures_back_off_monotonically_to_max_attempts_despite_continuous_output() {
     let mut policy = Policy::default();
     let start = Instant::now();
     let mut attempt_times = Vec::new();
@@ -666,7 +550,7 @@ fn repeated_helper_timeouts_back_off_monotonically_to_max_attempts_despite_conti
         match decision {
             ReleaseBackground => {
                 attempt_times.push(now);
-                let next = policy.finish(now, ReleaseBackground, Outcome::Skipped(Skip::HelperTimeout));
+                let next = policy.finish(now, ReleaseBackground, Outcome::Skipped(Skip::Expired));
                 let expected_pace = if attempt_times.len() == MAX_ATTEMPTS as usize { Pace::UntilSettled } else { Pace::Tick };
                 assert_eq!(next, expected_pace);
             }
@@ -687,12 +571,12 @@ fn repeated_helper_timeouts_back_off_monotonically_to_max_attempts_despite_conti
     recovering.sample(start, shown(true, Foreground::Idle, false));
     for at in [5, 7, 11] {
         assert_eq!(recovering.sample(start + secs(at), shown(true, Foreground::Idle, false)), ReleaseBackground);
-        recovering.finish(start + secs(at), ReleaseBackground, Outcome::Skipped(Skip::HelperTimeout));
+        recovering.finish(start + secs(at), ReleaseBackground, Outcome::Skipped(Skip::Expired));
     }
     assert_eq!(recovering.failed_attempts, 3);
     assert!(recovering.retry_at.is_some());
     assert_eq!(recovering.sample(start + secs(19), shown(true, Foreground::Idle, false)), ReleaseBackground);
-    recovering.finish(start + secs(19), ReleaseBackground, Outcome::Ran { method: "suspend", rearmed: true });
+    recovering.finish(start + secs(19), ReleaseBackground, Outcome::Ran(ReleaseMethod::CacheOnly));
     assert_eq!(recovering.failed_attempts, 0);
     assert!(recovering.retry_at.is_none());
 }

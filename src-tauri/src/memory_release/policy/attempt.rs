@@ -1,7 +1,6 @@
-//! Release attempt gating, scope narrowing, SPI method selection and native helper bookkeeping.
+//! Release attempt gating, scope narrowing and SPI method selection.
 
 use super::{Foreground, TYPING_WITHIN};
-use std::collections::{hash_map::Entry, HashMap};
 use std::time::Duration;
 
 /// Why a release did not run; transient skips use the bounded retry policy.
@@ -10,8 +9,7 @@ use std::time::Duration;
 pub(in crate::memory_release) enum Skip {
     /// The app is shutting down: abort without touching WebKit or retrying.
     Shutdown,
-    /// The web view is occluded and either main-only (cannot re-arm suspension or pool-GC) or
-    /// already released since the latest output.
+    /// The web view is occluded and was already released since the latest output.
     Occluded,
     /// A key went down (HID) or the page saw trusted input within `TYPING_WITHIN`.
     Typing,
@@ -21,12 +19,6 @@ pub(in crate::memory_release) enum Skip {
     Visible,
     /// A page plays sound.
     Audible,
-    /// A helper operation or its timeout is still outstanding for this web view label.
-    HelperBusy,
-    /// Suspension could not run and no GC fallback is available within scope; retry later.
-    HelperTimeout,
-    /// None of the release SPI is present; stop attempting native releases for this watcher.
-    NoSpi,
     /// No web view to release, or it is gone.
     NoView,
     /// Tauri could not reach the web view.
@@ -39,57 +31,44 @@ pub(in crate::memory_release) enum Skip {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::memory_release) enum Outcome {
-    /// The suspension (or, without it, the JavaScript GC) was sent. `rearmed`: the helper entered
-    /// the window first, so WebKit's release on suspension is armed.
-    Ran { method: &'static str, rearmed: bool },
-    /// Only the pool-wide JavaScript GC ran, because the view was occluded: the helper cannot
-    /// re-arm the suspension there. The suspension itself is still owed once the view is visible.
-    RanGcOccluded,
+    /// The release ran: the page shed, the cache drop and, if `PoolGc`, the JavaScript GC.
+    Ran(ReleaseMethod),
     Skipped(Skip),
 }
 
 impl Outcome {
     pub(in crate::memory_release) fn ran(self) -> bool {
-        matches!(self, Outcome::Ran { .. } | Outcome::RanGcOccluded)
+        matches!(self, Outcome::Ran(_))
     }
 }
 
 impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Outcome::Ran { method, rearmed } => write!(f, "ran({method}, rearmed={rearmed})"),
-            Outcome::RanGcOccluded => write!(f, "ran(gc while occluded; suspension owed)"),
+            Outcome::Ran(method) => write!(f, "ran({method:?})"),
             Outcome::Skipped(skip) => write!(f, "skipped({skip:?})"),
         }
     }
 }
 
 /// Shutdown stops immediately; any real release wins; otherwise retry transient skips on visible
-/// views before settling for occluded-without-output or declaring SPI unavailable.
+/// views before settling for occluded-without-output.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(in crate::memory_release) fn combine(outcomes: &[(String, Outcome)]) -> Outcome {
-    outcomes
-        .iter()
-        .map(|(_, outcome)| *outcome)
-        .find(|outcome| *outcome == Outcome::Skipped(Skip::Shutdown))
-        .or_else(|| outcomes.iter().map(|(_, outcome)| *outcome).find(|outcome| outcome.ran()))
-        .or_else(|| {
-            outcomes
-                .iter()
-                .map(|(_, outcome)| *outcome)
-                .find(|outcome| !matches!(outcome, Outcome::Skipped(Skip::Occluded | Skip::NoSpi)))
-        })
-        .or_else(|| outcomes.iter().map(|(_, outcome)| *outcome).find(|outcome| *outcome == Outcome::Skipped(Skip::Occluded)))
-        .or_else(|| outcomes.first().map(|(_, outcome)| *outcome))
+    let find = |wanted: fn(&Outcome) -> bool| outcomes.iter().map(|(_, outcome)| *outcome).find(wanted);
+    find(|outcome| *outcome == Outcome::Skipped(Skip::Shutdown))
+        .or_else(|| find(|outcome| outcome.ran()))
+        .or_else(|| find(|outcome| *outcome != Outcome::Skipped(Skip::Occluded)))
+        .or_else(|| find(|_| true))
         .unwrap_or(Outcome::Skipped(Skip::NoView))
 }
 
-/// An occluded web view cannot complete a main-only release (the helper never updates on an
-/// occluded window, and pool GC is disallowed), and never runs an all-views release when no output
-/// arrived since its last completed release (or since launch, when both sequences are 0).
+/// An occluded web view never releases again when no output arrived since its last completed
+/// release (or since launch, when both sequences are 0). With new output it releases in either
+/// scope: nothing a release sends changes what the window shows.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(in crate::memory_release) fn view_can_release(occluded: bool, main_only: bool, current_output: u64, released_output: u64) -> Result<(), Skip> {
-    if occluded && (main_only || current_output == released_output) {
+pub(in crate::memory_release) fn view_can_release(occluded: bool, current_output: u64, released_output: u64) -> Result<(), Skip> {
+    if occluded && current_output == released_output {
         Err(Skip::Occluded)
     } else {
         Ok(())
@@ -141,8 +120,11 @@ pub(in crate::memory_release) fn release_scope(
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::memory_release) enum ReleaseMethod {
-    Suspend,
-    Gc,
+    /// Pool-wide JavaScript GC, then the cache drop.
+    PoolGc,
+    /// The cache drop only: a main-only release, or WebKit without the GC SPI. The page shed and
+    /// the native cleanup that follow make it a complete release either way.
+    CacheOnly,
 }
 
 /// A process pool can contain sibling views, so GC requires an all-views release.
@@ -151,26 +133,16 @@ pub(in crate::memory_release) fn pool_gc_allowed(shutting_down: bool, main_only:
     !shutting_down && !main_only
 }
 
-/// Suspension needs a re-armed helper; pool GC is permitted only for all-views releases.
-/// Shutdown aborts before any SPI is sent; unusable SPI retries; no release SPI at all is permanent.
+/// Shutdown aborts before any SPI is sent; pool GC runs only for all-views releases where WebKit
+/// has it; everything else is a cache-only release, which completes rather than retrying.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(in crate::memory_release) fn release_method(
-    shutting_down: bool,
-    rearmed: bool,
-    suspend: bool,
-    gc: bool,
-    main_only: bool,
-) -> Result<ReleaseMethod, Skip> {
+pub(in crate::memory_release) fn release_method(shutting_down: bool, gc: bool, main_only: bool) -> Result<ReleaseMethod, Skip> {
     if shutting_down {
         Err(Skip::Shutdown)
-    } else if rearmed && suspend {
-        Ok(ReleaseMethod::Suspend)
     } else if gc && pool_gc_allowed(shutting_down, main_only) {
-        Ok(ReleaseMethod::Gc)
-    } else if suspend || gc {
-        Err(Skip::HelperTimeout)
+        Ok(ReleaseMethod::PoolGc)
     } else {
-        Err(Skip::NoSpi)
+        Ok(ReleaseMethod::CacheOnly)
     }
 }
 
@@ -202,25 +174,4 @@ pub(in crate::memory_release) fn run_attempt(
         }
     };
     (background, outcomes)
-}
-
-/// Removes a closed view's cached native state, disposing it on the owning thread.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(in crate::memory_release) fn evict_label<T>(cache: &mut HashMap<String, T>, label: &str, dispose: impl FnOnce(T)) {
-    if let Some(value) = cache.remove(label) {
-        dispose(value);
-    }
-}
-
-/// Reserve a label before attaching a helper or spawning its timer. A completed callback
-/// keeps its slot until the timer is serviced, so retries cannot accumulate timeout threads.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(in crate::memory_release) fn reserve_helper<T>(pending: &mut HashMap<String, T>, label: &str, waiting: T) -> bool {
-    match pending.entry(label.to_owned()) {
-        Entry::Vacant(slot) => {
-            slot.insert(waiting);
-            true
-        }
-        Entry::Occupied(_) => false,
-    }
 }

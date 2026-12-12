@@ -1,7 +1,7 @@
 //! Pacing, wake coordination, input idle clocks and main-thread handoff for the idle memory release.
 
 use super::Decision;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,8 +56,6 @@ pub(in crate::memory_release) struct Wake {
     ready: Condvar,
     /// Pending wake bits (`OUTPUT`, `URGENT`), so repeated output events need no lock.
     hint: AtomicU8,
-    /// Set once no release SPI exists: output can no longer arm a release, so `wake_output` is a no-op.
-    output_muted: AtomicBool,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -66,7 +64,7 @@ impl Wake {
     const URGENT: u8 = 2;
 
     pub(in crate::memory_release) const fn new() -> Self {
-        Self { pending: Mutex::new(0), ready: Condvar::new(), hint: AtomicU8::new(0), output_muted: AtomicBool::new(false) }
+        Self { pending: Mutex::new(0), ready: Condvar::new(), hint: AtomicU8::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, u8> {
@@ -82,23 +80,9 @@ impl Wake {
     }
 
     /// Signals agent output: wakes `UntilWoken`, without breaking an `Occluded` or `UntilSettled`
-    /// wait on token churn. A no-op once `mute_output` was called.
+    /// wait on token churn.
     pub(in crate::memory_release) fn wake_output(&self) {
-        if self.output_muted() {
-            return;
-        }
         self.signal(Self::OUTPUT);
-    }
-
-    /// Output wakes no longer reach the watcher: with no release SPI nothing output could arm is
-    /// left, so tokens must not cost a registry lock and HID queries each. Page reports and
-    /// shutdown still wake it.
-    pub(in crate::memory_release) fn mute_output(&self) {
-        self.output_muted.store(true, Ordering::SeqCst);
-    }
-
-    pub(in crate::memory_release) fn output_muted(&self) -> bool {
-        self.output_muted.load(Ordering::SeqCst)
     }
 
     /// Signals a page visibility/thread report or shutdown: wakes both `UntilWoken` and `Occluded`.
@@ -198,6 +182,7 @@ impl Handoff {
     pub(in crate::memory_release) fn expire(&self) -> bool {
         self.settle(Self::EXPIRED)
     }
+    #[cfg(test)]
     pub(in crate::memory_release) fn expired(&self) -> bool {
         self.0.load(Ordering::SeqCst) == Self::EXPIRED
     }
