@@ -55,7 +55,7 @@ fn output_during_the_first_attempt_does_not_qualify_for_the_follow_up() {
     assert_eq!(policy.tick(start, hidden_stream(1)), Settling);
     assert_eq!(policy.tick(start + BACKGROUND_QUIET, hidden_stream(2)), ReleaseBackground);
     let released_at = start + BACKGROUND_QUIET + TICK;
-    let ran = Outcome::Ran { method: "suspend", rearmed: true };
+    let ran = Outcome::Ran(ReleaseMethod::CacheOnly);
     assert_eq!(policy.finish_attempt(released_at, ReleaseBackground, ran, 3), Pace::Tick);
 
     let due = released_at + BACKGROUND_FOLLOWUP_INTERVAL;

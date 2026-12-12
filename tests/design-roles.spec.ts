@@ -69,13 +69,14 @@ test('design role: weights follow the kind of text at default scale', async ({ p
   test.setTimeout(120_000);
   await openWorkspace(page, '/?sections&teams');
   await expect(page.locator('html')).toHaveCSS('--ui-scale', '1');
-  await expectRole(page.locator('.section-count:visible').first(), 'caption');
+  await expectRole(page.locator('.section-count:visible').first(), 'meta');
   const task = page.locator('.sidebar .task-item.selected');
   await expectToken(task.locator('.task-title'), 'fontWeight', '--weight-medium');
-  await expectToken(task.locator('.task-checkout'), 'fontWeight', '--weight-regular');
-  await expectToken(task.locator('.task-age'), 'fontWeight', '--weight-regular');
+  await expectRole(page.locator('#task-row-session-2 .task-title'), 'body');
+  await expectRole(page.locator('#task-row-sections-review-1 .task-title'), 'subheading');
+  await expectRole(task.locator('.task-age'), 'meta');
   const status = page.locator('.task-item[data-id="sections-approval"] .task-status');
-  await expectRole(status, 'caption');
+  await expectRole(status, 'meta');
 
   const inspector = page.locator('#inspector');
   const changes = inspector.getByRole('tab', { name: /^Changes\b/ });
@@ -120,9 +121,9 @@ test('design role: main window type', async ({ page }) => {
   await openWorkspace(page);
   const task = page.locator('.sidebar .task-item.selected');
   await expectRole(task.locator('.task-title'), 'subheading');
-  // The open preview task is a Finished card: checkout is the meta label, age is the caption.
-  await expectLeading(task.locator('.task-checkout'), '--type-meta-leading');
-  await expectLeading(task.locator('.task-age'), '--type-caption-leading');
+  // The age is now the visible secondary text beside the title.
+  await expectLeading(task.locator('.task-top > .task-age'), '--type-meta-leading');
+  await expect(task.locator('.task-top > .task-app-icon')).toBeVisible();
   const prose = page.locator('.message-content').first();
   await expect(prose).toBeVisible({ timeout: 30_000 });
   await expectLeading(prose, '--type-prose-leading');

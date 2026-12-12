@@ -8652,6 +8652,99 @@
     "supersedes": ["openrouter-gpt-6-astra"]
   },
   {
+    "id": "codex-gpt-6.3-astra",
+    "provider": "codex",
+    "model": "gpt-6.3-astra",
+    "description": "GPT-6.3 Astra is the Codex successor to GPT-6.2 Astra for complex coding, professional outputs, visual work, and scientific work.",
+    "skills": {
+      "coding": {
+        "theta": 9.3,
+        "se": 1.3
+      },
+      "debugging": {
+        "theta": 9.1,
+        "se": 1.3
+      },
+      "reasoning": {
+        "theta": 9.2,
+        "se": 1.3
+      },
+      "math": {
+        "theta": 9.2,
+        "se": 1.3
+      },
+      "writing": {
+        "theta": 9,
+        "se": 1.3
+      },
+      "research": {
+        "theta": 9.1,
+        "se": 1.3
+      },
+      "review": {
+        "theta": 9.2,
+        "se": 1.3
+      },
+      "planning": {
+        "theta": 9.2,
+        "se": 1.3
+      },
+      "ui_frontend": {
+        "theta": 9.2,
+        "se": 1.3
+      },
+      "data_analysis": {
+        "theta": 9.2,
+        "se": 1.3
+      }
+    },
+    "discrimination": 1.2,
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "features": {
+      "tools": true
+    },
+    "limits": {
+      "context_tokens": 1050000,
+      "max_output_tokens": 128000
+    },
+    "cost": {
+      "input_per_mtok": 8,
+      "output_per_mtok": 40,
+      "currency": "USD",
+      "cached_input_per_mtok": 0.4
+    },
+    "latency": {
+      "ttft_ms_p50": 3500,
+      "tokens_per_sec": 45
+    },
+    "local": false,
+    "tags": [
+      "harness:codex",
+      "added:pandacode-model-route"
+    ],
+    "card_version": "2026-12-12",
+    "provenance": "estimated",
+    "field_provenance": {
+      "skills": "estimated",
+      "latency": "estimated",
+      "cost": "estimated",
+      "limits": "estimated"
+    },
+    "sources": [
+      "Codex model list observed 2026-12-12: gpt-6.3-astra (identity only; no published ratings, pricing, or limits consulted)"
+    ],
+    "notes": "Conservative placeholder estimates: every skill, limit, cost, and latency value is copied unchanged from codex-gpt-6.2-astra, with no uplift claimed and se 1.3 on every axis. They are not measured, verified, or fitted router scores. Cost and limits are carried over as proxies until published GPT-6.3 Astra figures are consulted; identical cost lets it supersede its predecessors without changing their own cards.",
+    "supersedes": ["codex-gpt-6.2-astra", "openrouter-gpt-6-astra"]
+  },
+  {
     "id": "gemini-4-carbon",
     "provider": "antigravity",
     "model": "gemini-4-carbon",

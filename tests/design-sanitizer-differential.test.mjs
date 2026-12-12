@@ -18,7 +18,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -226,6 +226,8 @@ async function rustSanitize(t, boards) {
   assert.ok(start >= 0 && end > start, "native PREVIEW_CSP .. is_valid_prefixed_shell_attr span");
   const rustPath = file => JSON.stringify(fileURLToPath(new URL(file, native)));
   await Promise.all([
+    // Seed the app lock: a fresh resolve could pick a version CI never fetched (a yanked serde broke --offline).
+    copyFile(new URL("../src-tauri/Cargo.lock", import.meta.url), join(directory, "Cargo.lock")),
     writeFile(join(directory, "Cargo.toml"), `
 [package]
 name = "design-differential"

@@ -89,7 +89,12 @@ fn fixture() -> Fixture {
 }
 
 fn ctx(c: &FixtureContext) -> TaskContext {
-    TaskContext { repo_languages: c.repo_languages.clone(), files_in_scope: c.files_in_scope, requires_tools: c.requires_tools }
+    TaskContext {
+        repo_languages: c.repo_languages.clone(),
+        files_in_scope: c.files_in_scope,
+        requires_tools: c.requires_tools,
+        ..TaskContext::default()
+    }
 }
 
 fn card_model(id: &str) -> PoolModel {
@@ -137,8 +142,21 @@ fn check_profile(label: &str, got: &TaskProfile, want: &FixtureProfile, tol: f64
     close(&format!("{label} out_p50"), got.out_p50, want.out_p50, tol);
 }
 
+/// PandaCode's visual override (`astra::apply`), unknown upstream: a fresh 3D/visual route whose expected
+/// pick is Opus (the fixture pool has no Astra) also opens on Opus, so Opus moves to the ladder head and
+/// every other rung keeps upstream's order. Any other route keeps upstream's ladder unchanged.
+fn expected_ladder(text: &str, want: &FixtureRoute) -> Vec<String> {
+    let opus = super::astra::CURRENT_OPUS_CARD;
+    let mut ladder = want.ladder.clone();
+    if super::is_visual_work(text) && want.failed.is_none() && want.pick.as_deref() == Some(opus) {
+        ladder.retain(|id| id != opus);
+        ladder.insert(0, opus.to_string());
+    }
+    ladder
+}
+
 /// `p_tol` on top of upstream's rounding (half a unit in the last kept place).
-fn check_route(label: &str, got: &Route, want: &FixtureRoute, p_tol: f64) {
+fn check_route(label: &str, got: &Route, want: &FixtureRoute, want_ladder: &[String], p_tol: f64) {
     assert_eq!(got.pick.as_ref().map(|r| r.card_id.as_str()), want.pick.as_deref(), "{label} pick");
     assert_eq!(got.decided_by, want.decided_by, "{label} decided_by");
     assert_eq!(got.difficulty, want.difficulty, "{label} difficulty");
@@ -147,7 +165,7 @@ fn check_route(label: &str, got: &Route, want: &FixtureRoute, p_tol: f64) {
     let want_ids: Vec<&str> = want.ranking.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, want_ids, "{label} ranking");
     let ladder: Vec<&str> = got.ladder.iter().map(|r| r.card_id.as_str()).collect();
-    assert_eq!(ladder, want.ladder, "{label} ladder");
+    assert_eq!(ladder, want_ladder, "{label} ladder");
     for (i, (g, w)) in got.distribution.iter().zip(&want.distribution).enumerate() {
         close(&format!("{label} distribution[{i}]"), *g, *w, 5e-7 + p_tol);
     }
@@ -187,7 +205,7 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
         ];
         for (name, mode, min_p, want) in modes {
             let got = router.route(&task.text, &c, &pool, &Preferences { mode, min_p }, &[], &Tiers::new()).unwrap();
-            check_route(&format!("task {n} {name}"), &got, want, p_tol);
+            check_route(&format!("task {n} {name}"), &got, want, &expected_ladder(&task.text, want), p_tol);
         }
         // The chain both ways: `escalate` step by step, and `route` with every failure at once.
         let prefs = Preferences::default();
@@ -196,10 +214,47 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
         for (k, want) in routes.escalate.iter().enumerate() {
             let m = card_model(want.failed.as_deref().unwrap());
             prev = router.escalate(&task.text, &c, &pool, &prefs, &prev, std::slice::from_ref(&m), &Tiers::new()).unwrap();
-            check_route(&format!("task {n} escalate {k}"), &prev, want, p_tol);
+            check_route(&format!("task {n} escalate {k}"), &prev, want, &want.ladder, p_tol);
             failed.push(m);
             let all = router.route(&task.text, &c, &pool, &prefs, &failed, &Tiers::new()).unwrap();
-            check_route(&format!("task {n} route failed={k}"), &all, want, p_tol);
+            check_route(&format!("task {n} route failed={k}"), &all, want, &want.ladder, p_tol);
+        }
+    }
+}
+
+#[test]
+fn visual_parity_fixture_only_moves_opus_to_the_ladder_head() {
+    let fx = fixture();
+    let opus = super::astra::CURRENT_OPUS_CARD;
+    assert!(fx.pool.iter().any(|id| id == opus) && !fx.pool.iter().any(|id| id == super::astra::ASTRA_CARD));
+    let visual: Vec<usize> = (0..fx.tasks.len()).filter(|&n| super::is_visual_work(&fx.tasks[n].text)).collect();
+    assert_eq!(visual, [12], "only the Figma pricing page is visual");
+    let task = &fx.tasks[12];
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for (profiler, routes) in [("heuristic", &task.routes.heuristic), ("onnx", &task.routes.onnx)] {
+        for want in [&routes.balanced, &routes.cheapest, &routes.cheapest75, &routes.quality] {
+            assert_eq!(want.pick.as_deref(), Some(opus), "{profiler}");
+            let ladder = expected_ladder(&task.text, want);
+            // Same rungs, Opus first, the rest in upstream's order.
+            assert_eq!(ladder[0], opus);
+            assert_eq!(ladder[1..], want.ladder.iter().filter(|id| *id != opus).cloned().collect::<Vec<_>>()[..]);
+            let pinned = if profiler == "onnx" {
+                ["claude-opus-5.5", "claude-haiku-5.5", "codex-gpt-6-luna"]
+            } else {
+                ["claude-opus-5.5", "claude-haiku-5.5", "grok-4.6"]
+            };
+            assert_eq!(ladder, ids(&pinned), "{profiler}");
+        }
+        // Every escalation follows a failed Opus, which the override leaves alone: upstream's ladder stands.
+        assert_eq!(routes.escalate[0].failed.as_deref(), Some(opus));
+        for want in &routes.escalate {
+            assert_eq!(expected_ladder(&task.text, want), want.ladder, "{profiler}");
+        }
+    }
+    // Non-visual fixtures keep upstream's ladder verbatim.
+    for (n, t) in fx.tasks.iter().enumerate().filter(|(n, _)| !visual.contains(n)) {
+        for want in [&t.routes.onnx.balanced, &t.routes.onnx.quality, &t.routes.heuristic.balanced] {
+            assert_eq!(expected_ladder(&t.text, want), want.ladder, "task {n}");
         }
     }
 }
@@ -207,7 +262,7 @@ fn check_routes(router: &Router, fx: &Fixture, pick: impl Fn(&FixtureRoutes) -> 
 #[test]
 fn catalog_loads_every_card() {
     let catalog = cards::catalog().unwrap();
-    assert_eq!(catalog.cards.len(), 171);
+    assert_eq!(catalog.cards.len(), 172);
     assert!(catalog.by_id(matcher::DEFAULT_CARD).is_some());
 }
 
@@ -228,6 +283,7 @@ fn resolves_pandacode_models() {
         (("codex", "gpt-6.2-sol", "GPT-6.2 Sol"), Some("codex-gpt-6.2-sol")),
         (("opencode", "openrouter/openai/gpt-6.2-sol", "GPT-6.2 Sol"), Some("codex-gpt-6.2-sol")),
         (("codex", "gpt-6.2-astra", "GPT-6.2 Astra"), Some("codex-gpt-6.2-astra")),
+        (("codex", "gpt-6.3-astra", "GPT-6.3 Astra"), Some("codex-gpt-6.3-astra")),
         (("codex", "gpt-5.6-terra", "GPT-5.6 Terra"), Some("codex-gpt-5.6-terra")),
         (("codex", "gpt-5.6-luna", "GPT-5.6 Luna"), Some("codex-gpt-5.6-luna")),
         (("codex", "default", "Default · GPT-6 Luna · Codex"), Some("codex-gpt-6-luna")),
@@ -382,10 +438,15 @@ fn onnx_routes_are_fast() {
 #[test]
 fn requires_tools_matches_python() {
     // Python (83e408c): format_input / HeuristicProfiler / OnnxProfiler on the same task.
-    let c = TaskContext { repo_languages: vec!["rust".into(), "typescript".into()], files_in_scope: Some(3), requires_tools: true };
+    let c = TaskContext {
+        repo_languages: vec!["rust".into(), "typescript".into()],
+        files_in_scope: Some(3),
+        requires_tools: true,
+        ..TaskContext::default()
+    };
     assert_eq!(format_input("  Fix bug ", &c), "[ctx] langs=rust,typescript files_in_scope=3 requires_tools\n[task] Fix bug");
     let text = "Fix the flaky test in queue.rs and run the suite";
-    let c = TaskContext { repo_languages: vec!["rust".into()], files_in_scope: Some(3), requires_tools: true };
+    let c = TaskContext { repo_languages: vec!["rust".into()], files_in_scope: Some(3), requires_tools: true, ..TaskContext::default() };
     close("heuristic needs_tools", heuristic::profile(text, &c).flags[profile::FLAG_NEEDS_TOOLS], 0.95, 1e-12);
     let Some(dir) = assets() else { return };
     let got = Router::load(&dir).unwrap().profile(text, &c).unwrap();
@@ -461,8 +522,37 @@ fn route_mid(pool: &[PoolModel], mode: Mode, failed: &[PoolModel], tiers: &Tiers
 }
 
 #[test]
+fn gpt_6_3_astra_has_its_own_vision_tool_card_and_never_borrows_another() {
+    let catalog = cards::catalog().unwrap();
+    let card = &catalog.cards[catalog.by_id("codex-gpt-6.3-astra").unwrap()];
+    assert_eq!((card.provider.as_str(), card.model.as_str()), ("codex", "gpt-6.3-astra"));
+    assert!(card.tools && card.vision && !card.local);
+    // Only GPT-6.3 Astra spellings reach the new card.
+    for (provider, model, name) in [
+        ("codex", "gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("opencode", "openrouter/openai/gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("codex", "default", "Default · GPT-6.3 Astra · Codex"),
+    ] {
+        assert_eq!(resolve_card(provider, model, name), Some("codex-gpt-6.3-astra"), "{provider} {model}");
+    }
+    // Older Astras, Opus, other GPT-6.3 variants and tiers never alias to it.
+    for (provider, model, want) in [
+        ("codex", "gpt-6.2-astra", Some("codex-gpt-6.2-astra")),
+        ("devin", "gpt-6-2-astra-medium", Some("codex-gpt-6.2-astra")),
+        ("devin", "gpt-6-astra-medium", Some("openrouter-gpt-6-astra")),
+        ("claude", "opus", Some("claude-opus-5.5")),
+        ("codex", "gpt-6.3-sol", None),
+        ("codex", "gpt-6.3-astra-mini", None),
+        ("codex", "gpt-6.3-astra-pro", None),
+        ("codex", "gpt-6.4-astra", None),
+    ] {
+        assert_eq!(resolve_card(provider, model, model), want, "{provider} {model}");
+    }
+}
+
+#[test]
 fn new_model_cards_are_rated_and_pickable_for_tool_tasks() {
-    for id in ["claude-fable-5.2", "codex-gpt-6.2-sol", "codex-gpt-6.2-astra", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
+    for id in ["claude-fable-5.2", "codex-gpt-6.2-sol", "codex-gpt-6.2-astra", "codex-gpt-6.3-astra", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
         for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
             let route = route_mid(&[card_model(id)], mode, &[], &Tiers::new());
             assert!(route.unrated.is_empty(), "{id} {mode:?}");
@@ -477,8 +567,9 @@ fn new_model_cards_are_rated_and_pickable_for_tool_tasks() {
 }
 
 fn check_newer_models_supersede_predecessors(router: &Router) {
-    let families: [(&str, &[&str]); 3] = [
+    let families: [(&str, &[&str]); 4] = [
         ("codex-gpt-6.2-sol", &["openrouter-gpt-6.1-sol", "openrouter-gpt-6-sol"]),
+        ("codex-gpt-6.3-astra", &["codex-gpt-6.2-astra", "openrouter-gpt-6-astra"]),
         ("codex-gpt-6.2-astra", &["openrouter-gpt-6-astra"]),
         ("claude-fable-5.2", &["claude-fable-5.1", "claude-fable-5"]),
     ];

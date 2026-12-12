@@ -176,3 +176,72 @@ test('typing resolves the prompt\'s styles once, not on every keystroke', async 
   await field.pressSequentially(' and more');
   await expectExact(field);
 });
+
+/* The running (non-team) composer hides the steer bar's Edit and Clear while the draft is empty and shows them on the
+ * first key. The bar keeps its height for the whole run, so that toggle must not move the real prompt (the native
+ * overlay sits over it) or Stop, at a true 420px form and a wide one. Runs are held open as in tests/steering.spec.ts. */
+for (const formWidth of [420, 804]) test(`a running ${formWidth}px composer keeps the prompt and Stop still from empty to the first key and back`, async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /switch\s*\(command\)\s*\{/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, `(window.__steerCalls ??= []).push({ command, args: structuredClone(args) });
+      if (command === 'send_message') { session(args.sessionId).status = 'running'; return; }
+      switch (command) {`) });
+  });
+  const field = await openComposer(page);
+  await field.fill('Build the feature');
+  await field.press('Enter');
+  const stop = page.getByRole('button', { name: 'Stop task', exact: true });
+  await expect(stop).toBeVisible();
+  await expect(field).toHaveValue('');
+  // #composer-area carries 30px of side padding around the form.
+  await page.locator('#composer-area').evaluate((el, width) => { el.style.width = `${width}px`; el.style.maxWidth = `${width}px`; }, formWidth + 60);
+  const form = page.locator('#composer');
+  await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().width)).toBe(formWidth);
+  await field.focus();
+  const edit = page.getByRole('button', { name: 'Edit draft', exact: true }), clear = page.getByRole('button', { name: 'Clear draft', exact: true });
+  const steer = page.getByRole('button', { name: 'Steer the running turn' });
+
+  const snapshot = () => page.evaluate(() => {
+    const box = (el: Element | null) => { const r = el!.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
+    const formEl = document.querySelector<HTMLElement>('#composer')!, prompt = document.querySelector<HTMLTextAreaElement>('#prompt')!;
+    const edge = formEl.getBoundingClientRect();
+    const controls = [...document.querySelectorAll<HTMLElement>('#composer .composer-steer-bar > button, #composer [data-action="stop"]')];
+    return {
+      prompt: box(prompt), stop: box(document.querySelector('#composer [data-action="stop"]')), bar: box(document.querySelector('#composer .composer-steer-bar')),
+      overflow: { form: formEl.scrollWidth - formEl.clientWidth, area: document.querySelector('#composer-area')!.scrollWidth - document.querySelector('#composer-area')!.clientWidth },
+      outside: controls.filter(c => { const r = c.getBoundingClientRect(); return r.left < edge.left - 0.5 || r.right > edge.right + 0.5 || r.top < edge.top - 0.5 || r.bottom > edge.bottom + 0.5; }).map(c => c.dataset.action),
+      focused: document.activeElement === prompt, caret: [prompt.selectionStart, prompt.selectionEnd], length: prompt.value.length,
+    };
+  });
+  const expectSettled = async (draft: string) => {
+    const shot = await snapshot();
+    expect(shot.focused, `prompt keeps focus with "${draft}"`).toBe(true);
+    expect(shot.caret, 'caret at the end of the draft').toEqual([draft.length, draft.length]);
+    expect(shot.overflow, 'no horizontal overflow').toEqual({ form: 0, area: 0 });
+    expect(shot.outside, 'steer controls and Stop stay inside the form').toEqual([]);
+    return shot;
+  };
+
+  await expect(edit).toBeHidden(); await expect(clear).toBeHidden();
+  await expect(steer).toHaveAttribute('aria-disabled', 'true');
+  const empty = await expectSettled('');
+  await page.keyboard.press('K');
+  await expect(field).toHaveValue('K');
+  await expect(edit).toBeVisible(); await expect(clear).toBeVisible();
+  await expect(steer).toHaveAttribute('aria-disabled', 'false');
+  const typed = await expectSettled('K');
+  await page.keyboard.press('Backspace');
+  await expect(field).toHaveValue('');
+  await expect(edit).toBeHidden(); await expect(clear).toBeHidden();
+  await expect(steer).toHaveAttribute('aria-disabled', 'true');
+  const cleared = await expectSettled('');
+  for (const [label, shot] of [['first key', typed], ['cleared again', cleared]] as const) {
+    expect(shot.prompt, `prompt bounds unchanged on ${label}`).toEqual(empty.prompt);
+    expect(shot.stop, `Stop bounds unchanged on ${label}`).toEqual(empty.stop);
+    expect(shot.bar, `steer bar bounds unchanged on ${label}`).toEqual(empty.bar);
+  }
+  // Nothing was steered or stopped.
+  expect(await page.evaluate(() => ((window as any).__steerCalls ?? []).filter((c: any) => c.command === 'steer_task' || c.command === 'stop_session').length)).toBe(0);
+});

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const window = globalThis.window = new EventTarget();
@@ -617,6 +619,7 @@ test('transcript replacements transfer visibility and release the old thread fai
       $: () => transcript, state, captureTools: () => new Map(), captureToolGroups: () => [],
       captureTurns: () => [], captureChangeCards: () => new Map(), captureAccountSwitches: () => [],
       readingTranscriptTool: () => false, releaseTranscriptHold() {}, unobserveStreamThought() {},
+      liveReplyToKeep: () => undefined,
       botThread: { noteThread() {}, welcomeHtml: () => 'bot welcome', decorateTranscript() {} },
       projectsListed: scenario.projectsListed ?? true, project: () => ({}), icon: () => '',
       newTaskView: () => true, botForThread: () => scenario.bot, isRunning: () => false,
@@ -911,7 +914,19 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
     removeAttribute: name => attrs.delete(name),
     hasAttribute: name => attrs.has(name),
   };
-  const runtimeEl = { dataset: { startedAt: String(startedAt) }, textContent: '0s', title: '' };
+  const taskTitle = 'Offline sync\nOrbit\nCodex · Running';
+  const taskTip = elapsed => `Offline sync\nOrbit · Codex · Running · ${elapsed}`;
+  const task = { title: taskTitle, dataset: { tip: taskTip('0s') }, ariaLabel: taskTip('0s') };
+  const runtimeEl = {
+    dataset: { startedAt: String(startedAt) }, textContent: '0s', title: 'Working for 0s',
+    closest: selector => selector === '.task-item' ? task : null,
+  };
+  const assertRuntimeLabels = elapsed => {
+    assert.equal(runtimeEl.title, `Working for ${elapsed}`);
+    assert.equal(task.ariaLabel, taskTip(elapsed));
+    assert.equal(task.dataset.tip, taskTip(elapsed));
+    assert.equal(task.title, taskTitle);
+  };
   const prevGetById = document.getElementById;
   const prevDocEl = document.documentElement;
   const prevActive = Object.getOwnPropertyDescriptor(document, 'activeElement');
@@ -1021,6 +1036,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   assert.equal(attrs.has('data-idle-shed'), false);
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(runtimeEl.textContent, '0s', 'typing wake defers synchronous .task-runtime DOM writes');
+  assertRuntimeLabels('0s');
   assert.equal(scheduled, 2);
   assert.equal(classes.has('nav-parked'), true, 'non-sidebar wake keeps #navigation parked');
 
@@ -1037,6 +1053,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   assert.equal(attrs.has('data-idle-shed'), false);
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(runtimeEl.textContent, '7s');
+  assertRuntimeLabels('7s');
 
   harness.shedThreadMemory(true);
   harness.wakeIdleShed({ immediate: false });
@@ -1044,18 +1061,39 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   harness.shedThreadMemory(true);
   assert.equal(timers.size, 0, 'a newer idle shed cancels the pending timer');
   assert.equal(attrs.has('data-idle-shed'), true);
+  now += 60_000;
   harness.wakeIdleShed();
   assert.equal(attrs.has('data-idle-shed'), false, 'a pointer wake is immediate');
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(classes.has('nav-parked'), true);
+  assert.equal(runtimeEl.textContent, '1m 7s');
+  assertRuntimeLabels('1m 7s');
 
   // When the open thread starts streaming, updateWorkTimer unparks automatically and idle shed does not park it.
   harness.shedThreadMemory(true);
   assert.equal(harness.stateFlags.workTimerParked, true);
+  now += 1000;
   state.streams.set('open', mkStream(now - 2000));
   harness.updateWorkTimer();
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(harness.stateFlags.hasTimer, true);
+  assert.equal(runtimeEl.textContent, '1m 8s');
+  assertRuntimeLabels('1m 8s');
   harness.shedThreadMemory(true);
   assert.equal(harness.stateFlags.workTimerParked, false, 'open streaming thread stays unparked');
+});
+
+test('native code never forces WebKit process suspension or re-arms it with a helper web view', async () => {
+  // A forced suspension makes WebKit hide the page until its next update: a blank window frame.
+  const { readdir } = await import('node:fs/promises');
+  const root = fileURLToPath(new URL('../src-tauri/src/', import.meta.url));
+  const files = (await readdir(root, { recursive: true })).filter(file => file.endsWith('.rs'));
+  assert.ok(files.includes(join('memory_release', 'macos.rs')), 'scans the idle memory release');
+  const suspension = /_processWillSuspend|_processDidResume/;
+  const helper = /_doAfterActivityStateUpdate|_setRelatedWebView/;
+  const hits = files.filter(file => {
+    const source = readFileSync(join(root, file), 'utf8');
+    return suspension.test(source) || (file.startsWith(`memory_release${sep}`) && helper.test(source));
+  });
+  assert.deepEqual(hits, []);
 });

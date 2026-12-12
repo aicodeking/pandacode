@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
+import { scrollTopUntil, settled } from './transcript-fixtures';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
 const separator = (page: Page) => page.getByRole('separator', { name: 'Resize sidebar', exact: true });
@@ -1009,8 +1010,7 @@ test('layout preferences close the thread pane so the inspector fills the main a
   await expect.poll(() => overflow(page)).toBe(0);
 });
 
-// A window drag restyles and reflows every transcript row per step; rows off screen skip that
-// work only while the size changes, then the thread lays out once at the settled width.
+// Far rows can skip layout even at rest. Watch a turn in the viewport through the resize instead.
 test.describe('window resize in a long thread', () => {
   const rows = Array.from({ length: 80 }, (_, index) => [
     { id: 5000 + index * 2, sessionId: 'session-1', role: 'user', content: `Question ${index}`, createdAt: index },
@@ -1024,20 +1024,28 @@ test.describe('window resize in a long thread', () => {
     });
     await open(page);
     await expect(page.locator('#transcript [data-message-id="5159"]')).toBeAttached();
+    await settled(page);
   }
-  const skipped = (page: Page) => page.locator('#transcript').evaluate(node => getComputedStyle(node.firstElementChild!).contentVisibility);
-  const settled = (page: Page) => expect(page.locator('#transcript')).not.toHaveAttribute('data-window-resizing');
+  async function resize(page: Page, replyId: number, widths: number[], height: number): Promise<void> {
+    const card = page.locator(`#transcript > .turn-card:has([data-message-id="${replyId}"])`);
+    await expect(card).toBeInViewport();
+    await expect(card).toHaveCSS('content-visibility', 'visible');
+    // A negative attribute check alone can pass before the browser delivers the first resize event.
+    const states = await card.evaluateHandle(node => {
+      const seen: string[] = [];
+      new MutationObserver(() => seen.push(getComputedStyle(node).contentVisibility))
+        .observe(node.parentElement!, { attributes: true, attributeFilter: ['data-window-resizing'] });
+      return seen;
+    });
+    for (const width of widths) await page.setViewportSize({ width, height });
+    await expect.poll(() => states.jsonValue()).toEqual(['auto', 'visible']);
+    await expect(page.locator('#transcript')).not.toHaveAttribute('data-window-resizing');
+    await settled(page);
+  }
 
   test('rows skip work only while the size changes, and a following thread stays pinned', async ({ page }) => {
     await openLong(page);
-    expect(await skipped(page)).toBe('visible');
-    await page.locator('#transcript').evaluate(node => {
-      const seen: string[] = (window as any).__rowStates = [];
-      new MutationObserver(() => seen.push(getComputedStyle(node.firstElementChild!).contentVisibility)).observe(node, { attributes: true, attributeFilter: ['data-window-resizing'] });
-    });
-    await page.setViewportSize({ width: 1200, height: 900 });
-    await expect.poll(() => page.evaluate(() => (window as any).__rowStates)).toEqual(['auto', 'visible']);
-    await settled(page);
+    await resize(page, 5157, [1200], 900);
     const gap = await page.locator('#transcript').evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight);
     expect(gap).toBeLessThanOrEqual(2);
     // A resize event with no size change (the sidebar's layout notification) is not a window drag.
@@ -1047,13 +1055,19 @@ test.describe('window resize in a long thread', () => {
 
   test('a reader scrolled up keeps their place when the width settles', async ({ page }) => {
     await openLong(page);
+    // Opening draws just the tail. Bring the middle turn into the window before placing the reader.
+    await scrollTopUntil(page, '#transcript', 'Question 40');
+    await settled(page);
     const row = page.locator('#transcript [data-message-id="5081"]');
     await row.evaluate(node => { const scroller = document.querySelector('#transcript')!; scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 120; });
     await page.locator('#transcript').dispatchEvent('wheel', { deltaY: -10 });
-    const before = await row.evaluate(node => node.getBoundingClientRect().top);
-    for (const width of [1300, 1100, 1000]) await page.setViewportSize({ width, height: 940 });
     await settled(page);
-    const after = await row.evaluate(node => node.getBoundingClientRect().top);
-    expect(Math.abs(after - before)).toBeLessThanOrEqual(2);
+    const before = (await row.boundingBox())!;
+    const top = (await page.locator('#transcript').boundingBox())!.y;
+    expect(Math.abs(before.y - top - 120)).toBeLessThanOrEqual(2);
+    await resize(page, 5081, [1300, 1100, 1000], 940);
+    const after = (await row.boundingBox())!;
+    expect(after.height).toBeGreaterThan(before.height);
+    expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(2);
   });
 });

@@ -115,6 +115,8 @@ pub(crate) struct SyncState {
     pub style: Option<SyncStyle>,
     /// How long new `style` colours fade in, in ms, so AppKit fades with the page's flat-look fade.
     pub fade_ms: Option<f64>,
+    /// Tags a page merge; echoed back as `mergeId` once its text is applied.
+    pub merge_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -153,6 +155,8 @@ pub(crate) struct HideResult {
     pub rev: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tab_forwarded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -198,6 +202,17 @@ impl HideResult {
 #[cfg(any(target_os = "macos", test))]
 fn should_apply_text(base_rev: Option<u64>, rev: u64, force_text: bool, composing: bool) -> bool {
     !composing && (force_text || base_rev == Some(rev))
+}
+
+/// The merge the editor text last accepted: a tagged text sync claims its ID, an untagged one
+/// clears it, and anything not applied (refused, IME, geometry only) keeps the current one.
+#[cfg(any(target_os = "macos", test))]
+fn applied_merge_id(current: Option<u64>, applied: bool, state: &SyncState) -> Option<u64> {
+    if applied && state.text.is_some() {
+        state.merge_id
+    } else {
+        current
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -417,6 +432,8 @@ mod macos {
         #[serde(skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
         rev: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        merge_id: Option<u64>,
     }
 
     impl Action {
@@ -430,6 +447,7 @@ mod macos {
                 steer: Some(steer),
                 paths: None,
                 rev: snapshot.rev,
+                merge_id: snapshot.merge_id,
             }
         }
     }
@@ -440,6 +458,32 @@ mod macos {
         #[serde(flatten)]
         snapshot: HideResult,
         reason: &'static str,
+        /// The explicit takeover this editor last made, so the page can drop a stale blur.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activation_id: Option<String>,
+    }
+
+    #[test]
+    fn native_composer_blur_echoes_only_a_known_activation() {
+        let blur = |activation_id: Option<&str>| Blur {
+            snapshot: HideResult {
+                text: "hello world".into(),
+                selection_start: 11,
+                selection_end: 11,
+                rev: 5,
+                tab_forwarded: false,
+                merge_id: None,
+            },
+            reason: "resign",
+            activation_id: activation_id.map(String::from),
+        };
+        let base = serde_json::json!({
+            "text": "hello world", "selectionStart": 11, "selectionEnd": 11, "rev": 5, "reason": "resign"
+        });
+        assert_eq!(serde_json::to_value(blur(None)).unwrap(), base);
+        let mut tagged = base;
+        tagged["activationId"] = "activation-2".into();
+        assert_eq!(serde_json::to_value(blur(Some("activation-2"))).unwrap(), tagged);
     }
 
     #[test]
@@ -451,6 +495,7 @@ mod macos {
             steer: None,
             paths: None,
             rev: 1,
+            merge_id: None,
         };
         assert_eq!(
             serde_json::to_value(action).unwrap(),
@@ -473,6 +518,8 @@ mod macos {
         placeholder_drawn: Cell<bool>,
         caret_height: Cell<Option<f64>>,
         padding: Cell<Padding>,
+        merge_id: Cell<Option<u64>>,
+        activation_id: RefCell<Option<String>>,
     }
 
     #[derive(Clone, Copy, Default)]
@@ -702,6 +749,8 @@ mod macos {
                 placeholder_drawn: Cell::new(false),
                 caret_height: Cell::new(None),
                 padding: Cell::default(),
+                merge_id: Cell::new(None),
+                activation_id: RefCell::new(None),
             });
             // SAFETY: The Rust ivars are initialized before AppKit's frame initializer.
             // Optional input traits take NSInteger and are runtime-gated.
@@ -806,6 +855,7 @@ mod macos {
                 selection_end: range.location.saturating_add(range.length).min(length),
                 rev: self.ivars().rev.get(),
                 tab_forwarded: false,
+                merge_id: self.ivars().merge_id.get(),
             };
             snapshot.normalize_line_endings();
             snapshot
@@ -878,6 +928,7 @@ mod macos {
                 Blur {
                     snapshot: self.snapshot(),
                     reason,
+                    activation_id: self.ivars().activation_id.borrow().clone(),
                 },
             );
         }
@@ -897,6 +948,7 @@ mod macos {
                     steer: None,
                     paths,
                     rev: self.ivars().rev.get(),
+                    merge_id: None,
                 },
             );
         }
@@ -1330,6 +1382,15 @@ mod macos {
         assert_eq!(serde_json::to_value(action).unwrap(), serde_json::json!({
             "action": "submit", "text": "fresh draft", "steer": true, "rev": 2
         }));
+        let merged = Action::submit(false, || {}, || HideResult {
+            text: "go go!! file.txt".into(),
+            rev: 4,
+            merge_id: Some(7),
+            ..HideResult::default()
+        });
+        assert_eq!(serde_json::to_value(merged).unwrap(), serde_json::json!({
+            "action": "submit", "text": "go go!! file.txt", "steer": false, "rev": 4, "mergeId": 7
+        }));
     }
 
     fn modifiers(event: &NSEvent) -> NSEventModifierFlags {
@@ -1671,6 +1732,25 @@ mod macos {
         SyncResult { rev, ..SyncResult::default() }
     }
 
+    /// Only an explicit takeover (`activationId`) may give the editor focus. Any other update
+    /// reaches an editor AppKit still owns, or arrives late after it resigned (window blur,
+    /// focus moved): that one must not unhide, write or refocus the parked editor.
+    fn may_update_editor(explicit_activation: bool, editor_active: bool, editor_first_responder: bool) -> bool {
+        explicit_activation || (editor_active && editor_first_responder)
+    }
+
+    /// Parks the editor for a refused update. A late update gets AppKit's last text, revision
+    /// and accepted merge, so a reply that beats the blur event still carries the final keys.
+    /// A refused fresh takeover gets only the revision: an old overlay's text is not news.
+    fn refuse(key: usize, late_update: bool) -> SyncResult {
+        let result = inactive(key);
+        let snapshot = overlay(key).filter(|_| late_update).map(|overlay| Change {
+            snapshot: overlay.editor.snapshot(),
+            composing: overlay.editor.hasMarkedText(),
+        });
+        SyncResult { snapshot, ..result }
+    }
+
     pub(crate) fn window_blurred(key: usize) {
         cancel_activation(key);
         if let Some(overlay) = overlay(key) {
@@ -1766,17 +1846,24 @@ mod macos {
             let _ = send.send(Ok(inactive(key)));
             return;
         }
+        let explicit_activation = state.activation_id.is_some();
+        let (editor_active, editor_first_responder) = overlay(key).map_or((false, false), |overlay| {
+            (overlay.editor.ivars().active.get(), overlay.editor.is_first_responder())
+        });
+        if !may_update_editor(explicit_activation, editor_active, editor_first_responder) {
+            let _ = send.send(Ok(refuse(key, true)));
+            return;
+        }
         // SAFETY: Tauri supplies a live WKWebView in this main-thread callback.
         let Some(webview) = (unsafe { Retained::retain(platform.inner().cast::<WKWebView>()) }) else {
             let _ = send.send(Err("Webview is unavailable.".into()));
             return;
         };
-        let editor_is_first_responder = overlay(key).is_some_and(|overlay| overlay.editor.is_first_responder());
-        let sync_has_marked_text = !editor_is_first_responder
+        let sync_has_marked_text = !editor_first_responder
             && webview.respondsToSelector(sel!(hasMarkedText))
             // SAFETY: This is NSTextInputClient's no-argument BOOL getter, checked above.
             && unsafe { msg_send![&*webview, hasMarkedText] };
-        let supports_async_marked_text = !editor_is_first_responder
+        let supports_async_marked_text = !editor_first_responder
             && !sync_has_marked_text
             && webview.respondsToSelector(sel!(hasMarkedTextWithCompletionHandler:));
         let recent_web_key_down = supports_async_marked_text
@@ -1784,7 +1871,7 @@ mod macos {
             && recent_web_key_down(LAST_WEB_KEY_DOWN.get(), Instant::now());
         let state_has_text = state.text.as_deref().is_some_and(|text| !text.is_empty());
         match marked_text_decision(
-            editor_is_first_responder,
+            editor_first_responder,
             sync_has_marked_text,
             supports_async_marked_text,
             monitor_ready,
@@ -1923,6 +2010,39 @@ mod macos {
     }
 
     #[test]
+    fn only_an_explicit_takeover_or_the_live_editor_accepts_an_update() {
+        // (explicit activationId, editor active, editor first responder) -> may update
+        for (explicit, active, first_responder, expected) in [
+            (true, false, false, true),   // initial takeover
+            (true, true, true, true),     // takeover reply to a live editor
+            (true, true, false, true),    // explicit reactivation after a resign
+            (false, true, true, true),    // layout or text sync while AppKit types
+            (false, false, false, false), // held layout sync after blur resigned the editor
+            (false, true, false, false),  // resigned before resignFirstResponder cleared `active`
+            (false, false, true, false),  // parked, then refocused by someone else
+        ] {
+            assert_eq!(
+                may_update_editor(explicit, active, first_responder),
+                expected,
+                "explicit {explicit}, active {active}, first responder {first_responder}",
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_update_without_an_overlay_reports_only_the_saved_revision() {
+        let key = 3;
+        save_revision(key, 5);
+        for late in [true, false] {
+            let result = refuse(key, late);
+            assert_eq!(result.rev, 5);
+            assert!(!result.active);
+            assert!(result.snapshot.is_none() && result.conflict.is_none() && !result.composing);
+        }
+        destroy(key);
+    }
+
+    #[test]
     fn hide_rejects_a_matching_activation_even_if_it_arrives_first() {
         let key = 1;
         hide(key, false, Some("activation-1".into()), None);
@@ -1947,7 +2067,7 @@ mod macos {
             .rect
             .and_then(|rect| rect.in_content_view(zoom, bounds.size.height, root.isFlipped()));
         let Some(rect) = rect.filter(|_| window.isKeyWindow()) else {
-            return Ok(inactive(key));
+            return Ok(refuse(key, state.activation_id.is_none()));
         };
         let overlay = if let Some(existing) = overlay(key) {
             existing
@@ -1999,6 +2119,8 @@ mod macos {
         let reconciled =
             reconcile_submitted_clear(&mut state, before, editor.hasMarkedText(), || editor.snapshot());
         let applied = editor.sync_text(&state);
+        let merge_id = &editor.ivars().merge_id;
+        merge_id.set(applied_merge_id(merge_id.get(), applied, &state));
         if state.reset_undo && !editor.hasMarkedText() {
             editor.reset_undo();
         }
@@ -2017,6 +2139,9 @@ mod macos {
         let active = editor.is_first_responder()
             || (window.makeFirstResponder(Some(&**editor)) && editor.is_first_responder());
         editor.ivars().active.set(active);
+        if let Some(id) = state.activation_id.as_ref().filter(|_| active) {
+            editor.ivars().activation_id.replace(Some(id.clone()));
+        }
         if !active {
             overlay.scroll.setHidden(true);
         }
@@ -2238,6 +2363,43 @@ mod tests {
         ));
         assert_eq!(state.text.as_deref(), Some("replacement"));
         assert_eq!(state.selection_end, Some(11));
+    }
+
+    #[test]
+    fn merge_id_is_claimed_only_by_an_applied_text_sync() {
+        let state = |value| serde_json::from_value::<SyncState>(value).unwrap();
+        let tagged =
+            state(serde_json::json!({"active": true, "text": "go go!! file.txt", "mergeId": 3}));
+        let untagged =
+            state(serde_json::json!({"active": true, "text": "plain", "forceText": true}));
+        let geometry = state(serde_json::json!({"active": true, "mergeId": 4}));
+        assert_eq!(tagged.merge_id, Some(3));
+        assert_eq!(untagged.merge_id, None);
+
+        assert_eq!(applied_merge_id(Some(1), true, &tagged), Some(3));
+        // Refused by AppKit (stale base or IME): the earlier acknowledgement stands.
+        assert_eq!(applied_merge_id(Some(1), false, &tagged), Some(1));
+        assert_eq!(applied_merge_id(None, false, &tagged), None);
+        assert_eq!(applied_merge_id(Some(3), true, &untagged), None);
+        assert_eq!(applied_merge_id(Some(3), false, &untagged), Some(3));
+        assert_eq!(applied_merge_id(Some(3), true, &geometry), Some(3));
+
+        let snapshot = |merge_id| HideResult {
+            text: "a".into(),
+            rev: 2,
+            merge_id,
+            ..HideResult::default()
+        };
+        assert_eq!(
+            serde_json::to_value(snapshot(None)).unwrap(),
+            serde_json::json!({"text": "a", "selectionStart": 0, "selectionEnd": 0, "rev": 2})
+        );
+        assert_eq!(serde_json::to_value(snapshot(Some(3))).unwrap()["mergeId"], 3);
+        let change = Change {
+            snapshot: snapshot(Some(3)),
+            composing: false,
+        };
+        assert_eq!(serde_json::to_value(change).unwrap()["mergeId"], 3);
     }
 
     #[test]

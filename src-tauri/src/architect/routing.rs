@@ -31,6 +31,9 @@ pub(crate) struct AutoRoute {
     failed: Vec<PoolModel>,
     /// The ladder entry diversity chose in place of the usual opener.
     pinned: Option<Routed>,
+    /// The policy enforces a visual preference (Astra, else Opus) and put it first on the ladder:
+    /// a fresh route opens on it in every mode, Cheap's minimum included.
+    visual: bool,
     /// Usable unrated roster profile chosen for Design Mode diversity on a named team (`roster_only`)
     /// when all rated roster models are already taken.
     roster_pin: Option<WorkerProfile>,
@@ -166,11 +169,20 @@ pub(crate) struct Reviewers {
     design_taken: Vec<(String, String)>,
     design_prior: Vec<(String, String)>,
     design_last_round: Vec<(String, String)>,
+    /// Keys of design work: an explicit `designPhase`, a replacement inheriting a Design Mode seat,
+    /// or a visual assignment name. The policy prefers its visual pick for them.
+    pub(super) design_work: HashSet<String>,
 }
 pub(super) fn reviewers(team: &TeamSnapshot, args: &Value) -> Reviewers {
     let mut out = Reviewers::default();
     let default = by_default(&team.config);
     let design_on = team.config.design_mode.is_some();
+    for a in args["assignments"].as_array().into_iter().flatten() {
+        let inherits = a["replaces"].as_str().is_some_and(|id| team.workers.iter().any(|w| w.id == id && w.design.is_some()));
+        if a["designPhase"].is_string() || inherits || a["name"].as_str().is_some_and(crate::panda_router::is_visual_work) {
+            out.design_work.extend(a["key"].as_str().map(String::from));
+        }
+    }
     if let Some(config) = team.config.design_mode.as_ref() {
         let current_round = super::design_mode::active_diversity_round(team, config);
         for w in &team.workers {
@@ -273,10 +285,10 @@ pub(super) async fn team_context_state(
 }
 
 /// Worker assignments run as tool-using coding agents in the team's checkout.
-fn job(text: &str, files: usize, langs: &[String], failed: Vec<PoolModel>) -> Job {
+fn job(text: &str, files: usize, langs: &[String], failed: Vec<PoolModel>, design_work: bool) -> Job {
     let text: String = text.chars().take(MAX_TASK_TEXT).collect();
     let files_in_scope = (files > 0).then(|| files.min(u32::MAX as usize) as u32);
-    Job { text, ctx: TaskContext { files_in_scope, repo_languages: langs.to_vec(), requires_tools: true }, failed }
+    Job { text, ctx: TaskContext { files_in_scope, repo_languages: langs.to_vec(), requires_tools: true, design_work }, failed }
 }
 
 /// Whether a dispatch may ask for any routed worker (`default`: routing is on), so plain dispatches
@@ -286,8 +298,9 @@ pub(super) fn has_auto(args: &Value, default: bool) -> bool {
 }
 
 /// Keys and jobs for this dispatch's routed assignments (`by_default`: unchosen ones too); one that
-/// `replaces` a worker escalates past every model whose result failed that assignment.
-pub(super) fn auto_jobs(args: &Value, langs: &[String], chains: &Chains, default: bool) -> (Vec<String>, Vec<Job>) {
+/// `replaces` a worker escalates past every model whose result failed that assignment. `design` holds
+/// the design-work keys (`Reviewers::design_work`).
+pub(super) fn auto_jobs(args: &Value, langs: &[String], chains: &Chains, default: bool, design: &HashSet<String>) -> (Vec<String>, Vec<Job>) {
     args["assignments"]
         .as_array()
         .into_iter()
@@ -296,7 +309,8 @@ pub(super) fn auto_jobs(args: &Value, langs: &[String], chains: &Chains, default
         .filter_map(|a| {
             let files = a["files"].as_array().map_or(0, Vec::len);
             let failed = a["replaces"].as_str().and_then(|id| chains.get(id)).cloned().unwrap_or_default();
-            Some((a["key"].as_str()?.to_string(), job(a["prompt"].as_str()?, files, langs, failed)))
+            let key = a["key"].as_str()?;
+            Some((key.to_string(), job(a["prompt"].as_str()?, files, langs, failed, design.contains(key))))
         })
         .unzip()
 }
@@ -307,7 +321,7 @@ pub(super) fn auto_from(keys: Vec<String>, routes: Option<std::result::Result<Ve
             .into_iter()
             .zip(routes)
             .map(|(key, r)| {
-                let route = AutoRoute { pick: r.pick, ladder: r.ladder, mode, decided_by: r.decided_by, failed: r.failed, pinned: None, roster_pin: None, difficulty: r.difficulty, category: r.category, profiler: r.profiler };
+                let route = AutoRoute { pick: r.pick, ladder: r.ladder, mode, decided_by: r.decided_by, failed: r.failed, pinned: None, visual: r.visual_preference, roster_pin: None, difficulty: r.difficulty, category: r.category, profiler: r.profiler };
                 (key, Ok(route))
             })
             .collect(),
@@ -341,7 +355,7 @@ where
     F: FnMut(Vec<PoolModel>, Vec<Job>) -> Fut,
     Fut: std::future::Future<Output = Option<std::result::Result<Vec<Route>, String>>>,
 {
-    let (keys, jobs) = auto_jobs(args, langs, chains, by_default(config));
+    let (keys, jobs) = auto_jobs(args, langs, chains, by_default(config), &reviewers.design_work);
     if keys.is_empty() {
         return AutoRoutes::default();
     }
@@ -401,7 +415,10 @@ where
         let (earlier, chosen) = taken.split_at_mut(prior_count);
         let [chosen] = chosen else { continue };
         let current = priority_of(earlier, &chosen.0, &chosen.1);
-        if current == 0 {
+        // The visual pick opens each round once, even if an earlier round used it.
+        let visual_kept = matches!(routes.get(key), Some(Ok(r)) if r.visual && r.failed.is_empty()
+            && r.ladder.first().is_some_and(|m| m.provider == chosen.0 && m.model == chosen.1));
+        if current == 0 || (visual_kept && current < 3) {
             continue;
         }
         // The ordinary ladder only holds three rungs. Prefer a fresh model from the rated
@@ -414,7 +431,7 @@ where
                 .collect();
             let Some(prompt) = assignment["prompt"].as_str() else { continue };
             let files = assignment["files"].as_array().map_or(0, Vec::len);
-            let fallback = route_jobs(unused, vec![job(prompt, files, langs, vec![])]).await;
+            let fallback = route_jobs(unused, vec![job(prompt, files, langs, vec![], reviewers.design_work.contains(key))]).await;
             if let Some(Ok(route)) = auto_from(vec![key.clone()], fallback, mode).remove(key) {
                 if let Some(pick) = opener(&route).or(route.pick.as_ref()) {
                     *chosen = (pick.provider.clone(), pick.model.clone());
@@ -446,12 +463,14 @@ where
     routes
 }
 
-/// The rung a route opens on: Cheap keeps its contract (it must clear the minimum lower bound, else
-/// the policy pick), Best and escalations take the policy's pick, and others take the first rung.
-fn opening_rung<'a>(pinned: Option<&'a Routed>, failed: &[PoolModel], mode: Mode, ladder: &'a [Routed]) -> Option<&'a Routed> {
+/// The rung a route opens on: an enforced visual preference opens on its first rung in every mode;
+/// Cheap keeps its contract (it must clear the minimum lower bound, else the policy pick), Best and
+/// escalations take the policy's pick, and others take the first rung.
+fn opening_rung<'a>(pinned: Option<&'a Routed>, failed: &[PoolModel], mode: Mode, ladder: &'a [Routed], visual: bool) -> Option<&'a Routed> {
     match mode {
         _ if pinned.is_some() => pinned,
         _ if !failed.is_empty() => None,
+        _ if visual => ladder.first(),
         Mode::Quality => None,
         Mode::Cheapest => ladder.iter().find(|m| m.p_success_lower >= model_routing::min_p()),
         _ => ladder.first(),
@@ -460,20 +479,24 @@ fn opening_rung<'a>(pinned: Option<&'a Routed>, failed: &[PoolModel], mode: Mode
 
 /// A council of one model is weak: a reviewer whose pick repeats a provider and model an earlier
 /// reviewer in this batch took moves to the next unused entry of its ladder, and keeps the duplicate
-/// if there is none. Weaker rungs come last, only where the route could open on them: never below
-/// Cheap's minimum, and never for an escalation. `reviewers` are the batch's Council keys in order;
+/// if there is none. Weaker rungs come last. A fresh visual round uses an unused rung below
+/// Cheap's minimum only if no unused qualifying rung remains. `reviewers` are the batch's Council keys in order;
 /// other routes are untouched.
 pub(super) fn diversify(reviewers: &[String], mut taken: Vec<(String, String)>, routes: &mut AutoRoutes) {
     for key in reviewers {
         let Some(Ok(route)) = routes.get_mut(key) else { continue };
-        let Some(current) = opening_rung(None, &route.failed, route.mode, &route.ladder).or(route.pick.as_ref()).cloned() else { continue };
+        let Some(current) = opening_rung(None, &route.failed, route.mode, &route.ladder, route.visual).or(route.pick.as_ref()).cloned() else { continue };
         let free = |m: &&Routed| !taken.iter().any(|(provider, model)| *provider == m.provider && *model == m.model);
         let mut chosen = current.clone();
         if !free(&&current) {
             let at = route.ladder.iter().position(|m| m.card_id == current.card_id).map_or(0, |i| i + 1);
             let earlier = if route.failed.is_empty() { &route.ladder[..at] } else { &[] };
             let opens = |m: &&Routed| route.mode != Mode::Cheapest || m.p_success_lower >= model_routing::min_p();
-            if let Some(next) = route.ladder[at..].iter().chain(earlier).filter(opens).find(free) {
+            let candidates = || route.ladder[at..].iter().chain(earlier);
+            let next = candidates().filter(opens).find(free).or_else(|| {
+                if route.visual && route.failed.is_empty() { candidates().find(free) } else { None }
+            });
+            if let Some(next) = next {
                 chosen = next.clone();
                 route.pinned = Some(next.clone());
             }
@@ -505,7 +528,7 @@ pub(super) fn diversify_design(
         let Some(Ok(route)) = routes.get_mut(key) else {
             continue;
         };
-        let Some(current) = opening_rung(None, &route.failed, route.mode, &route.ladder)
+        let Some(current) = opening_rung(None, &route.failed, route.mode, &route.ladder, route.visual)
             .or(route.pick.as_ref())
             .cloned()
         else {
@@ -524,7 +547,13 @@ pub(super) fn diversify_design(
         let candidates = || std::iter::once(&current)
             .chain(route.ladder[at..].iter())
             .chain(earlier.iter());
+        // An enforced visual pick takes the round's first free seat, whatever earlier rounds used.
+        let visual = route.visual && route.failed.is_empty();
+        let preferred = |m: &Routed| visual && m.card_id == current.card_id && !same_model(taken, m);
         let preference = |m: &Routed| {
+            if preferred(m) {
+                return Some(0);
+            }
             if !same_model(taken, m) {
                 return Some(if !same_model(prior, m) { 0 } else if !same_model(last_round, m) { 1 } else { 2 });
             }
@@ -536,7 +565,7 @@ pub(super) fn diversify_design(
         let cheapest = route.mode == Mode::Cheapest;
         let min_p = model_routing::min_p();
         let pick = candidates()
-            .filter(|m| !cheapest || m.p_success_lower >= min_p)
+            .filter(|m| !cheapest || m.p_success_lower >= min_p || preferred(m))
             .filter_map(|m| Some((preference(m)?, m)))
             .min_by_key(|(priority, _)| *priority)
             .map(|(_, m)| m)
@@ -575,7 +604,7 @@ pub(super) fn usable(profile: &WorkerProfile) -> bool {
 /// opener must clear the minimum lower bound, else the policy pick); Best mode and escalations take
 /// the policy's pick.
 fn opener(route: &AutoRoute) -> Option<&Routed> {
-    opening_rung(route.pinned.as_ref(), &route.failed, route.mode, &route.ladder)
+    opening_rung(route.pinned.as_ref(), &route.failed, route.mode, &route.ladder, route.visual)
 }
 
 /// The harness an assignment will run on, before staffing it, so only that catalog is looked up.
@@ -722,7 +751,7 @@ pub(super) fn route_request(config: &TeamConfig, langs: &[String], args: Value) 
                 PoolModel { provider: f.provider, model: f.model, name }
             })
             .collect();
-        jobs.push(job(&task.text, task.files.unwrap_or(0) as usize, langs, failed));
+        jobs.push(job(&task.text, task.files.unwrap_or(0) as usize, langs, failed, false));
     }
     Ok((pool, jobs, args.mode))
 }
@@ -795,7 +824,7 @@ mod council_diversity_tests {
         Routed { provider: provider.into(), model: model.into(), name: model.into(), card_id: format!("{provider}/{model}"), p_success: 0.9, p_success_lower: 0.9, est_cost_usd: 0.0, expected_cost_usd: 0.0, est_latency_ms: 0.0, tier: None, tier_p: None }
     }
     fn route(mode: Mode, pick: Routed, ladder: Vec<Routed>) -> std::result::Result<AutoRoute, &'static str> {
-        Ok(AutoRoute { pick: Some(pick), ladder, mode, decided_by: "policy".into(), failed: vec![], pinned: None, roster_pin: None, difficulty: 1, category: "code".into(), profiler: "heuristic" })
+        Ok(AutoRoute { pick: Some(pick), ladder, mode, decided_by: "policy".into(), failed: vec![], pinned: None, visual: false, roster_pin: None, difficulty: 1, category: "code".into(), profiler: "heuristic" })
     }
     fn pinned(routes: &AutoRoutes, key: &str) -> Option<String> {
         routes[key].as_ref().unwrap().pinned.as_ref().map(|m| m.card_id.clone())
@@ -889,7 +918,7 @@ mod council_diversity_tests {
         routes.insert("r2".to_string(), route(Mode::Balanced, rung("codex", "1"), ladder));
         diversify_all(&keys(&["r1", "r2"]), &mut routes);
         let route = routes["r2"].as_ref().unwrap();
-        let open = opening_rung(route.pinned.as_ref(), &route.failed, route.mode, &route.ladder).unwrap();
+        let open = opening_rung(route.pinned.as_ref(), &route.failed, route.mode, &route.ladder, route.visual).unwrap();
         assert_eq!((open.provider.as_str(), open.model.as_str()), ("claude", "2"));
     }
 
@@ -983,6 +1012,7 @@ mod design_mode_diversity_tests {
             decided_by: "policy".into(),
             failed: vec![],
             pinned: None,
+            visual: false,
             roster_pin: None,
             difficulty: 1,
             category: "code".into(),
@@ -991,7 +1021,7 @@ mod design_mode_diversity_tests {
     }
     fn effective(routes: &AutoRoutes, key: &str) -> String {
         let r = routes[key].as_ref().unwrap();
-        opening_rung(r.pinned.as_ref(), &r.failed, r.mode, &r.ladder)
+        opening_rung(r.pinned.as_ref(), &r.failed, r.mode, &r.ladder, r.visual)
             .or(r.pick.as_ref())
             .unwrap()
             .card_id
@@ -1568,6 +1598,7 @@ mod design_mode_diversity_tests {
                             category: "ui".into(),
                             profiler: "heuristic",
                             latency_ms: 1.0,
+                            visual_preference: false,
                         }]))
                     } else {
                         assert!(
@@ -1587,6 +1618,7 @@ mod design_mode_diversity_tests {
                             category: "ui".into(),
                             profiler: "heuristic",
                             latency_ms: 1.0,
+                            visual_preference: false,
                         }]))
                     }
                 }
@@ -1597,5 +1629,137 @@ mod design_mode_diversity_tests {
             "codex/gpt-6-luna",
             "replacement of error/timeout-failed worker (empty chain) must diversify via rated-pool fallback"
         );
+    }
+
+    fn visual(mode: Mode, ladder: Vec<Routed>) -> std::result::Result<AutoRoute, &'static str> {
+        let mut r = route(mode, ladder[0].clone(), ladder).unwrap();
+        r.visual = true;
+        Ok(r)
+    }
+    fn policy_route(ladder: Vec<Routed>, visual_preference: bool) -> Route {
+        Route {
+            pick: Some(ladder[0].clone()),
+            ranking: ladder.clone(),
+            ladder,
+            decided_by: "policy:balanced".into(),
+            failed: vec![],
+            distribution: vec![],
+            unrated: vec![],
+            difficulty: 4,
+            category: "ui_frontend".into(),
+            profiler: "heuristic",
+            latency_ms: 1.0,
+            visual_preference,
+        }
+    }
+
+    #[test]
+    fn astra_visual_route_opens_on_its_first_rung_in_every_mode_but_not_on_escalation() {
+        let min_p = model_routing::min_p();
+        // Astra below Cheap's minimum still opens a visual route; the same ladder without the
+        // preference keeps Cheap's contract.
+        let ladder = vec![rung("codex", "gpt-6.3-astra", min_p * 0.5), rung("claude", "haiku", min_p + 0.1)];
+        for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+            let mut routes = AutoRoutes::new();
+            routes.insert("v".into(), visual(mode, ladder.clone()));
+            assert_eq!(effective(&routes, "v"), "codex/gpt-6.3-astra", "{mode:?}");
+        }
+        let mut plain = AutoRoutes::new();
+        plain.insert("p".into(), route(Mode::Cheapest, ladder[0].clone(), ladder.clone()));
+        assert_eq!(effective(&plain, "p"), "claude/haiku", "non-visual Cheap keeps its minimum");
+        // An escalation takes the policy's pick (the failed model is already out of its ladder).
+        let mut esc = visual(Mode::Cheapest, ladder.clone()).unwrap();
+        esc.failed = vec![PoolModel { provider: "codex".into(), model: "gpt-6.3-astra".into(), name: "Astra".into() }];
+        esc.pick = Some(ladder[1].clone());
+        assert!(opener(&esc).is_none());
+        // Council: the first seat takes the visual pick, the next one diversifies within Cheap's minimum.
+        let council = [rung("codex", "gpt-6.3-astra", min_p * 0.5), rung("claude", "opus", min_p * 0.6), rung("claude", "haiku", min_p + 0.1)];
+        let mut routes = AutoRoutes::new();
+        for k in ["r1", "r2", "r3"] {
+            routes.insert(k.into(), visual(Mode::Cheapest, council.to_vec()));
+        }
+        diversify(&keys(&["r1", "r2", "r3"]), vec![], &mut routes);
+        assert_eq!(effective(&routes, "r1"), "codex/gpt-6.3-astra");
+        assert_eq!(effective(&routes, "r2"), "claude/haiku");
+        assert_eq!(effective(&routes, "r3"), "claude/opus");
+    }
+
+    #[test]
+    fn astra_takes_the_first_design_seat_every_round_and_other_seats_stay_distinct() {
+        let min_p = model_routing::min_p();
+        let ladder = vec![
+            rung("codex", "gpt-6.3-astra", min_p * 0.5),
+            rung("claude", "opus", min_p + 0.2),
+            rung("claude", "sonnet", min_p + 0.1),
+            rung("codex", "gpt-6-luna", min_p + 0.1),
+        ];
+        // Round 2: Astra and Opus ran in round 1, yet Astra still opens this round; the other seats
+        // prefer models no round used, then the one absent from the last round.
+        let prior = vec![("codex".to_string(), "gpt-6.3-astra".to_string()), ("claude".to_string(), "opus".to_string())];
+        for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+            let mut routes = AutoRoutes::new();
+            for k in ["v1", "v2", "v3", "v4"] {
+                routes.insert(k.into(), visual(mode, ladder.clone()));
+            }
+            let mut taken = vec![];
+            diversify_design(&keys(&["v1", "v2", "v3", "v4"]), &mut taken, &prior, &prior, &mut routes);
+            let seats: Vec<_> = ["v1", "v2", "v3", "v4"].iter().map(|k| effective(&routes, k)).collect();
+            assert_eq!(seats[0], "codex/gpt-6.3-astra", "{mode:?}");
+            assert_eq!(seats.iter().collect::<HashSet<_>>().len(), 4, "{mode:?}: {seats:?}");
+            assert_eq!(seats[3], "claude/opus", "{mode:?}: prior models come last");
+        }
+        // An Astra seat already running this round leaves the next seat to diversify.
+        let mut routes = AutoRoutes::new();
+        routes.insert("v5".into(), visual(Mode::Balanced, ladder.clone()));
+        let mut taken = vec![("codex".to_string(), "gpt-6.3-astra".to_string())];
+        diversify_design(&keys(&["v5"]), &mut taken, &[], &[], &mut routes);
+        assert_eq!(effective(&routes, "v5"), "claude/opus");
+    }
+
+    #[test]
+    fn auto_routes_keep_astra_for_a_generic_design_phase_without_a_fallback_reroute() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let config = TeamConfig {
+            auto: true,
+            catalog: vec![
+                WorkerProfile { id: "a".into(), name: "GPT-6.3 Astra · Codex".into(), provider: "codex".into(), model: "gpt-6.3-astra".into(), reasoning_effort: None },
+                WorkerProfile { id: "o".into(), name: "Opus · Claude".into(), provider: "claude".into(), model: "opus".into(), reasoning_effort: None },
+                WorkerProfile { id: "h".into(), name: "Haiku · Claude".into(), provider: "claude".into(), model: "haiku".into(), reasoning_effort: None },
+            ],
+            roster_only: false,
+            name: None,
+            workers: vec![],
+            max_parallel: 0,
+            max_rounds: 0,
+            max_assignments: 0,
+            workspace: "shared".into(),
+            summary_limit: 0,
+            lead_guidance: None,
+            council: None,
+            design_mode: Some(DesignModeConfig::default()),
+        };
+        let args = json!({"assignments":[
+            {"key":"v1","profileId":"auto","name":"Round two","prompt":"Continue the work.","files":[".pandacode/design/v1.html"],"designPhase":"variation"},
+            {"key":"plain","profileId":"auto","name":"Notes","prompt":"Continue the work."}
+        ]});
+        let team = crate::architect::new_team("lead".into(), config.clone());
+        let found = reviewers(&team, &args);
+        assert!(found.design_work.contains("v1") && !found.design_work.contains("plain"));
+        let mut reviewers = found;
+        reviewers.design_keys = vec!["v1".into()];
+        reviewers.design_prior = vec![("codex".into(), "gpt-6.3-astra".into())];
+        reviewers.design_last_round = reviewers.design_prior.clone();
+        let ladder = vec![rung("codex", "gpt-6.3-astra", 0.3), rung("claude", "haiku", 0.9)];
+        let mut calls = 0;
+        let routes = rt.block_on(auto_routes_with(&config, &[], &Chains::new(), &reviewers, &args, Mode::Cheapest, |_pool, jobs| {
+            calls += 1;
+            let design: Vec<bool> = jobs.iter().map(|j| j.ctx.design_work).collect();
+            assert_eq!(design, [true, false], "only the design phase is design work");
+            let routes: Vec<Route> = design.iter().map(|&d| policy_route(ladder.clone(), d)).collect();
+            async move { Some(Ok(routes)) }
+        }));
+        assert_eq!(calls, 1, "a visual pick reused from an earlier round is kept, not re-routed");
+        assert_eq!(effective(&routes, "v1"), "codex/gpt-6.3-astra");
+        assert_eq!(effective(&routes, "plain"), "claude/haiku", "ordinary Cheap work keeps its minimum");
     }
 }

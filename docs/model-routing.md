@@ -131,6 +131,28 @@ one exact harness entry, `policy::MEDIUM_MODEL` = `devin` / `swe-2-1-medium` (ca
   `pandacode.team-models.excluded.devin`, which removes it from the team catalog even when the catalog is short
   or unlimited, so routing no longer sees it.
 
+## GPT-6.3 Astra on Codex
+
+Panda Router now rates Codex's `gpt-6.3-astra` with its own card, `codex-gpt-6.3-astra`. Its
+skill, cost, limit and latency values are estimates carried over from GPT-6.2 Astra.
+When Codex lists it and it's enabled in Models for teams, Astra counts toward the existing
+10 automatic slots for long catalogs.
+
+- **Ordinary automatic work.** For a fresh assignment, eligible Astra can replace an Opus pick
+  or opener, even at tier S. Opus keeps its place if you rank Astra below it (unranked Opus counts
+  as S here) or if Astra would miss Cheap's minimum chance of success when Opus meets it. The usual
+  fallbacks apply.
+- **3D and visual design.** Every mode prefers eligible Astra first, then eligible Opus, then
+  the usual routing order. This priority takes precedence over tiers and Cheap's minimum and
+  applies to assignments identified by their Design Mode phase, too.
+- **Several perspectives.** For visual work, multi-model exploration and Council use the preferred
+  model first in each round when eligible and fill the other required seats with distinct models
+  wherever the pool allows.
+
+Automatic routing uses models in the team's pool that meet the assignment's needs and skips paused
+or excluded models and those that already failed the assignment. Explicit model choices, named team
+rosters, existing team limits and the two-retry cap still apply.
+
 ## In teams
 
 - In an automatic team, the lead sets `profileId: "auto"` on an assignment in

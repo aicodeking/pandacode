@@ -483,3 +483,54 @@ test('file explorer: read-only tools and stdout-only Command snapshots keep the 
   expect(reads.shown).toBe(true);
   expect(reads.coalesced).toBe(2);
 });
+
+test('file explorer: keeps the mounted tree during a same-workspace refresh', async ({ page }) => {
+  // Holds every list_files read while `__holdFiles` is set; `__releaseFiles()` answers them all.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    const marker = /switch\s*\(command\)\s*\{/, source = await response.text();
+    expect(source).toMatch(marker);
+    const body = source.replace(marker, `if (command === 'list_files' && window.__holdFiles) await new Promise(resolve => (window.__heldFiles ??= []).push(resolve));
+      switch (command) {`);
+    await route.fulfill({ response, body });
+  });
+  await page.reload();
+  await expect(item(page, 'README.md').or(page.locator('#files-toggle[aria-pressed="false"]'))).toBeVisible();
+  await showExplorer(page);
+  await item(page, 'src').click();
+  await expect(item(page, 'main.ts')).toBeVisible();
+  // Records any frame-to-frame loss of the tree: a placeholder, or the explorer leaving the DOM.
+  await page.evaluate(() => {
+    const w = window as any; w.__treeLost = [];
+    new MutationObserver(() => {
+      const content = document.querySelector('#inspector-content');
+      if (!content?.querySelector('.file-explorer')) w.__treeLost.push(content?.textContent?.trim() || '(empty)');
+    }).observe(document.querySelector('#inspector-content')!, { childList: true, subtree: true, characterData: true });
+    w.__heldFiles = []; w.__holdFiles = true;
+    w.__releaseFiles = () => { w.__holdFiles = false; const held = w.__heldFiles; w.__heldFiles = []; held.forEach((resolve: () => void) => resolve()); };
+  });
+  const held = () => page.evaluate(() => (window as any).__heldFiles.length as number);
+  await disk(page, 'manage_workspace_entry', { action: 'new-file', path: 'held-refresh.txt' });
+  await page.locator('#inspector-refresh').click();
+  await expect.poll(held).toBeGreaterThan(0);
+  await expect(page.locator('#inspector-content').getByText('Loading files…', { exact: true })).toHaveCount(0);
+  await expect(item(page, 'src')).toHaveAttribute('aria-expanded', 'true');
+  await expect(item(page, 'main.ts')).toBeVisible();
+  await expect(item(page, 'held-refresh.txt')).toHaveCount(0);
+  await page.evaluate(() => (window as any).__releaseFiles());
+  await expect(item(page, 'held-refresh.txt')).toBeVisible();
+  await expect(item(page, 'main.ts')).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__treeLost), 'the tree was replaced during the refresh').toEqual([]);
+
+  // A different workspace never shows the previous checkout's tree while its own listing is held.
+  await page.evaluate(() => { (window as any).__holdFiles = true; });
+  await page.locator('.task-item[data-id="session-4"]').click();
+  await expect.poll(held).toBeGreaterThan(0);
+  await expect(item(page, 'held-refresh.txt')).toHaveCount(0);
+  await expect(item(page, 'main.ts')).toHaveCount(0);
+  await expect(explorer(page).locator('.file-folder-path>span', { hasText: 'orbit' })).toHaveCount(0);
+  await page.evaluate(() => (window as any).__releaseFiles());
+  await showExplorer(page);
+  await expect(explorer(page).locator('.file-folder-path>span')).toHaveText('pandacode');
+  await expect(item(page, 'held-refresh.txt')).toHaveCount(0);
+});

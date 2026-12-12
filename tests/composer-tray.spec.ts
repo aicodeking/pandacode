@@ -6,6 +6,118 @@ const saver = (page: Page) => page.locator('.composer-saver-button');
 const iconColor = (page: Page) => mode(page).locator('.icon').first().evaluate(el => getComputedStyle(el).color);
 const popped = (page: Page) => page.evaluate(() => (window as unknown as { trayLog: TrayLog }).trayLog.popped);
 
+// The desktop area's two 30px gutters are outside the container query's width.
+async function sizeComposer(page: Page, width: number) {
+  await page.locator('#composer-area').evaluate((area, px) => { area.style.width = `${px}px`; }, width + 60);
+  await expect(page.locator('#composer')).toHaveCSS('width', `${width}px`);
+}
+
+for (const theme of ['light', 'dark'] as const) test(`one ${theme} sheet keeps the launch geometry from rest through Send and Stop`, async ({ page, browserName }) => {
+  await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+  await page.addInitScript(value => {
+    localStorage.setItem('pandacode.theme', value);
+    localStorage.setItem('pandacode.openThread', 'session-2');
+    // Measure the bare launch editor without the sample thread's extra wake-up row.
+    (window as any).__schedules = [];
+  }, theme);
+  // Leave the turn running so that Stop can be measured without racing a reply.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /case ["']send_message["']\s*:/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: source.replace(marker, `$& session(args.sessionId).status = 'running'; break;`) });
+  });
+  await page.goto('/?sky=12:00&scene=sky');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+  await expect(page.locator('.workspace')).toHaveAttribute('data-scene', 'sky');
+  const form = page.locator('#composer'), field = form.locator('#prompt'), input = form.locator('.composer-input');
+  const primary = form.locator('.send-button');
+  await expect(primary).toBeEnabled();
+  await sizeComposer(page, 800);
+  const sheet = await form.evaluate(el => {
+    const editor = getComputedStyle(el.querySelector('.composer-input')!), rule = getComputedStyle(el.querySelector('.composer-tray')!, '::before');
+    const pixel = document.createElement('canvas').getContext('2d')!;
+    pixel.fillStyle = editor.backgroundColor;
+    pixel.fillRect(0, 0, 1, 1);
+    const probe = document.createElement('span');
+    probe.hidden = true;
+    el.append(probe);
+    const ink = (token: string) => { probe.style.color = `var(${token})`; return getComputedStyle(probe).color; };
+    const colors = { bg: ink('--ds-primary-bg'), fg: ink('--ds-primary-fg'), danger: ink('--ds-danger'), muted: ink('--muted'), focus: ink('--focus') };
+    probe.remove();
+    return { colors, alpha: pixel.getImageData(0, 0, 1, 1).data[3], edge: editor.borderTopWidth,
+      rule: [rule.borderTopWidth, rule.left, rule.right], shadow: editor.boxShadow };
+  });
+  expect(sheet).toMatchObject({ alpha: 255, edge: '1px', rule: ['1px', '17px', '11px'], shadow: 'none' });
+  const geometry = () => form.evaluate(el => {
+    const bounds = el.getBoundingClientRect(), field = el.querySelector('#prompt')!, style = getComputedStyle(field);
+    const prompt = field.getBoundingClientRect(), actions = el.querySelector('.composer-actions')!.getBoundingClientRect();
+    const buttons = [...el.querySelectorAll('.composer-actions button')].map(button => {
+      const rect = button.getBoundingClientRect();
+      return [rect.x - actions.x, rect.y - actions.y, rect.width, rect.height];
+    });
+    // Running strips grow above the editor. Its position from the bottom edge must stay put.
+    return { x: prompt.x - bounds.x, fromBottom: bounds.bottom - prompt.top, inset: [style.paddingLeft, style.paddingTop],
+      width: prompt.width, actions: [actions.x - bounds.x, actions.width, actions.height], buttons };
+  });
+  const idle = await geometry();
+  expect(idle).toEqual({ x: 8, fromBottom: (await form.boundingBox())!.height - 8, inset: ['16px', '16px'], width: 612,
+    actions: [628, 154, 36], buttons: [[0, 0, 36, 36], [46, 0, 36, 36], [92, 0, 62, 36]] });
+  await expect(primary).toHaveCSS('color', sheet.colors.muted);
+  await expect(primary).not.toHaveCSS('background-color', sheet.colors.bg);
+  await form.locator('[data-action="attach"]').focus();
+  await page.keyboard.press(browserName === 'webkit' ? 'Shift+Alt+Tab' : 'Shift+Tab');
+  await expect(field).toBeFocused();
+  await expect(input).toHaveCSS('outline-color', sheet.colors.focus);
+  await expect(input).toHaveCSS('outline-width', '2px');
+  await expect(input).toHaveCSS('box-shadow', 'none');
+  await field.fill('Make search feel faster as I type.');
+  await expect(primary).toHaveCSS('background-color', sheet.colors.bg);
+  await expect(primary).toHaveCSS('color', sheet.colors.fg);
+  expect(await geometry()).toEqual(idle);
+  await field.press('Enter');
+  await expect(primary).toHaveAccessibleName('Stop task');
+  await expect(primary).toHaveCSS('color', sheet.colors.danger);
+  await expect(primary).not.toHaveCSS('background-color', sheet.colors.bg);
+  await expect(form.locator('.composer-steer-bar')).toHaveCSS('height', '36px');
+  expect(await geometry()).toEqual(idle);
+});
+
+test('420px and 360px forms keep the model, tools, context and linked work individually accessible', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: `${await response.text()}\nsession('session-3').contextUsage = { usedTokens: 24000, contextWindow: 200000 };` });
+  });
+  await page.goto('/');
+  await page.locator('#navigation .task-item', { hasText: 'Add keyboard shortcuts' }).click();
+  const row = tray(page);
+  await expect(row.locator('.context-ring')).toHaveAccessibleName(/Context usage: 24K/);
+  await expect(row.locator('.link-chip')).toBeVisible();
+  for (const width of [420, 360]) {
+    await sizeComposer(page, width);
+    await expect(row).toHaveCSS('height', '36px');
+    await expect(row.locator('.composer-local')).toBeHidden();
+    await expect(row.locator('.branch-chip-name')).toBeVisible({ visible: width > 400 });
+    await expect(row.locator('.model-detail')).toBeVisible();
+    const controls = ['#model-picker-trigger', '#mode-picker-trigger', '#team-trigger', '.composer-saver-button',
+      '.composer-council-button', '.composer-design-mode-button', '.context-ring', '#branch-chip', '.link-chip'];
+    const fit = await row.evaluate((el, selectors) => {
+      const bounds = el.getBoundingClientRect();
+      let end = bounds.left;
+      const clipped = selectors.filter(selector => {
+        const item = el.querySelector(selector), glyph = item?.querySelector('svg, img');
+        if (!item || !glyph || !glyph.getClientRects().length || getComputedStyle(glyph).visibility !== 'visible') return true;
+        const box = item.getBoundingClientRect(), icon = glyph.getBoundingClientRect(), start = end;
+        end = box.right;
+        return box.left < start || box.right > bounds.right || icon.width === 0 || icon.left < box.left || icon.right > box.right
+          || icon.top < bounds.top || icon.bottom > bounds.bottom;
+      });
+      return { clipped, overflow: el.scrollWidth - el.clientWidth };
+    }, controls);
+    expect(fit, `${width}px form`).toEqual({ clipped: [], overflow: 0 });
+  }
+});
+
 test('mode, Team, Saver and checkout are icons whose labels stay in the DOM', async ({ page }) => {
   await page.goto('/');
   await expect(tray(page)).toBeVisible();

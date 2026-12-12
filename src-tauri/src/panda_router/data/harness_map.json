@@ -903,6 +903,7 @@
   {"provider": "claude", "model": "claude-fable-5-2", "card": "claude-fable-5.2"},
   {"provider": "codex", "model": "gpt-6.2-sol", "card": "codex-gpt-6.2-sol"},
   {"provider": "codex", "model": "gpt-6.2-astra", "card": "codex-gpt-6.2-astra"},
+  {"provider": "codex", "model": "gpt-6.3-astra", "card": "codex-gpt-6.3-astra"},
   {"provider": "antigravity", "model": "gemini-4-carbon", "card": "gemini-4-carbon"},
   {"provider": "antigravity", "model": "gemini-4-carbon-low", "card": "gemini-4-carbon"},
   {"provider": "antigravity", "model": "gemini-4-carbon-medium", "card": "gemini-4-carbon"},

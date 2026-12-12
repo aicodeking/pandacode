@@ -256,13 +256,29 @@ test('a streaming run keeps only hairlines on the panels, turn cards and compose
   const targets = ['.workspace>.main-pane', '#turn-card-probe', '#composer', '.composer-input', '#tool-card-probe', '#changes-probe', '#approval-probe', '#agent-input-probe', '.action-dock'];
   const rest = await Promise.all(targets.map(sel => maxShadowBlur(page, sel)));
   expect(rest[1], 'a turn card keeps its soft shadow at rest').toBeGreaterThan(0);
-  for (const [i, sel] of targets.entries()) if (sel !== '.workspace>.main-pane') expect(rest[i], `${sel} has a soft shadow at rest`).toBeGreaterThan(0);
+  for (const [i, sel] of targets.entries()) {
+    if (sel === '.composer-input') expect(rest[i], 'only the outer composer casts a soft shadow at rest').toBe(0);
+    else if (sel !== '.workspace>.main-pane') expect(rest[i], `${sel} has a soft shadow at rest`).toBeGreaterThan(0);
+  }
+  const editor = page.locator('.composer-input');
+  await expect(editor).toHaveCSS('border-width', '1px');
+  await expect(editor).toHaveCSS('border-style', 'solid');
+  const edgeAlpha = await editor.evaluate(el => {
+    const style = getComputedStyle(el);
+    const context = document.createElement('canvas').getContext('2d')!;
+    return [style.borderTopColor, style.borderRightColor, style.borderBottomColor, style.borderLeftColor].map((color, x) => {
+      context.fillStyle = color;
+      context.fillRect(x, 0, 1, 1);
+      return context.getImageData(x, 0, 1, 1).data[3];
+    });
+  });
+  expect(Math.min(...edgeAlpha), 'the editor has a visible hairline on every side at rest').toBeGreaterThan(0);
   // The CSS alone: page-state.ts sets the attribute from a run (the spec above covers that wiring).
   await pinStreaming(true);
   await flatFadeOver(page);
   for (const sel of targets) expect(await maxShadowBlur(page, sel), `${sel} carries no blurred shadow while streaming`).toBe(0);
   expect(await page.locator('.action-dock').evaluate(el => getComputedStyle(el).boxShadow), 'the dock keeps its hairline').toContain('inset');
-  expect(await page.locator('.composer-input').evaluate(el => getComputedStyle(el).transitionProperty), 'the input never eases its shadow').not.toContain('box-shadow');
+  expect(await editor.evaluate(el => getComputedStyle(el).transitionProperty), 'the input never eases its shadow').not.toContain('box-shadow');
   // Nothing on screen in the workspace keeps a blurred shadow (a pseudo-element included) while a stream paints.
   const blurred = await page.evaluate(() => {
     const blurOf = (value: string) => value === 'none' ? 0 : Math.max(0, ...value.split(/,(?![^(]*\))/).map(layer => parseFloat((layer.replace(/[a-z-]+\([^)]*\)/gi, ' ').match(/-?[\d.]+px/g) ?? [])[2] ?? '0')));
