@@ -66,6 +66,40 @@ pub(super) async fn lock_schedule(id: &str) -> OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
+/// What a schedule's pinned agent (#496) means for this fire: nothing, a switch of the thread's
+/// harness and model before its message starts, or a skip because this thread's turns are not
+/// this computer's to run.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum AgentPlan {
+    Keep,
+    Switch { provider: String, model: String },
+    Skip(&'static str),
+}
+
+pub(crate) const AGENT_TEAM_SKIP: &str = "Skipped: this schedule picks an agent, and its thread leads a team, whose turns run on the team's own lead. Clear the schedule's agent to send to the team.";
+pub(crate) const AGENT_REMOTE_SKIP: &str = "Skipped: this schedule picks an agent, and its thread runs on another computer, which has its own agents. Clear the schedule's agent to send there.";
+pub(crate) const AGENT_CLOUD_SKIP: &str = "Skipped: this schedule picks an agent, and its thread runs on a cloud machine, which has its own agents. Clear the schedule's agent to send there.";
+/// A pinned schedule that fires while its thread is busy queues as a schedule without a pin does;
+/// the queue delivers on the thread's current agent, so say so rather than pretend.
+pub(crate) const AGENT_QUEUED: &str = "Queued behind the running turn; it runs on the thread's current agent, and the schedule's agent applies from its next run";
+
+/// The switch a schedule asks for, refused on a thread another computer or a team owns.
+pub(super) fn agent_plan(schedule: &TaskSchedule, target: crate::SendTarget, cloud: bool) -> AgentPlan {
+    let (Some(provider), Some(model)) = (schedule.agent_provider.as_deref(), schedule.agent_model.as_deref()) else {
+        return AgentPlan::Keep;
+    };
+    match target {
+        crate::SendTarget::Local if !cloud => AgentPlan::Switch { provider: provider.to_owned(), model: model.to_owned() },
+        crate::SendTarget::Local => AgentPlan::Skip(AGENT_CLOUD_SKIP),
+        crate::SendTarget::Team => AgentPlan::Skip(AGENT_TEAM_SKIP),
+        crate::SendTarget::Mirror => AgentPlan::Skip(AGENT_REMOTE_SKIP),
+    }
+}
+
+fn started(agent: Option<&str>) -> (&'static str, String) {
+    ("started", agent.map(|agent| format!("Started a turn on {agent}")).unwrap_or_else(|| "Started a turn".to_owned()))
+}
+
 /// A team thread is busy while its architect or any worker is running.
 fn team_busy(store: &Store, session_id: &str) -> Result<bool> {
     Ok(crate::architect::load(store, session_id)?.is_some_and(|team| matches!(team.status.as_str(), "running" | "waiting") || team.workers.iter().any(|worker| worker.status == "running")))
@@ -228,7 +262,7 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
     // Read before the store lock: the remote state is never locked while the store is.
     // (A manual run was checked by whoever ran it.)
     let remote_full_access = manual || crate::remote::full_access_for_remote_tasks(app);
-    let team = {
+    let (team, plan) = {
         let store = crate::run_requests::lock_store(&state.store)?;
         if !manual && state.shutdown.load(Ordering::SeqCst) != 0 {
             return Ok(None);
@@ -247,7 +281,16 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
             changed(app, Some(&schedule.session_id));
             return Ok(Some(run));
         }
-        team_busy(&store, &schedule.session_id)?
+        // A schedule pinned to an agent cannot switch a thread a team, another computer or a
+        // cloud machine runs: those own their harness, so say why instead of sending anyway.
+        let plan = agent_plan(schedule, crate::send_target(&store, &schedule.session_id)?, crate::cloud_agents::transport::is_cloud(&schedule.session_id));
+        if let AgentPlan::Skip(reason) = plan {
+            let run = record_run(&store, schedule, now, "skipped", reason, manual)?;
+            drop(store);
+            changed(app, Some(&schedule.session_id));
+            return Ok(Some(run));
+        }
+        (team_busy(&store, &schedule.session_id)?, plan)
     };
     let run = deliver_message(
         &state,
@@ -255,6 +298,7 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
         manual,
         now,
         team,
+        plan,
         |text| crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None),
         || {
             let _ = app.emit("queue-changed", json!({"sessionId": schedule.session_id}));
@@ -285,17 +329,38 @@ fn queue_behind_running(
     Ok(Some(()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_message<F: Future<Output = Result<()>>>(
     state: &AppState,
     schedule: &TaskSchedule,
     manual: bool,
     now: i64,
     team: bool,
+    plan: AgentPlan,
     send: impl FnOnce(String) -> F,
     on_queued: impl FnOnce(),
 ) -> Result<Option<ScheduleRun>> {
     let text = || message(schedule, manual, now);
     let busy = team || crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&schedule.session_id);
+    // A busy thread keeps its current harness: the running turn owns it until it ends, so the
+    // queued message cannot be switched (the detail says so).
+    let mut agent: Option<String> = None;
+    if let (AgentPlan::Switch { provider, model }, false) = (&plan, busy) {
+        match state.store.lock().map_err(|e| e.to_string())?.configure(&schedule.session_id, provider, model, None) {
+            Ok(_) => {
+                // The old harness's usage limit does not apply to the new one, and a set
+                // limit keeps the queue from draining.
+                state.store.lock().map_err(|e| e.to_string())?.clear_usage_limit(&schedule.session_id)?;
+                agent = Some(format!("{provider} · {model}"));
+            }
+            Err(error) => {
+                let detail = format!("Skipped: could not switch this thread to {provider} · {model}: {error}");
+                let store = state.store.lock().map_err(|e| e.to_string())?;
+                let run = record_run(&store, schedule, now, "skipped", &detail, manual)?;
+                return Ok(Some(run));
+            }
+        }
+    }
     let admission = if busy {
         None
     } else {
@@ -305,12 +370,12 @@ async fn deliver_message<F: Future<Output = Result<()>>>(
         Some(send(text()).await)
     };
     let result = match admission {
-        Some(Ok(())) => Ok(("started", "Started a turn")),
+        Some(Ok(())) => Ok(started(agent.as_deref())),
         Some(Err(error)) if !manual && is_deferred_admission_error(&error) => return Ok(None),
         Some(Err(error)) if error != crate::ALREADY_RUNNING_ERROR => Err(error),
         // A manual send can claim the thread after our busy check.
         _ => match queue_behind_running(state, &schedule.session_id, &text(), manual, on_queued) {
-            Ok(Some(())) => Ok(("queued", "Queued behind the running turn")),
+            Ok(Some(())) => Ok(("queued", if matches!(plan, AgentPlan::Switch { .. }) { AGENT_QUEUED.to_owned() } else { "Queued behind the running turn".to_owned() })),
             Ok(None) => return Ok(None),
             Err(error) => Err(error),
         }
@@ -320,7 +385,7 @@ async fn deliver_message<F: Future<Output = Result<()>>>(
         match result {
             Ok((outcome, detail)) => {
                 note_outcome(&store, schedule, None)?;
-                record_run(&store, schedule, now, outcome, detail, manual)?
+                record_run(&store, schedule, now, outcome, &detail, manual)?
             }
             Err(error) => {
                 let detail = note_outcome(&store, schedule, Some(&error))?;
@@ -710,6 +775,7 @@ mod tests {
             false,
             due_at,
             false,
+            AgentPlan::Keep,
             |_| {
                 // The manual send claims the idle thread after the scheduler's busy check.
                 let mut agents = crate::run_requests::lock_agents(&state.agents).unwrap();

@@ -501,6 +501,12 @@ impl Store {
         // A core repair error must stop this open before recovery can use stale trackers.
         repair_v38_objects(&mut db, version)?;
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
+        // The schedule agent pin (#496) is additive like the version 38 objects:
+        // `user_version` stays at 37, and every read-write open adds the columns an
+        // older database lacks.
+        if version <= SCHEMA_VERSION {
+            crate::schedules::ensure_agent_columns(&mut db)?;
+        }
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         let has_sessions: bool = db.query_row(
