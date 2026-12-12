@@ -4101,6 +4101,7 @@ fn roster_only_team_with_unrated_models_diversifies_auto_routes_without_deadlock
                             category: "ui_frontend".into(),
                             profiler: "heuristic",
                             latency_ms: 0.0,
+                            visual_preference: false,
                         })
                         .collect()))
                 }
@@ -6453,4 +6454,70 @@ fn checkout_switch_persisted_state_is_returned_for_emit_even_when_operation_erro
         assert!(res2.is_err());
         assert!(persisted2.is_none());
     }
+}
+
+/// Generic Design Mode variation prompts still open on GPT-6.3 Astra (even in Cheap mode, against
+/// cheaper alternatives) through the real policy; the other required seats stay distinct.
+#[test]
+fn design_phase_staffs_astra_first_and_diversifies_the_rest() {
+    use crate::panda_router::{Mode, Preferences, Router};
+
+    let root = TempCheckout::new();
+    let profile = |id: &str, provider: &str, model: &str| WorkerProfile {
+        id: id.into(),
+        name: id.into(),
+        provider: provider.into(),
+        model: model.into(),
+        reasoning_effort: None,
+    };
+    let mut cfg = multi_model_config(Some(DesignModeConfig { variations: 3, rounds: 1, implement: false }));
+    cfg.auto = true;
+    cfg.workers = Vec::new();
+    cfg.catalog = vec![
+        profile("haiku", "claude", "haiku"),
+        profile("k3", "kimi", "kimi-code/k3"),
+        profile("luna", "codex", "gpt-6-luna"),
+        profile("opus", "claude", "opus"),
+        profile("astra", "codex", "gpt-6.3-astra"),
+    ];
+    let (state, sid) = setup_team(root.path(), cfg.clone());
+    write_design_doc(root.path(), VALID_DESIGN_DOC_V1);
+    write_tokens(root.path());
+    let args = json!({"assignments":[
+        {"key":"v1","profileId":"auto","name":"Direction A","prompt":"Explore direction A.","files":[".pandacode/design/v1.html"],"designPhase":"variation"},
+        {"key":"v2","profileId":"auto","name":"Direction B","prompt":"Explore direction B.","files":[".pandacode/design/v2.html"],"designPhase":"variation"},
+        {"key":"v3","profileId":"auto","name":"Direction C","prompt":"Explore direction C.","files":[".pandacode/design/v3.html"],"designPhase":"variation"}
+    ]});
+    let team = load_team(&state, &sid);
+    let reviewers = routing::reviewers(&team, &args);
+    let prefs = Preferences { mode: Mode::Cheapest, ..Default::default() };
+    let routes = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(routing::auto_routes_with(
+        &cfg,
+        &[],
+        &routing::Chains::new(),
+        &reviewers,
+        &args,
+        Mode::Cheapest,
+        |pool, jobs| {
+            assert!(jobs.iter().all(|j| j.ctx.design_work), "design phases are design work");
+            let routes = crate::model_routing::route_with(&Router::heuristic(), &prefs, &pool, jobs);
+            async move { Some(routes) }
+        },
+    ));
+    let gen = load_team(&state, &sid).generation;
+    let dispatched = dispatch_state_routed(&state, &sid, gen, "pandacode_dispatch_workers", args, &AtomicBool::new(false), &routes)
+        .unwrap()
+        .0;
+    let team = load_team(&state, &sid);
+    let models: Vec<String> = dispatched["workerIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let w = team.workers.iter().find(|w| w.id == id.as_str().unwrap()).unwrap();
+            format!("{}/{}", w.provider, w.model)
+        })
+        .collect();
+    assert_eq!(models[0], "codex/gpt-6.3-astra", "{models:?} {}", dispatched["routing"]);
+    assert_eq!(models.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{models:?}");
 }

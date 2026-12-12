@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { existsSync, renameSync, symlinkSync } from "node:fs";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile, chmod, realpath, symlink, mkdir, link, lstat, readdir, open, truncate, rename, utimes } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile, chmod, realpath, symlink, mkdir, link, lstat, readdir, open, truncate, rename, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { EventEmitter } from "node:events";
@@ -943,6 +943,8 @@ test("benchmark, Preview and native Rust validate raw timestamps and admit the f
   // Compile the real native types, deserialization and admission without linking Tauri.
   // These records all use a known artboard name and plain text.
   await Promise.all([
+    // Seed the app lock: a fresh resolve could pick a version CI never fetched (a yanked serde broke --offline).
+    copyFile(new URL("../src-tauri/Cargo.lock", import.meta.url), join(dir, "Cargo.lock")),
     writeFile(join(dir, "comments.json"), raw),
     writeFile(join(dir, "overflow.json"), JSON.stringify(corruptCases)),
     writeFile(join(dir, "Cargo.toml"), `
@@ -4747,6 +4749,8 @@ test("native Rust matches the shared font, AVIF, viewport and sanitizer fixtures
   };
   const rustPath = (file) => JSON.stringify(fileURLToPath(new URL(file, native)));
   await Promise.all([
+    // Seed the app lock: a fresh resolve could pick a version CI never fetched (a yanked serde broke --offline).
+    copyFile(new URL('../src-tauri/Cargo.lock', import.meta.url), join(directory, 'Cargo.lock')),
     writeFile(join(directory, 'Cargo.toml'), `
 [package]
 name = "design-parity"

@@ -2837,7 +2837,7 @@ fn routing_catalog() -> Vec<WorkerProfile> {
 }
 fn heuristic_routes(store: &Store, team: &TeamSnapshot, args: &Value, enabled: bool, mode: Mode) -> routing::AutoRoutes {
     let config = &team.config;
-    let (keys, jobs) = routing::auto_jobs(args, &["rust".to_string()], &routing::chains(store, team, args).unwrap(), enabled);
+    let (keys, jobs) = routing::auto_jobs(args, &["rust".to_string()], &routing::chains(store, team, args).unwrap(), enabled, &routing::reviewers(team, args).design_work);
     let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
     let routes = enabled.then(|| crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &routing::pool(config), jobs));
     routing::auto_from(keys, routes, mode)
@@ -3159,7 +3159,7 @@ fn a_fresh_auto_worker_opens_on_the_ladder_in_cheap_and_balanced_modes() {
         let config = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().config;
         assert_eq!(crate::model_routing::rated_count(&routing::pool(&config)), parity.len());
         // `files: []` (the whole checkout) leaves the files in scope unknown, as in the dispatch below.
-        let ctx = crate::panda_router::TaskContext { repo_languages: vec!["rust".into()], files_in_scope: None, requires_tools: true };
+        let ctx = crate::panda_router::TaskContext { repo_languages: vec!["rust".into()], files_in_scope: None, requires_tools: true, ..Default::default() };
         let job = crate::model_routing::Job { text: text.into(), ctx, failed: vec![] };
         let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
         let route = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &routing::pool(&config), vec![job]).unwrap().remove(0);
@@ -3238,6 +3238,121 @@ fn medium_work_dispatches_to_an_available_devin_medium() {
     assert!((4..=6).contains(&route.difficulty));
     assert!(!route.decided_by.contains("medium_preferred") && route.pick.unwrap().provider != "devin");
 }
+/// Visual and 3D work staffs eligible GPT-6.3 Astra in every mode, else Opus, else the ordinary policy;
+/// a visual assignment name counts even when the prompt says nothing visual.
+#[test]
+fn astra_routing_staffs_visual_work_in_every_mode() {
+    let astra = profile("codex-astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex");
+    let with_astra = || {
+        let mut catalog = routing_catalog();
+        catalog.push(astra.clone());
+        catalog
+    };
+    let staffed = |catalog: Vec<WorkerProfile>, mode: Mode, extra: Value| {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = catalog;
+            save(&store, &mut team).unwrap();
+        }
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("v", extra)]}), true, mode).unwrap();
+        let note = result["routing"][0].as_str().unwrap().to_string();
+        let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
+        (format!("{}/{}", worker.provider, worker.model), note)
+    };
+    let three_d = json!({"profileId":"auto","prompt":"Build a three.js 3D product configurator scene with orbit camera, lighting and PBR materials."});
+    let named = json!({"profileId":"auto","name":"Landing page visual design","prompt":"Continue the work from the brief and verify it."});
+    let bare_3d = json!({"profileId":"auto","prompt":"3D"});
+    let bare_design = json!({"profileId":"auto","prompt":"Design"});
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        for extra in [&three_d, &named, &bare_3d, &bare_design] {
+            let (model, note) = staffed(with_astra(), mode, extra.clone());
+            assert_eq!(model, "codex/gpt-6.3-astra", "{mode:?} {extra}: {note}");
+        }
+        // Without Astra, Opus (either Claude entry on the Opus card) takes visual work.
+        let (model, note) = staffed(routing_catalog(), mode, three_d.clone());
+        assert!(model == "claude/opus" || model == "claude/default", "{mode:?}: {note}");
+        // Neither: the ordinary policy staffs it.
+        let neither: Vec<_> = routing_catalog().into_iter().filter(|p| !matches!(p.model.as_str(), "opus" | "default")).collect();
+        let (model, note) = staffed(neither, mode, three_d.clone());
+        assert!(note.contains("routed: ") && !model.contains("astra") && !model.contains("opus"), "{mode:?}: {note}");
+    }
+}
+/// route_models reports the enforced visual pick first, with Opus as the next rung.
+#[test]
+fn astra_route_summary_puts_the_visual_pick_first() {
+    let mut config = config();
+    config.auto = true;
+    config.catalog = routing_catalog();
+    let astra = profile("codex-astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex");
+    config.catalog.push(astra.clone());
+    config.workers.push(astra);
+    let (pool, jobs, _) = routing::route_request(&config, &["rust".to_string()], json!({"tasks":[{"text":"Design the landing page hero with a WebGL 3D scene and new typography."}]})).unwrap();
+    let prefs = crate::panda_router::Preferences { mode: Mode::Cheapest, ..Default::default() };
+    let routes = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &pool, jobs).unwrap();
+    assert!(routes[0].visual_preference);
+    let summary = routing::route_summary(&config, &routes);
+    let task = &summary["tasks"][0];
+    assert_eq!(task["pick"]["model"], "gpt-6.3-astra", "{summary}");
+    assert_eq!(task["pick"]["profileId"], "codex-astra", "{summary}");
+    assert_eq!(task["ladder"][0]["model"], "gpt-6.3-astra", "{summary}");
+    assert_eq!(task["ladder"][1]["provider"], "claude", "{summary}");
+}
+
+#[test]
+fn astra_staffs_ordinary_work_with_opus_ranked_s_and_rejected_visual_work_falls_back_to_opus() {
+    use crate::panda_router::{Preferences, Router, Tier, Tiers};
+
+    let tiers = Tiers::from([("claude-opus-5.5".into(), Tier::S)]);
+    let router = Router::heuristic();
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = vec![
+                profile("opus", "claude", "opus", "Opus · Claude Code"),
+                profile("astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex"),
+            ];
+            save(&store, &mut team).unwrap();
+        }
+        let args = json!({"assignments":[auto_assignment("ordinary", json!({
+            "profileId":"auto", "prompt":"Design an API for reading records by ID."
+        }))]});
+        let (team, routes) = {
+            let store = state.store.lock().unwrap();
+            let team = load(&store, &sid).unwrap().unwrap();
+            let (keys, jobs) = routing::auto_jobs(&args, &[], &routing::Chains::new(), true, &routing::reviewers(&team, &args).design_work);
+            let pool = routing::pool(&team.config);
+            let prefs = Preferences { mode, min_p: crate::model_routing::min_p() };
+            let job = &jobs[0];
+            let route = router.route(&job.text, &job.ctx, &pool, &prefs, &job.failed, &tiers).unwrap();
+            assert!(!route.visual_preference, "{mode:?}: API design uses ordinary routing");
+            (team, routing::auto_from(keys, Some(Ok(vec![route])), mode))
+        };
+        dispatch_state_routed(&state, &sid, team.generation, "pandacode_dispatch_workers", args, &AtomicBool::new(false), &routes).unwrap();
+        let visual = json!({"profileId":"auto", "prompt":"Build a 3D product viewer with orbit controls."});
+        let first = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("visual", visual.clone())]}), true, mode).unwrap();
+        let mut replacement = visual;
+        replacement["replaces"] = first["workerIds"][0].clone();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            for worker in &team.workers {
+                assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("codex", "gpt-6.3-astra"), "{mode:?}");
+            }
+            team.workers[1].status = "completed".into();
+            save(&store, &mut team).unwrap();
+        }
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("retry", replacement)]}), true, mode).unwrap();
+        let store = state.store.lock().unwrap();
+        let team = load(&store, &sid).unwrap().unwrap();
+        let worker = &team.workers[2];
+        assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("claude", "opus"), "{mode:?}: {result}");
+    }
+}
+
 #[test]
 fn auto_profile_uses_the_lead_when_routing_is_off() {
     let (state, sid) = auto_state();

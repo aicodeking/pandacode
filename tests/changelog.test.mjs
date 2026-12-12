@@ -92,6 +92,18 @@ test('bundledInVersion identifies unpublished rolled-up release notes only', asy
   }
 });
 
+test('0.3.185 is bundled in 0.3.186, whose notes say so', async () => {
+  assert.equal(bundledInVersion('0.3.185'), '0.3.186');
+  assert.equal(bundledInVersion('0.3.186'), undefined);
+  assert.deepEqual(publishedReleaseSummary([{ version: '0.3.186' }, { version: '0.3.185' }]), {
+    latest: { version: '0.3.186' },
+    publishedCount: 1,
+  });
+  const notes = await readFile(new URL('../releases/0.3.186.md', import.meta.url), 'utf8');
+  assert.match(notes, /`0\.3\.185`, which was not published as a separate GitHub Release/);
+  assert.match(notes, /GPT-6\.3 Astra/);
+});
+
 test('publishedReleaseSummary excludes unpublished entries from latest and count', () => {
   const leadingUnpublished = [
     { version: '0.3.155', bundledIn: bundledInVersion('0.3.155') },
