@@ -1,9 +1,10 @@
 //! Durable queue tests: validation, ordering, holds and delivery.
 use super::*;
+use crate::turn_origin::{self, Origin};
 use serde_json::json;
 use std::path::Path;
 
-fn store() -> (Store, String) {
+pub(super) fn store() -> (Store, String) {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let project = store.add_project(&std::env::temp_dir()).unwrap();
     let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap();
@@ -205,7 +206,7 @@ fn queues_keep_order_and_survive_reorder_edit_and_take() {
     let order = reorder(&store, &task, &[third.id.clone(), first.id.clone(), second.id.clone()]).unwrap();
     assert_eq!(order.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
     assert!(reorder(&store, &task, std::slice::from_ref(&first.id)).is_err(), "a partial order is refused");
-    let edited = update(&store, &second.id, "second, edited", &json!([])).unwrap();
+    let edited = update(&store, &second.id, "second, edited", &json!([]), Origin::Attended).unwrap();
     assert_eq!(edited.attachments, json!([]));
     assert_eq!(deliveries(&task), 0);
     let taken = take(&store, &third.id).unwrap();
@@ -270,7 +271,7 @@ fn only_real_deliveries_are_counted() {
     assert!(!tools.contains("message_queue::take("));
     let source = include_str!("../message_queue.rs");
     let command = &source[source.find("pub async fn queue_restore").unwrap()..];
-    assert!(command[..command.find("\n}\n").unwrap()].contains("restore(&store, &entry)"));
+    assert!(command[..command.find("\n}\n").unwrap()].contains("restore(&store, &with_native_origin(entry, attended))"));
     let composer = include_str!("../remote/methods/composer.rs");
     assert!(composer.contains("message_queue::reinsert(store, &held.entry)") && !composer.contains("message_queue::restore("));
 }
@@ -451,4 +452,212 @@ fn reorder_waits_for_another_writer_then_reads_its_commit() {
     assert_eq!(order.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["third", "first", "second"]);
     let title: String = store.db.query_row("SELECT title FROM sessions WHERE id=?1", [task], |row| row.get(0)).unwrap();
     assert_eq!(title, "Writer");
+}
+
+#[test]
+fn an_unattended_entry_keeps_its_origin_through_take_and_restore() {
+    let (store, task) = store();
+    let theirs = add(&store, &task, "from a schedule", &json!([])).unwrap();
+    let mine = insert(&store, &task, "typed here", &json!([]), Origin::Attended).unwrap();
+    assert!(theirs.unattended && !mine.unattended);
+    let taken = take(&store, &theirs.id).unwrap();
+    assert!(taken.unattended, "the flag survives the take");
+    let origin = |id: Option<&str>| turn_origin::send_origin(&task, id, None, Some(true));
+    assert_eq!(origin(Some(&taken.id)), Origin::Unattended, "the send delivering the entry is unattended, whatever the webview says");
+    assert_eq!(origin(None), Origin::Attended, "the composer's own send, in between");
+    assert_eq!(origin(Some(&taken.id)), Origin::Unattended, "an interleaved send consumed nothing");
+    // The webview's copy says attended; native code puts it back unattended.
+    let restored = restore(&store, &with_native_origin(QueuedMessage { unattended: false, ..taken }, None)).unwrap();
+    assert!(restored.unattended);
+    assert!(list(&store, Some(&task)).unwrap()[0].unattended);
+    assert_eq!(origin(Some(&restored.id)), Origin::Unattended, "a restored entry's stale id is unknown: fails closed");
+    // The user's own entry delivers attended, with or without the webview's flag.
+    take(&store, &mine.id).unwrap();
+    assert_eq!(turn_origin::send_origin(&task, Some(&mine.id), None, None), Origin::Attended);
+    assert_eq!(origin(Some("never-taken")), Origin::Unattended);
+}
+
+#[test]
+fn unattended_steers_are_refused_into_a_run_with_computer_tools() {
+    let task = uuid::Uuid::new_v4().to_string();
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_ok(), "no run recorded");
+    let guard = turn_origin::computer_run(&task, true);
+    assert_eq!(refuse_unattended_into_computer_run(&task, Origin::Unattended).unwrap_err(), UNATTENDED_INTO_COMPUTER_RUN);
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Attended).is_ok(), "attended text still steers");
+    assert_eq!(steer_refusal(UNATTENDED_INTO_COMPUTER_RUN, "Use queue_message."), UNATTENDED_INTO_COMPUTER_RUN);
+    // A newer run's mark outlives the older run's end.
+    let newer_guard = turn_origin::computer_run(&task, true);
+    drop(guard);
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_err());
+    drop(newer_guard);
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_ok(), "cleared when the run ends");
+    let _plain = turn_origin::computer_run(&task, false);
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_ok(), "a run without computer tools takes unattended steers");
+    // The composer's command is attended only with `attended: true`; the agent tool, Connect and bots steer unattended.
+    let squash = |source: &str| source.split_whitespace().collect::<String>();
+    let source = squash(include_str!("../message_queue.rs"));
+    let command = &source[source.find("pubasyncfnsteer_task(").unwrap()..];
+    let command = &command[..command.find("pub(crate)asyncfnsteer_task_from(").unwrap()];
+    assert!(command.contains("steer_task_from(app,state,session_id,text,Origin::from_unattended(unattended))") && command.contains("None=>attended!=Some(true),"));
+    assert!(squash(include_str!("../agent_tools.rs")).contains("message_queue::steer_task_from(app.clone(),state,target.id.clone(),string(&args,\"text\"),crate::turn_origin::Origin::Unattended)"));
+    assert!(squash(include_str!("../remote/host.rs")).contains("message_queue::steer_task_from(app.clone(),state,session_id,text,crate::turn_origin::Origin::Unattended)"));
+    assert!(squash(include_str!("../bots/gateway.rs")).contains("message_queue::steer_task_from(app.clone(),app.state::<AppState>(),session_id,text,crate::turn_origin::Origin::Unattended)"));
+    // The run future holds both marks (`a_running_computer_run_keeps_its_mark_until_it_ends`), and the mark reads the host's computer tools.
+    let lib = squash(include_str!("../lib.rs"));
+    let start = &lib[lib.find("asyncfnstart_prepared_run(").unwrap()..];
+    let start = &start[..start.find("fnstopped_before_provider(").unwrap()];
+    assert!(start.contains("let(base_host,computer_run)=computer::tools::attach_run("), "{start:.300}");
+    assert!(start.contains("computer_run:admitted_computer_run,"));
+    assert!(start.contains("letrun=holding((computer_run,admitted_computer_run),asyncmove{"), "the marks live in the spawned run, not the setup");
+    let tools = squash(include_str!("../computer/tools.rs"));
+    let attach = &tools[tools.find("pub(crate)fnattach_run(").unwrap()..];
+    let attach = &attach[..attach.find("fnhas_computer_tools(").unwrap()];
+    assert!(attach.contains("turn_origin::computer_run(session_id,has_computer_tools(host.as_ref()))"), "{attach}");
+}
+
+#[test]
+fn the_additive_unattended_column_marks_existing_entries_unattended() {
+    let path = std::env::temp_dir().join(format!("pandacode-queue-{}.sqlite3", uuid::Uuid::new_v4()));
+    {
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+        add(&store, &task, "queued before", &json!([])).unwrap();
+        store.db.execute_batch("ALTER TABLE queued_messages DROP COLUMN unattended;").unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    // Additive (storage/queued_unattended.rs): older releases keep opening the database.
+    assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
+    assert!(list(&store, None).unwrap()[0].unattended, "an unrecorded origin fails closed");
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn native_drains_leave_no_origin_record() {
+    for (file, source) in [("headless", include_str!("../headless.rs")), ("gateway", include_str!("../bots/gateway.rs"))] {
+        let take = source.find("message_queue::take(&store, &entry.id)").unwrap();
+        let delivered = source.find("crate::turn_origin::delivered(Some(&entry.id));").unwrap();
+        assert!(take < delivered && delivered - take < 300, "{file} forgets the take straight after it");
+    }
+    // The headless drain sends each entry with its own origin, never as attended.
+    assert!(include_str!("../headless.rs").contains("crate::turn_origin::Origin::from_unattended(entry.unattended),"));
+    let (store, task) = store();
+    let entry = take(&store, &add(&store, &task, "drained", &json!([])).unwrap().id).unwrap();
+    turn_origin::delivered(Some(&entry.id));
+    assert!(turn_origin::take_back(&entry.id, &task, turn_origin::entry_digest(&entry.text, &entry.attachments)), "no record: a later restore fails closed");
+}
+
+#[test]
+fn bot_launches_are_unattended() {
+    for (file, source) in [("gateway", include_str!("../bots/gateway.rs")), ("failover", include_str!("../bots/failover.rs"))] {
+        assert!(!source.contains("launch_task_in_project("), "{file}");
+        assert!(source.contains("crate::launch_unattended("), "{file}");
+    }
+    let launches = include_str!("../turn_launch.rs");
+    let launch = &launches[launches.find("pub(crate) async fn launch_unattended(").unwrap()..];
+    assert!(launch[..launch.find("\n}\n").unwrap()].contains("origin: Origin::Unattended,"));
+}
+
+#[test]
+fn a_failed_unattended_steer_the_queue_refuses_is_reported_lost() {
+    let (store, task) = store();
+    for n in 0..MAX_PER_TASK {
+        add(&store, &task, &format!("entry {n}"), &json!([])).unwrap();
+    }
+    turn_origin::steer_sent("full", &task);
+    let mut failed = crate::providers::AgentEvent { session_id: task.clone(), kind: "steer".into(), text: "lost steer".into(), request_id: None, data: Some(json!({"id": "full", "status": "failed", "mode": "live"})), tool: None };
+    assert!(!settle_steer(&store, &mut failed));
+    let data = failed.data.unwrap();
+    assert_eq!((data["lost"].as_bool(), data.get("requeued")), (Some(true), None));
+    assert_eq!(list(&store, Some(&task)).unwrap().len() as i64, MAX_PER_TASK);
+}
+
+#[test]
+fn a_remote_edit_makes_an_attended_entry_unattended() {
+    let (store, task) = store();
+    let mine = insert(&store, &task, "typed here", &json!([]), Origin::Attended).unwrap();
+    assert!(!update(&store, &mine.id, "edited here", &json!([]), Origin::Attended).unwrap().unattended, "the desktop's own edit");
+    update(&store, &mine.id, "rewritten by a phone", &json!([]), Origin::Unattended).unwrap();
+    assert!(get(&store, &mine.id).unwrap().unattended);
+    assert!(get(&store, &mine.id).map(|entry| entry.text).unwrap() == "rewritten by a phone");
+    assert!(update(&store, &mine.id, "edited here again", &json!([]), Origin::Attended).unwrap().unattended, "no edit makes it attended again");
+    let taken = take(&store, &mine.id).unwrap();
+    assert!(taken.unattended);
+    assert_eq!(turn_origin::send_origin(&task, Some(&taken.id), None, Some(true)), Origin::Unattended, "its delivery is unattended");
+    // Connect's edit is unattended; only the desktop's queue_update is attended.
+    let squash = |source: &str| source.split_whitespace().collect::<String>();
+    let composer = squash(include_str!("../remote/methods/composer.rs"));
+    let calls: Vec<_> = composer.split("message_queue::update(").skip(1).collect();
+    assert!(!calls.is_empty() && calls.iter().all(|call| call[..call.find(')').unwrap()].ends_with(",crate::turn_origin::Origin::Unattended")), "{calls:?}");
+    let source = squash(include_str!("../message_queue.rs"));
+    let command = &source[source.find("pubasyncfnqueue_update(").unwrap()..];
+    assert!(command[..command.find("#[tauri::command]").unwrap()].contains(",edit_origin(attended))?"));
+    assert!(source.contains("Origin::from_unattended(attended!=Some(true))"), "a missing flag is unattended");
+}
+
+#[tokio::test]
+async fn a_steer_that_timed_out_or_failed_is_not_queued_again() {
+    let (store, task) = store();
+    let failed = |id: &str| crate::providers::AgentEvent { session_id: task.clone(), kind: "steer".into(), text: "late".into(), request_id: None, data: Some(json!({"id": id, "status": "failed", "mode": "live"})), tool: None };
+    // No reply in time: the sender keeps its copy.
+    turn_origin::steer_sent("slow", &task);
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    assert!(await_steer("slow", rx, std::time::Duration::from_millis(1)).await.unwrap_err().contains("in time"));
+    assert!(!settle_steer(&store, &mut failed("slow")));
+    // An error reply: the sender re-queues its own copy.
+    turn_origin::steer_sent("refused", &task);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Err("busy".into())).unwrap();
+    assert_eq!(await_steer("refused", rx, STEER_TIMEOUT).await.unwrap_err(), "busy");
+    assert!(!settle_steer(&store, &mut failed("refused")));
+    // A dropped reply too.
+    turn_origin::steer_sent("dropped", &task);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<serde_json::Value>>();
+    drop(tx);
+    assert!(await_steer("dropped", rx, STEER_TIMEOUT).await.is_err());
+    assert!(!settle_steer(&store, &mut failed("dropped")));
+    assert!(list(&store, Some(&task)).unwrap().is_empty(), "nothing was queued twice");
+    // An accepted steer is still settled.
+    turn_origin::steer_sent("taken", &task);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send(Ok(json!({"steered": true}))).unwrap();
+    assert!(await_steer("taken", rx, STEER_TIMEOUT).await.is_ok());
+    assert!(settle_steer(&store, &mut failed("taken")));
+}
+
+#[test]
+fn a_queued_entry_steered_into_another_task_is_unattended() {
+    let (store, a) = store();
+    let project = store.session(&a).unwrap().project_id;
+    let b = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let entry = insert(&store, &a, "typed here", &json!([]), Origin::Attended).unwrap();
+    let _run = turn_origin::computer_run(&b, true);
+    let into_b = steer_unattended(&store, &b, Some(&entry.id), Some(true)).unwrap();
+    assert!(into_b, "another task's entry steers unattended");
+    assert!(refuse_unattended_into_computer_run(&b, Origin::from_unattended(into_b)).is_err());
+    assert!(!steer_unattended(&store, &a, Some(&entry.id), None).unwrap(), "its own task keeps its origin");
+    assert!(steer_unattended(&store, &a, Some(&entry.id), Some(false)).unwrap() && steer_unattended(&store, &a, None, Some(false)).unwrap(), "a web tab's steer");
+    assert!(steer_unattended(&store, &a, Some("gone"), Some(true)).is_err(), "an unknown entry refuses");
+}
+
+/// `start_prepared_run` returns right after spawning its run; the run's marks must outlive
+/// that return (they did not after the 0.3.184 merge) and clear only when the run ends.
+#[tokio::test]
+async fn a_running_computer_run_keeps_its_mark_until_it_ends() {
+    let task = format!("computer-run-lifetime-{}", uuid::Uuid::new_v4());
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let run = {
+        // What `start_prepared_run` builds before it returns: the marks and the run future.
+        let admitted = turn_origin::computer_run(&task, true);
+        let host_mark = turn_origin::computer_run(&task, true);
+        crate::holding((host_mark, admitted), async move { finished.await.ok() })
+    };
+    let handle = tokio::spawn(run);
+    tokio::task::yield_now().await;
+    assert!(turn_origin::has_computer_run(&task), "the setup returned; the run still holds its mark");
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_err());
+    finish.send(()).unwrap();
+    assert_eq!(handle.await.unwrap(), Some(()));
+    assert!(!turn_origin::has_computer_run(&task), "cleared when the run ends");
 }

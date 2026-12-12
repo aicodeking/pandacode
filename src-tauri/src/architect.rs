@@ -22,6 +22,7 @@ use crate::{
     message_queue,
     providers::ToolHost,
     storage::{self, Store},
+    turn_origin::Origin,
     AppState, LiveMessagePage, Result, RunInput,
 };
 use rusqlite::{params, OptionalExtension};
@@ -1975,16 +1976,31 @@ fn apply_pending_setup(
     Ok(true)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn architect_start(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
     image_ids: Option<Vec<String>>,
+    queue_entry_id: Option<String>,
+    follow_up: Option<bool>,
+    from_task: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<()> {
-    architect_start_in_project(app, state, session_id, text, image_ids, None).await
+    // A queued entry nobody at this Mac wrote stays unattended when the webview delivers it,
+    // an automatic follow-up takes its run's origin, and a board Start (`from_task`: a task's
+    // title or description, which an agent or a paired device may have written) is
+    // unattended. `from_task` can only make the origin stricter.
+    let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
+    let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
+    architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+    crate::turn_origin::delivered(queue_entry_id.as_deref());
+    Ok(())
 }
 
+
+/// A new objective from a bot or a paired device (Connect): an unattended run.
 pub(crate) async fn architect_start_in_project(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1993,13 +2009,30 @@ pub(crate) async fn architect_start_in_project(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
 ) -> Result<()> {
+    architect_start_from(app, state, session_id, text, image_ids, expected_project, Origin::Unattended).await
+}
+
+/// A new objective for the team led by `session_id`; its `origin` carries to every turn of
+/// the run (`turn_origin::team_launch_origin`).
+pub(crate) async fn architect_start_from(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    expected_project: Option<String>,
+    origin: Origin,
+) -> Result<()> {
     text_check(&text)?;
     let (team, admission) = match admit_lead_send(&state, &session_id, &text, image_ids.clone(), expected_project.as_deref()).await? {
         LeadSend::Maintenance(command) => {
-            return crate::launch_team_maintenance(app, state, session_id, text, image_ids, expected_project, command).await;
+            return crate::launch_team_maintenance(app, state, session_id, text, image_ids, expected_project, command, origin).await;
         }
         LeadSend::Team(team, admission) => (*team, admission),
     };
+    // Workers an unattended run left behind keep its origin, whatever this objective's is.
+    crate::turn_origin::keep_workers_unattended(&session_id, team.workers.iter().map(|w| w.session_id.as_str()));
+    crate::turn_origin::set_team(&session_id, origin);
     emit(&app, &team);
     if let Err(error) = crate::launch_team_task(
         app.clone(),
@@ -2141,7 +2174,24 @@ pub(crate) fn start_state(
 fn text_check(value: &str) -> Result<()> {
     text(value, "Assignment")
 }
-#[tauri::command]
+/// The `architect_control` command, which (unlike Connect's and the quit path's direct
+/// calls) takes `attended`: web access forces it false, so a tab's Resume runs unattended.
+pub mod commands {
+    use super::*;
+    #[tauri::command]
+    pub async fn architect_control(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        session_id: String,
+        action: String,
+        attended: Option<bool>,
+    ) -> Result<Value> {
+        if action == "resume" {
+            crate::turn_origin::resume_team(&session_id, attended);
+        }
+        super::architect_control(app, state, session_id, action).await
+    }
+}
 pub async fn architect_control(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -3688,6 +3738,18 @@ const QUEUED_USER_END: &str = "PandaCode coordination:\n\n";
 // Leave room for the encoded coordination envelope as well as the raw prompt.
 const QUEUED_WAKE_LIMIT: usize = 120 * 1024;
 
+/// Whether the lead's next turn would get computer tools (switch on, macOS, attended, not a
+/// cloud agent), the same gate as its admission mark. Only then does a wake stop folding at
+/// unattended queued text; with computer use off every ready entry folds, as before.
+fn lead_gets_computer_tools(lead: &str) -> bool {
+    let origin = crate::turn_origin::team_launch_origin(lead, lead);
+    #[cfg(test)]
+    if let Some(on) = lead_wake_origin_tests::COMPUTER_USE.with(std::cell::Cell::get) {
+        return on && !origin.is_unattended();
+    }
+    crate::computer::tools::admission_marks(origin, crate::cloud_agents::transport::is_cloud(lead))
+}
+
 /// Reserves an architect turn that PandaCode starts itself and saves the team, unless that many turns
 /// in a row made no progress: then it pauses the team, so nothing spends tokens unattended forever.
 /// Only reached at the limit with nothing running: `team_action` holds wakes while workers run, so the
@@ -3718,11 +3780,15 @@ fn wake_lead(
     let mut steering = String::new();
     let entries = if matches!(kind, internal_turns::CoordinationKind::WorkerReview | internal_turns::CoordinationKind::Continue) {
         let budget = QUEUED_WAKE_LIMIT.saturating_sub(prompt.len() + QUEUED_USER_HEADER.len() + QUEUED_USER_END.len());
+        // An attended wake has computer tools: unattended text (Connect, an agent tool, a
+        // schedule) never folds into it, and normal queue delivery runs it as its own turn.
+        let attended = lead_gets_computer_tools(&team.session_id);
         message_queue::take_all_ready(&transaction, &team.session_id, |entry| {
             // Normal queue delivery resolves attachments and slash commands. Keep these entries
             // and everything after them in place, including text that cannot fit this wake.
             let bytes = QUEUED_USER_LABEL.len() + entry.text.len() + 2;
-            if !entry.attachments.as_array().is_some_and(Vec::is_empty)
+            if (attended && entry.unattended)
+                || !entry.attachments.as_array().is_some_and(Vec::is_empty)
                 || crate::slash_commands::split_command(&entry.text).is_some()
                 || bytes > budget.saturating_sub(steering.len())
             {
@@ -5368,6 +5434,73 @@ mod pandaos_install_tests {
 mod tests;
 #[cfg(test)]
 mod json_probe;
+#[cfg(test)]
+mod lead_wake_origin_tests {
+    use super::*;
+    use crate::message_queue;
+    use crate::turn_origin::{set_team, Origin};
+
+    fn team() -> (Store, TeamSnapshot) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let config = serde_json::from_value(serde_json::json!({"workers":[],"maxParallel":0,"maxRounds":0,"maxAssignments":0,"workspace":"shared","summaryLimit":0})).unwrap();
+        (store, new_team(lead.id, config))
+    }
+
+    thread_local! {
+        /// Stands in for the computer use switch (and macOS) in `lead_gets_computer_tools`.
+        pub(super) static COMPUTER_USE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Queues attended, unattended, attended; wakes the lead with computer use on; returns the wake prompt and what stayed queued.
+    fn wake(origin: Origin) -> (String, Vec<message_queue::QueuedMessage>) {
+        wake_with(origin, true)
+    }
+
+    fn wake_with(origin: Origin, computer_use: bool) -> (String, Vec<message_queue::QueuedMessage>) {
+        COMPUTER_USE.with(|on| on.set(Some(computer_use)));
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        set_team(&lead, origin);
+        message_queue::insert(&store, &lead, "typed here first", &serde_json::json!([]), Origin::Attended).unwrap();
+        message_queue::add(&store, &lead, "from a phone", &serde_json::json!([])).unwrap();
+        message_queue::insert(&store, &lead, "typed here later", &serde_json::json!([]), Origin::Attended).unwrap();
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        crate::turn_origin::forget_session(&lead);
+        (scheduled.launch.prompt, message_queue::list(&store, Some(&lead)).unwrap())
+    }
+
+    #[test]
+    fn an_attended_lead_wake_never_folds_unattended_text() {
+        let (prompt, left) = wake(Origin::Attended);
+        assert!(prompt.contains("typed here first"), "attended entries still batch");
+        assert!(!prompt.contains("from a phone") && !prompt.contains("typed here later"), "the drain stops at the unattended entry");
+        assert_eq!(left.iter().map(|entry| (entry.text.as_str(), entry.unattended)).collect::<Vec<_>>(), [("from a phone", true), ("typed here later", false)]);
+    }
+
+    #[test]
+    fn an_attended_lead_wake_folds_everything_when_computer_use_is_off() {
+        let (prompt, left) = wake_with(Origin::Attended, false);
+        assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)), "{prompt}");
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn computer_use_off_in_tests_means_no_lead_gets_tools() {
+        COMPUTER_USE.with(|on| on.set(None));
+        crate::turn_origin::set_team("lead-gate-test", Origin::Attended);
+        assert!(!lead_gets_computer_tools("lead-gate-test"), "the real gate: tests run with computer use off");
+        crate::turn_origin::forget_session("lead-gate-test");
+    }
+
+    #[test]
+    fn an_unattended_lead_wake_folds_every_ready_entry() {
+        let (prompt, left) = wake(Origin::Unattended);
+        assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
+        assert!(left.is_empty());
+    }
+}
 #[cfg(test)]
 mod is_active_tests {
     use super::*;

@@ -311,6 +311,27 @@ jobs:
           echo "PANDA_ROUTER_ASSETS=$PWD/.panda-router" >> "$GITHUB_ENV"
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- panda_router model_routing
 
+  computer:
+    # Host computer use is macOS-only (its native module is not built elsewhere), so its tests and the
+    # turn-origin guards (which attended turns may hold computer tools) run here, on every change.
+    name: Computer use tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+      # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
+      - run: npm ci
+      - run: npm run build
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks::'
+
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.

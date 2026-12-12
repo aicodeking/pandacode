@@ -15,12 +15,15 @@
   --glass-line:rgb(20 18 8 / .08);
   /* The hairline every floating glass carries (menus, tooltips, toast, dialog plate). */
   --glass-border:rgb(0 0 0 / .08);
+  /* The computer-use panels' blur: the same as .dialog-plate's (keep the two in step). Never animated. */
+  --glass-backdrop:blur(54px) saturate(1.9) brightness(1.04);
   --scrim:rgb(24 21 12 / .14);
   --press:.97;
 }
 html[data-theme="dark"]{
   --glass-warm:rgb(34 34 34 / .72);
   --glass-border:rgb(255 255 255 / .08);
+  --glass-backdrop:blur(54px) saturate(1.7) brightness(.92);
   --glass-tint:rgb(24 24 24 / .58);
   --glass-shadow-deep:rgb(0 0 0 / .6);
   --glass-shadow-near:rgb(0 0 0 / .32);
@@ -148,11 +151,11 @@ html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.r
    The blur is dropped from the known glass surfaces only (every `src/` rule that sets a backdrop filter, named here), not
    from `*`: a universal descendant rule makes a run's start and end restyle the whole document. A new glass surface
    joins this list; tests/glass-list.test.mjs fails any `src/` rule with a backdrop filter that it does not cover. */
-html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
+html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) :is(.dialog-plate,.dialog-scrim,.toast,.computer-handoff-glass,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
 html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) :is(.desktop-brand-launch,.conversation-pane)::before,
 html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) .design-pin[data-preview]::after,
 html:is([data-costly-paint],[data-streaming]):not([data-flat-fade=in]) dialog::backdrop,
-html[data-solid-surfaces] :is(.dialog-plate,.dialog-scrim,.toast,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
+html[data-solid-surfaces] :is(.dialog-plate,.dialog-scrim,.toast,.computer-handoff-glass,.tip-bubble,.floating-menu,.tool-trace-tip,.drag-ghost,.action-dock-tip,.agents-flyout,.agents-dock-orb,.agents-dock-popover,.agents-dock-window-panel,.architect-worker-meta,.bot-create-menu,.bp-avatar-pop,.bp-menu,.command-center-dialog,.goal-banner,.cp-card,.cp-pill,.pp-chip,.pp-lb-plate,.file-window,.jev-activity button,.jev-live-screen figcaption,.moodboard-lightbox,.pairing-prompt,.sidebar .task-actions,.sim-actions,.sim-reset,.sim-device,.vm-actions,.skill-manager-float,.thread-scroll-preview,.tool-image-viewer-plate,.wallpaper-preview-composer,.wallpaper-preview-sidebar,.wallpaper-settings-preview figcaption,.web-conn-banner,.web-modal-card,.voice-pill,.composer,.turn-card,.board-card,.bs-group,.gh-compose,.gh-repos,.gh-tabs,.thread-tile-bar,.thread-mirror-composer,.workspace>.inspector,dialog.change-review-dialog,dialog.jev-dialog,.design-history-menu,.design-board-actions,.design-tool-dock,.design-stage-caption,.design-stage-toast,.design-name-field,.design-row-menu,.local-monitor-surface),
 html[data-solid-surfaces] :is(.desktop-brand-launch,.conversation-pane)::before,
 html[data-solid-surfaces] .design-pin[data-preview]::after,
 html[data-solid-surfaces] dialog::backdrop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
@@ -317,6 +320,8 @@ html:is([data-costly-paint],[data-streaming]) .design-pin[data-preview]::after,
 html[data-solid-surfaces] .design-pin[data-preview]::after{background:var(--bg)}
 html:is([data-costly-paint],[data-streaming]) body .local-monitor-surface,
 html[data-solid-surfaces] body .local-monitor-surface{background:var(--panel)} /* local-monitor.css */
+html:is([data-costly-paint],[data-streaming]) .computer-handoff-glass,
+html[data-solid-surfaces] .computer-handoff-glass{background:var(--panel)} /* computer-use.css */
 /* web-bridge.css: the opaque card mix reduced transparency gives them (--ds-card stays translucent outside that query). */
 html:is([data-costly-paint],[data-streaming]) :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}
 html[data-solid-surfaces] :is(.web-modal-card,.web-conn-banner){background:color-mix(in srgb,var(--text) 3%,var(--bg))}

@@ -39,7 +39,7 @@ pub(crate) fn test_warm_key(config: &RunConfig) -> String {
     warm::key(config, &[])
 }
 use host_tools::apply_step;
-pub use host_tools::ToolHost;
+pub use host_tools::{ToolHandler, ToolHost};
 /// The check every harness runs on a tool host before starting an agent.
 #[cfg(test)]
 pub(crate) fn validate_tool_host(host: ToolHost) -> Result<(), String> {
@@ -6033,7 +6033,10 @@ async fn run_launched_process(
         }
         if matches!(config.provider.as_str(), "claude" | "glm" | "mimo" | "alibaba") {
             if let Some(servers) = mcp_host::claude_mcp_config(mcp.as_ref().map(mcp_host::Server::claude_config), &stdio) {
-                command.args(["--mcp-config", &servers.to_string()]);
+                match &mcp {
+                    Some(server) => command.arg("--mcp-config").arg(server.claude_config_path(&servers)?),
+                    None => command.args(["--mcp-config", &servers.to_string()]),
+                };
             }
         }
         command
@@ -6050,6 +6053,10 @@ async fn run_launched_process(
         let group = ProcessGroup::register(child.id());
         (child, group)
     };
+    // Computer tools answer only this agent's process tree (`mcp_host::peer`).
+    if let Some(server) = &mcp {
+        server.set_root(child.id());
+    }
     let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
     let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Provider stderr unavailable")?;

@@ -488,7 +488,7 @@ impl BtwAsk {
             }
             let app = ctx.app.clone();
             let (prompt, seen) = crate::blocking(move || ask.prompt(&tauri::Manager::state::<AppState>(&app))).await?;
-            crate::send_prompt(ctx.app.clone(), state.clone(), side.id.clone(), prompt, None).await?;
+            crate::send_prompt(ctx.app.clone(), state.clone(), side.id.clone(), prompt, None, crate::turn_origin::Origin::Unattended).await?;
             Ok::<i64, String>(seen)
         };
         match setup.await {
@@ -619,7 +619,8 @@ impl Run for QueueUpdate {
             queue_edit_allowed(store, &drivable_session_from(store, &session, device_full, full_access)?, full_access)?;
             // The phone edits the text only; attachments stay as the desktop queued them.
             let entry = queued_in(store, &session, &id)?;
-            message_queue::update(store, &id, &text, &entry.attachments).map(|_| ())
+            // Nobody at this Mac wrote the new text: the entry becomes unattended.
+            message_queue::update(store, &id, &text, &entry.attachments, crate::turn_origin::Origin::Unattended).map(|_| ())
         }))
     }
 }
@@ -917,6 +918,8 @@ impl Run for ResumeAtReset {
                 allow_task_mode(&task.mode, None, ctx.full_access)?;
                 // A resumed lead dispatches workers, which run in full access.
                 allow_remote_team_for(&state, &self.session_id, ctx.full_access).await?;
+                // Nobody at this Mac resumes it: the held team wakes unattended, as `team.resume` does.
+                crate::turn_origin::wake_unattended(&self.session_id);
             }
             let task = state.store.lock().map_err(|e| e.to_string())?.set_resume_at_reset(&self.session_id, self.on)?;
             let _ = ctx.app.emit("sessions-changed", ());
@@ -943,6 +946,8 @@ impl Run for ClearLimit {
             allow_task_mode(&task.mode, None, ctx.full_access)?;
             // Waking a held lead dispatches workers, which run in full access.
             allow_remote_team_for(&state, &self.session_id, ctx.full_access).await?;
+            // Nobody at this Mac wakes it: a held team goes on unattended, as `team.resume` does.
+            crate::turn_origin::wake_unattended(&self.session_id);
             state.store.lock().map_err(|e| e.to_string())?.clear_limited(&self.session_id)?;
             crate::headless::release_limited_hold_to_reset(&self.session_id, |id, reason, seq| crate::headless::emit_queue_hold(ctx.app, id, reason, seq));
             crate::architect::wake(ctx.app.clone());
@@ -1158,7 +1163,7 @@ mod tests {
 
     #[test]
     fn queue_rows_keep_replies_small() {
-        let entry = message_queue::QueuedMessage { id: "q".into(), session_id: "s".into(), position: 0, text: "y".repeat(QUEUE_PREVIEW + 10), attachments: json!([{}, {}]), created_at: 1, updated_at: 2 };
+        let entry = message_queue::QueuedMessage { id: "q".into(), session_id: "s".into(), position: 0, text: "y".repeat(QUEUE_PREVIEW + 10), attachments: json!([{}, {}]), created_at: 1, updated_at: 2, unattended: false };
         let row = queue_row(&entry);
         assert_eq!((row["truncated"].as_bool(), row["attachments"].as_u64()), (Some(true), Some(2)));
         assert!(serde_json::to_string(&queue_reply(&vec![entry; MAX_QUEUE])).unwrap().len() < PAGE_BUDGET);
@@ -1476,7 +1481,7 @@ mod tests {
         let (store, task, base) = queue_store();
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
-        let ghost = message_queue::QueuedMessage { id: "q-ghost".into(), session_id: "no-such-task".into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1 };
+        let ghost = message_queue::QueuedMessage { id: "q-ghost".into(), session_id: "no-such-task".into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false };
         holding.hold(Held { entry: ghost, index: 0, deliveries: message_queue::deliveries("no-such-task"), at: now, restored: false });
         assert!(restore_held(&store, &mut holding, "no-such-task", "q-ghost", now).is_err());
         assert!(!holding.find("no-such-task", "q-ghost", now).unwrap().restored, "a failed restore is not marked restored");
@@ -1494,7 +1499,7 @@ mod tests {
 
     #[test]
     fn queue_holding_is_bounded_per_task() {
-        let entry = |n: usize, session: &str| message_queue::QueuedMessage { id: format!("q{n}"), session_id: session.into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1 };
+        let entry = |n: usize, session: &str| message_queue::QueuedMessage { id: format!("q{n}"), session_id: session.into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false };
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         for n in 0..HOLD_PER_TASK + 3 {

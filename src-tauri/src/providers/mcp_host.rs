@@ -11,6 +11,12 @@ use tokio::{
 const HEADER_LIMIT: usize = 8192;
 const RESULT_LIMIT: usize = 128 * 1024;
 pub(super) const SERVER_NAME: &str = "pandacode_architect";
+/// Folder (in the app's private data) for per-run `--mcp-config` files, and the file's name.
+const CONFIG_DIR: &str = "mcp-config";
+const CONFIG_FILE: &str = "mcp.json";
+const PEER_REFUSED: &str = "PandaCode could not confirm this computer call came from this task's agent, so it was refused.";
+/// What Codex's per-server tool timeout allows beyond a tool's own: its approval wait.
+const CODEX_APPROVAL_ROOM: Duration = Duration::from_secs(300);
 /// Versions this loopback server speaks. `2026-07-28` is the revision ZCode
 /// probes for; the older two are what the other harnesses negotiate.
 const MCP_VERSIONS: &[&str] = &["2026-07-28", "2025-06-18", "2025-03-26"];
@@ -75,6 +81,10 @@ pub(super) struct Server {
     /// The turn this server serves. A warm agent's server starts with a placeholder and
     /// is rebound to the real turn when the agent is adopted (see `warm`).
     context: Arc<std::sync::RwLock<Arc<Context>>>,
+    /// The agent process computer tools answer (with its descendants); 0 until spawned.
+    root: Arc<std::sync::atomic::AtomicU32>,
+    /// The 0600 `--mcp-config` file, removed with the server.
+    config_file: Mutex<Option<AgentTemp>>,
 }
 impl Drop for Server {
     fn drop(&mut self) {
@@ -195,6 +205,9 @@ impl Server {
         );
         let context = Arc::new(std::sync::RwLock::new(Arc::new(Context::new(authority.clone(), format!("Bearer {token}"), host, session_id, sink, mode, portable))));
         let server_context = context.clone();
+        let root = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let server_root = root.clone();
+        let server_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let task = tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
             loop {
@@ -208,6 +221,7 @@ impl Server {
                         };
                         if !peer.ip().is_loopback() { continue; }
                         let context = current(&context);
+                        let caller = Caller { port: peer.port(), server_port, root: root.load(std::sync::atomic::Ordering::SeqCst) };
                         let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
                             let mut line = String::new();
@@ -216,7 +230,7 @@ impl Server {
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
                                 Ok(Ok(body)) => tokio::select! {
-                                    response = context.respond_at(body, ingress) => response,
+                                    response = context.respond_at(body, ingress, Some(&caller)) => response,
                                     () = closed(&stream) => return,
                                 },
                                 Ok(Err(status)) => HttpResponse::empty(status),
@@ -241,7 +255,28 @@ impl Server {
             token,
             task,
             context: server_context,
+            root: server_root,
+            config_file: Mutex::new(None),
         })
+    }
+    /// The spawned agent's pid. None (no pid) leaves computer tools refused.
+    pub(super) fn set_root(&self, pid: Option<u32>) {
+        self.root.store(pid.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    }
+    /// A Claude `--mcp-config` (`claude_mcp_config`) in a 0600 file for `--mcp-config`: on the command line `ps` would show
+    /// the token to every process of this user.
+    pub(super) fn claude_config_path(&self, config: &Value) -> Result<PathBuf, String> {
+        const FAILED: &str = "Could not write the PandaCode tools configuration";
+        #[cfg(not(test))]
+        let root = crate::secret_store::dir().ok_or(FAILED)?.join(CONFIG_DIR);
+        #[cfg(test)]
+        let root = std::env::temp_dir().join("pandacode-test").join(CONFIG_DIR);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| AgentTemp::sweep(&root));
+        let folder = write_config(&root, config).ok_or(FAILED)?;
+        let path = launch::external_path(&folder.0.join(CONFIG_FILE));
+        *self.config_file.lock().map_err(|_| FAILED)? = Some(folder);
+        Ok(path)
     }
     /// `alwaysLoad` keeps the team tools in the model's up-front list instead
     /// of deferred behind Claude's ToolSearch.
@@ -257,9 +292,14 @@ impl Server {
     pub(super) fn muse_config(&self) -> Value {
         json!({"type":"http","name":self.server_name(),"url":format!("http://{}/mcp",self.authority),"headers":[{"name":"Authorization","value":format!("Bearer {}",self.token)}]})
     }
+    // Codex sets one tool_timeout_sec per server, not per tool: room for Codex's approval
+    // wait plus the longest timeout a served tool's definition declares (360 s for tools
+    // without their own); each call is bounded by its own timeout on the host side.
     pub(super) fn codex_config(&self) -> Value {
-        self.current().client_timeout_secs.store(MCP_TOOL_TIMEOUT.as_secs(), Ordering::Relaxed);
-        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":MCP_TOOL_TIMEOUT.as_secs()}})
+        let longest = self.current().host.tools.iter().map(crate::agent_tools::tool_timeout).max().unwrap_or(crate::agent_tools::DEFAULT_TOOL_TIMEOUT);
+        let tool_timeout = (CODEX_APPROVAL_ROOM + longest).max(MCP_TOOL_TIMEOUT).as_secs();
+        self.current().client_timeout_secs.store(tool_timeout, Ordering::Relaxed);
+        json!({SERVER_NAME:{"url":format!("http://{}/mcp",self.authority),"http_headers":{"Authorization":format!("Bearer {}",self.token)},"enabled":true,"required":self.required(),"startup_timeout_sec":if self.required() {15} else {3},"tool_timeout_sec":tool_timeout}})
     }
     /// ZCode's `session/create` `mcpServers` entry. Session isolation keeps the
     /// per-run bridge out of the user's server registry, and `alwaysLoad` is
@@ -389,6 +429,38 @@ impl Server {
         } else {
             false
         }
+    }
+}
+
+/// A private folder holding `config` as a file created 0600 (never readable in between).
+fn write_config(root: &Path, config: &Value) -> Option<AgentTemp> {
+    use std::io::Write;
+    let folder = AgentTemp::create_in(root)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(folder.0.join(CONFIG_FILE)).ok()?;
+    file.write_all(config.to_string().as_bytes()).ok()?;
+    Some(folder)
+}
+
+/// Who sent a request: the client's port, this server's port and the run's agent pid.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Caller {
+    port: u16,
+    server_port: u16,
+    root: u32,
+}
+impl Caller {
+    /// Whether the client socket belongs to the run's agent or a descendant. The token alone
+    /// isn't enough for computer tools: another task's agent could have read it.
+    fn in_run(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return peer::in_tree(self.root, self.port, self.server_port);
+        // Computer tools are macOS-only.
+        #[cfg(not(target_os = "macos"))]
+        true
     }
 }
 
@@ -794,16 +866,17 @@ async fn read_request(stream: &mut TcpStream, context: &Context, line: &mut Stri
 }
 
 impl Context {
+    /// `caller` None (tests, an unknown sender) refuses computer tools.
     #[cfg(test)]
-    async fn respond(&self, bytes: Vec<u8>) -> HttpResponse {
-        self.respond_at(bytes, tokio::time::Instant::now()).await
+    async fn respond(&self, bytes: Vec<u8>, caller: Option<&Caller>) -> HttpResponse {
+        self.respond_at(bytes, tokio::time::Instant::now(), caller).await
     }
 
     fn client_tool_budget(&self) -> Duration {
         Duration::from_secs(self.client_timeout_secs.load(Ordering::Relaxed)) - MCP_REPLY_RESERVE
     }
 
-    async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant) -> HttpResponse {
+    async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant, caller: Option<&Caller>) -> HttpResponse {
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => return HttpResponse::error(Value::Null, -32700, "Invalid JSON"),
@@ -892,12 +965,18 @@ impl Context {
                 let Some(spec) = self.host.tools.iter().find(|spec| spec["name"] == name) else {
                     return HttpResponse::error(id, -32602, "Unknown architect tool");
                 };
+                // A tool definition's own `timeoutSecs` wins over the host's per-name limit.
+                let declared = spec.get(crate::agent_tools::TIMEOUT_FIELD).is_some().then(|| crate::agent_tools::tool_timeout(spec));
                 let mut args = request["params"]
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
+                }
+                // ponytail: scans process tables on the async worker (~1 ms); off-thread if it shows.
+                if name.starts_with("pandacode_computer_") && !caller.is_some_and(Caller::in_run) {
+                    return HttpResponse::error(id, -32603, PEER_REFUSED);
                 }
                 // A portable listing sent arrays of objects as JSON strings; undo that for every
                 // such parameter before the handler validates against the full catalog.
@@ -929,11 +1008,13 @@ impl Context {
                 let call_id = format!("mcp-host:{}", uuid::Uuid::new_v4());
                 let input = preview_json(&args, TOOL_INPUT_LIMIT);
                 self.activity(&call_id, name, "running", &input, "");
+                // Computer calls count the harness's approval wait against their own budget.
+                let arrived = std::time::Instant::now();
                 let colab_deadline = crate::cloud::colab_tools::host_timeout(name, &args)
                     .or_else(|| (name == "pandacode_colab_status").then_some(host_tools::HOST_TOOL_TIMEOUT))
                     .map(|limit| ingress + limit.min(self.client_tool_budget()));
                 let result = tokio::select! {
-                    result = async {
+                    result = crate::computer::tools::arrived(arrived, async {
                         if let Some(deadline) = colab_deadline {
                             return tokio::time::timeout_at(deadline, async {
                                 if tokio::time::Instant::now() >= deadline {
@@ -953,13 +1034,13 @@ impl Context {
                         self.authorize(name, &args).await?;
                         // Models often read several workers at once: wait briefly for a slot,
                         // which a call waiting on the user's approval does not take up.
-                        let limit = host_tools::tool_timeout(name, &args);
+                        let limit = declared.unwrap_or_else(|| host_tools::tool_timeout(name, &args));
                         let Ok(Ok(_permit)) = tokio::time::timeout(slot_wait(limit, SLOT_WAIT), self.calls.acquire()).await else {
                             return Err("Too many PandaCode tools are running at once; retry this call in a moment.".to_string());
                         };
                         tokio::time::timeout(limit,(self.host.handler)(name.into(),args)).await
                             .unwrap_or_else(|_|Err("PandaCode tool timed out".into()))
-                    } => result,
+                    }) => result,
                     _ = cancel.notified() => Err("Architect tool canceled".into()),
                 };
                 let result = result.and_then(|value| {
@@ -1154,10 +1235,144 @@ impl Context {
     }
 }
 
+/// Which process holds a loopback TCP client socket, from libproc (what `lsof` reads).
+#[cfg(target_os = "macos")]
+mod peer {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    /// `struct socket_fdinfo` (sys/proc_info.h) as 8-byte words: 792 bytes.
+    const SOCKET_FDINFO_WORDS: usize = 99;
+    // Byte offsets in it: `proc_fileinfo` (24) then `socket_info`.
+    const FAMILY: usize = 24 + 160;
+    const KIND: usize = 24 + 232;
+    const FOREIGN_PORT: usize = 24 + 240;
+    const LOCAL_PORT: usize = 24 + 244;
+
+    /// Whether `root` or a process under it holds the TCP socket from `port` to our
+    /// `server_port`. Anything unreadable counts as not: the caller refuses.
+    pub(super) fn in_tree(root: u32, port: u16, server_port: u16) -> bool {
+        root != 0 && tree(root as i32).into_iter().any(|pid| holds(pid, port, server_port))
+    }
+
+    /// `root` and its descendants, by walking every process's parent chain.
+    fn tree(root: i32) -> Vec<i32> {
+        let parents: std::collections::HashMap<i32, i32> = all_pids().into_iter().filter_map(|pid| Some((pid, parent(pid)?))).collect();
+        let under = |mut pid: i32| {
+            for _ in 0..64 {
+                if pid == root { return true; }
+                match parents.get(&pid) {
+                    Some(&next) if next > 1 && next != pid => pid = next,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        parents.keys().copied().filter(|&pid| under(pid)).collect()
+    }
+
+    fn all_pids() -> Vec<i32> {
+        // SAFETY: a null buffer asks only for the count.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if count <= 0 { return Vec::new(); }
+        let mut pids = vec![0i32; count as usize + 64];
+        let bytes = (pids.len() * size_of::<i32>()) as i32;
+        // SAFETY: fills at most `bytes` of `pids`; returns how many pids it wrote.
+        let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(filled.max(0) as usize);
+        pids
+    }
+
+    fn parent(pid: i32) -> Option<i32> {
+        // SAFETY: a plain struct the call fills; the size passed is its size.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdinfo>() as i32;
+        let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+        (filled == size).then_some(info.pbi_ppid as i32)
+    }
+
+    fn holds(pid: i32, port: u16, server_port: u16) -> bool {
+        // SAFETY: a null buffer asks only for the size the list needs.
+        let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 { return false; }
+        let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; needed as usize / size_of::<libc::proc_fdinfo>() + 16];
+        let bytes = (fds.len() * size_of::<libc::proc_fdinfo>()) as i32;
+        // SAFETY: fills at most `bytes` of `fds`; returns the bytes written.
+        let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
+        fds.truncate(filled.max(0) as usize / size_of::<libc::proc_fdinfo>());
+        fds.iter().filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32).any(|fd| {
+            let mut info = [0u64; SOCKET_FDINFO_WORDS];
+            let size = size_of::<[u64; SOCKET_FDINFO_WORDS]>() as i32;
+            // SAFETY: fills at most `size` bytes of `info`.
+            let filled = unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, info.as_mut_ptr() as *mut c_void, size) };
+            if filled != size { return false; }
+            // SAFETY: `info` is `size` initialized bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), size as usize) };
+            let int = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
+            // Ports are stored in network order.
+            let port_at = |at: usize| u16::from_be(int(at) as u16);
+            int(KIND) == SOCKINFO_TCP && int(FAMILY) == libc::AF_INET
+                && port_at(LOCAL_PORT) == port && port_at(FOREIGN_PORT) == server_port
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn computer_tools_answer_only_the_runs_process_tree() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let caller = |root| Caller { port, server_port, root };
+        assert!(caller(std::process::id()).in_run(), "this process holds the client socket");
+        let mut other = Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        assert!(!caller(other.id().unwrap()).in_run(), "another process tree is refused");
+        assert!(!caller(0).in_run(), "an agent not yet started is refused");
+        assert!(!caller(u32::MAX / 2).in_run(), "an unknown pid is refused");
+        other.kill().await.unwrap();
+        let tools = ToolHost {
+            tools: vec![json!({"type":"function","name":"pandacode_computer_snapshot","description":"look","inputSchema":{"type":"object"}})],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
+        let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pandacode_computer_snapshot","arguments":{}}})).unwrap();
+        let refused = context.respond(request(), Some(&caller(0))).await;
+        assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
+        let unknown = context.respond(request(), None).await;
+        assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
+        let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
+        assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
+    #[tokio::test]
+    async fn the_claude_config_is_a_private_file_not_an_argument() {
+        let server = Server::start(host(), "s".into(), Arc::new(|_| {})).await.unwrap();
+        let root = std::env::temp_dir().join(format!("pandacode-mcp-config-test-{}", uuid::Uuid::new_v4()));
+        let folder = write_config(&root, &server.claude_config()).unwrap();
+        let path = folder.0.join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&server.token), "the file carries the token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&folder.0).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        drop(folder);
+        for _ in 0..50 {
+            if !path.exists() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists(), "the file goes with the run");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     fn host() -> ToolHost {
         ToolHost {
             tools: vec![
@@ -1469,9 +1684,15 @@ mod tests {
         };
         let server = Server::start_for_run(title_host, "task".into(), Arc::new(move |e| { let _ = send.send(e); }), "plan").await.unwrap().unwrap();
         assert_eq!(server.codex_config()[SERVER_NAME]["required"], false);
+        assert_eq!(server.codex_config()[SERVER_NAME]["tool_timeout_sec"], 360, "tools without their own timeout keep 360 s");
         let (_, response) = request(&server, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":crate::session_titles::TOOL,"arguments":{"title":"Current topic"}}}), "").await;
         assert_eq!(response["result"]["isError"], false);
         assert!(events.try_recv().is_err());
+        let handoff = json!({"type":"function","name":"pandacode_computer_handoff","description":"wait","inputSchema":{"type":"object"},"timeoutSecs":300});
+        server.rebind(ToolHost { tools: vec![handoff], approval_tools: HashSet::new(), handler: Arc::new(|_, _| Box::pin(async { Ok(json!(null)) })) }, "task".into(), Arc::new(|_| {}), "plan").unwrap();
+        assert_eq!(server.codex_config()[SERVER_NAME]["tool_timeout_sec"], 600, "the longest declared timeout plus approval room");
+        let (_, listed) = request(&server, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), "").await;
+        assert!(!listed.to_string().contains("timeoutSecs"), "{listed}");
     }
     #[tokio::test]
     async fn title_tool_reference_survives_review_retry_and_manual_rename() {
@@ -1880,7 +2101,7 @@ mod tests {
         let context = current(&server.context);
         // Past the old cap of 8 pending approvals, and past the 64 running calls too.
         const WAITING: usize = 70;
-        let waiting: Vec<_> = (0..WAITING).map(|id| Box::pin(context.respond(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"pandacode_delegate","arguments":{}}})).unwrap()))).collect();
+        let waiting: Vec<_> = (0..WAITING).map(|id| Box::pin(context.respond(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"pandacode_delegate","arguments":{}}})).unwrap(), None))).collect();
         let mut waiting = futures_util::future::join_all(waiting);
         let mut asked = Vec::new();
         while asked.len() < WAITING {
@@ -1892,7 +2113,7 @@ mod tests {
         assert_eq!(context.calls.available_permits(), host_tools::MAX_CALLS, "a call waiting for the user holds no slot");
         // Past the old cap of 4096 requests, on a server with every approval slot in use.
         for _ in 0..4100 {
-            let answer = context.respond(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":100,"method":"ping"})).unwrap()).await;
+            let answer = context.respond(serde_json::to_vec(&json!({"jsonrpc":"2.0","id":100,"method":"ping"})).unwrap(), None).await;
             assert_eq!(answer.status, 200);
         }
         for pending in &asked {
@@ -1929,7 +2150,7 @@ mod tests {
         let server = server_from_host(slow).await;
         let context = current(&server.context);
         let _held = context.calls.acquire_many(host_tools::MAX_CALLS as u32).await.unwrap();
-        let answer = context.respond(serde_json::to_vec(&call(json!(1), json!({}))).unwrap()).await;
+        let answer = context.respond(serde_json::to_vec(&call(json!(1), json!({}))).unwrap(), None).await;
         let body = String::from_utf8_lossy(&answer.body).into_owned();
         assert!(body.contains("Too many PandaCode tools are running at once") && !body.contains("architect"), "{body}");
     }
@@ -2080,7 +2301,7 @@ mod tests {
         let request = |id| serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
             "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":if id == 1 {120} else {300}}}})).unwrap();
         let all_slots = context.calls.acquire_many(host_tools::MAX_CALLS as u32).await.unwrap();
-        let reply = context.respond(request(1));
+        let reply = context.respond(request(1), None);
         let approve = async {
             while events.recv().await.unwrap().kind != "approval" {}
             tokio::time::advance(Duration::from_secs(40)).await;
@@ -2095,12 +2316,12 @@ mod tests {
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply["result"]["content"][0]["text"], "139");
 
-        let reply = context.respond_at(request(2), tokio::time::Instant::now() - Duration::from_secs(295)).await;
+        let reply = context.respond_at(request(2), tokio::time::Instant::now() - Duration::from_secs(295), None).await;
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
         assert!(context.approvals.lock().unwrap().is_empty());
 
-        let reply = context.respond(request(3)).await;
+        let reply = context.respond(request(3), None).await;
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(reply["result"]["content"][0]["text"], DEADLINE_ERROR);
         assert!(context.approvals.lock().unwrap().is_empty(), "an expired approval cannot be answered");
@@ -2126,7 +2347,7 @@ mod tests {
             Arc::new(|_| {}), "full", false);
         let list = context.respond(serde_json::to_vec(&json!({
             "jsonrpc":"2.0","id":1,"method":"tools/list"
-        })).unwrap()).await;
+        })).unwrap(), None).await;
         let list: Value = serde_json::from_slice(&list.body).unwrap();
         let python = list["result"]["tools"].as_array().unwrap().iter()
             .find(|tool| tool["name"] == name).unwrap();
@@ -2139,7 +2360,7 @@ mod tests {
             let response = context.respond(serde_json::to_vec(&json!({
                 "jsonrpc":"2.0","id":2,"method":"tools/call",
                 "params":{"name":name,"arguments":{"code":"1","timeoutSeconds":seconds,"setupSeconds":setup}}
-            })).unwrap()).await;
+            })).unwrap(), None).await;
             let response: Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response["result"]["isError"] == true, !fits);
             let text = response["result"]["content"][0]["text"].as_str().unwrap();
@@ -3080,7 +3301,7 @@ mod protocol_tests {
     async fn claude_and_kimi_fixture_processes_invoke_the_authenticated_native_bridge() {
         let _lock = concurrent_process_tests::process_test_lock().lock().await;
         const FIXTURE: &str = r#"
-import sys,json,urllib.request
+import sys,os,json,urllib.request
 provider=sys.argv[1]
 def receive():
     return json.loads(sys.stdin.readline())
@@ -3089,8 +3310,11 @@ def emit(value):
 receive()
 if provider == 'claude':
     assert '--strict-mcp-config' not in sys.argv
-    server=json.loads(sys.argv[sys.argv.index('--mcp-config')+1])['mcpServers']['pandacode_architect']
+    path=sys.argv[sys.argv.index('--mcp-config')+1]
+    assert oct(os.stat(path).st_mode & 0o777)=='0o600'
+    server=json.load(open(path))['mcpServers']['pandacode_architect']
     headers=server['headers']
+    assert all(headers['Authorization'] not in arg for arg in sys.argv), 'the token stays off the command line'
     emit({'type':'control_response','response':{'request_id':'pandacode-init','subtype':'success','response':{}}})
     receive()
 else:

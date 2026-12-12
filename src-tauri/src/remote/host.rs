@@ -3,7 +3,8 @@
 //! and pushes the agent events of the tasks they mirror. Remote prompts run under the
 //! same approval policy as local ones.
 use super::{images, remote, socket, start, Subscriber};
-use crate::{message_queue, providers::AgentEvent, AppState, Result};
+use crate::turn_origin::{allow_unattended_answer, declines_input, refuse_computer_approval};
+use crate::{message_queue, providers::AgentEvent, turn_origin::Origin, AppState, Result};
 use rusqlite::OptionalExtension;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -738,14 +739,14 @@ async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &
         return Err("Local Models approvals require full review on the desktop app.".into());
     }
     allow_remote_team_for(state, session_id, full_access).await?;
+    {
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+        match agents.get(session_id) {
+            Some(agent) => refuse_computer_approval(agent.pending_requests.lock().map_err(|e| e.to_string())?.get(request_id), session_id)?,
+            None => refuse_computer_approval(None, session_id)?,
+        }
+    }
     allow_remote_lasting(state, session_id, request_id, full_access)
-}
-
-/// Whether an `input.respond` response only cancels or declines the question
-/// (`{action: "cancel" | "decline"}`, or a questions form sent back with no answers).
-fn declines_input(response: &Value) -> bool {
-    matches!(response["action"].as_str(), Some("cancel" | "decline"))
-        || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
 }
 
 async fn allow_named_team_mode(app: &tauri::AppHandle, params: &Value) -> Result<()> {
@@ -1829,6 +1830,8 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 resume_allowed(crate::architect::load(&store, &id)?.as_ref())
             })
             .await?;
+            // Nobody at this Mac resumed it: every turn of the resumed run is unattended.
+            crate::turn_origin::set_team(&session_id, Origin::Unattended);
             crate::architect::architect_control(app.clone(), state, session_id, "resume".into()).await?;
             Ok(json!({}))
         }
@@ -1840,7 +1843,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 allow_task_mode(&task.mode, None, full_access)?;
                 // A steered lead can dispatch workers too.
                 allow_remote_team_for(&state, &session_id, full_access).await?;
-                message_queue::steer_task(app.clone(), state, session_id, text).await
+                message_queue::steer_task_from(app.clone(), state, session_id, text, crate::turn_origin::Origin::Unattended).await
             })
             .await
         }
@@ -1879,7 +1882,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             // Approving lets a lead run the tool and dispatch full-access workers. Declining is allowed
             // without the switch: the lead's turn goes on, but the phone adds no text and approves nothing.
             allow_remote_approval(&state, &session_id, &request_id, approve, full_access).await?;
-            crate::respond_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
+            crate::unattended_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
             answered(app, session_id, "approval_cancelled", request_id);
             Ok(json!({}))
         }
@@ -1890,7 +1893,11 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             if !declines_input(&response) {
                 allow_remote_team_for(&state, &session_id, full_access).await?;
             }
-            crate::respond_user_input(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
+            {
+                let _agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+                allow_unattended_answer(&session_id, &response)?;
+            }
+            crate::unattended_answer(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
             answered(app, session_id, "input_cancelled", request_id);
             Ok(json!({}))
         }
@@ -2075,7 +2082,7 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
         }
     }
     let before = newest_user_message(&state, &session_id)?;
-    if let Err(error) = crate::send_message(app.clone(), state.clone(), session_id.clone(), text, Some(image_ids), None).await {
+    if let Err(error) = crate::send_prompt(app.clone(), state.clone(), session_id.clone(), text, Some(image_ids), crate::turn_origin::Origin::Unattended).await {
         // Saved, then the harness failed to start: a retry must not save the prompt again.
         let saved = newest_user_message(&state, &session_id).is_ok_and(|after| after > before);
         let _ = app.emit("sessions-changed", ());
@@ -5745,6 +5752,69 @@ mod tests {
     }
 
     /// Every remote way to prompt, steer, resume or start a team checks the team gate.
+    /// A team a paired device resumes runs unattended: no turn of it gets host computer tools,
+    /// even if someone at this Mac started it.
+    #[test]
+    fn a_connect_team_resume_is_unattended() {
+        let host = include_str!("host.rs");
+        let arm = &host[host.find("Call::TeamResume { session_id } => {").unwrap()..];
+        let arm = &arm[..arm.find("\n        Call::").unwrap()];
+        let mark = arm.find("crate::turn_origin::set_team(&session_id, Origin::Unattended);").expect("TeamResume marks the team unattended");
+        assert!(mark < arm.find("architect_control(").unwrap(), "before it resumes");
+        let lead = uuid::Uuid::new_v4().to_string();
+        crate::turn_origin::set_team(&lead, Origin::Attended);
+        crate::turn_origin::set_team(&lead, Origin::Unattended);
+        assert_eq!(crate::turn_origin::team_launch_origin(&lead, &lead), Origin::Unattended);
+    }
+
+    /// "Continue now" and resume-at-reset wake a held team the way `team.resume` does: unattended.
+    #[test]
+    fn a_connect_limit_wake_is_unattended() {
+        let composer = include_str!("methods/composer.rs");
+        for (run, change) in [("impl Run for ClearLimit", "clear_limited("), ("impl Run for ResumeAtReset", "set_resume_at_reset(")] {
+            let body = &composer[composer.find(run).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let mark = body.find("crate::turn_origin::wake_unattended(&self.session_id);").unwrap_or_else(|| panic!("{run}"));
+            assert!(mark < body.find(change).unwrap(), "{run}: before the wake");
+        }
+        // A solo task's later follow-up continue takes the last run's origin: the wake leaves it unattended.
+        let task = uuid::Uuid::new_v4().to_string();
+        crate::turn_origin::record_run(&task, Origin::Attended);
+        crate::turn_origin::wake_unattended(&task);
+        assert!(crate::turn_origin::send_origin(&task, None, Some(true), None).is_unattended());
+        crate::turn_origin::forget_session(&task);
+    }
+
+    /// A phone answer with text never reaches a run with computer tools; a decline still does.
+    #[test]
+    fn a_connect_answer_never_reaches_a_computer_run() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let answer = json!({"action": "accept", "content": {"x": 1}});
+        assert!(allow_unattended_answer(&task, &answer).is_ok(), "no computer run");
+        let _run = crate::turn_origin::computer_run(&task, true);
+        assert!(allow_unattended_answer(&task, &answer).unwrap_err().starts_with("Not delivered"));
+        assert!(allow_unattended_answer(&task, &json!({"action": "decline"})).is_ok());
+        assert!(allow_unattended_answer(&task, &json!({"answers": {}})).is_ok());
+        let arm = &include_str!("host.rs")[include_str!("host.rs").find("Call::Answer { session_id, request_id, response } => {").unwrap()..];
+        assert!(arm.find("allow_unattended_answer(&session_id, &response)?").unwrap() < arm.find("crate::unattended_answer(").unwrap());
+    }
+
+    /// A phone may decline a computer tool's approval but never approve it.
+    #[test]
+    fn a_connect_approval_never_approves_a_computer_tool() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let request = |name: &str| AgentEvent { session_id: task.clone(), kind: "approval".into(), text: name.into(), request_id: Some("r1".into()), data: Some(json!({"tool": name})), tool: None };
+        let mut requests = HashMap::from([("r1".to_owned(), request("Bash"))]);
+        assert!(refuse_computer_approval(requests.get("r1"), &task).is_ok());
+        requests.insert("r1".into(), request("mcp__pandacode__pandacode_computer_act"));
+        assert_eq!(refuse_computer_approval(requests.get("r1"), &task).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
+        requests.insert("r1".into(), request("Bash"));
+        let _run = crate::turn_origin::computer_run(&task, true);
+        assert_eq!(refuse_computer_approval(requests.get("r1"), &task).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC, "any approval in a computer run");
+        let gate = &include_str!("host.rs")[include_str!("host.rs").find("async fn allow_remote_approval(").unwrap()..];
+        assert!(gate.find("if !approve {").unwrap() < gate.find("refuse_computer_approval(").unwrap(), "declining stays allowed");
+    }
+
     #[test]
     fn every_remote_entry_that_drives_a_team_checks_the_team_gate() {
         fn after<'a>(source: &'a str, start: &str, end: &str) -> &'a str {

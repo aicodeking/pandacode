@@ -8,7 +8,7 @@ import { salvageFields } from './tool-fields.ts';
 import { ROW_TEXT } from './tool-text.ts';
 
 /* Row and card builders for PandaCode's own MCP tools; the catalog (tool-trace-pandacode-catalog.ts) wires them per tool. Pure and escaped. */
-export type PandaFamily = 'team' | 'task' | 'vm' | 'simulator' | 'design' | 'browser' | 'cloud' | 'code' | 'moodboard' | 'bot' | 'jev' | 'meta';
+export type PandaFamily = 'team' | 'task' | 'vm' | 'simulator' | 'computer' | 'design' | 'browser' | 'cloud' | 'code' | 'moodboard' | 'bot' | 'jev' | 'meta';
 export type Status = ToolActivity['status'];
 export type Out = { json: unknown; obj: Fields; text: string };
 /** `note` is free text (a summary, a prompt), drawn after the sentence as a muted quote. */

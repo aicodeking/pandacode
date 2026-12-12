@@ -287,6 +287,9 @@ fn key_with_disabled(
         // An edited CLAUDE.md, settings or MCP file must never adopt a spare that already read it.
         "projectConfig": project_config_stamps(&config.cwd),
         "stdioMcp": stdio.iter().map(|server| json!([server.name, server.command, server.args])).collect::<Vec<_>>(),
+        // Isolation is fixed at spawn: a spare started before Isolate agents was turned on
+        // must never be adopted unisolated.
+        "isolated": crate::disclaim::active(),
     })
     .to_string()
 }
@@ -612,7 +615,10 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
     };
     // The same `--mcp-config` a cold launch builds, Colab's MCP included.
     if let Some(servers) = mcp_host::claude_mcp_config(server.as_ref().map(mcp_host::Server::claude_config), &stdio) {
-        command.args(["--mcp-config", &servers.to_string()]);
+        match &server {
+            Some(server) => command.arg("--mcp-config").arg(server.claude_config_path(&servers)?),
+            None => command.args(["--mcp-config", &servers.to_string()]),
+        };
     }
     command
         .current_dir(&config.cwd)

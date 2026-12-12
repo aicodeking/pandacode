@@ -1167,3 +1167,15 @@ fn a_phone_without_full_access_cannot_accept_a_team_leads_link_request() {
     links::take_for_test(&lead_request);
     links::take_for_test(&plain_request);
 }
+
+/// Machine-orchestration wakes carry other machines' output and nobody at this Mac asked for
+/// them: `launch_app_turn` starts them unattended, without host computer tools.
+#[test]
+fn machine_wakes_launch_unattended() {
+    let lib = include_str!("../../lib.rs");
+    let launch = &lib[lib.find("pub(crate) async fn launch_app_turn(").unwrap()..];
+    let launch = &launch[..launch.find("\n}\n").unwrap()];
+    assert!(launch.contains("origin: Origin::Unattended,") && !launch.contains("Origin::Attended"), "{launch}");
+    let orchestrate = include_str!("../orchestrate.rs");
+    assert_eq!(orchestrate.matches("crate::launch_app_turn(").count(), 2, "every wake goes through launch_app_turn");
+}

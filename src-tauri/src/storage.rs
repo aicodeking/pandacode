@@ -254,6 +254,7 @@ mod messages;
 pub(crate) use messages::ListedMessagePage;
 pub(crate) mod model_audit;
 mod pandaos_lock;
+mod queued_unattended;
 mod schema_v38;
 mod sessions;
 mod sql;
@@ -501,6 +502,7 @@ impl Store {
         // A core repair error must stop this open before recovery can use stale trackers.
         repair_v38_objects(&mut db, version)?;
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
+        queued_unattended::ensure_column(&mut db)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         let has_sessions: bool = db.query_row(

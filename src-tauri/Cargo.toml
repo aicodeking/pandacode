@@ -86,11 +86,15 @@ transcribe-cpp = { version = "=0.4.1", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
-objc2 = "0.6.4"
+objc2 = { version = "0.6.4", features = ["exception"] }
 block2 = "0.6"
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSColor", "NSGlassEffectView", "NSResponder", "NSSound", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSObject", "NSGeometry", "NSData", "NSDictionary", "NSString", "NSError", "NSURL"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "WKNavigation", "block2", "objc2-app-kit", "WKWebViewConfiguration", "WKPreferences"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAppearance", "NSColor", "NSGlassEffectView", "NSResponder", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "libc", "NSPanel", "NSBox", "NSControl", "NSTextField", "NSImageView", "NSCursor", "NSScreen", "NSAnimation", "NSAnimationContext", "NSFont", "NSSound"] }
+# Computer use: in-process Accessibility, events and window lists (src/computer/mac).
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "HIServices", "AXUIElement", "AXError", "AXValue", "AXAttributeConstants", "AXActionConstants", "libc"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFArray", "CFDictionary", "CFNumber", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation", "CGWindow", "CGGeometry", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSData", "NSDictionary", "NSString", "NSError", "NSURL", "NSArray", "NSBundle", "NSException", "block2"] }
 
 # These use the platform webview already required by Tauri; none enters the Mac build.
 [target.'cfg(target_os = "windows")'.dependencies]

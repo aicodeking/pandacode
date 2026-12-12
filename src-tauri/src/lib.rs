@@ -41,6 +41,7 @@ mod code_search;
 mod commit_message;
 mod connections;
 mod crash_guard;
+mod disclaim;
 mod command_operations;
 mod context_recovery;
 mod conversation_fork;
@@ -57,6 +58,7 @@ mod github_pull;
 mod github_hub;
 mod project_icon;
 mod simulator;
+mod computer;
 mod vm;
 mod secret_store;
 mod voice;
@@ -81,6 +83,9 @@ mod local_models;
 mod local_servers;
 mod local_signing;
 mod message_queue;
+mod turn_origin;
+mod turn_launch;
+pub(crate) use turn_launch::{launch_agent_started, launch_unattended};
 mod model_health;
 mod model_routing;
 mod moodboards;
@@ -119,6 +124,7 @@ pub use early_startup::boot_mark;
 pub(crate) use early_startup::*;
 pub(crate) use visible_session::*;
 use run_requests::{lock_agents, record_request_event, run_end, settle_account_switch, show_settled_stop};
+use turn_origin::Origin;
 mod jj;
 mod tray;
 mod headless;
@@ -131,6 +137,7 @@ pub use cloud_agents::handle_cloud_bridge;
 pub use headless::handle as handle_serve;
 pub use headless::handle_version;
 pub use crash_guard::handle as handle_crash_guard;
+pub use disclaim::handle as handle_disclaim_exec;
 
 pub use usage_keychain::handle_usage_keychain_helper;
 pub use voice::local::handle_speech_worker;
@@ -1924,6 +1931,7 @@ async fn delete_session_with_attachment_cleanup(
     for sid in &deleted.deleted_session_ids {
         cloud::colab::activity::forget_session(sid);
         message_queue::set_queue_hold_state(sid, false, None);
+        turn_origin::forget_session(sid);
     }
     match app.path().app_data_dir() {
         Ok(data_dir) => {
@@ -2226,11 +2234,17 @@ pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
     Ok(reconcile_listed(&store, &agents, tasks))
 }
 #[tauri::command]
-async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool) -> Result<Session> {
+async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool, attended: Option<bool>) -> Result<Session> {
+    // A web access tab's (`attended: false`) resume wakes the held team unattended, as Connect's does.
+    if enabled {
+        turn_origin::resume_team(&session_id, attended);
+    }
     state.store.lock().map_err(|e| e.to_string())?.set_resume_at_reset(&session_id, enabled)
 }
 #[tauri::command]
-async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<()> {
+async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<()> {
+    // A web access tab's (`attended: false`) "Continue now" wakes the held team unattended, as Connect's does.
+    turn_origin::resume_team(&session_id, attended);
     state.store.lock().map_err(|e| e.to_string())?.clear_limited(&session_id)?;
     headless::release_limited_hold_to_reset(&session_id, |id, reason, seq| headless::emit_queue_hold(&app, id, reason, seq));
     // A team held on this limit goes now, not at the next watchdog tick.
@@ -3576,14 +3590,27 @@ pub(crate) fn send_target(store: &Store, session_id: &str) -> Result<SendTarget>
     Ok(if architect::load(store, session_id)?.is_some() { SendTarget::Team } else { SendTarget::Local })
 }
 
-#[tauri::command]
+/// A native send (the menu bar overlay, the headless host) with its caller's `origin`.
 async fn send_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
+    origin: Origin,
+) -> Result<()> {
+    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await
+}
+
+async fn send_message_from(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     mut text: String,
     image_ids: Option<Vec<String>>,
     moodboard_ids: Option<Vec<String>>,
+    origin: Origin,
 ) -> Result<()> {
     if let Some(ids) = moodboard_ids.filter(|ids| !ids.is_empty()) {
         let (store, sid) = (state.store.clone(), session_id.clone());
@@ -3595,7 +3622,7 @@ async fn send_message(
         .await?;
         text.push_str(&refs);
     }
-    send_prompt(app, state, session_id, text, image_ids).await
+    send_prompt(app, state, session_id, text, image_ids, origin).await
 }
 
 enum PreparedSend {
@@ -3606,6 +3633,8 @@ enum PreparedSend {
     Local(Box<PreparedRun>),
 }
 
+/// [`prepare_send_from`] for a send nobody at this Mac made (tests).
+#[cfg(test)]
 fn prepare_send_in(
     state: &AppState,
     session_id: &str,
@@ -3613,6 +3642,18 @@ fn prepare_send_in(
     has_images: bool,
     tx: UnboundedSender<RunInput>,
     stopped: Arc<AtomicBool>,
+) -> Result<PreparedSend> {
+    prepare_send_from(state, session_id, text, has_images, tx, stopped, Origin::Unattended)
+}
+
+fn prepare_send_from(
+    state: &AppState,
+    session_id: &str,
+    text: &str,
+    has_images: bool,
+    tx: UnboundedSender<RunInput>,
+    stopped: Arc<AtomicBool>,
+    origin: Origin,
 ) -> Result<PreparedSend> {
     // Take the registry first, as for every run claim. The route and the durable
     // local turn are decided under the same store lock.
@@ -3650,25 +3691,32 @@ fn prepare_send_in(
         Vec::new(),
         tx,
         stopped,
-        RunAdmission::default(),
+        RunAdmission {
+            computer_tools: computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(session_id)),
+            ..RunAdmission::default()
+        },
     )?;
     Ok(PreparedSend::Local(Box::new(prepared)))
 }
 
-/// Sends a prompt the way the composer does (see `send_target`). Scheduled messages use it too.
+/// Sends a prompt the way the composer does (see `send_target`). Scheduled messages and
+/// paired devices use it too, as `Origin::Unattended`: that turn gets no host computer tools, and for a
+/// team thread neither does any turn of the run it starts (the lead's follow-ups, workers,
+/// Council seats: `turn_origin::team_launch_origin`).
 pub(crate) async fn send_prompt(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     text: String,
     image_ids: Option<Vec<String>>,
+    origin: Origin,
 ) -> Result<()> {
     let (io, tx) = RunIo::new();
     let route = {
         let (app, sid, stopped) = (app.clone(), session_id.clone(), io.stopped.clone());
         let has_images = image_ids.as_ref().is_some_and(|ids| !ids.is_empty());
         blocking(move || {
-            let route = prepare_send_in(&app.state::<AppState>(), &sid, &text, has_images, tx, stopped)?;
+            let route = prepare_send_from(&app.state::<AppState>(), &sid, &text, has_images, tx, stopped, origin)?;
             Ok((route, text))
         })
         .await?
@@ -3676,17 +3724,27 @@ pub(crate) async fn send_prompt(
     let (route, text) = route;
     match route {
         PreparedSend::Team(project_id) => {
-            architect::architect_start_in_project(app, state, session_id, text, image_ids, Some(project_id)).await
+            architect::architect_start_from(app, state, session_id, text, image_ids, Some(project_id), origin).await
         }
         PreparedSend::Mirror => {
             // Screenshots and images are files on this computer: they are copied to the host first.
             remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await
         }
         PreparedSend::Discover(project_id) => {
-            launch_task_in_project(app, state, session_id, Some(text), image_ids, Some(project_id)).await
+            let admission = OperationAdmission {
+                expected_project: Some(project_id),
+                goal: None,
+                team: None,
+                cloud_attach: false,
+                kind: None,
+                command: None,
+                retry: None,
+                origin,
+            };
+            launch_operation_admitted(app, state, session_id, Some(text), image_ids, admission).await
         }
         PreparedSend::Local(prepared) => {
-            start_prepared_run(app, state, *prepared, io, Default::default(), Vec::new(), text).await
+            start_prepared_run(app, state, *prepared, io, Default::default(), Vec::new(), text, origin).await
         }
     }
 }
@@ -3700,6 +3758,7 @@ async fn retry_last_turn(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<()> {
     let retry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -3735,6 +3794,9 @@ async fn retry_last_turn(
             kind: None,
             command,
             retry: Some(retry),
+            // A retry runs the failed turn again: it takes that run's origin (fails closed);
+            // a web access tab's (`attended: false`) is unattended.
+            origin: turn_origin::retry_origin(&session_id, attended),
         },
     )
     .await?;
@@ -3768,9 +3830,11 @@ async fn start_task(
         }
     };
     if let Some(prompt) = team_prompt {
-        return architect::architect_start(app, state, session_id, prompt, None).await;
+        return architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None).await;
     }
-    launch_task(app, state, session_id, None, None).await
+    // The board's Start sends the task's description or title, which an agent tool or a
+    // paired device may have written: unattended (fail closed).
+    launch_task_in_project(app, state, session_id, None, None, None).await
 }
 
 #[derive(Default)]
@@ -3785,6 +3849,10 @@ struct RunAdmission<'a> {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// A failed turn run again (`retry_last_turn`): its saved prompt row is reused.
     retry: Option<RetryTurn>,
+    /// The run may offer host computer tools, decided at admission (fails closed: true unless
+    /// the turn is unattended or a cloud run), so unattended steers are refused from the moment
+    /// the run is registered, before its tool host exists.
+    computer_tools: bool,
 }
 
 /// A failed turn to run again (`retry_last_turn`): the run reuses the turn's saved prompt row,
@@ -3837,6 +3905,8 @@ struct PreparedRun {
     cloud_attach: bool,
     kind: Option<architect::internal_turns::CoordinationKind>,
     design_bot_mode: Result<Option<String>>,
+    /// The admission-time computer-run mark; held for the run, it clears when the run ends.
+    computer_run: turn_origin::ComputerRun,
 }
 
 struct RunIo {
@@ -4241,8 +4311,11 @@ fn prepare_task_run_locked(
     let live_cursor = agent.live_cursor.clone();
     let last_event = agent.last_event.clone();
     let output = agent.output.clone();
+    // Marked under the agents lock, before the run is visible to a steer.
+    let computer_run = turn_origin::computer_run(&session_id, admission.computer_tools);
     agents.insert(session_id.clone(), agent);
     Ok(PreparedRun {
+        computer_run,
         config,
         previous_auto_title,
         restore_stage,
@@ -4320,7 +4393,10 @@ fn prepare_cloud_attach(
     agent.design_tool_auto_approve = !agent.design_approval_required
         && (agent.sandboxed_design_worker
             || (design_only_lead && !user_plan_mode && user_full_mode));
+    // A cloud run's agent is on its machine: no host computer tools.
+    let computer_run = turn_origin::computer_run(&session_id, false);
     let prepared = PreparedRun {
+        computer_run,
         config,
         previous_auto_title: None,
         restore_stage: None,
@@ -4363,6 +4439,8 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
             kind: None,
             command: None,
             retry: None,
+            // Re-attaching to a run whose origin is not known here: fail closed.
+            origin: Origin::Unattended,
         },
     )
     .await
@@ -4371,6 +4449,7 @@ pub(crate) async fn attach_cloud_run(app: tauri::AppHandle, session_id: String) 
 /// Starts a turn PandaCode writes itself, saved as a typed app-origin message
 /// (`architect::internal_turns`) so the transcript shows its label, not the prompt. The
 /// prompt is made under the run's admission lock (`MachineThreads`: the settled threads).
+/// Unattended: the wake carries other machines' output and nobody at this Mac asked for it.
 pub(crate) async fn launch_app_turn(
     app: tauri::AppHandle,
     session_id: String,
@@ -4391,19 +4470,10 @@ pub(crate) async fn launch_app_turn(
             kind: Some(kind),
             command: None,
             retry: None,
+            origin: Origin::Unattended,
         },
     )
     .await
-}
-
-async fn launch_task(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    session_id: String,
-    text: Option<String>,
-    image_ids: Option<Vec<String>>,
-) -> Result<()> {
-    launch_task_in_project(app, state, session_id, text, image_ids, None).await
 }
 
 async fn launch_task_in_project(
@@ -4414,41 +4484,38 @@ async fn launch_task_in_project(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
 ) -> Result<()> {
-    launch_operation(
-        app,
-        state,
-        session_id,
-        text,
-        image_ids,
-        expected_project,
-        None,
-    )
-    .await
+    // Its callers (the board's Start, a cloud task's first prompt) send text nobody here typed
+    // into the composer: unattended (fail closed).
+    let admission = OperationAdmission { expected_project, goal: None, team: None, cloud_attach: false, kind: None, command: None, retry: None, origin: Origin::Unattended };
+    launch_operation_admitted(app, state, session_id, text, image_ids, admission).await
 }
 
+/// A `task_goal` launch.
 async fn launch_operation(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-    text: Option<String>,
-    image_ids: Option<Vec<String>>,
-    expected_project: Option<String>,
-    goal: Option<task_controls::GoalLaunch>,
+    text: String,
+    goal: task_controls::GoalLaunch,
+    origin: Origin,
 ) -> Result<()> {
     launch_operation_admitted(
         app,
         state,
         session_id,
-        text,
-        image_ids,
+        Some(text),
+        None,
         OperationAdmission {
-            expected_project,
-            goal,
+            expected_project: None,
+            goal: Some(goal),
             team: None,
             cloud_attach: false,
             kind: None,
             command: None,
             retry: None,
+            // Only `task_goal` launches here (the goal dialog and banner): attended from this
+            // Mac's window, unattended from a web access tab (`turn_origin::goal_origin`).
+            origin,
         },
     )
     .await
@@ -4462,6 +4529,7 @@ pub(crate) fn launch_team_task<'a>(
     image_ids: Option<Vec<String>>,
     admission: architect::Admission,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    let origin = turn_origin::team_launch_origin(&admission.parent, &session_id);
     Box::pin(launch_operation_admitted(
         app,
         state,
@@ -4476,11 +4544,13 @@ pub(crate) fn launch_team_task<'a>(
             kind: None,
             command: None,
             retry: None,
+            origin,
         },
     ))
 }
 
 /// Runs a maintenance command on a team's lead as an ordinary task run, with no team admission.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_team_maintenance<'a>(
     app: tauri::AppHandle,
     state: State<'a, AppState>,
@@ -4489,6 +4559,7 @@ pub(crate) fn launch_team_maintenance<'a>(
     image_ids: Option<Vec<String>>,
     expected_project: Option<String>,
     command: PreparedCommand,
+    origin: Origin,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
     Box::pin(launch_operation_admitted(
         app,
@@ -4504,6 +4575,7 @@ pub(crate) fn launch_team_maintenance<'a>(
             kind: None,
             command: Some(command),
             retry: None,
+            origin,
         },
     ))
 }
@@ -4518,6 +4590,9 @@ struct OperationAdmission {
     command: Option<PreparedCommand>,
     /// A failed turn run again (`retry_last_turn`): no new prompt row is saved.
     retry: Option<RetryTurn>,
+    /// Nobody at this Mac started the turn (a schedule, Connect, an agent tool, an unattended
+    /// team run): no host computer tools.
+    origin: Origin,
 }
 
 async fn launch_operation_admitted(
@@ -4536,6 +4611,7 @@ async fn launch_operation_admitted(
         kind,
         command: prepared,
         retry,
+        origin,
     } = admission;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
@@ -4601,6 +4677,7 @@ async fn launch_operation_admitted(
         }
     }
     let (io, tx) = RunIo::new();
+    let computer_tools = computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(&session_id));
     let prepared = blocking_snapshot(|| {
         // Both registry locks and the turn's writes: off the Tokio core, so other tasks keep streaming.
         prepare_task_run_in_project(
@@ -4618,10 +4695,11 @@ async fn launch_operation_admitted(
                 cloud_attach,
                 kind,
                 retry,
+                computer_tools,
             },
         )
     })?;
-    start_prepared_run(app, state, prepared, io, goal_reply, attachment_ids, attachment_text).await
+    start_prepared_run(app, state, prepared, io, goal_reply, attachment_ids, attachment_text, origin).await
 }
 
 /// Finalizes per-turn instructions and metadata on `config`, returning any Claude
@@ -4704,6 +4782,7 @@ fn apply_run_instructions_with_design(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_prepared_run(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -4712,7 +4791,9 @@ async fn start_prepared_run(
     goal_reply: RunGoalReply,
     attachment_ids: Vec<String>,
     attachment_text: String,
+    origin: Origin,
 ) -> Result<()> {
+    let unattended = origin.is_unattended();
     let PreparedRun {
         mut config,
         previous_auto_title,
@@ -4734,9 +4815,12 @@ async fn start_prepared_run(
         cloud_attach,
         kind,
         design_bot_mode,
+        computer_run: admitted_computer_run,
     } = prepared;
     let RunIo { rx, own_input, stopped } = io;
     let session_id = config.session_id.clone();
+    // Admitted: an automatic follow-up of this run takes its origin.
+    turn_origin::record_run(&session_id, origin);
     if !cloud_attach && turn_message_id > 0 && (!attachment_ids.is_empty() || attachment_text.contains("(moodboard ID: ")) {
         match app.path().app_data_dir().and_then(|data| app.path().app_cache_dir().map(|cache| (data, cache.join("browser-captures")))) {
             Ok((app_data_dir, captures)) => {
@@ -4775,6 +4859,10 @@ async fn start_prepared_run(
     // PandaCode's own tools, before the per-turn change tracker and title tool join them.
     let (base_host, team_tools_missing) =
         base_tool_host_with_design(&app, &session_id, &stopped, team.as_ref(), cloud, design_tools);
+    // Unattended steers are refused into this run while it holds computer tools.
+    // The host-based mark replaces the admission one, whose guard (an older run number) then clears nothing.
+    // Both marks move into the run future (`holding`), so they last until the run ends.
+    let (base_host, computer_run) = computer::tools::attach_run(base_host, app.clone(), &session_id, stopped.clone(), unattended, cloud);
     // One store lock for the launch's remaining reads, off the Tokio core.
     let system_instructions = providers::takes_system_instructions(&config.provider);
     let (title_run, turns) = blocking_snapshot(|| {
@@ -4801,7 +4889,7 @@ async fn start_prepared_run(
         turns,
         design_tools,
     );
-    let run = async move {
+    let run = holding((computer_run, admitted_computer_run), async move {
         let changes_root = config.cwd.clone();
         let changes_cache = app
             .path()
@@ -4938,6 +5026,14 @@ async fn start_prepared_run(
                     tray::refresh(&app_sink);
                 }
                 return;
+            }
+            // An unattended steer the run did not take is queued again here, unattended.
+            if e.kind == "steer" {
+                let requeued = store_sink.lock().is_ok_and(|db| message_queue::settle_steer(&db, &mut e));
+                if requeued {
+                    let _ = app_sink.emit("queue-changed", serde_json::json!({"sessionId": e.session_id}));
+                    headless::queue_changed(&app_sink, &e.session_id);
+                }
             }
             if e.kind == providers::UNANSWERED_APPROVAL {
                 worker_approvals::stop_unanswered(team_worker, &own_run, &e);
@@ -5417,7 +5513,7 @@ async fn start_prepared_run(
         drop(registry);
         architect::refresh_design_after_completion(&app, team.as_ref());
         Some((idle, agents, store))
-    };
+    });
     tauri::async_runtime::spawn(async move {
         // Await teardown so finish-side buffers are dropped before starting the trim.
         let finished = run.await;
@@ -5430,6 +5526,12 @@ async fn start_prepared_run(
         }
     });
     Ok(())
+}
+/// `run` holding `marks` (a run's computer-run guards) until it completes, so
+/// `turn_origin::has_computer_run` reads true for the whole run, not just its setup.
+pub(crate) async fn holding<M, F: std::future::Future>(marks: M, run: F) -> F::Output {
+    let _marks = marks;
+    run.await
 }
 fn stopped_before_provider(session_id: &str, stopped: &AtomicBool) -> bool {
     if !stopped.load(Ordering::SeqCst) {
@@ -5496,13 +5598,56 @@ fn team_stop_failed(state: &AppState, session_id: &str, error: String) -> Result
     let store = state.store.lock().map_err(|e| e.to_string())?;
     architect::settle_unreadable_team(&store, session_id).map(|_| ())
 }
-#[tauri::command]
-async fn respond_approval(
+/// A reply from an unattended surface (a web access tab), checked again by
+/// [`refuse_unattended_reply`].
+enum UnattendedReply<'a> {
+    Approve(&'a str),
+    Answer(&'a serde_json::Value),
+}
+
+/// Repeats `web_server::refuse_into_computer_run` while the caller holds the agents lock: a
+/// computer-run mark is set under that same lock, so none can land between this check and the
+/// delivery. `agent` must come from that held registry.
+fn refuse_unattended_reply(agent: &RunningAgent, session_id: &str, reply: UnattendedReply<'_>) -> Result<()> {
+    match reply {
+        UnattendedReply::Approve(request_id) => {
+            let requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
+            turn_origin::refuse_computer_approval(requests.get(request_id), session_id)
+        }
+        UnattendedReply::Answer(response) => turn_origin::allow_unattended_answer(session_id, response),
+    }
+}
+
+/// The webview's `respond_approval` and `respond_user_input`. `attended: false` (forced by
+/// `web_server::web_args` for a web access tab) adds Connect's computer-run refusals under the
+/// agents lock; the window sends no flag.
+mod reply_commands {
+    use super::*;
+
+    #[tauri::command]
+    pub(crate) async fn respond_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool, attended: Option<bool>) -> Result<()> {
+        approval_reply(app, state, session_id, request_id, approved, attended == Some(false)).await
+    }
+
+    #[tauri::command]
+    pub(crate) async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value, attended: Option<bool>) -> Result<()> {
+        answer_reply(app, state, session_id, request_id, response, attended == Some(false)).await
+    }
+}
+
+/// An approval or decline from Connect or a bot (each checks its own caller first): approving
+/// re-checks the computer-run refusal under the agents lock, as a web access tab's does.
+pub(crate) async fn unattended_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool) -> Result<()> {
+    approval_reply(app, state, session_id, request_id, approved, true).await
+}
+
+async fn approval_reply(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
     approved: bool,
+    unattended: bool,
 ) -> Result<()> {
     if remote::route(&app, &state, &session_id, "approval.respond", serde_json::json!({"requestId": request_id, "approve": approved})).await?.is_some() {
         return Ok(());
@@ -5511,6 +5656,9 @@ async fn respond_approval(
     let tx = agents
         .get(&session_id)
         .ok_or("This agent is no longer running.")?;
+    if unattended && approved {
+        refuse_unattended_reply(tx, &session_id, UnattendedReply::Approve(&request_id))?;
+    }
     tx.respond_approval(&state.store, &session_id, request_id, approved)
 }
 #[tauri::command]
@@ -5599,13 +5747,19 @@ pub(crate) async fn local_provider_models(
     providers::list_models(provider, local.as_deref().map(Arc::as_ref)).await
 }
 
-#[tauri::command]
-async fn respond_user_input(
+/// An answer from Connect (which checks its own caller first): text is re-checked against a
+/// computer run under the agents lock, as a web access tab's is.
+pub(crate) async fn unattended_answer(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value) -> Result<()> {
+    answer_reply(app, state, session_id, request_id, response, true).await
+}
+
+async fn answer_reply(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
     response: serde_json::Value,
+    unattended: bool,
 ) -> Result<()> {
     if response.to_string().len() > 32 * 1024 {
         return Err("Response is too large.".into());
@@ -5618,6 +5772,9 @@ async fn respond_user_input(
         let agent = agents
             .get(&session_id)
             .ok_or("This agent is no longer running.")?;
+        if unattended {
+            refuse_unattended_reply(agent, &session_id, UnattendedReply::Answer(&response))?;
+        }
         let pending = agent.approvals.lock().map_err(|e| e.to_string())?;
         if agent.stopped.load(Ordering::SeqCst) || !pending.contains(&request_id) {
             return Err("This question is no longer pending.".into());
@@ -10010,6 +10167,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     account_pool::setup(&dir);
     model_routing::setup(&dir);
     model_health::setup(&dir);
+    computer::setup(&dir);
     // Optional integration storage must never prevent the workspace from opening.
     if jev::setup(&dir).is_err() {
         eprintln!("Jev settings are unavailable; browser testing remains disabled.");
@@ -10658,7 +10816,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         architect::architect_design_mode_advance,
         architect::architect_design_mode_accept,
         architect::architect_start,
-        architect::architect_control,
+        architect::commands::architect_control,
         architect::architect_worker_messages,
         architect::coordination::architect_team_messages,
         task_controls::task_goal,
@@ -10708,7 +10866,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         turn_changes::turn_change_summary,
         list_subagents,
         get_subagent,
-        send_message,
+        turn_launch::send_command::send_message,
         prewarm_commands::prewarm_claude,
         prewarm_commands::cancel_prewarm,
         visible_session::set_visible_session,
@@ -10721,8 +10879,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         providers::acp::provider_check_connection,
         resolve_slash_command,
         stop_session,
-        respond_approval,
-        respond_user_input,
+        reply_commands::respond_approval,
+        reply_commands::respond_user_input,
         list_agent_integrations,
         list_app_tools,
         open_external_url,
@@ -10785,6 +10943,16 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         simulator::commands::simulator_appearance,
         simulator::commands::simulator_capture,
         simulator::android_setup::android_setup,
+        computer::commands::computer_status,
+        computer::commands::computer_set_settings,
+        computer::commands::computer_request_permission,
+        computer::commands::computer_approval_answer,
+        computer::commands::computer_handoff_answer,
+        computer::commands::computer_activity,
+        computer::commands::computer_apps,
+        computer::commands::computer_stop,
+        computer::takeover::computer_take_over,
+        computer::takeover::computer_hand_back,
         vm::commands::vm_status,
         vm::commands::vm_show,
         vm::commands::vm_create,
@@ -11120,6 +11288,8 @@ pub fn run() {
                 overlay::setup(app.handle(), &dir).map_err(|error| error.to_string())
             })();
             boot_mark("overlay");
+            // After overlay::setup, which installs the global shortcut plugin.
+            computer::sync_stop_hotkey(app.handle());
             if let Err(error) = ready {
                 crash_guard::desktop_startup_failed(&error);
             }

@@ -4,9 +4,9 @@
 //! external tool; a failure goes back to the agent through the ordinary
 //! message queue, where the user can edit or cancel the repair request.
 use serde_json::{json, Value};
-use std::{path::Path, process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
-use crate::workspace::run_process;
+use crate::workspace::{isolated_command, run_process};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -83,19 +83,20 @@ pub(crate) fn turn_report(root: &Path) -> Value {
     }
 }
 
-fn run(root: &Path, plan: &Plan) -> Result<Value, String> {
+/// The check's command, built but not started.
+fn command(root: &Path, plan: &Plan) -> Result<std::process::Command, String> {
     // npm is npm.cmd on Windows, which std cannot exec directly.
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(&plan.program).args(&plan.args);
-        command
-    } else {
-        let mut command = Command::new(&plan.program);
-        command.args(&plan.args);
-        command
-    };
+    let (program, mut args): (std::ffi::OsString, Vec<std::ffi::OsString>) =
+        if cfg!(windows) { ("cmd".into(), vec!["/C".into(), plan.program.clone().into()]) } else { (plan.program.clone().into(), Vec::new()) };
+    args.extend(plan.args.iter().map(Into::into));
+    // The checkout's own script: isolated while Isolate agents is on, never run unisolated then.
+    let mut command = isolated_command(program, args, &plan.name)?;
     command.current_dir(root);
-    let output = run_process(command, &plan.name, OUTPUT_LIMIT, TIMEOUT)?;
+    Ok(command)
+}
+
+fn run(root: &Path, plan: &Plan) -> Result<Value, String> {
+    let output = run_process(command(root, plan)?, &plan.name, OUTPUT_LIMIT, TIMEOUT)?;
     let ok = output.status.success();
     let stdout = String::from_utf8_lossy(&output.stdout.bytes);
     let combined = if stdout.trim().is_empty() {
@@ -173,6 +174,28 @@ mod tests {
         fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         let found = plan(root).unwrap();
         assert_eq!(found.name, "cargo check");
+    }
+
+    /// While Isolate agents is on, the check's command is the disclaim trampoline form
+    /// `[current_exe, FLAG, npm, test, --silent]`; with it off, plain npm. (`disclaim` is
+    /// per test thread, so no lock is needed.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_check_goes_through_disclaim_when_isolated() {
+        let temp = Scratch::new("isolated");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"vitest run"}}"#).unwrap();
+        let found = plan(root).unwrap();
+        crate::disclaim::set_isolated(true);
+        let isolated = command(root, &found);
+        crate::disclaim::set_isolated(false);
+        let isolated = isolated.unwrap();
+        assert_eq!(isolated.get_program(), std::env::current_exe().unwrap().as_os_str());
+        assert_eq!(isolated.get_args().collect::<Vec<_>>(), [crate::disclaim::FLAG, "npm", "test", "--silent"]);
+        assert_eq!(isolated.get_current_dir(), Some(root));
+        let plain = command(root, &found).unwrap();
+        assert_eq!(plain.get_program(), "npm");
+        assert_eq!(plain.get_args().collect::<Vec<_>>(), ["test", "--silent"]);
     }
 
     #[test]

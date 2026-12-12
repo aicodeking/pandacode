@@ -989,6 +989,7 @@ pub async fn overlay_launch(
             prompt,
         )?
     };
+    // Typed into the menu bar overlay by someone at this Mac.
     let result = crate::send_message(
         app.clone(),
         state,
@@ -996,6 +997,7 @@ pub async fn overlay_launch(
         prompt.to_string(),
         None,
         None,
+        crate::turn_origin::Origin::Attended,
     )
     .await;
     let _ = app.emit("sessions-changed", ());

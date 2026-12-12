@@ -428,7 +428,7 @@ test('Enter queues, Cmd/Ctrl+Enter steers and Stop stops the side thread, never 
 
   await side(page).fill('steer this');
   await side(page).press('ControlOrMeta+Enter');
-  await expect.poll(() => calls(page, 'steer_task').then(list => list.map(call => call.args))).toEqual([{ sessionId: sideId, text: 'steer this' }]);
+  await expect.poll(() => calls(page, 'steer_task').then(list => list.map(call => call.args))).toEqual([{ sessionId: sideId, text: 'steer this', attended: true }]);
   await expect(log(page).locator('.user-message').last()).toContainText('steer this');
 
   await stop.click();

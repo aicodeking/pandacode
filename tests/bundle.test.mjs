@@ -467,7 +467,7 @@ test('workspace startup leaves optional composer controls to post-paint work', a
   }
 });
 
-test('the immediate workspace JavaScript stays under 430 KiB gzip and leaves heavy chunks lazy', async t => {
+test('the immediate workspace JavaScript stays under 432 KiB gzip and leaves heavy chunks lazy', async t => {
   const html = await readFile(new URL('index.html', distDir), 'utf8');
   const entry = html.match(/<script[^>]+src="([^"]+)"/)?.[1];
   assert.ok(entry, 'built entry script exists');
@@ -502,6 +502,6 @@ test('the immediate workspace JavaScript stays under 430 KiB gzip and leaves hea
   assert.deepEqual(featureFiles.filter(file => seen.has(new URL(`assets/${file}`, distDir).href)), [], 'workspace startup graph must leave feature modules lazy');
   t.diagnostic(`${seen.size} workspace JavaScript chunks, ${bytes} bytes gzip`);
   assert.ok(seen.size <= 21, `workspace JavaScript uses ${seen.size} chunks (limit 21)`);
-  const limit = 430 * 1024;
+  const limit = 432 * 1024; // +2 KiB: native computer use added the queue/steer origin and outcome tallies, which must load eagerly.
   assert.ok(bytes < limit, `workspace JavaScript totals ${bytes} bytes gzip (limit ${limit})`);
 });

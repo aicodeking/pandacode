@@ -767,9 +767,10 @@ pub(crate) fn git_inspect(root: &Path, args: &[&str], limit: usize, timeout: Dur
 pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Duration, network: bool, trust: Trust) -> Result<GitOutput, String> {
     match Gate::change(root, trust, "start a task")? {
         Gate::Open => {
-            let mut command = Command::new("git");
-            command.arg("-C").arg(git_path(root)).args(args);
-            run_process(command, "Git", limit, timeout)
+            // switch/merge/reset run the checkout's hooks (post-checkout, post-merge).
+            let mut argv: Vec<std::ffi::OsString> = vec!["-C".into(), git_path(root).as_os_str().to_owned()];
+            argv.extend(args.iter().map(Into::into));
+            run_process(isolated_command("git".into(), argv, "Git hooks")?, "Git", limit, timeout)
         }
         Gate::Closed(prefix) => {
             let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
@@ -978,29 +979,31 @@ fn run_git_with(
     timeout: Duration,
 ) -> Result<GitOutput, String> {
     #[cfg(unix)]
-    let mut command = GIT_EXECUTIONS.with_borrow(|stack| {
-        let program = stack
+    let program: std::ffi::OsString = GIT_EXECUTIONS.with_borrow(|stack| {
+        stack
             .iter()
             .rev()
             .find(|execution| execution.root == root)
-            .map_or(std::ffi::OsStr::new("git"), |execution| {
-                execution.program.as_os_str()
-            });
-        Command::new(program)
+            .map_or_else(|| "git".into(), |execution| execution.program.clone().into_os_string())
     });
     #[cfg(not(unix))]
-    let mut command = Command::new("git");
+    let program: std::ffi::OsString = "git".into();
+    let mut argv: Vec<std::ffi::OsString> = git_global_args(commit).into_iter().map(Into::into).collect();
+    if untrusted == Untrusted::Local {
+        argv.extend(UNTRUSTED_ARGS.map(Into::into));
+    }
+    if untrusted != Untrusted::No {
+        argv.extend(MAINTENANCE_OFF.map(Into::into));
+    }
+    // Every call goes isolated while Isolate agents is on: besides hooks, a status, add, diff
+    // or checkout runs the checkout's `filter.*.clean`/`smudge` and textconv programs.
+    let mut command = isolated_command(program, argv, "Git")?;
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
         }
     }
-    command.args(git_global_args(commit));
-    if untrusted == Untrusted::Local {
-        command.args(UNTRUSTED_ARGS);
-    }
     if untrusted != Untrusted::No {
-        command.args(MAINTENANCE_OFF);
         command.envs(UNTRUSTED_ENV);
     }
     #[cfg(test)]
@@ -1054,6 +1057,21 @@ fn run_git_with(
         Ok::<_, String>(())
     })?;
     result
+}
+
+/// `program args` as a Command, unchanged.
+fn plain_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+/// `program args` for a command that runs programs the checkout names (every Git call, whose
+/// hooks, filters and textconv come from the checkout's config, and a turn-end check), through the disclaim trampoline while Isolate agents is on (`disclaim::wrap`).
+/// Refuses, naming `what`, rather than run it unisolated.
+pub(crate) fn isolated_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>, what: &str) -> Result<Command, String> {
+    let (program, args) = crate::disclaim::wrap(program, args).map_err(|cause| format!("Isolate agents is on but PandaCode couldn't run {what} isolated: {cause}."))?;
+    Ok(plain_command(program, args))
 }
 
 /// Run a prepared external command with a null stdin, byte-bounded pipes, and a
@@ -6057,11 +6075,16 @@ mod tests {
     thread_local! {
         /// Extra environment for every Git call this test thread makes ([`with_test_env`]).
         static TEST_ENV: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Program and leading arguments of the last Git command `run_git_with` built on this thread.
+        static LAST_GIT: std::cell::RefCell<Vec<std::ffi::OsString>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Applies [`TEST_ENV`] to a Git command built on this thread (`run_git_with` strips
     /// inherited `GIT_*` variables, so a test cannot set them process-wide).
     pub(super) fn apply_test_env(command: &mut Command) {
+        LAST_GIT.with(|last| {
+            *last.borrow_mut() = std::iter::once(command.get_program()).chain(command.get_args()).map(ToOwned::to_owned).collect();
+        });
         TEST_ENV.with(|env| {
             for (key, value) in env.borrow().iter() {
                 command.env(key, value);
@@ -6312,6 +6335,171 @@ mod tests {
         assert!(!marker.exists(), "no hook for the phone's tool");
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "desktop"], &[]);
         assert!(marker.exists(), "the setup really runs the hook without the overrides");
+    }
+
+    #[test]
+    fn hook_running_commands_go_through_disclaim_when_isolated() {
+        crate::disclaim::set_isolated(true);
+        let command = isolated_command("git".into(), vec!["commit".into()], "Git hooks").unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(command.get_program(), std::env::current_exe().unwrap().as_os_str());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), [crate::disclaim::FLAG, "git", "commit"]);
+        }
+        crate::disclaim::set_isolated(false);
+        assert_eq!(isolated_command("git".into(), Vec::new(), "Git hooks").unwrap().get_program(), "git");
+        // Every hooks-running Git call and the turn-end check build through `isolated_command`:
+        // no other `Command` is made for Git, and the only plain one is the hooks-off branch.
+        let workspace = without_tests(include_str!("workspace.rs"));
+        // The one `Command::new("git")` only reads the sanitized PATH to pin Git; it is never spawned.
+        assert_eq!(workspace.matches("Command::new(\"git\")").count(), 1);
+        assert!(workspace.contains("let mut environment = Command::new(\"git\");\n    crate::child_env::sanitize(&mut environment);"));
+        assert_eq!(workspace.matches("Command::new(").count(), 3, "the PATH probe, plain_command and taskkill");
+        // No plain Git spawn is allowed: `plain_command` is only its definition and the body of
+        // `isolated_command` (which returns it unwrapped while isolation is off).
+        assert_eq!(workspace.matches("plain_command(").count(), 2, "its definition and isolated_command's body");
+        assert!(workspace.contains("let mut command = isolated_command(program, argv, \"Git\")?;"));
+        assert!(!workspace.contains("if commit { isolated_command"));
+        for helper in [include_str!("workspace/explorer.rs"), include_str!("workspace/file_search.rs"), include_str!("workspace/text_search.rs")] {
+            let helper = without_tests(helper);
+            assert!(!helper.contains("Command::new(") && !helper.contains("plain_command("), "workspace/ helpers spawn no Git of their own");
+        }
+        assert!(workspace.contains("run_process(isolated_command(\"git\".into(), argv, \"Git hooks\")?"));
+        // jj reads signing and fsmonitor programs from the checkout's config: every call
+        // builds through `isolated_command` too.
+        let jj = without_tests(include_str!("jj.rs"));
+        assert!(!jj.contains("Command::new(") && jj.contains("crate::workspace::isolated_command(\"jj\".into(), argv, \"Jujutsu\")?"));
+        // The allowed plain Git spawns outside workspace.rs: `rev-parse` runs no program the
+        // checkout names (no hooks, filters or textconv).
+        let adapter = without_tests(include_str!("skills/adapter.rs"));
+        assert_eq!(adapter.matches("Command::new(").count(), 1);
+        assert!(adapter.contains("let mut command = Command::new(\"git\");\n    command.current_dir(root).args([\"rev-parse\", flag]);"));
+        let checks = without_tests(include_str!("checks.rs"));
+        assert!(!checks.contains("Command::new(") && checks.contains("isolated_command(program, args, &plan.name)?"));
+    }
+
+    /// A read-only call (status, add) goes through the trampoline while Isolate agents is on,
+    /// since Git runs the checkout's clean/smudge and textconv programs there, and runs plain
+    /// Git, unchanged, while it is off.
+    #[test]
+    fn non_commit_git_calls_are_isolated_only_while_active() {
+        let f = Fixture::new(true);
+        std::fs::write(f.root.join("a.txt"), "a").unwrap();
+        let last = || LAST_GIT.with(|last| last.borrow().clone());
+        for args in [&["status", "--porcelain"][..], &["add", "--", "a.txt"]] {
+            crate::disclaim::set_isolated(false);
+            run_git(&f.root, args, 1 << 16, false).unwrap();
+            assert_eq!(last()[0], "git", "{args:?} runs plain Git while isolation is off");
+            crate::disclaim::set_isolated(true);
+            // The test binary is no trampoline, so the call itself fails; only the command matters.
+            let _ = run_git(&f.root, args, 1 << 16, false);
+            crate::disclaim::set_isolated(false);
+            if cfg!(target_os = "macos") {
+                let command = last();
+                assert_eq!(command[0], std::env::current_exe().unwrap().into_os_string(), "{args:?}");
+                assert_eq!(command[1], crate::disclaim::FLAG, "{args:?}");
+            }
+        }
+    }
+
+    /// Every plain `git`/`jj` spawn in the non-test code of `src-tauri/src`. Git and jj run
+    /// hooks, filters, fsmonitor and signing programs the checkout's config names, so a call
+    /// in a user checkout builds through `isolated_command`; a plain one must be listed here.
+    #[test]
+    fn plain_git_and_jj_spawns_are_only_the_allowed_ones() {
+        const ALLOWED: [(&str, &str, usize); 4] = [
+            // Only reads the sanitized PATH to pin Git; never spawned.
+            ("workspace.rs", "Command::new(\"git\")", 1),
+            // `rev-parse` runs no program the checkout names.
+            ("skills/adapter.rs", "Command::new(\"git\")", 1),
+            // `config --global --get` with no checkout: reads the user's global config only.
+            ("cloud_agents/credentials.rs", "Command::new(\"git\")", 1),
+            // `config`/`var` reads with `core.fsmonitor=false`; runs no hooks or filters.
+            ("local_models/tools/git.rs", "Command::new(\"git\")", 1),
+        ];
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(files.len() > 100, "the scan sees the whole tree");
+        let mut found = Vec::new();
+        for path in files {
+            let relative = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let source = std::fs::read_to_string(&path).unwrap();
+            if relative.split('/').any(|part| part == "tests" || part == "tests.rs" || part.ends_with("_tests.rs"))
+                || source.contains("\n#![cfg(test)]")
+                || source.starts_with("#![cfg(test)]")
+            {
+                continue;
+            }
+            let code = strip_test_modules(&source);
+            for pattern in ["Command::new(\"git\")", "Command::new(\"jj\")"] {
+                let count = code.matches(pattern).count();
+                if count > 0 {
+                    found.push((relative.clone(), pattern, count));
+                }
+            }
+        }
+        found.sort();
+        let mut allowed: Vec<_> = ALLOWED.iter().map(|(file, pattern, count)| ((*file).to_owned(), *pattern, *count)).collect();
+        allowed.sort();
+        assert_eq!(found, allowed, "a new plain git/jj spawn must use isolated_command or be allowlisted with a reason");
+    }
+
+    /// `source` without its inline `#[cfg(test)]`/`#[cfg(all(test, …))]` modules, by brace
+    /// matching that skips string and char literals.
+    fn strip_test_modules(source: &str) -> String {
+        let mut out = String::new();
+        let mut rest = source;
+        loop {
+            let next = ["#[cfg(test)]", "#[cfg(all(test"].iter().filter_map(|tag| rest.find(tag)).min();
+            let Some(at) = next else { break };
+            let after = &rest[at..];
+            let line_end = after.find('\n').map_or(after.len(), |end| end + 1);
+            let item = after[line_end..].trim_start();
+            if !(item.starts_with("mod ") && item.split_once('\n').is_some_and(|(line, _)| line.trim_end().ends_with('{'))) {
+                out.push_str(&rest[..at + line_end]);
+                rest = &rest[at + line_end..];
+                continue;
+            }
+            out.push_str(&rest[..at]);
+            let body = &rest[at + line_end..];
+            let open = body.find('{').unwrap();
+            let bytes = body.as_bytes();
+            let (mut depth, mut i, mut end) = (0usize, open, body.len());
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != b'"' {
+                            i += if bytes[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            rest = &body[end..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// The non-test part of a source file.

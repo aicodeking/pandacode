@@ -98,7 +98,7 @@ import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup,
 import { mergeSavedActivity, savedHasTool } from './live-restore';
 import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
-import { describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
+import { computerDrawnEarly, describeTool, whenComputerDrawn, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
 import type { DesignChange } from './design-host';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
@@ -168,6 +168,10 @@ import type { SlashCommand } from './slash-commands';
 /** Matches skill-manager-model.ts `SKILLS_CHANGED_EVENT` without pulling that module into startup. */
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
+import { useComputerTrace } from './tool-trace-summary';
+import { computerTraceReady } from './tool-trace-pandacode-catalog';
+import { holdsComputerCall } from './computer-calls';
+import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, startAppsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
@@ -1283,6 +1287,10 @@ const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   onExtra: (id, task) => github.onMenu(id, task),
 }, report);
 window.addEventListener('pandacode-github-change', () => { renderComposer(); renderHeader(); renderInspector(); });
+// Computer use turned on or off: the prompt's hint names apps only while `@` offers them.
+window.addEventListener(APPS_AVAILABLE_EVENT, () => document.querySelector('#prompt')?.setAttribute('aria-description', promptDescription()));
+/** Running Mac apps are offered only for tasks that run on this Mac. */
+function localTask(task: Session): boolean { return !task.cloud && !task.remoteDevice; }
 window.addEventListener('focus', () => void github.refreshLinks(state.projectId));
 /** The prompt's aria-description, shared by the composer render and dictation's restore, so the bot-steering and
  * GitHub-mention wording is the same everywhere. */
@@ -1299,7 +1307,8 @@ function promptDescription(): string {
       + `Command Enter to ${steer ? 'queue for after it finishes' : 'steer now'}.`;
   }
   const references = task && github.connected(task.projectId) ? ', issue, or pull request' : '';
-  return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}.`;
+  const apps = task && localTask(task) && appsAvailable() ? ', or a running app' : '';
+  return `${enter} Shift Enter for a new line. Type @ to mention a project file${references}${apps}.`;
 }
 const COPY_LINK_FAILED = 'Couldn’t copy the link; open Settings → Connections → Remote access → Web access instead.';
 /** Starts the shared clipboard write from the initiating gesture and keeps this action's feedback. */
@@ -3351,9 +3360,13 @@ function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env
   const messages = turnMessages(turn);
   const head = messages.find(Boolean);
   if (!head || (!thread && sessionId !== state.sessionId) || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
-  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId)];
+  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages)];
   return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
 }
+/** Computer rows drawn before their wording loaded are generic: once it loads, only the turns holding a computer call
+ *  miss the markup cache (one redraw each), not the whole window. holdsComputerCall scans each message once. */
+const computerRedrawn = (messages: readonly (Message | undefined)[]): boolean => computerDrawnEarly() && computerTraceReady()
+  && messages.some(holdsComputerCall);
 /** Which of a saved turn's error rows are expanded (errorRowHtml reads openErrors and openLiveErrors): part of what
  *  its cached markup depends on (savedTurnHtml). */
 const errorsOpenKey = (turn: TranscriptTurn, sessionId: string): string => turn.errors.length ? groupErrors(turn.errors).map(group => openErrors.has(`${turn.key}|${group.key}`) || liveErrorOpen(group, sessionId, false) ? '1' : '0').join('') : '';
@@ -5533,6 +5546,7 @@ function renderComposer(): void {
         ]);
         return /^#?\d+$/.test(query.trim()) ? [...references, ...files] : [...files, ...references];
       },
+      apps: () => computerUseHost && localTask(s),
       select: () => state.drafts.set(s.id, prompt.value),
     });
   }
@@ -5829,8 +5843,12 @@ function showBoardTaskForm(task?: Session): void {
   modal(task ? 'Task details' : 'Add task', `<form id="board-task-form" class="board-task-form" data-project-id="${escape(p.id)}" ${task ? `data-session-id="${escape(task.id)}"` : ''}><p class="board-task-project">${icon('folder')}${escape(projectTitle(p))}</p><label class="field-label" for="board-task-title">Task title</label><input id="board-task-title" name="title" maxlength="200" placeholder="What needs to be done?" value="${escape(task?.title ?? '')}" required><label class="field-label" for="board-task-description">Task description</label><textarea id="board-task-description" name="description" rows="5" maxlength="${MESSAGE_LIMIT}" placeholder="Describe the outcome, context, and anything the agent should know.">${escape(task?.taskDescription ?? '')}</textarea><div class="dialog-footer"><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">${task ? 'Save details' : 'Add to pending'}</button></div></form>`);
   document.querySelector<HTMLInputElement>('#board-task-title')?.focus();
   const description = document.querySelector<HTMLTextAreaElement>('#board-task-description')!;
-  description.setAttribute('aria-description', 'Type @ to mention a project file.');
+  const apps = !task || localTask(task);
+  description.setAttribute('aria-description', apps && appsAvailable() ? 'Type @ to mention a project file, or a running app.' : 'Type @ to mention a project file.');
   boardMentionPicker = mountFileMentions(description, {
+    apps: () => apps,
+    // Opening Settings closes this modal and its typed task, so the board offers app rows only.
+    settingsHints: false,
     contextKey: () => `${p.id}:${task?.id ?? ''}:${task?.worktreePath ?? p.path}`,
     search: query => call<FileEntry[]>('search_files', { projectId: p.id, ...(task && !isPendingDraft(task.id) ? { sessionId: task.id } : {}), query, limit: 40 }),
   });
@@ -6029,9 +6047,9 @@ async function startBoardTask(id: string): Promise<void> {
       state.messages = [...state.messages, { id: transientId--, sessionId: id, role: 'user', content: text, createdAt: Date.now() }];
       render();
     } else renderNavigation();
-    // A mirror's team (if any) runs on its host, which starts it from the routed prompt.
+    // A mirror's team runs on its host. Task text may not be this person's (`fromTask`: an unattended team run).
     const team = await loadTeam(id) && !selected.remoteDevice;
-    await call(team ? 'architect_start' : 'start_task', { sessionId: id, ...(team ? { text } : {}) });
+    await call(team ? 'architect_start' : 'start_task', { sessionId: id, ...(team ? { text, fromTask: true } : {}) });
   } catch (error) {
     if (started) {
       setLiveStream(id);
@@ -7158,6 +7176,7 @@ const queueOps = createQueueOps({
   noteQueueHold: id => { queueHoldVersion.set(id, ++queueClock); },
 });
 const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;
+type SendOrigin = import('./message-queue-ops').SendOrigin;
 // Snapshot requests and live events share an order, even when their replies arrive out of order.
 let queueClock = 0;
 const queueListVersion = new Map<string, number>();
@@ -7399,7 +7418,7 @@ function scheduleLimitResumes(): void {
       continue;
     }
     if (task.resumeAtReset) {
-      if (!webMode && !finishingStreams.has(id)) run(continueAfterLimit(task));
+      if (!webMode && !finishingStreams.has(id)) run(continueAfterLimit(task, undefined, { followUp: true }));
       continue;
     }
     const previous = passedLimitResets.get(id);
@@ -7415,11 +7434,12 @@ function scheduleLimitResumes(): void {
   if (Number.isFinite(next)) limitTimer = window.setTimeout(scheduleLimitResumes, Math.min(next - now, 2147483647));
 }
 /** Recovery runs before queued follow-ups: continue the task, then the queue delivers when that run ends. */
-async function continueAfterLimit(task: Session, text = 'Continue where you left off.'): Promise<void> {
+/** The timer's automatic resume is a follow-up that takes the run's origin; a click on the banner is attended. */
+async function continueAfterLimit(task: Session, text = 'Continue where you left off.', origin: SendOrigin): Promise<void> {
   if (teamHeld(task.id)) return clearLimit(task);
   // The run's saved page is still landing: a click on the banner waits for it rather than being lost.
   const finishing = finishingStreams.get(task.id);
-  if (finishing && !finishing.error) { window.setTimeout(() => void continueAfterLimit(task, text), 50); return; }
+  if (finishing && !finishing.error) { window.setTimeout(() => void continueAfterLimit(task, text, origin), 50); return; }
   if (task.archived || isRunning(task.id) || state.queueBusy.has(task.id) || finishing) return;
   const hold = state.queueHolds.get(task.id);
   if (hold === 'limited' || hold === 'reset') setQueueHold(task.id);
@@ -7427,7 +7447,7 @@ async function continueAfterLimit(task: Session, text = 'Continue where you left
   state.queueBusy.add(task.id);
   try {
     const at = Date.now();
-    await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at });
+    await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at }, origin);
     task.limitedAt = null; task.limitedUntil = null;
   } catch (error) { notifyError(errorText(error)); }
   finally { state.queueBusy.delete(task.id); if (task.id === state.sessionId) renderComposer(); renderNavigation(); }
@@ -7446,7 +7466,7 @@ async function continueOnConnection(task: Session, id: string): Promise<void> {
   const from = taskConnection(task)?.name ?? `the default ${provider(task.provider)?.name ?? task.provider} setup`;
   onNamedConnections(await call('connection_assign', { sessionId: task.id, connectionId: id }));
   task.resumeId = null;
-  await continueAfterLimit(task, `Continue where you left off. (Moved to the connection “${target.name}” because ${from} reached its usage limit.)`);
+  await continueAfterLimit(task, `Continue where you left off. (Moved to the connection “${target.name}” because ${from} reached its usage limit.)`, { attended: true });
 }
 /** Drops a task's limit; a team held by it retries on the scheduler's next tick. */
 async function clearLimit(task: Session): Promise<void> {
@@ -7458,7 +7478,7 @@ async function clearLimit(task: Session): Promise<void> {
 }
 async function limitAction(action: string, element: HTMLElement): Promise<void> {
   const s = session(); if (!s) return;
-  if (action === 'limit-continue') return continueAfterLimit(s);
+  if (action === 'limit-continue') return continueAfterLimit(s, undefined, { attended: true });
   if (action === 'limit-switch') return continueOnConnection(s, element.dataset.connection ?? '');
   if (action === 'limit-dismiss') return clearLimit(s);
   if (action === 'limit-resume-at-reset') {
@@ -7538,7 +7558,7 @@ async function councilKeepFixing(sessionId: string): Promise<void> {
   if (isRunning(task.id)) throw new Error('The team is already working.');
   // Its failure is the card's to show: the user's real queue keeps whatever hold it had.
   const hold = state.queueHolds.get(task.id), at = Date.now();
-  try { await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text: 'Keep fixing until every reviewer reaches the target.', attachments: [], createdAt: at, updatedAt: at }); }
+  try { await deliverQueued(task, { id: '', sessionId: task.id, position: 0, text: 'Keep fixing until every reviewer reaches the target.', attachments: [], createdAt: at, updatedAt: at }, { attended: true }); }
   catch (error) { setQueueHold(task.id, hold); throw error; }
 }
 /** Threads whose first send waits on Council or Design mode turning on: a second Enter meanwhile sends nothing. */
@@ -7778,7 +7798,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     // The request leaves before anything is drawn, so the agent starts while the bubble paints. A bot's own
     // conversation goes through the bot, which adds its brief and memories.
     const sending = bot ? call('bot_message', { botId: bot.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id) })
-      : call(teams.get(s.id) && !s.remoteDevice && !moodboardItems.length ? 'architect_start' : 'send_message', { sessionId: s.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id) });
+      : call(teams.get(s.id) && !s.remoteDevice && !moodboardItems.length ? 'architect_start' : 'send_message', { sessionId: s.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id), attended: true });
     sending.catch(() => undefined);
     // The bridge awaits its cached transport import. Let it invoke before the synchronous transcript and composer work.
     await Promise.resolve();
@@ -8036,7 +8056,7 @@ async function deliverBtw(main: Session, text: string): Promise<void> {
     sentLink = context.link;
     writeLink(localStorage, main.id, sentLink);
     if (showing()) btwPanel.sent(side.id, sentPrompt(side, content, Date.now()));
-    await call('send_message', { sessionId: side.id, text: content, imageIds: [], moodboardIds: [] });
+    await call('send_message', { sessionId: side.id, text: content, imageIds: [], moodboardIds: [], attended: true });
   } catch (error) {
     side.status = 'idle'; setLiveStream(side.id);
     // Roll back only our own write; a New side thread chosen meanwhile stays.
@@ -12208,6 +12228,30 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   afterBootPaint(() => call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   afterBootPaint(ensureDefaultTeam);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
+  // Computer use's UI loads off the startup bundle. Computer tool rows drawn before it registers (generic rows) are drawn again;
+  // the prompts install in this order, as the busy chip observes the handoff dialog.
+  const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
+  // Loaded once the first thread has painted (the installers replay pending prompts from computer_status). Not awaited,
+  // so the jobs queued after it do not wait for the chunk.
+  // Native macOS desktop only: a web-access tab's host never answers computer_status.
+  // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer); the prompts stay Mac-host only.
+  if (!computerUseHost) whenComputerDrawn(() => void import('./tool-trace-computer').then(trace => {
+    useComputerTrace(trace); renderTranscript(true);
+  }).catch(error => console.error('Computer tool rows unavailable.', error)));
+  if (computerUseHost) afterBootPaint(() => { void import('./computer-ui').then(ui => {
+    useComputerTrace(ui.trace);
+    if (computerDrawnEarly()) renderTranscript(true);
+    ui.installComputerApproval(taskTitle);
+    ui.installComputerHandoff(taskTitle);
+    ui.installComputerBusy(notifyError);
+    // The `@` hint's status read joins the installers' one shared computer_status read, then the composer re-renders.
+    startAppsAvailable();
+  }).catch(error => {
+    console.error('Computer use UI unavailable.', error);
+    notifyError('Computer use couldn’t load. Restart PandaCode to answer computer use requests.');
+  }); });
+  // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
+  afterBootPaint(() => subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
   // A dropped or lagged event stream may have missed anything: reload the list, the open thread and its queue.
   if (webMode) window.addEventListener('pandacode:web-resync', event => run(webResync(event as CustomEvent<{ viewerId: string | null }>)));
   // `pandacode --port` run while this app is open starts web access here instead of a second app. Only the desktop

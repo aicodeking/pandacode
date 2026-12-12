@@ -204,6 +204,21 @@ fn a_node_modules_cli_js_has_a_warm_launch_key_while_a_custom_wrapper_does_not()
 }
 
 #[test]
+fn a_spare_started_before_isolate_agents_is_not_adopted() {
+    let base = crate::providers::tests::config("claude");
+    let disabled = Default::default();
+    let before = key_with_disabled(&base, &[], "", &disabled, &[], None);
+    crate::disclaim::set_isolated(true);
+    let after = key_with_disabled(&base, &[], "", &disabled, &[], None);
+    crate::disclaim::set_isolated(false);
+    // `disclaim::active` is macOS-only; elsewhere isolation never applies.
+    assert_eq!(before != after, cfg!(target_os = "macos"));
+    if cfg!(target_os = "macos") {
+        assert_eq!(miss(true, &before, &after, Duration::from_secs(1)).as_deref(), Some("changed: isolated"));
+    }
+}
+
+#[test]
 fn a_missed_warm_agent_names_what_changed() {
     let base = crate::providers::tests::config("claude");
     let original = key(&base, &[]);
@@ -386,7 +401,9 @@ async fn a_repeated_prewarm_for_the_same_launch_touches_the_spare() {
 async fn the_reaper_waits_out_each_touch() {
     let _serial = super::super::concurrent_process_tests::process_test_lock().lock().await;
     let session_id = crate::storage::id();
-    let born = std::time::Instant::now() - IDLE + Duration::from_millis(100);
+    // Born long ago, touched just now: register's check reads the touch, so no CI stall between
+    // the spawn and register can expire it, and a reaper keyed on `born` would retire it at once.
+    let born = std::time::Instant::now() - IDLE - Duration::from_secs(10);
     let spare = Spare {
         key: "warm-launch".into(),
         child: Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap(),
@@ -394,14 +411,16 @@ async fn the_reaper_waits_out_each_touch() {
         server: None,
         connection: None,
         born,
-        touched: born,
+        touched: std::time::Instant::now(),
     };
     assert!(register(&session_id, &epoch(&session_id), spare) > 0);
-    pool().spares.get_mut(&session_id).unwrap().touched = std::time::Instant::now() - IDLE + Duration::from_millis(400);
+    pool().spares.get_mut(&session_id).unwrap().touched = std::time::Instant::now() - IDLE + Duration::from_millis(1_500);
     let reaper = tokio::spawn(reap_when_expired(session_id.clone(), born));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The current-thread runtime runs the reaper's first check before this task resumes.
+    tokio::task::yield_now().await;
+    assert!(!reaper.is_finished(), "the reaper is asleep until the touched expiry");
     assert!(waiting(&session_id), "the touched spare outlives its first expiry");
-    tokio::time::timeout(Duration::from_secs(5), reaper).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reaper).await.unwrap().unwrap();
     assert!(!waiting(&session_id), "and is retired at the touched one");
 }
 

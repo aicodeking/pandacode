@@ -21,6 +21,8 @@ const PLAN_APP_TOOLS = new Set([
   'pandacode_simulator_screenshot', 'pandacode_jev_read', 'pandacode_jev_wait', 'pandacode_jev_list', 'pandacode_jev_screenshot',
   'pandacode_jev_assessments', 'pandacode_bot_recall', 'pandacode_bot_list_schedules',
   'pandacode_machine_list', 'pandacode_machine_capabilities', 'pandacode_machine_wait', 'pandacode_machine_read',
+  // computer::tools::READ_ONLY: status and snapshot only read; handoff only asks the user.
+  'pandacode_computer_status', 'pandacode_computer_snapshot', 'pandacode_computer_handoff',
 ]);
 const DESIGN_APP_TOOLS = new Set([
   'pandacode_design_list', 'pandacode_design_system', 'pandacode_design_write', 'pandacode_design_generate', 'pandacode_design_patch',
@@ -376,9 +378,11 @@ export function isSafePlanReadTool(
 }
 
 export default async function (pi) {
-  const config = JSON.parse(process.env.PANDACODE_PI_BRIDGE);
-  // The bearer token must not reach the commands Pi runs (they inherit this environment).
-  delete process.env.PANDACODE_PI_BRIDGE;
+  // PandaCode writes the config (with the bearer token) to a 0600 file; the environment
+  // carries only its path, and the commands Pi runs don't inherit even that.
+  const file = process.env.PANDACODE_PI_BRIDGE_FILE;
+  delete process.env.PANDACODE_PI_BRIDGE_FILE;
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
   const request = async (method, params, signal) => {
     const response = await fetch(config.url, {
       method: 'POST',

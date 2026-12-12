@@ -9,9 +9,15 @@ import type { Message, Session } from './types';
 
 type SteerMode = 'live' | 'next-turn';
 type SteerStatus = 'pending' | 'delivered' | 'failed';
-interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number }
+/** `own`: this window sent it (`steer`), so a failed one is queued again as attended. */
+interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean }
 type SteerEvent = { sessionId: string; text: string; data?: unknown };
 export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
+/** A made-up turn's origin (no queue id): a click's (`attended`) or an automatic follow-up's (takes the run's). */
+export type SendOrigin = { attended: true } | { followUp: true };
+const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
+/** Native refused a queued entry nobody at this Mac wrote into a run with computer tools (`Not delivered: …`). */
+const NOT_FROM_YOU = "This message didn't come from you at this Mac, so it can't go into a run that uses your apps. It will send when the run ends.";
 
 /** The workspace state the queue reads and writes (src/main.ts's `state`). */
 export interface QueueState {
@@ -102,8 +108,9 @@ export function createQueueOps(d: QueueDeps) {
     applyQueueUpdate(id, token, () => entries(result));
     return result;
   }
+  /** Every caller is the person at this Mac (the composer, a steer of theirs that did not land): attended. */
   function addQueueEntry(id: string, text: string, attachments: QueuedMessage['attachments'] = []): Promise<QueuedMessage> {
-    return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments }),
+    return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
       entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
   }
   function reconcileRestartQueue(id: string, entries: QueuedMessage[]): void {
@@ -176,15 +183,16 @@ export function createQueueOps(d: QueueDeps) {
     queueDispatchesDuringBoot = undefined;
     for (const id of deferredDispatches ?? []) d.run(dispatchQueue(id));
   }
-  /** Sends text into the running turn and shows it at once as a pending user message. */
-  async function steer(s: Session, text: string, original = text, submissionId?: number): Promise<void> {
+  /** Sends text into the running turn and shows it at once as a pending user message. `queueEntryId` names the queued
+   *  entry it steers, so native code refuses an unattended one into a run with computer tools. */
+  async function steer(s: Session, text: string, original = text, submissionId?: number, queueEntryId?: string): Promise<void> {
     const message = d.sentPrompt(s, text, Date.now());
     if (s.id === state.sessionId) { state.messages = [...state.messages, message]; d.renderTranscript(true); }
     d.btw().sent(s.id, message);
-    const pending: Steer = { sessionId: s.id, text, original, submissionId, mode: 'live', status: 'pending', messageId: message.id };
+    const pending: Steer = { sessionId: s.id, text, original, submissionId, mode: 'live', status: 'pending', messageId: message.id, own: true };
     pendingSteers = [...pendingSteers, pending];
     try {
-      const result = await call<{ id?: string; mode?: SteerMode } | null>('steer_task', { sessionId: s.id, text });
+      const result = await call<{ id?: string; mode?: SteerMode } | null>('steer_task', { sessionId: s.id, text, queueEntryId, attended: true });
       const known = result?.id ? steers.get(result.id) : undefined;
       if (result?.id) steers.set(result.id, { ...pending, mode: known?.mode ?? result.mode ?? 'live', status: known?.status ?? 'pending' });
     } catch (error) {
@@ -205,8 +213,16 @@ export function createQueueOps(d: QueueDeps) {
     const drawn = !known && event.sessionId === state.sessionId ? state.messages.find(m => m.id < 0 && m.role === 'user' && m.content === event.text && !linked.has(m.id)) : undefined;
     const shown = drawn ? drawn.id : !known && data.status !== 'failed' && event.text && event.sessionId === state.sessionId ? d.nextTransientId() : undefined;
     if (shown !== undefined && !drawn) state.messages = [...state.messages, { id: shown, sessionId: event.sessionId, role: 'user', content: event.text, createdAt: Date.now() }];
-    steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status });
-    if (data.status === 'failed') void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId);
+    steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status, ...(drawn ? { own: true } : {}) });
+    // Native code already queued an unattended steer again (`requeued`). Any other failed steer is queued here so nothing
+    // typed is lost; one this window did not send (a reload, another thread on screen) has no known origin: unattended.
+    if (data.status === 'failed') {
+      const settled = event.data as { requeued?: boolean; lost?: boolean };
+      // Native could not queue it again (the queue was full): it is gone, and the webview must not queue it attended.
+      if (settled.lost) d.notifyError(STEER_LOST);
+      else if (settled.requeued) d.notifyError('The agent could not take that message, so it was queued.');
+      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn));
+    }
     if (event.sessionId === state.sessionId && (known?.messageId !== undefined || shown !== undefined)) d.renderTranscript(true);
     d.btw().event(event.sessionId, 'steer');
   }
@@ -215,9 +231,12 @@ export function createQueueOps(d: QueueDeps) {
     for (const [id, item] of steers) if (item.sessionId === sessionId) steers.delete(id);
   }
   /** A steer the agent could not take goes back to the queue, so nothing typed is lost. */
-  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number): Promise<void> {
+  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number, attended = false): Promise<void> {
     if (!text) return;
-    const entry = await addQueueEntry(sessionId, text).catch(() => null);
+    // Without `attended` native gives the entry no origin, which reads as unattended (fails closed).
+    const unattended = () => mutateQueue(sessionId, () => call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] }),
+      entry => [...queueOf(sessionId).filter(item => item.id !== entry.id), entry]);
+    const entry = await (attended ? addQueueEntry(sessionId, text) : unattended()).catch(() => null);
     const s = state.sessions.find(item => item.id === sessionId);
     if (entry) notSteered.set(entry.id, reason);
     if (entry) d.notifyError('The agent could not take that message, so it was queued.');
@@ -255,16 +274,22 @@ export function createQueueOps(d: QueueDeps) {
     if (entry.attachments.length) { d.notify('Queued messages with attachments are sent after the run.'); return; }
     const starting = remoteStart(s.id);
     if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
+    // Refused once already: it waits for the run to end rather than failing on every click.
+    if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
     steeringQueued.add(id); refreshComposer(s);
     try {
-      await steer(s, entry.text);
+      await steer(s, entry.text, entry.text, undefined, id);
       await mutateQueue(s.id, () => call('queue_take_steered', { id }), () => queueOf(s.id).filter(item => item.id !== id));
+    } catch (error) {
+      // The agent-facing refusal is for agents; the person at this Mac reads why, and the entry stays queued.
+      if (!/^Not delivered:/.test(errorText(error))) throw error;
+      notSteered.set(id, NOT_FROM_YOU); d.notifyError(NOT_FROM_YOU);
     } finally { steeringQueued.delete(id); refreshComposer(s); }
   }
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
     const entry = s && queueOf(s.id).find(item => item.id === state.queueEditing); if (!s || !entry) return;
     const text = document.querySelector<HTMLTextAreaElement>('.queue-edit')?.value.trim() ?? '';
-    await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments }),
+    await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments, attended: true }),
       updated => queueOf(s.id).map(item => item.id === entry.id ? updated : item));
     if (state.queueEditing === entry.id) state.queueEditing = '';
     refreshComposer(s);
@@ -300,6 +325,8 @@ export function createQueueOps(d: QueueDeps) {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
     if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
     if (!teams.get(s.id) && !entry.attachments.length) {
+      // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
+      // with no stop and no send.
       try { return await steerQueued(s, id); } catch {
         // The run ended meanwhile: send it as the next turn instead.
         if (!d.isRunning(s.id)) return sendQueuedNow(s, id);
@@ -354,8 +381,8 @@ export function createQueueOps(d: QueueDeps) {
       return false;
     }
   }
-  /** Starts a turn with a queued message, for the open task or one in the background. */
-  async function deliverQueued(task: Session, entry: QueuedMessage): Promise<void> {
+  /** Starts a turn with a queued message (keeps its native origin) or a made-up one (no id) with a click's or follow-up's `origin`. */
+  async function deliverQueued(task: Session, entry: QueuedMessage, origin?: SendOrigin): Promise<void> {
     const promptItems = entry.attachments.filter(item => item.kind !== 'path') as unknown as PromptAttachment[];
     const paths = entry.attachments.flatMap(item => item.kind === 'path' ? [item.path] : []);
     let sent: Message | undefined;
@@ -372,7 +399,7 @@ export function createQueueOps(d: QueueDeps) {
       sent = d.sentPrompt(task, content, sentAt);
       if (task.id === state.sessionId) { state.messages = [...state.messages, sent]; d.render(); } else d.renderNavigation();
       d.btw().sent(task.id, sent);
-      await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: d.attachments.imageIds(promptItems), moodboardIds: [] });
+      await call(teams.get(task.id) && !task.remoteDevice ? 'architect_start' : 'send_message', { sessionId: task.id, text: content, imageIds: d.attachments.imageIds(promptItems), moodboardIds: [], ...(entry.id ? { queueEntryId: entry.id } : {}), ...origin });
       // Recorded once sent, unless a New side thread replaced the link meanwhile.
       if (btw && context && readLinks(localStorage)[btw.main.id]?.sideId === task.id) writeLink(localStorage, btw.main.id, { ...readLinks(localStorage)[btw.main.id], seenId: context.link.seenId });
     } catch (error) {

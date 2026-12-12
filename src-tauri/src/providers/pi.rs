@@ -23,12 +23,25 @@ impl Bridge {
             .unwrap_or_else(|| json!({}));
         config["mode"] = json!(mode);
         config["cwd"] = json!(cwd.to_string_lossy());
+        // The token goes in a 0600 file in this 0700 folder, never the environment, which
+        // same-user processes can read while Pi runs.
+        let file = bridge.0.join("bridge.json");
+        write_private(&file, &config.to_string()).map_err(|e| e.to_string())?;
         command
             .arg("--extension")
             .arg(path)
-            .env("PANDACODE_PI_BRIDGE", config.to_string());
+            .env("PANDACODE_PI_BRIDGE_FILE", file);
         Ok(bridge)
     }
+}
+/// Creates `path` 0600 (never readable in between) and writes `text`.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
@@ -675,6 +688,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bridge_token_goes_in_a_private_file_not_the_environment() {
+        let host = host_tools::ToolHost {
+            tools: vec![],
+            approval_tools: Default::default(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let server = mcp_host::Server::start(host, "s".into(), Arc::new(|_| {})).await.unwrap();
+        let token = server.pi_config()["authorization"].as_str().unwrap().to_owned();
+        let mut command = Command::new("pi");
+        let bridge = Bridge::configure(&mut command, "ask", Path::new("/tmp"), Some(&server)).unwrap();
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.iter().all(|(k, v)| *k != "PANDACODE_PI_BRIDGE" && !v.unwrap_or_default().to_string_lossy().contains(&token)));
+        let file = PathBuf::from(envs.iter().find(|(k, _)| *k == "PANDACODE_PI_BRIDGE_FILE").unwrap().1.unwrap());
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((config["authorization"].as_str(), config["mode"].as_str()), (Some(token.as_str()), Some("ask")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&bridge.0).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        drop(bridge);
+        assert!(!file.exists());
+        server.stop();
+    }
+
     #[test]
     fn resumed_sessions_must_exist_in_this_folder() {
         let mut command = Command::new("pi");
@@ -941,16 +981,16 @@ mod tests {
     }
 
     #[test]
-    fn bridge_configure_passes_cwd_and_mode_in_env_json() {
+    fn bridge_configure_passes_cwd_and_mode_in_its_file() {
         let cwd = Path::new("/tmp/pandacode-pi-cwd-test");
         let mut command = Command::new("pi");
         let _bridge = Bridge::configure(&mut command, "plan", cwd, None).unwrap();
-        let raw_env = command
+        let file = command
             .as_std()
             .get_envs()
-            .find_map(|(k, v)| (k == "PANDACODE_PI_BRIDGE").then(|| v.unwrap().to_string_lossy().into_owned()))
-            .expect("PANDACODE_PI_BRIDGE env must be set");
-        let parsed: Value = serde_json::from_str(&raw_env).unwrap();
+            .find_map(|(k, v)| (k == "PANDACODE_PI_BRIDGE_FILE").then(|| PathBuf::from(v.unwrap())))
+            .expect("PANDACODE_PI_BRIDGE_FILE env must be set");
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         assert_eq!(parsed["mode"], "plan");
         assert_eq!(parsed["cwd"], cwd.to_string_lossy().as_ref());
     }
@@ -1039,13 +1079,15 @@ assert.equal(isSafePlanReadTool('read', { path: 'link/../secret.txt' }, projDir,
 assert.equal(isSafePlanReadTool('read', { path: 'safe.txt' }, '', fakeHome), false);
 
 // 4. Exercise the real extension tool_call hook in Plan mode (no server URL -> names empty).
-process.env.PANDACODE_PI_BRIDGE = JSON.stringify({ mode: 'plan', cwd: projDir });
+const bridgeFile = `${projDir}/../bridge.json`;
+fs.writeFileSync(bridgeFile, JSON.stringify({ mode: 'plan', cwd: projDir }));
+process.env.PANDACODE_PI_BRIDGE_FILE = bridgeFile;
 const handlers = {};
 await mod.default({
   registerTool() {},
   on(name, fn) { handlers[name] = fn; },
 });
-assert.equal(process.env.PANDACODE_PI_BRIDGE, undefined, 'bridge env deleted');
+assert.equal(process.env.PANDACODE_PI_BRIDGE_FILE, undefined, 'bridge env deleted');
 
 const allowedRes = await handlers.tool_call({ toolName: 'read', input: { path: 'src/main.ts' } }, {});
 assert.equal(allowedRes, undefined);

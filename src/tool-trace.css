@@ -111,7 +111,7 @@
 .tool-trace:is([data-tool-kind="edit"],[data-tool-kind="write"]){--trace-tint:var(--ds-tone-edit)}
 .tool-trace[data-tool-kind="shell"]{--trace-tint:var(--ds-tone-saver)}
 .tool-trace:is([data-tool-kind="agent"],[data-tool-family="team"],[data-tool-family="agent"],[data-tool-family="bot"]){--trace-tint:var(--ds-tone-team)}
-.tool-trace:is([data-tool-family="browser"],[data-tool-family="vm"],[data-tool-family="simulator"],[data-tool-family="cloud"]){--trace-tint:var(--ds-tone-remote)}
+.tool-trace:is([data-tool-family="browser"],[data-tool-family="vm"],[data-tool-family="simulator"],[data-tool-family="computer"],[data-tool-family="cloud"]){--trace-tint:var(--ds-tone-remote)}
 .tool-trace:is([data-tool-family="design"],[data-tool-family="moodboard"]){--trace-tint:var(--ds-tone-worktree)}
 .tool-trace[data-tool-status="running"]{--trace-tint:var(--ds-info)}
 .tool-trace[data-tool-failed]{--trace-tint:var(--ds-danger)}

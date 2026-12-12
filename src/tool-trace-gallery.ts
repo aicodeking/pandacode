@@ -9,6 +9,9 @@ import './tool-images.css';
 import type { ToolActivity } from './types';
 import { escape } from './dom.ts';
 import { renderToolGroup } from './tool-activity.ts';
+import * as computerUse from './tool-trace-computer.ts';
+import { useComputerTrace } from './tool-trace-summary.ts';
+useComputerTrace(computerUse);
 import { attachToolImages } from './tool-image-viewer.ts';
 import type { ToolImageLoader } from './tool-images.ts';
 

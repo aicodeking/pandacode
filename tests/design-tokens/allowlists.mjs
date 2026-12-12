@@ -316,6 +316,7 @@ export const MARKDOWN_OUTSIDE = [
   { file: 'src/generative-ui.css', selector: '.gu-code pre', reason: 'The code view pre is highlighted source, not Markdown.' },
   { file: 'src/generative-ui.css', selector: '.gu-failed pre', reason: 'The failed-render pre shows raw source, not Markdown.' },
   ...outside('src/generative-ui.css', WRAPPER, ['.gu-checklist ul', '.gu-tree ul', '.gu-compare ul', '.gu-table table']),
+  { file: 'src/file-mentions.css', selector: '.file-mention-option.file-mention-hint strong', reason: `The @ picker's hint label ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-empty b', reason: `Empty-state title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-title h2', reason: `Hub title ${OWN}.` },
   { file: 'src/github-hub.css', selector: '.gh-repo-name b', reason: `Repository name ${OWN}.` },

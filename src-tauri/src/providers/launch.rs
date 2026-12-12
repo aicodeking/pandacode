@@ -595,10 +595,16 @@ fn harness_name(path: &Path) -> String {
     path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// `disclaim::wrap` with its refusal surfaced as a launch failure.
+fn isolated(program: OsString, args: Vec<OsString>) -> Result<(OsString, Vec<OsString>), String> {
+    crate::disclaim::wrap(program, args).map_err(|cause| format!("Isolate agents is on but PandaCode couldn't start the agent isolated: {cause}."))
+}
+
 pub(crate) fn command(path: &Path) -> Result<tokio::process::Command, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = tokio::process::Command::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }
@@ -614,8 +620,9 @@ pub(crate) fn command(path: &Path) -> Result<tokio::process::Command, String> {
 
 pub(crate) fn std_command(path: &Path) -> Result<std::process::Command, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = std::process::Command::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }
@@ -635,8 +642,9 @@ pub(crate) fn std_command(path: &Path) -> Result<std::process::Command, String> 
 #[cfg(any(not(unix), test))]
 pub(crate) fn pty_command(path: &Path) -> Result<portable_pty::CommandBuilder, String> {
     let launch = resolve(path, cfg!(windows))?;
-    let mut command = portable_pty::CommandBuilder::new(launch.program);
-    command.args(launch.args);
+    let (program, args) = isolated(launch.program.into_os_string(), launch.args)?;
+    let mut command = portable_pty::CommandBuilder::new(program);
+    command.args(args);
     for (key, value) in launch.env {
         command.env(key, value);
     }

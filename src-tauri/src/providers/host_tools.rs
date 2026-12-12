@@ -19,12 +19,18 @@ pub(super) struct Call {
     pub id: Value,
     pub tool: String,
     pub arguments: Value,
+    /// The tool definition's own timeout (`agent_tools::tool_timeout`).
+    pub timeout: Duration,
+    /// When the request reached the host, before any queueing: a computer call's budget
+    /// counts from here (`computer::tools::arrived`).
+    pub arrived: std::time::Instant,
     deadline: Option<Instant>,
 }
 
 pub(super) struct HostTools {
     pub host: ToolHost,
-    catalog: HashSet<(Option<String>, String)>,
+    /// (namespace, name) → the tool's timeout.
+    catalog: HashMap<(Option<String>, String), Duration>,
     active: HashMap<String, Value>,
     active_calls: HashMap<String, String>,
     /// Colab deadlines keyed by RPC ID, retained through approval and queueing.
@@ -190,9 +196,9 @@ pub(super) fn bounded_json(value: &Value, limit: usize) -> Result<String, String
     Ok(preview.finish())
 }
 impl HostTools {
-    pub fn new(host: ToolHost) -> Result<Self, String> {
+    pub fn new(mut host: ToolHost) -> Result<Self, String> {
         bounded_json(&json!(host.tools), 128 * 1024)?;
-        let mut catalog = HashSet::new();
+        let mut catalog = HashMap::new();
         for spec in &host.tools {
             let namespace = match field(spec, "type") {
                 "function" => None,
@@ -216,7 +222,7 @@ impl HostTools {
                     || !valid_name(name)
                     || !entry["inputSchema"].is_object()
                     || !entry["description"].is_string()
-                    || !catalog.insert((namespace.clone(), name.into()))
+                    || catalog.insert((namespace.clone(), name.into()), crate::agent_tools::tool_timeout(entry)).is_some()
                 {
                     return Err("Invalid or duplicate host tool specification".into());
                 }
@@ -225,9 +231,18 @@ impl HostTools {
         if host
             .approval_tools
             .iter()
-            .any(|name| !catalog.iter().any(|(_, registered)| registered == name))
+            .any(|name| !catalog.keys().any(|(_, registered)| registered == name))
         {
             return Err("Invalid host tool approval catalog".into());
+        }
+        // The timeouts stay here; the harness gets the definitions without them.
+        for spec in &mut host.tools {
+            if let Some(spec) = spec.as_object_mut() {
+                spec.remove(crate::agent_tools::TIMEOUT_FIELD);
+            }
+            for entry in spec["tools"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+                entry.remove(crate::agent_tools::TIMEOUT_FIELD);
+            }
         }
         Ok(Self {
             host,
@@ -247,9 +262,9 @@ impl HostTools {
             _ => return Err("Invalid host tool namespace".into()),
         };
         let name = field(params, "tool");
-        if !self.catalog.contains(&(namespace, name.into())) {
+        let Some(&timeout) = self.catalog.get(&(namespace, name.into())) else {
             return Err("Unknown host tool".into());
-        }
+        };
         if !params["arguments"].is_object()
             || field(params, "callId").is_empty()
             || field(params, "callId").len() > 256
@@ -261,6 +276,8 @@ impl HostTools {
             id: request["id"].clone(),
             tool: name.into(),
             arguments: params["arguments"].clone(),
+            timeout,
+            arrived: std::time::Instant::now(),
             deadline: None,
         })
     }
@@ -319,6 +336,7 @@ impl HostTools {
     pub fn launch(&self, call: Call, jobs: &mut tokio::task::JoinSet<(Value, Value)>) {
         let handler = self.host.handler.clone();
         jobs.spawn(async move {
+            let arrived = call.arrived;
             let invoke = async move { (handler)(call.tool, call.arguments).await };
             let result = match call.deadline {
                 Some(deadline) if deadline <= Instant::now() => Err(DEADLINE_ERROR.into()),
@@ -333,7 +351,7 @@ impl HostTools {
                     .await
                     .unwrap_or_else(|_| Err(DEADLINE_ERROR.into()))
                 }
-                None => tokio::time::timeout(HOST_TOOL_TIMEOUT, invoke)
+                None => tokio::time::timeout(call.timeout, crate::computer::tools::arrived(arrived, invoke))
                     .await
                     .unwrap_or_else(|_| Err("Host tool timed out".into())),
             };
@@ -948,6 +966,23 @@ mod tests {
     }
     fn request() -> Value {
         json!({"id":"rpc-1","params":{"namespace":null,"tool":"pandacode_test","arguments":{"ok":true},"callId":"call-1"}})
+    }
+    #[test]
+    fn each_tool_keeps_its_own_timeout_and_the_harness_never_sees_it() {
+        let mut slow = host();
+        slow.tools.push(json!({"type":"function","name":"pandacode_slow","description":"slow","inputSchema":{"type":"object"},"timeoutSecs":150}));
+        let mut state = HostTools::new(slow).unwrap();
+        assert_eq!(state.reserve(&request()).unwrap().timeout, crate::agent_tools::DEFAULT_TOOL_TIMEOUT);
+        let call = state.reserve(&json!({"id":"rpc-2","params":{"namespace":null,"tool":"pandacode_slow","arguments":{},"callId":"call-2"}})).unwrap();
+        assert_eq!(call.timeout, Duration::from_secs(150));
+        assert!(!json!(state.host.tools).to_string().contains("timeoutSecs"), "stripped before Codex's dynamicTools");
+        // Both hosts start a computer call's budget when the request arrived, as MCP does.
+        assert!(include_str!("host_tools.rs").contains(concat!("computer::tools::", "arrived(arrived, invoke)")));
+        assert!(include_str!("mcp_host.rs").contains(concat!("computer::tools::", "arrived(")));
+        // Hosts read the definition, never a tool name.
+        for source in [include_str!("host_tools.rs"), include_str!("mcp_host.rs")] {
+            assert!(!source.contains(concat!("computer::tools::", "tool_timeout")));
+        }
     }
     #[tokio::test]
     async fn dispatch_preserves_rpc_and_returns_actual_json_result() {

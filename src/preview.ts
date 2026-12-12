@@ -20,6 +20,7 @@ import { createPreviewTurnChanges } from './preview-turn-changes';
 // Bundled with the preview, not lazily imported: a late module load during a paused test clock stalled startup.
 import { invokeBots, previewBotBusy } from './preview-bots';
 import { invokeRemote, previewRemoteStart } from './preview-remote';
+import { installPreviewComputer, invokeComputer } from './preview-computer';
 import { installPandaOsHooks, invokePandaOs, isPreviewInstallChat, requirePreviewInstallHarness } from './preview-pandaos';
 import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-core';
 import { assertDesignWritable, createPreviewDesign } from './preview-design';
@@ -807,6 +808,25 @@ function studioDesignChanged(args: Record<string, any>, kind: 'board' | 'system'
 previewProgress.onChange = sessionId => emit('progress-changed', { sessionId });
 // Tests: deliver a native event, e.g. a background refresh of the open channel.
 (window as any).__previewEmit = emit;
+/** Like native `computer_status().approvals/handoffs`: the payloads of the prompts and handoffs still open, kept in step
+ *  with their events. `window.__previewComputerPendingSeed` (set before load, e.g. `addInitScript`) stands for native still
+ *  holding them across a reload: `[{ kind: 'approval' | 'handoff', ...payload }]`, emitted at install before any listener. */
+const computerOpen = new Map<string, { kind: 'approvals' | 'handoffs'; payload: unknown }>();
+installPreviewComputer((name, payload) => {
+  const id = (payload as { id?: unknown } | null)?.id;
+  if (typeof id === 'string') {
+    if (name === 'computer-approval') computerOpen.set(id, { kind: 'approvals', payload });
+    else if (name === 'computer-handoff') computerOpen.set(id, { kind: 'handoffs', payload });
+    else if (name === 'computer-approval-done' || name === 'computer-handoff-done') computerOpen.delete(id);
+  }
+  emit(name, payload);
+});
+for (const { kind, ...request } of (window as any).__previewComputerPendingSeed ?? []) {
+  (window as any)[kind === 'handoff' ? '__previewComputerHandoff' : '__previewComputerApproval'](request);
+}
+function computerPending(kind: 'approvals' | 'handoffs'): unknown[] {
+  return [...computerOpen.values()].filter(open => open.kind === kind).map(open => open.payload);
+}
 /** What the app told the native side about pre-warming and the visible thread (tests read `window.__previewHints`). */
 const previewHints: {
   prewarm?: string[];
@@ -1067,7 +1087,13 @@ const previewQueueHolds = new Map<string, string>();
 let previewHoldSeq = 0;
 
 /** Preview queues persist in localStorage so a reload behaves like a restart. */
-type PreviewQueued = { id: string; sessionId: string; position: number; text: string; attachments: unknown[]; createdAt: number; updatedAt: number };
+/** As turn_origin: each task's last run origin (unattended or not), and the entries `queue_take` handed out by origin.
+ *  A send is unattended unless `attended: true`, an entry taken attended or a `followUp` of an attended run says otherwise. */
+const previewRunOrigins = new Map<string, boolean>();
+const previewTakenUnattended = new Set<string>(), previewTakenAttended = new Set<string>();
+const previewFollowUp = (sessionId: string, followUp: unknown) => followUp === true && (previewRunOrigins.get(sessionId) ?? true);
+const previewSendUnattended = (sessionId: string, args: Record<string, unknown>) => (args.queueEntryId ? !previewTakenAttended.has(String(args.queueEntryId)) : args.followUp !== true && args.attended !== true) || previewFollowUp(sessionId, args.followUp);
+type PreviewQueued = { id: string; sessionId: string; position: number; text: string; attachments: unknown[]; createdAt: number; updatedAt: number; unattended: boolean };
 function previewQueue(): PreviewQueued[] {
   try { return (JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]') as PreviewQueued[]).filter(e => sessions.some(task => task.id === e.sessionId)).sort((a, b) => a.sessionId.localeCompare(b.sessionId) || a.position - b.position); } catch { return []; }
 }
@@ -1806,6 +1832,17 @@ function previewWorkspaceImage(path: unknown): string {
 export async function invoke<T>(command: string, args: Record<string, any>): Promise<T> {
   if (command.startsWith('local_models_') || command.startsWith('local_monitor_')) return invokeLocalModels<T>(command, args, emit);
   if (command.startsWith('voice_')) return await previewVoice(command, args) as T;
+  if (command === 'computer_apps') {
+    // Running GUI apps for `@` mentions (app-mentions.ts); recorded like the other computer calls.
+    ((window as any).__computerCalls ??= []).push({ command, args });
+    return [{ name: 'Notes', bundleId: 'com.apple.Notes' }, { name: 'Safari', bundleId: 'com.apple.Safari' }, { name: 'Visual Studio Code', bundleId: 'com.microsoft.VSCode' }] as T;
+  }
+  if (command === 'computer_status') {
+    // Read when the command runs, like the rest of the mock's status.
+    const open = { approvals: computerPending('approvals'), handoffs: computerPending('handoffs') };
+    return { ...(await invokeComputer<Record<string, unknown>>(command, args)), ...open } as T;
+  }
+  if (command.startsWith('computer_')) return invokeComputer<T>(command, args);
   if (/^schedules?_|^scheduler_/.test(command)) return (await import('./preview-schedules')).invokeSchedules<T>(command, args, {
     sessions: () => sessions.map(s => ({ id: s.id, title: s.title, projectId: s.projectId })),
     projects: () => projects,
@@ -2174,7 +2211,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'architect_set_lead_guidance': result = architect.setLeadGuidance(args.guidance); break;
     case 'architect_save_profile': result = architect.saveProfile(args.id, args.name, args.setup); break;
     case 'architect_delete_profile': result = architect.deleteProfile(args.id); break;
-    case 'architect_start': architect.start(args.sessionId, args.text, args.imageIds); break;
+    // As architect_start: a board Start (`fromTask`) is unattended; otherwise as send_origin.
+    case 'architect_start': previewRunOrigins.set(String(args.sessionId), args.fromTask === true || previewSendUnattended(String(args.sessionId), args)); architect.start(args.sessionId, args.text, args.imageIds); break;
     case 'architect_control': result = architect.control(args.sessionId, args.action); break;
     case 'architect_worker_messages': result = architect.workerMessages(args.sessionId, args.workerId, args.beforeId); break;
     case 'architect_team_messages': result = architect.teamMessages(args.sessionId, args.afterId, args.limit); break;
@@ -2355,7 +2393,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const text = String(args.text ?? ''), list = Array.isArray(args.attachments) ? args.attachments : [];
       if (!text.trim() && !list.length) throw new Error('Write a message or add an attachment to queue.');
       const queue = previewQueue(), at = Date.now();
-      const entry = { id: crypto.randomUUID(), sessionId: args.sessionId, position: Math.max(-1, ...queue.filter(e => e.sessionId === args.sessionId).map(e => e.position)) + 1, text, attachments: list, createdAt: at, updatedAt: at };
+      const entry = { id: crypto.randomUUID(), sessionId: args.sessionId, position: Math.max(-1, ...queue.filter(e => e.sessionId === args.sessionId).map(e => e.position)) + 1, text, attachments: list, createdAt: at, updatedAt: at, unattended: previewSendUnattended(String(args.sessionId), { followUp: args.followUp, attended: args.attended }) };
       savePreviewQueue([...queue, entry]);
       emit('queue-changed', { sessionId: entry.sessionId });
       result = entry; break;
@@ -2385,6 +2423,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'queue_take': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
+      (entry.unattended ? previewTakenUnattended : previewTakenAttended).add(entry.id);
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       emit('queue-changed', { sessionId: entry.sessionId });
       result = entry; break;
@@ -2393,7 +2432,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const queue = previewQueue(), entry = args.entry as PreviewQueued;
       if (queue.some(e => e.id === entry.id)) throw new Error('This message is already queued.');
       const position = Math.min(1, ...queue.filter(e => e.sessionId === entry.sessionId).map(e => e.position)) - 1;
-      const restored = { ...entry, position, updatedAt: Date.now() };
+      // Native ignores the webview's origin flag: only an entry taken attended goes back attended.
+      previewTakenUnattended.delete(entry.id);
+      const restored = { ...entry, position, updatedAt: Date.now(), unattended: !previewTakenAttended.delete(entry.id) };
       savePreviewQueue([...queue, restored]);
       emit('queue-changed', { sessionId: restored.sessionId });
       result = restored; break;
@@ -2402,6 +2443,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const s = session(args.sessionId), w = window as any;
       if (!timers.has(s.id) && s.status !== 'running' && !previewBotBusy(s.id)) throw new Error('The agent is not running; the message stays queued.');
       if (w.__remoteRefuse && s.remoteDevice) throw new Error(w.__remoteRefuse);
+      // As message_queue::steer_task: unattended text (a queued entry's recorded origin, else no `attended: true`) is
+      // refused into a run with computer tools (test hook `__previewComputerRuns`: the task ids whose run has them).
+      const entry = args.queueEntryId ? previewQueue().find(e => e.id === args.queueEntryId) : undefined;
+      if (args.queueEntryId && !entry) throw new Error('This queued message was already sent or removed.');
+      if (entry ? entry.unattended : args.attended !== true) {
+        if ((w.__previewComputerRuns ?? []).includes(s.id)) throw new Error("Not delivered: this task can use computer tools, so unattended text can't be steered into it; use queue_message instead.");
+      }
       if (w.__remoteSteerHold && s.remoteDevice) await new Promise<void>(resolve => { w.__remoteSteerRelease = () => { w.__remoteSteerHold = false; resolve(); }; });
       // Claude-family, Codex, Pi, Muse and Devin take it live; others hold it for the next turn of the same run.
       const text = String(args.text).trim(), steerId = `steer-${++id}`;
@@ -2410,6 +2458,19 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       window.setTimeout(() => report('pending'));
       window.setTimeout(() => {
         // Test hook: a steer whose text mentions this fails, as when the process exits before taking it.
+        // `__previewSteerSettle` ('requeued' | 'lost') settles it as native does an unattended steer: queued
+        // again unattended (with queue-changed), or lost when the queue refused it.
+        const settle = w.__previewSteerSettle as 'requeued' | 'lost' | undefined;
+        if (text.includes('[steer-fails]') && settle) {
+          if (settle === 'requeued') {
+            const queue = previewQueue(), at = Date.now();
+            savePreviewQueue([...queue, { id: crypto.randomUUID(), sessionId: s.id, position: Math.max(-1, ...queue.filter(e => e.sessionId === s.id).map(e => e.position)) + 1, text, attachments: [], createdAt: at, updatedAt: at, unattended: true }]);
+          }
+          // Native order: the queue changes first, then the settled steer event.
+          if (settle === 'requeued') emit('queue-changed', { sessionId: s.id });
+          agent({ sessionId: s.id, kind: 'steer' as AgentEvent['kind'], text, data: { id: steerId, status: 'failed', mode, [settle]: true } });
+          return;
+        }
         if (text.includes('[steer-fails]')) return report('failed');
         (messages[s.id] ??= []).push({ id: ++id, sessionId: s.id, role: 'user', content: text, createdAt: Date.now() });
         report('delivered');
@@ -2714,6 +2775,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const text = typeof args.text === 'string' ? args.text.trim() + moodboardContext : '';
       if (!text) throw new Error('Write a message first.');
       if (new TextEncoder().encode(text).length > MESSAGE_LIMIT) throw new Error('Message and attached context must be under 16 MiB.');
+      // As message_queue::send_origin, recorded at launch for this run's own follow-ups.
+      previewRunOrigins.set(s.id, previewSendUnattended(s.id, args));
       s.status = 'running'; s.taskStage = 'in_progress'; s.completedAt = null; s.updatedAt = Date.now(); s.lastPromptAt = s.updatedAt; s.limitedAt = null; s.limitedUntil = null; s.resumeAtReset = false; if (s.title === 'New conversation') s.title = text.slice(0, 48); messages[s.id] ??= []; messages[s.id].push({ id: ++id, sessionId: s.id, role: 'user', content: text, createdAt: Date.now() });
       if (s.id === BRIEF_ID) { replayBrief(s); break; }
       agent({ sessionId: s.id, kind: 'status', text: 'Previewing response' });
@@ -3095,7 +3158,15 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'read_clipboard_image': result = null; break;
     // Desktop-only text fallback for Linux webviews that refuse navigator.clipboard (#713).
     case 'read_clipboard_text': result = null; break;
-    case 'reveal_path': if (!String(args.path ?? '').startsWith('/')) throw new Error('This attachment is no longer on this computer.'); break;
+    case 'reveal_path': {
+      // Tests read `__revealCalls` and set `__revealFail = 'message'` to make the next reveal throw it.
+      const w = window as any;
+      (w.__revealCalls ??= []).push(String(args.path ?? ''));
+      const fail = w.__revealFail;
+      if (fail) { w.__revealFail = undefined; throw new Error(String(fail)); }
+      if (!String(args.path ?? '').startsWith('/')) throw new Error('This attachment is no longer on this computer.');
+      break;
+    }
     case 'dragged_file_paths': result = []; break;
     case 'read_document': {
       const path = String(args.path ?? ''), name = path.split('/').pop() || 'Document';

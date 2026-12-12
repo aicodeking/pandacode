@@ -236,7 +236,8 @@ export function pageHost(submit: Host['submit'], newTask: () => Promise<boolean>
   report: (error: unknown) => void, pastePaths?: Host['pastePaths']): Host {
   return {
     prompt: () => document.querySelector<HTMLTextAreaElement>('#prompt'),
-    ownedElsewhere: () => Boolean(document.querySelector('dialog[open], .settings-open, .terminal-maximized, .design-studio-full, .thread-closed, .design-studio-entering, .floating-menu:not(.slash-menu,.file-mention-menu,.agent-updates-popup)')),
+    // The handoff card is non-modal (`show()`, up to minutes): the composer stays usable under it.
+    ownedElsewhere: () => Boolean(document.querySelector('dialog[open]:not(.computer-handoff), .settings-open, .terminal-maximized, .design-studio-full, .thread-closed, .design-studio-entering, .floating-menu:not(.slash-menu,.file-mention-menu,.agent-updates-popup)')),
     dictating: () => voice.ownsThread(state.sessionId), submit, newTask: () => newTask().catch(report), park,
     onInput: (prompt, isComposing, textChanged) => {
       if (prompt.isConnected) {

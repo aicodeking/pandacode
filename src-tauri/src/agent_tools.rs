@@ -140,6 +140,18 @@ pub(crate) fn browser_dispatch_exchange(
     Ok(crate::storage::now().max(0) as u64 + budget.as_millis() as u64)
 }
 
+/// A tool definition's optional host-side timeout, in seconds. The tool hosts read it and
+/// never send it to a harness (`HostTools::new` strips it; the MCP host lists only name,
+/// description and schema).
+pub(crate) const TIMEOUT_FIELD: &str = "timeoutSecs";
+/// How long a host lets a call of a tool without its own timeout run.
+pub(crate) const DEFAULT_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a host lets one call of the tool `spec` defines run.
+pub(crate) fn tool_timeout(spec: &Value) -> std::time::Duration {
+    spec.get(TIMEOUT_FIELD).and_then(Value::as_u64).map_or(DEFAULT_TOOL_TIMEOUT, std::time::Duration::from_secs)
+}
+
 pub(crate) fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","name":format!("pandacode_{name}"),"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -1023,15 +1035,8 @@ async fn dispatch(
             } else {
                 None
             };
-            crate::launch_task_in_project(
-                app.clone(),
-                state,
-                target.id.clone(),
-                text,
-                None,
-                Some(current.project_id),
-            )
-            .await?;
+            // No one at this Mac asked for that turn: it gets no host computer tools.
+            crate::launch_agent_started(app.clone(), state, target.id.clone(), text, Some(current.project_id)).await?;
             json!({"taskId":target.id,"started":true})
         }
         "pandacode_rename_task" | "pandacode_archive_task" | "pandacode_set_task_stage" => {
@@ -1099,7 +1104,7 @@ async fn dispatch(
             if name == "pandacode_steer_task" {
                 let (hosting, remote_full_access) = (crate::remote::hosting(&app), crate::remote::full_access_for_remote_tasks(&app));
                 allow_cross_thread_team(&*crate::run_requests::lock_store(&state.store)?, sid, &target.id, hosting, remote_full_access)?;
-                let reply = crate::message_queue::steer_task(app.clone(), state, target.id.clone(), string(&args, "text")).await.map_err(|error| crate::message_queue::steer_refusal(&error, "Use queue_message."))?;
+                let reply = crate::message_queue::steer_task_from(app.clone(), state, target.id.clone(), string(&args, "text"), crate::turn_origin::Origin::Unattended).await.map_err(|error| crate::message_queue::steer_refusal(&error, "Use queue_message."))?;
                 let _ = app.emit("sessions-changed", ());
                 reply
             } else {
@@ -1319,9 +1324,12 @@ mod tests {
         let queue = &source[source.find("\"pandacode_queue_message\" => {").unwrap()..];
         assert!(queue.find("allow_cross_thread_team(").unwrap() < queue.find("message_queue::add(").unwrap());
         let steer = &source[source.find("if name == \"pandacode_steer_task\" {").unwrap()..];
-        assert!(steer.find("allow_cross_thread_team(").unwrap() < steer.find("message_queue::steer_task(").unwrap());
+        assert!(steer.find("allow_cross_thread_team(").unwrap() < steer.find("message_queue::steer_task_from(").unwrap());
+        // An agent's steer is unattended: refused into a run with computer tools.
+        let squashed = steer.split_whitespace().collect::<String>();
+        assert!(squashed.contains("message_queue::steer_task_from(app.clone(),state,target.id.clone(),string(&args,\"text\"),crate::turn_origin::Origin::Unattended)"));
         let start = &source[source.find("\"pandacode_start_task\" | \"pandacode_send_message\" => {").unwrap()..];
-        assert!(start.find("allow_cross_thread_team(").unwrap() < start.find("launch_task_in_project(").unwrap());
+        assert!(start.find("allow_cross_thread_team(").unwrap() < start.find("launch_agent_started(").unwrap());
         // The remote flags are read before the store is locked (remote code locks remote, then store).
         for path in [queue, steer, start] {
             let lock = path.find("lock_store(").unwrap();
@@ -1361,6 +1369,7 @@ mod tests {
         let script = r#"
 import {createInterface} from 'node:readline';
 import {writeFile} from 'node:fs/promises';
+import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 const provider = process.argv[1].split('/').at(-1).split('.')[0];
 const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
@@ -1396,7 +1405,8 @@ for await (const line of createInterface({input: process.stdin})) {
     if (request.type === 'control_request') {
       emit({type: 'control_response', response: {subtype: 'success', request_id: request.request_id, response: {}}});
     } else if (request.type === 'user') {
-      bridge = Object.values(JSON.parse(process.argv[process.argv.indexOf('--mcp-config') + 1]).mcpServers)[0];
+      // With a bridge server the config is a private file (mcp_host::Server::claude_config_path), not inline JSON.
+      bridge = Object.values(JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers)[0];
       await mcp();
       emit({type: 'result', subtype: 'success', result: 'Checked tools', stop_reason: 'end_turn', session_id: 'fixture'});
     }
@@ -1506,7 +1516,7 @@ for await (const line of createInterface({input: process.stdin})) {
 
     #[test]
     fn a_queue_lists_previews_that_fit_one_page() {
-        let entry = |text: String| crate::message_queue::QueuedMessage { id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), position: 49, text, attachments: json!([{"name":"a".repeat(1024)}]), created_at: i64::MAX, updated_at: i64::MAX };
+        let entry = |text: String| crate::message_queue::QueuedMessage { id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), position: 49, text, attachments: json!([{"name":"a".repeat(1024)}]), created_at: i64::MAX, updated_at: i64::MAX, unattended: false };
         let full = queue_previews((0..50).map(|_| entry("\"\n".repeat(1 << 20))).collect());
         assert!(serde_json::to_vec(&full).unwrap().len() <= TOOL_PAGE_BYTES, "{}", serde_json::to_vec(&full).unwrap().len());
         assert_eq!(full[0]["truncated"], true);

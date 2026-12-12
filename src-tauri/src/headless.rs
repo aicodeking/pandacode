@@ -337,6 +337,8 @@ fn start_services(app: tauri::AppHandle) {
                     continue;
                 }
                 println!("serve: resuming {session_id} at its usage-limit reset");
+                // A follow-up: it takes the task's last run origin.
+                let origin = crate::turn_origin::Origin::from_unattended(crate::turn_origin::follow_up_unattended(&session_id));
                 let send = crate::send_message(
                     limits.clone(),
                     limits.state::<AppState>(),
@@ -344,6 +346,7 @@ fn start_services(app: tauri::AppHandle) {
                     "Continue where you left off.".into(),
                     None,
                     None,
+                    origin,
                 );
                 match finish_limit_resume(&session_id, send, |id, reason, seq| emit_queue_hold(&limits, id, reason, seq)).await {
                     Ok(Some(seq)) => {
@@ -484,6 +487,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                     format!("{}{context}", entry.text),
                     images,
                     None,
+                    crate::turn_origin::Origin::from_unattended(entry.unattended),
                 )
                 .await
                 {
@@ -523,9 +527,12 @@ fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue
     if message_queue::is_queue_held(session_id) {
         return None;
     }
-    message_queue::take(&store, &entry.id).map_err(|error| {
+    let entry = message_queue::take(&store, &entry.id).map_err(|error| {
         eprintln!("serve: could not take the next queued message: {error}");
-    }).ok()
+    }).ok()?;
+    // Launched here, never by the webview: no origin record to keep.
+    crate::turn_origin::delivered(Some(&entry.id));
+    Some(entry)
 }
 
 /// A task may take its next queued message when it is live and not inside a usage limit —

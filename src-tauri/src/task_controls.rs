@@ -58,12 +58,32 @@ async fn live_goal(
         .map_err(|_| "The agent stopped.".to_string())?
 }
 
+/// The running agent's input for a goal request, checked under the agents lock: a web tab's
+/// (`attended: false`) change never reaches a run with computer tools. Get always passes.
+fn running_goal_input(
+    state: &AppState,
+    session_id: &str,
+    request: &GoalRequest,
+    attended: Option<bool>,
+) -> Result<Option<UnboundedSender<RunInput>>> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let Some(agent) = agents.get(session_id) else { return Ok(None) };
+    if !matches!(request, GoalRequest::Get) {
+        crate::message_queue::refuse_unattended_into_computer_run(
+            session_id,
+            crate::turn_origin::Origin::from_unattended(attended == Some(false)),
+        )?;
+    }
+    Ok(Some(agent.input.clone()))
+}
+
 #[tauri::command]
 pub(super) async fn task_goal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request: GoalRequest,
+    attended: Option<bool>,
 ) -> Result<Option<GoalState>> {
     if !matches!(request, GoalRequest::Get) {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -88,13 +108,7 @@ pub(super) async fn task_goal(
             return Err("Enter a goal under 32 KiB and an optional positive token budget.".into());
         }
     }
-    let running = state
-        .agents
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&session_id)
-        .map(|a| a.input.clone());
-    if let Some(input) = running {
+    if let Some(input) = running_goal_input(&state, &session_id, &request, attended)? {
         return live_goal(input, request).await;
     }
     if matches!(request, GoalRequest::Get) {
@@ -137,15 +151,15 @@ pub(super) async fn task_goal(
         GoalRequest::Set { objective, .. } => objective.clone(),
         _ => "Goal control".into(),
     };
+    let origin = crate::turn_origin::goal_request_origin(&session_id, &request, attended);
     let (tx, rx) = oneshot::channel();
     launch_operation(
         app,
         state,
         session_id,
-        Some(text),
-        None,
-        None,
-        Some(GoalLaunch { request, reply: tx }),
+        text,
+        GoalLaunch { request, reply: tx },
+        origin,
     )
     .await?;
     tokio::time::timeout(std::time::Duration::from_secs(45), rx)
@@ -962,6 +976,31 @@ mod command_tests {
             shutdown: AtomicU8::new(0),
         }
     }
+    #[test]
+    fn a_web_tab_goal_change_never_reaches_a_live_computer_run() {
+        let state = state();
+        let task = uuid::Uuid::new_v4().to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.agents.lock().unwrap().insert(task.clone(), RunningAgent::new(tx, Arc::new(AtomicBool::new(false))));
+        let _run = crate::turn_origin::computer_run(&task, true);
+        let set = GoalRequest::Set { objective: "Ship".into(), token_budget: None };
+        for request in [set.clone(), GoalRequest::Pause, GoalRequest::Resume, GoalRequest::Clear] {
+            let refused = running_goal_input(&state, &task, &request, Some(false)).err().unwrap();
+            assert!(refused.starts_with("Not delivered"), "{refused}");
+        }
+        assert!(rx.try_recv().is_err(), "nothing reached the agent");
+        for attended in [None, Some(true)] {
+            assert!(running_goal_input(&state, &task, &set, attended).unwrap().is_some());
+        }
+        assert!(running_goal_input(&state, &task, &GoalRequest::Get, Some(false)).unwrap().is_some());
+        let input = running_goal_input(&state, &task, &set, None).unwrap().unwrap();
+        let (reply, _) = oneshot::channel();
+        input.send(RunInput::Goal { request: set, reply }).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(RunInput::Goal { request: GoalRequest::Set { .. }, .. })));
+        drop(_run);
+        crate::turn_origin::forget_session(&task);
+    }
+
     #[test]
     fn archive_waits_for_design_mutation_authorization() {
         let state = state();

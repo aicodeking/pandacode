@@ -255,7 +255,7 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
         manual,
         now,
         team,
-        |text| crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None),
+        |text| crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None, crate::turn_origin::Origin::Unattended),
         || {
             let _ = app.emit("queue-changed", json!({"sessionId": schedule.session_id}));
         },

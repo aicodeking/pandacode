@@ -1649,10 +1649,19 @@ fn start_command(
     #[cfg(not(target_os = "linux"))]
     let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(writer));
+    // A disclaimed harness (disclaim.rs) becomes the program after the flag: name the process
+    // it turns into.
     let program = match &cmd {
-        TerminalCommand::Portable(cmd) => cmd.get_argv().first().map(OsString::as_os_str),
+        TerminalCommand::Portable(cmd) => {
+            let argv = cmd.get_argv();
+            if argv.get(1).is_some_and(|a| a == crate::disclaim::FLAG) { argv.get(2) } else { argv.first() }
+                .map(OsString::as_os_str)
+        }
         #[cfg(unix)]
-        TerminalCommand::Pinned(cmd) => Some(cmd.get_program()),
+        TerminalCommand::Pinned(cmd) => {
+            let mut args = cmd.get_args();
+            if args.next().is_some_and(|a| a == crate::disclaim::FLAG) { args.next() } else { Some(cmd.get_program()) }
+        }
     };
     let shell_name = program
         .map(|name| process_name(&name.to_string_lossy()))

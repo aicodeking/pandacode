@@ -1,6 +1,6 @@
 //! Jujutsu (jj) support for a task's checkout: the working-copy change, its files and
 //! diff, describe/new/commit, and a short log. Every call runs the user's `jj` through
-//! `workspace::run_process` from the checkout; mirrors never get here because
+//! `workspace::run_process` from the checkout (through `workspace::isolated_command`); mirrors never get here because
 //! `Store::workspace_root` refuses them. User text only ever travels as `--message=<text>`
 //! or inside a quoted fileset after `--`, so it can never become an option or a revset.
 use serde::Serialize;
@@ -102,7 +102,7 @@ pub fn diff(root: &Path, path: Option<&str>) -> Result<String, String> {
         args.push("--".into());
         args.push(fileset(path)?);
     }
-    let output = checked(missing_hint(run_process(command(root, &args), "jj", DIFF_LIMIT, TIMEOUT))?)?;
+    let output = checked(missing_hint(run_process(command(root, &args)?, "jj", DIFF_LIMIT, TIMEOUT))?)?;
     let mut text = String::from_utf8_lossy(&output.bytes).into_owned();
     if output.truncated {
         let mut end = DIFF_LIMIT.saturating_sub(TRUNCATED.len()).min(text.len());
@@ -168,16 +168,18 @@ fn fileset(path: &str) -> Result<String, String> {
     Ok(format!("root-file:\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
-fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
-    let mut command = Command::new("jj");
+/// `jj` from `root`, through the disclaim trampoline while Isolate agents is on (refused
+/// rather than run unisolated): a checkout's `.jj/repo/config.toml` can name programs
+/// (signing, fsmonitor) that jj runs.
+fn command(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<Command, String> {
+    let argv = ["--no-pager", "--color=never"].iter().map(Into::into).chain(args.iter().map(|arg| arg.as_ref().to_owned())).collect();
+    let mut command = crate::workspace::isolated_command("jj".into(), argv, "Jujutsu")?;
     command
         .current_dir(root)
-        .args(["--no-pager", "--color=never"])
-        .args(args)
         // Never open an editor or pager behind the app's back.
         .env("JJ_EDITOR", "true")
         .env("NO_COLOR", "1");
-    command
+    Ok(command)
 }
 
 /// The shared runner formats spawn errors before returning them. Match only the native
@@ -205,7 +207,7 @@ fn missing_hint(output: Result<GitOutput, String>) -> Result<GitOutput, String> 
 }
 
 fn run(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = missing_hint(run_process(command(root, args), "jj", OUTPUT_LIMIT, TIMEOUT))?;
+    let output = missing_hint(run_process(command(root, args)?, "jj", OUTPUT_LIMIT, TIMEOUT))?;
     let capture = checked(output)?;
     if capture.truncated {
         return Err("jj returned more output than PandaCode reads.".into());
@@ -329,7 +331,7 @@ mod tests {
         let pairs: Vec<_> = args.windows(2).filter(|w| w[0] == "--config").map(|w| w[1]).collect();
         assert!(pairs.contains(&"signing.behavior=drop") && pairs.contains(&"fsmonitor.backend=none"), "{args:?}");
         assert_eq!(&args[UNTRUSTED_ARGS.len()..], ["log", "-r", "@"]);
-        let command = command(Path::new("/tmp"), &args);
+        let command = command(Path::new("/tmp"), &args).unwrap();
         let all: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(all.starts_with(&["--no-pager".into(), "--color=never".into(), "--ignore-working-copy".into()]), "{all:?}");
         let base = std::env::temp_dir().join(format!("pandacode-jj-parent-{}", uuid::Uuid::new_v4()));
@@ -369,5 +371,28 @@ mod tests {
         assert!(state.files.is_empty() && state.change.unwrap().empty);
         assert_eq!(log(&base, 5).unwrap()[1].description, "-r root() first");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Every jj call builds through `command`: plain jj, with main's arguments, while
+    /// Isolate agents is off, and the disclaim trampoline while it is on.
+    #[test]
+    fn jj_calls_are_isolated_only_while_active() {
+        let args = |command: &Command| command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        crate::disclaim::set_isolated(false);
+        let plain = command(Path::new("."), &["status"]).unwrap();
+        assert_eq!(plain.get_program(), "jj");
+        let plain_args = args(&plain);
+        assert_eq!(plain_args, ["--no-pager", "--color=never", "status"], "no overrides on the desktop: signing stays as the user set it");
+        crate::disclaim::set_isolated(true);
+        let isolated = command(Path::new("."), &["status"]);
+        crate::disclaim::set_isolated(false);
+        let isolated = isolated.unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(isolated.get_program(), std::env::current_exe().unwrap().as_os_str());
+            assert_eq!(args(&isolated)[..2], [crate::disclaim::FLAG.to_string(), "jj".into()]);
+            assert_eq!(args(&isolated)[2..], plain_args[..]);
+        } else {
+            assert_eq!(isolated.get_program(), "jj", "isolation is macOS only");
+        }
     }
 }
