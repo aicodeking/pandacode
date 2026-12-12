@@ -187,6 +187,12 @@ pub(crate) fn insert(store: &Store, session_id: &str, text: &str, attachments: &
 
 /// Rewrites an entry. `origin` is the editor's: an edit from anywhere but this Mac
 /// (Connect) makes the entry unattended, and no edit makes an unattended entry attended.
+/// An edit's origin: only the window's own (`attended: true`) is attended; a web tab's
+/// (`attended: false`) or a caller that sends no flag is not, as at every other entry point.
+fn edit_origin(attended: Option<bool>) -> Origin {
+    Origin::from_unattended(attended != Some(true))
+}
+
 pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
     let encoded = validate(text, attachments)?;
     let changed = store
@@ -466,14 +472,7 @@ pub async fn queue_update(
     }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        // The window's own edit is attended; a web tab's (`attended: false`) is not.
-        update(
-            &store,
-            &id,
-            &text,
-            &attachments.unwrap_or_else(|| serde_json::json!([])),
-            if attended == Some(false) { Origin::Unattended } else { Origin::Attended },
-        )?
+        update(&store, &id, &text, &attachments.unwrap_or_else(|| serde_json::json!([])), edit_origin(attended))?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
     Ok(entry)

@@ -11,7 +11,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
-const COMMANDS = ['send_message', 'architect_start', 'queue_add', 'steer_task'];
+const COMMANDS = ['send_message', 'architect_start', 'queue_add', 'queue_update', 'steer_task'];
 /** `file:function` of senders whose text a person at this Mac just typed or clicked. */
 const ATTENDED = new Set([
   'src/main.ts:dispatchDraft', // Composer send.
@@ -23,6 +23,7 @@ const ATTENDED = new Set([
   'src/main.ts:continueOnConnection', // Banner click: continue on another connection.
   'src/main.ts:limitAction', // Banner click: continue after a limit.
   'src/main.ts:councilKeepFixing', // The asking card's Keep fixing button.
+  'src/message-queue-ops.ts:saveQueueEdit', // Saving an edit of a queued entry in this window.
 ]);
 const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'function', 'return']);
 const FORWARDS_ORIGIN = /(?:^|[(,{])\s*(?:\.\.\.)?origin\s*(?:[,)}]|$)/;

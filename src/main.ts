@@ -170,6 +170,7 @@ const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
 import { useComputerTrace } from './tool-trace-summary';
 import { computerTraceReady } from './tool-trace-pandacode-catalog';
+import { holdsComputerCall } from './computer-calls';
 import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, startAppsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
@@ -3363,10 +3364,9 @@ function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env
   return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
 }
 /** Computer rows drawn before their wording loaded are generic: once it loads, only the turns holding a computer call
- *  miss the markup cache (one redraw each), not the whole window.
- *  ponytail: rescans drawn turns' tool messages on each draw after such an early draw; memoize per message if it shows. */
+ *  miss the markup cache (one redraw each), not the whole window. holdsComputerCall scans each message once. */
 const computerRedrawn = (messages: readonly (Message | undefined)[]): boolean => computerDrawnEarly() && computerTraceReady()
-  && messages.some(message => message?.role === 'tool' && message.content.includes('pandacode_computer_'));
+  && messages.some(holdsComputerCall);
 /** Which of a saved turn's error rows are expanded (errorRowHtml reads openErrors and openLiveErrors): part of what
  *  its cached markup depends on (savedTurnHtml). */
 const errorsOpenKey = (turn: TranscriptTurn, sessionId: string): string => turn.errors.length ? groupErrors(turn.errors).map(group => openErrors.has(`${turn.key}|${group.key}`) || liveErrorOpen(group, sessionId, false) ? '1' : '0').join('') : '';

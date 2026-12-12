@@ -25,6 +25,7 @@ use super::tree::{self, Line, Node};
 use apps::App;
 use ax::{Element, Limits};
 pub use guard::*;
+pub use seen::hold;
 use wake::*;
 pub use web::*;
 
@@ -415,8 +416,8 @@ pub fn element(session: &str, bundle: &str, reference: &str) -> Result<Element, 
 
 /// Forgets every session's refs, trees and web-area maps and lets go of every kept app
 /// observer (`settle::release_all`): computer use was stopped or turned
-/// off (there is no hook for a session's end; at most `seen::MAX_SEEN` are kept, least
-/// recently used first out, and one idle for `seen::IDLE` is let go on the next access). The
+/// off (a run's end forgets its own session through `seen::Hold`; at most `seen::MAX_SEEN`
+/// are kept, least recently used first out, and one idle for `seen::IDLE` is swept). The
 /// next act asks for a new snapshot.
 #[cfg_attr(test, allow(dead_code))]
 pub fn forget_all() {

@@ -592,7 +592,8 @@ fn a_remote_edit_makes_an_attended_entry_unattended() {
     assert!(!calls.is_empty() && calls.iter().all(|call| call[..call.find(')').unwrap()].ends_with(",crate::turn_origin::Origin::Unattended")), "{calls:?}");
     let source = squash(include_str!("../message_queue.rs"));
     let command = &source[source.find("pubasyncfnqueue_update(").unwrap()..];
-    assert!(command[..command.find("#[tauri::command]").unwrap()].contains(",ifattended==Some(false){Origin::Unattended}else{Origin::Attended},)"));
+    assert!(command[..command.find("#[tauri::command]").unwrap()].contains(",edit_origin(attended))?"));
+    assert!(source.contains("Origin::from_unattended(attended!=Some(true))"), "a missing flag is unattended");
 }
 
 #[tokio::test]

@@ -66,7 +66,7 @@ fn running_goal_input(
     request: &GoalRequest,
     attended: Option<bool>,
 ) -> Result<Option<UnboundedSender<RunInput>>> {
-    let agents = state.agents.lock().map_err(|e| e.to_string())?;
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let Some(agent) = agents.get(session_id) else { return Ok(None) };
     if !matches!(request, GoalRequest::Get) {
         crate::message_queue::refuse_unattended_into_computer_run(

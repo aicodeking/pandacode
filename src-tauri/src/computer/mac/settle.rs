@@ -186,15 +186,21 @@ fn observer_loop() -> Option<&'static Loop> {
             }
             let mode = CFString::from_static_str(MODE);
             loop {
-                // With no source in the mode the run returns at once: sleep until `make` adds one.
+                // With no source in the mode the run returns at once: sleep until `make` adds one
+                // (or `wake`), waking every `seen::IDLE / 2` while remembered trees are kept.
                 // Otherwise it returns every `IDLE` to let idle observers go (`Cache::sweep`):
                 // an app the agent left stops notifying within twice `IDLE`.
                 if CFRunLoop::run_in_mode(Some(&mode), cache::IDLE.as_secs_f64(), false) == CFRunLoopRunResult::Finished {
-                    std::thread::park();
+                    if super::seen::sweep_idle(Instant::now()) {
+                        std::thread::park_timeout(super::seen::IDLE / 2);
+                    } else {
+                        std::thread::park();
+                    }
                 } else {
                     // Taken out under the lock, dropped (their sources invalidated) outside it.
                     let idle = cache().sweep(Instant::now());
                     drop(idle);
+                    super::seen::sweep_idle(Instant::now());
                 }
             }
         });
@@ -205,6 +211,13 @@ fn observer_loop() -> Option<&'static Loop> {
         got.recv().ok()
     })
     .as_ref()
+}
+
+/// Wakes the observer thread from an indefinite park so it sweeps `seen` again.
+pub(super) fn wake() {
+    if let Some(observers) = observer_loop() {
+        observers.thread.unpark();
+    }
 }
 
 thread_local! {

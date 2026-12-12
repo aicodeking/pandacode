@@ -205,3 +205,18 @@ fn a_run_refuses_unattended_steers_from_admission_before_its_host_exists() {
     let (locked, refused, sent) = (steer.find("lock_agents(&state.agents)").unwrap(), steer.find("refuse_unattended_into_computer_run(&session_id,origin)?").unwrap(), steer.find("agent.send(").unwrap());
     assert!(locked < refused && refused < sent);
 }
+
+#[test]
+fn an_edit_without_a_flag_never_upgrades_an_entry() {
+    let (store, session) = store();
+    let queued = insert(&store, &session, "from a phone", &json!([]), Origin::Unattended).unwrap();
+    update(&store, &queued.id, "edited", &json!([]), edit_origin(None)).unwrap();
+    assert!(take(&store, &queued.id).unwrap().unattended, "a missing flag is unattended");
+    let mine = insert(&store, &session, "typed here", &json!([]), Origin::Attended).unwrap();
+    update(&store, &mine.id, "edited", &json!([]), edit_origin(Some(true))).unwrap();
+    assert!(!take(&store, &mine.id).unwrap().unattended, "the window's own edit stays attended");
+    assert_eq!(edit_origin(Some(false)), Origin::Unattended);
+    let source = include_str!("../message_queue.rs");
+    let command = &source[source.find("pub async fn queue_update").unwrap()..];
+    assert!(command[..command.find("\n}").unwrap()].contains("edit_origin(attended)"));
+}

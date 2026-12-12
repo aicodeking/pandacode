@@ -489,3 +489,30 @@ test('F6 moves focus to the busy chip and back', async ({ page }) => {
   await page.keyboard.press('F6');
   await expect(prompt(page)).toBeFocused();
 });
+
+test('a shared modal dims the busy chip and the handoff panel: both stack under its scrim', async ({ page }) => {
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  await page.evaluate(e => (window as any).__previewComputerBusy(e), { app: 'Safari', agent: 'Codex', busy: true });
+  await expect(chip).toBeVisible();
+  await page.evaluate(() => (document.querySelector('#dialog') as HTMLDialogElement).showModal());
+  await expect(page.locator('.dialog-scrim')).toBeVisible();
+  // A modal makes the page inert to hit tests: probe paint order with the dialog open non-modally (the scrim still shows),
+  // and with the scrim taking pointer events, so the topmost element at the chip's centre is what paints there.
+  await page.evaluate(() => { const dialog = document.querySelector('#dialog') as HTMLDialogElement; dialog.close(); dialog.show(); });
+  await expect(page.locator('.dialog-scrim')).toBeVisible();
+  const top = await page.evaluate(() => {
+    const scrim = document.querySelector<HTMLElement>('.dialog-scrim')!, box = document.querySelector('.computer-busy')!.getBoundingClientRect();
+    scrim.style.pointerEvents = 'auto';
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+    scrim.style.pointerEvents = '';
+    return hit?.closest('.computer-busy') ? 'chip' : hit?.className;
+  });
+  expect(top).toBe('dialog-scrim');
+  const z = await page.evaluate(() => ['.computer-busy', 'dialog.computer-handoff', '.dialog-scrim'].map(sel => {
+    const probe = document.querySelector(sel) ?? document.body.appendChild(Object.assign(document.createElement(sel.startsWith('dialog') ? 'dialog' : 'div'), { className: sel.split('.').pop()! }));
+    return Number(getComputedStyle(probe).zIndex);
+  }));
+  expect(z[0]).toBeLessThan(z[2]);
+  expect(z[1]).toBeLessThan(z[2]);
+});

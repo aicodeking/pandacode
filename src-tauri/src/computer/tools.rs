@@ -254,7 +254,12 @@ fn attach(base: Option<ToolHost>, enabled: bool, handler: impl FnOnce(Option<Too
 }
 
 fn handler(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>, generation: u64) -> ToolHandler {
+    // Dropped with the run's host: the session's remembered trees and refs are let go.
+    #[cfg(target_os = "macos")]
+    let hold = super::mac::hold(&session_id);
     Arc::new(move |name, args| {
+        #[cfg(target_os = "macos")]
+        let _ = &hold;
         let (base, app, session_id, stopped) = (base.clone(), app.clone(), session_id.clone(), stopped.clone());
         Box::pin(async move {
             // Read on the first poll, inside the host's `arrived` scope.

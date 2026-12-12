@@ -41,9 +41,11 @@ struct Slot {
 const MAX_AREAS: usize = 5_000;
 /// (session, app) pairs remembered; the least recently used goes first. ~3-4 MB each at most.
 pub(super) const MAX_SEEN: usize = 16;
-/// An entry unused this long is let go (there is no hook for a session's end): well past the
-/// think time between an agent's actions. Its refs then answer `Unknown ref`.
-const IDLE: Duration = Duration::from_secs(10 * 60);
+/// An entry unused this long is let go (a backstop for a run whose host outlives it; a run's
+/// end forgets its session through `Hold`): well past the think time between an agent's
+/// actions. Its refs then answer `Unknown ref`. The observer thread sweeps at least every
+/// `IDLE / 2` while any entry is kept (`settle::observer_loop`).
+pub(super) const IDLE: Duration = Duration::from_secs(10 * 60);
 
 type Map = HashMap<(String, String), Arc<Slot>>;
 static SEEN: Mutex<Option<Map>> = Mutex::new(None);
@@ -81,7 +83,13 @@ pub(super) fn with_new<R>(session: &str, bundle: &str, f: impl FnOnce(&mut Seen)
         let mut map = map();
         let map = map.get_or_insert_with(HashMap::new);
         sweep(map, now);
-        slot_in(map, key(session, bundle), MAX_SEEN, now)
+        let first = map.is_empty();
+        let slot = slot_in(map, key(session, bundle), MAX_SEEN, now);
+        if first {
+            // The observer thread may be parked for good: it now has entries to sweep.
+            super::settle::wake();
+        }
+        slot
     };
     let mut seen = slot.seen.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut seen)
@@ -126,6 +134,51 @@ fn note_areas_under(node: &Node<Element>, area: Option<&Element>, areas: &mut Ha
     }
 }
 
+/// The observer thread's sweep: lets go of idle entries at `now`; whether any are still kept.
+pub(super) fn sweep_idle(now: Instant) -> bool {
+    sweep_kept(&mut map(), now)
+}
+fn sweep_kept(map: &mut Option<Map>, now: Instant) -> bool {
+    map.as_mut().is_some_and(|map| {
+        sweep(map, now);
+        !map.is_empty()
+    })
+}
+
+/// Forgets every app's state of `session`.
+fn forget_session(session: &str) {
+    if let Some(map) = map().as_mut() {
+        map.retain(|(owner, _), _| owner != session);
+    }
+}
+
+/// Live computer tool hosts per session ([`hold`]).
+static HOLDS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// Held by a run's computer tool host: when a session's last one drops (its run ended), the
+/// session's refs and trees are forgotten.
+pub struct Hold(String);
+
+pub fn hold(session: &str) -> Hold {
+    *HOLDS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).entry(session.to_string()).or_default() += 1;
+    Hold(session.to_string())
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let last = {
+            let mut holds = HOLDS.lock().unwrap_or_else(|p| p.into_inner());
+            let holds = holds.get_or_insert_with(HashMap::new);
+            let count = holds.entry(self.0.clone()).or_default();
+            *count = count.saturating_sub(1);
+            *count == 0 && holds.remove(&self.0).is_some()
+        };
+        if last {
+            forget_session(&self.0);
+        }
+    }
+}
+
 /// Forgets every session's state.
 pub(super) fn forget_all() {
     map().take();
@@ -157,6 +210,32 @@ mod tests {
         // Another session's entry and the shared map are free while `a` indexes.
         with_new("seen-test-b", "app", |seen| seen.last_partial = true);
         assert_eq!(with("seen-test-b", "app", false, |seen| seen.last_partial), Some(true));
+    }
+
+    #[test]
+    fn a_run_ending_forgets_only_its_session() {
+        let (ended, other) = ("seen-test-ended", "seen-test-other");
+        let (first, second) = (hold(ended), hold(ended));
+        with_new(ended, "app", |_| ());
+        with_new(ended, "app2", |_| ());
+        with_new(other, "app", |_| ());
+        drop(first);
+        assert!(with(ended, "app", false, |_| ()).is_some(), "another run of the session still holds it");
+        drop(second);
+        assert!(with(ended, "app", false, |_| ()).is_none(), "run over: forgotten");
+        assert!(with(ended, "app2", false, |_| ()).is_none(), "every app of the session");
+        assert!(with(other, "app", false, |_| ()).is_some(), "another session's kept");
+    }
+
+    #[test]
+    fn the_observer_threads_sweep_drops_idle_entries() {
+        let t0 = Instant::now();
+        assert!(!sweep_kept(&mut None, t0), "nothing kept: the thread may park");
+        let mut map = Some(Map::new());
+        slot_in(map.as_mut().unwrap(), ("swept".into(), "app".into()), MAX_SEEN, t0);
+        assert!(sweep_kept(&mut map, t0 + IDLE / 2), "fresh: kept, keep waking");
+        assert!(!sweep_kept(&mut map, t0 + IDLE), "idle: let go, the thread may park");
+        assert!(map.is_some_and(|map| map.is_empty()));
     }
 
     #[test]

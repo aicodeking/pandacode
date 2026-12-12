@@ -2287,6 +2287,12 @@ fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: 
     PASSWORD_COMMANDS.contains(&command) && carries && !secure_tab(request, peer)
 }
 
+/// A [`WEB_TURN_COMMANDS`] call whose args are not a JSON object is refused: [`web_args`] can only
+/// force `attended: false` into an object, so null or array args would pass through unforced.
+fn refuse_non_object_turn_args(command: &str, args: &Value) -> std::result::Result<(), &'static str> {
+    if WEB_TURN_COMMANDS.contains(&command) && !args.is_object() { Err("Invalid arguments.") } else { Ok(()) }
+}
+
 /// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
 /// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
 /// the reply's `url` is opened by the tab instead. Every [`WEB_TURN_COMMANDS`] call is forced unattended.
@@ -2391,6 +2397,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     }
     if insecure_password_call(&call.command, &args, request, peer) {
         return Response::error(403, INSECURE_PASSWORD_ERROR);
+    }
+    if let Err(error) = refuse_non_object_turn_args(&call.command, &args) {
+        return Response::error(400, error);
     }
     let args = web_args(&call.command, args);
     if let Err(error) = refuse_into_computer_run(&call.command, &args, |session, request| shared.backend.pending_request(session, request)) {
@@ -3372,6 +3381,19 @@ mod tests {
             let body = &lib[lib.find(command).unwrap()..];
             assert!(body[..body.find("\n}\n").unwrap()].contains("turn_origin::resume_team(&session_id, attended);"), "{command}");
         }
+    }
+
+    #[test]
+    fn web_turn_commands_refuse_args_that_are_not_an_object() {
+        for command in WEB_TURN_COMMANDS {
+            for args in [Value::Null, serde_json::json!([]), serde_json::json!([{ "attended": true }]), serde_json::json!("x")] {
+                assert!(refuse_non_object_turn_args(command, &args).is_err(), "{command} {args}");
+            }
+            assert!(refuse_non_object_turn_args(command, &serde_json::json!({})).is_ok());
+        }
+        assert!(refuse_non_object_turn_args("echo", &Value::Null).is_ok(), "other commands keep their args");
+        let source = include_str!("web_server.rs");
+        assert!(source.contains("if let Err(error) = refuse_non_object_turn_args(&call.command, &args) {\n        return Response::error(400, error);\n    }\n    let args = web_args(&call.command, args);"));
     }
 
     #[test]

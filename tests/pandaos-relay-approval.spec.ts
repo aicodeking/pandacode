@@ -43,6 +43,7 @@ function call(target: { port: number } | { socketPath: string }, path: string, b
   });
 }
 
+/** A request id is random base64url and may start with '-': callers pass it after '--' so it is never read as an option. */
 function runBundle(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [BUNDLE, ...args]);
@@ -116,7 +117,7 @@ test.describe('PandaOS relay approval page in a real browser', () => {
     expect(started.json.codeless).toBe(false);
     const requestId = String(started.json.requestId);
     // The bound code (`approve`, relay admin `approve-code`) the page names: it approves only this request.
-    const bound = JSON.parse(await runBundle(['approve-code', requestId, '--state-dir', join(r.dir, 'state'), '--json']));
+    const bound = JSON.parse(await runBundle(['approve-code', '--state-dir', join(r.dir, 'state'), '--json', '--', requestId]));
     expect(bound.request.requestId).toBe(requestId);
     const code = String(bound.code);
     await page.goto(`http://127.0.0.1:${r.port}/connect?request=${requestId}`);
@@ -194,7 +195,7 @@ test.describe('PandaOS relay approval page in a real browser', () => {
     const laptop = device('Granted laptop');
     const started = await call(socket, '/v1/pair/start', { device: laptop, challenge: p.challenge, secretProof: await secretProof(r, p.challenge) });
     const requestId = String(started.json.requestId);
-    const approved = JSON.parse(await runBundle(['approve', requestId, '--grant', 'control', '--state-dir', join(r.dir, 'state'), '--json']));
+    const approved = JSON.parse(await runBundle(['approve', '--grant', 'control', '--state-dir', join(r.dir, 'state'), '--json', '--', requestId]));
     expect(approved.ok).toBe(true);
     expect(approved.granted).toBe(true);
     const signedIn = await call(socket, '/v1/auth/pair', { requestId, verifier: p.verifier });
@@ -237,7 +238,7 @@ test.describe('PandaOS relay approval page in a real browser', () => {
     await page.getByRole('button', { name: 'Deny' }).click();
     await expect(page.getByRole('alert')).toContainText('To deny this request, type a code for it');
     expect((await call({ port: r.port }, '/v1/auth/pair', { requestId, verifier: p.verifier })).status).toBe(428);
-    const code = String(JSON.parse(await runBundle(['approve-code', requestId, '--state-dir', join(r.dir, 'state'), '--json'])).code);
+    const code = String(JSON.parse(await runBundle(['approve-code', '--state-dir', join(r.dir, 'state'), '--json', '--', requestId])).code);
     await page.getByLabel('Pairing code').fill(code);
     await page.getByRole('button', { name: 'Deny' }).click();
     await expect(page.getByRole('heading', { name: 'Request denied' })).toBeVisible();

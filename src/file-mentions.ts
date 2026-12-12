@@ -175,6 +175,8 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     panel.querySelector('header strong')!.textContent = title;
     list.setAttribute('aria-label', title);
     status.textContent = loading ? 'Searching…' : error || (files.length === hints ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
+    // A lone Settings hint: Tab closes and Enter opens Settings (keydown), so the footer says that.
+    panel.lastElementChild!.lastElementChild!.textContent = hints && files.length === hints ? '↵ open Settings' : 'Tab or ↵ mention';
     position();
   }
   async function search(value: string, ticket: number, key: string): Promise<void> {

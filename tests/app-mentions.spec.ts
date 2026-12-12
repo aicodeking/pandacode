@@ -68,6 +68,8 @@ test('with computer use off, offers no apps, only the file and one hint to turn 
   await expect(menu(page).locator('.file-mention-group')).toHaveCount(0);
   await expect(menu(page).locator('header strong')).toHaveText('Project files');
   await expect(menu(page).getByRole('listbox')).toHaveAccessibleName('Project files');
+  // A file beside the hint is still a mention.
+  await expect(menu(page).locator('footer')).toContainText('Tab or ↵ mention');
   // The hint needs the running apps' names: one read for this off period.
   expect(await appCalls(page)).toBe(1);
   await expect(draft(page)).toHaveValue('Open @No');
@@ -79,6 +81,9 @@ test('Tab on a lone Turn on computer use hint does nothing; Enter and a click op
   const hint = menu(page).locator('.file-mention-hint');
   await expect(hint).toHaveCount(1);
   await expect(menu(page).locator('.file-mention-option')).toHaveCount(1);
+  // Alone, the hint is no mention: Tab closes and Enter opens Settings, and the footer says so.
+  await expect(menu(page).locator('.file-mention-status')).toHaveText('No matching files in this project.');
+  await expect(menu(page).locator('footer')).toHaveText('↑ ↓ navigate↵ open Settings');
   await draft(page).press('Tab');
   await expect(page.locator('#computer-permissions-heading')).toHaveCount(0);
   await expect(draft(page)).toHaveValue('Open @Saf');

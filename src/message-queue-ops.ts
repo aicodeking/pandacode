@@ -289,7 +289,7 @@ export function createQueueOps(d: QueueDeps) {
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
     const entry = s && queueOf(s.id).find(item => item.id === state.queueEditing); if (!s || !entry) return;
     const text = document.querySelector<HTMLTextAreaElement>('.queue-edit')?.value.trim() ?? '';
-    await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments }),
+    await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments, attended: true }),
       updated => queueOf(s.id).map(item => item.id === entry.id ? updated : item));
     if (state.queueEditing === entry.id) state.queueEditing = '';
     refreshComposer(s);

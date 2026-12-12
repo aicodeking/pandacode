@@ -637,3 +637,21 @@ test('a non-modal computer handoff card leaves the native composer shown; a moda
   });
   expect(owned).toEqual([false, true]);
 });
+
+test('a tall approval scrolls inside its glass: the dialog stays put and the glass covers it after a scroll', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 220 });
+  await openComputerApp(page);
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes' }));
+  const dialog = approval(page);
+  await expect(dialog.getByRole('button', { name: 'Deny', exact: true })).toBeAttached();
+  const layout = await dialog.evaluate(node => {
+    const body = node.querySelector<HTMLElement>('.computer-approval-body')!;
+    body.scrollTop = body.scrollHeight;
+    const glass = node.querySelector('.computer-approval-glass')!.getBoundingClientRect(), plate = node.getBoundingClientRect();
+    return { scrolls: body.scrollHeight > body.clientHeight, scrolled: body.scrollTop > 0, dialogScroll: node.scrollTop,
+      // The glass fills the padding box: within the dialog's 1px transparent border.
+      covers: Math.max(Math.abs(glass.top - plate.top), Math.abs(glass.bottom - plate.bottom)) <= 1 };
+  });
+  expect(layout).toEqual({ scrolls: true, scrolled: true, dialogScroll: 0, covers: true });
+  await expect(dialog.getByRole('button', { name: 'Deny', exact: true })).toBeInViewport();
+});
