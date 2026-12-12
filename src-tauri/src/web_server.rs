@@ -2900,6 +2900,24 @@ mod tests {
         Harness { token: token_of(&status), server, fake, addr }
     }
 
+    /// Like `harness`, on a port below every OS's ephemeral range (macOS and Windows 49152+,
+    /// Linux 32768+), so no parallel test binding port 0 can take it while this one is stopped.
+    async fn harness_off_ephemeral_ports() -> Harness {
+        const FIRST: u16 = 20_000;
+        const SPAN: u16 = 8_000;
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let seed = (std::process::id() % u32::from(SPAN)) as u16;
+        for offset in 0..SPAN {
+            let port = FIRST + (seed + offset) % SPAN;
+            if let Ok(status) = server.start(fake.clone(), LOCAL, port, false).await {
+                let addr = SocketAddr::new(LOCAL, status.port);
+                return Harness { token: token_of(&status), server, fake, addr };
+            }
+        }
+        panic!("no free port in {FIRST}..{}", FIRST + SPAN);
+    }
+
     struct HttpReply {
         status: u16,
         head: String,
@@ -4016,7 +4034,8 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_auth_events_rotation_and_stop() {
-        let h = harness().await;
+        // The end stops and rebinds the same port, so it must be one no other test can grab.
+        let h = harness_off_ephemeral_ports().await;
         // A cross-site page can't even open the socket.
         assert!(ws_connect(h.addr, Some("http://evil.com")).await.unwrap_err().contains("403"));
 

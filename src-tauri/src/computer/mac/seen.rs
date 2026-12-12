@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use super::ax::Element;
@@ -30,6 +31,8 @@ pub(super) struct Seen {
 struct Slot {
     /// `TICK` at the last use, for the eviction; read without the slot's lock.
     used: AtomicU64,
+    /// When last used, for the idle sweep (`IDLE`).
+    at: Mutex<Instant>,
     seen: Mutex<Seen>,
 }
 
@@ -38,6 +41,9 @@ struct Slot {
 const MAX_AREAS: usize = 5_000;
 /// (session, app) pairs remembered; the least recently used goes first. ~3-4 MB each at most.
 pub(super) const MAX_SEEN: usize = 16;
+/// An entry unused this long is let go (there is no hook for a session's end): well past the
+/// think time between an agent's actions. Its refs then answer `Unknown ref`.
+const IDLE: Duration = Duration::from_secs(10 * 60);
 
 type Map = HashMap<(String, String), Arc<Slot>>;
 static SEEN: Mutex<Option<Map>> = Mutex::new(None);
@@ -53,9 +59,15 @@ fn key(session: &str, bundle: &str) -> (String, String) {
 
 /// `f` on the remembered state of (session, bundle), if any; `touch` counts it as a use.
 pub(super) fn with<R>(session: &str, bundle: &str, touch: bool, f: impl FnOnce(&mut Seen) -> R) -> Option<R> {
-    let slot = map().as_ref()?.get(&key(session, bundle)).cloned()?;
+    let now = Instant::now();
+    let slot = {
+        let mut map = map();
+        let map = map.as_mut()?;
+        sweep(map, now);
+        map.get(&key(session, bundle)).cloned()?
+    };
     if touch {
-        slot.used.store(TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        use_slot(&slot, now);
     }
     let mut seen = slot.seen.lock().unwrap_or_else(|p| p.into_inner());
     Some(f(&mut seen))
@@ -64,21 +76,38 @@ pub(super) fn with<R>(session: &str, bundle: &str, touch: bool, f: impl FnOnce(&
 /// `with`, making the entry (evicting the least recently used past `MAX_SEEN`) when there is
 /// none. The shared map is released before the entry is locked.
 pub(super) fn with_new<R>(session: &str, bundle: &str, f: impl FnOnce(&mut Seen) -> R) -> R {
-    let slot = slot_in(map().get_or_insert_with(HashMap::new), key(session, bundle), MAX_SEEN);
+    let now = Instant::now();
+    let slot = {
+        let mut map = map();
+        let map = map.get_or_insert_with(HashMap::new);
+        sweep(map, now);
+        slot_in(map, key(session, bundle), MAX_SEEN, now)
+    };
     let mut seen = slot.seen.lock().unwrap_or_else(|p| p.into_inner());
     f(&mut seen)
 }
 
 /// The entry for `key` in `map`, made when missing (the least recently used let go past
 /// `cap`), counted as a use.
-fn slot_in(map: &mut Map, key: (String, String), cap: usize) -> Arc<Slot> {
+fn slot_in(map: &mut Map, key: (String, String), cap: usize, now: Instant) -> Arc<Slot> {
     if !map.contains_key(&key) {
         tree::evict_oldest(map, cap, |slot| slot.used.load(Ordering::Relaxed));
     }
-    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), seen: Mutex::new(Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None }) });
+    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), at: Mutex::new(now), seen: Mutex::new(Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None }) });
     let slot = map.entry(key).or_insert_with(fresh).clone();
-    slot.used.store(TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    use_slot(&slot, now);
     slot
+}
+
+/// Counts `slot` as used at `now`, for the eviction and the idle sweep.
+fn use_slot(slot: &Slot, now: Instant) {
+    slot.used.store(TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    *slot.at.lock().unwrap_or_else(|p| p.into_inner()) = now;
+}
+
+/// Lets go of every entry unused for `IDLE` at `now` (run on each access, under the map's lock).
+fn sweep(map: &mut Map, now: Instant) {
+    map.retain(|_, slot| now.saturating_duration_since(*slot.at.lock().unwrap_or_else(|p| p.into_inner())) < IDLE);
 }
 
 /// Records the nearest web area of `node` and everything under it, emptying the map first
@@ -112,8 +141,8 @@ mod tests {
         let mut map = Map::new();
         let key = |i: usize| (format!("s{i}"), "app".to_string());
         for i in 0..MAX_SEEN + 4 {
-            slot_in(&mut map, key(i), MAX_SEEN);
-            slot_in(&mut map, key(0), MAX_SEEN);
+            slot_in(&mut map, key(i), MAX_SEEN, Instant::now());
+            slot_in(&mut map, key(0), MAX_SEEN, Instant::now());
         }
         assert_eq!(map.len(), MAX_SEEN);
         assert!(map.contains_key(&key(0)), "in use: kept");
@@ -123,10 +152,28 @@ mod tests {
 
     #[test]
     fn a_held_session_does_not_block_another() {
-        let first = slot_in(&mut Map::new(), ("a".into(), "app".into()), MAX_SEEN);
+        let first = slot_in(&mut Map::new(), ("a".into(), "app".into()), MAX_SEEN, Instant::now());
         let _held = first.seen.lock().unwrap();
         // Another session's entry and the shared map are free while `a` indexes.
         with_new("seen-test-b", "app", |seen| seen.last_partial = true);
         assert_eq!(with("seen-test-b", "app", false, |seen| seen.last_partial), Some(true));
+    }
+
+    #[test]
+    fn an_idle_entry_is_let_go_and_its_refs_are_unknown() {
+        assert_eq!(IDLE, Duration::from_secs(600));
+        let (mut map, t0) = (Map::new(), Instant::now());
+        let (idle, busy) = (("idle".to_string(), "app".to_string()), ("busy".to_string(), "app".to_string()));
+        slot_in(&mut map, idle.clone(), MAX_SEEN, t0);
+        let slot = slot_in(&mut map, busy.clone(), MAX_SEEN, t0);
+        use_slot(&slot, t0 + IDLE / 2);
+        sweep(&mut map, t0 + IDLE - Duration::from_millis(1));
+        assert_eq!(map.len(), 2, "not idle long enough");
+        sweep(&mut map, t0 + IDLE);
+        assert!(!map.contains_key(&idle), "idle past the window: let go");
+        assert!(map.contains_key(&busy), "used recently: kept");
+        // A ref whose entry is gone answers `Unknown ref` (`mac::element` on a missing entry).
+        let err = super::super::element("seen-test-gone", "app", "e1").err().unwrap_or_default();
+        assert!(err.starts_with("Unknown ref e1"), "{err}");
     }
 }

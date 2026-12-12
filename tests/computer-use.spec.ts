@@ -86,7 +86,7 @@ test('the Isolate agents hint shows only while native reports isolation active, 
   await expect.poll(async () => (await render()).local).not.toContain(HINT);
 });
 
-test('a long stated reason is cut on screen but given whole to assistive tech, in approval and handoff', async ({ page }) => {
+test('a long stated reason is cut on screen but given whole to assistive tech in approval; handoff shows a short reason', async ({ page }) => {
   await openComputerApp(page);
   const long = `Open the quarterly report and copy ${'every total '.repeat(15)}into the summary`;
   await page.evaluate(purpose => (window as any).__previewComputerApproval({ app: 'Notes', purpose }), long);

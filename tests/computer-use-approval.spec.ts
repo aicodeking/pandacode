@@ -273,6 +273,25 @@ test('a pause while typing through a computer approval never moves focus to Deny
   expect(await composer.inputValue()).toBe('please fix the bug and more ');
 });
 
+test('Tab then Space while typing through a computer approval presses Deny, never Stop all', async ({ page }) => {
+  await openComputerApp(page);
+  const composer = prompt(page);
+  await composer.click();
+  await page.keyboard.type('please fix the');
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
+  await page.keyboard.type(' bug');
+  const dialog = approval(page);
+  const deny = dialog.getByRole('button', { name: 'Deny' });
+  await expect(deny).toBeEnabled();
+  await expect(deny).not.toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(deny).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect.poll(async () => (await calls(page, 'computer_approval_answer')).map((c: any) => c.decision)).toEqual(['deny']);
+  expect(await calls(page, 'computer_stop')).toEqual([]);
+  expect(await composer.inputValue()).toBe('please fix the bug');
+});
+
 test('a computer approval arriving mid-composition opens only once the composition ends', async ({ page }) => {
   await openComputerApp(page);
   const composer = prompt(page);
@@ -499,8 +518,8 @@ test('Stop all computer actions in an open approval reaches computer_stop while 
   // Deny stays the default; Stop is in the modal, so keyboard users reach it.
   await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
   const stop = dialog.getByRole('button', { name: 'Stop all computer actions' });
-  await page.keyboard.press('Shift+Tab');
-  await page.keyboard.press('Shift+Tab');
+  // Stop sits after the decisions: Deny, Allow once, Allow for this task, then Stop.
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
   await expect(stop).toBeFocused();
   await page.evaluate(() => { (window as any).__computerCalls = []; });
   await page.keyboard.press('Enter');

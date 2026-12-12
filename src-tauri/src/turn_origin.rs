@@ -133,6 +133,16 @@ pub(crate) fn goal_origin(attended: Option<bool>) -> Origin {
     Origin::from_unattended(attended == Some(false))
 }
 
+/// The origin of a `task_goal` launch: a Set is [`goal_origin`]; Pause, Resume and Clear
+/// continue an objective someone else may have set, so they take the task's recorded
+/// follow-up origin ([`retry_origin`]). Unknown is unattended.
+pub(crate) fn goal_request_origin(session_id: &str, request: &crate::goal_state::GoalRequest, attended: Option<bool>) -> Origin {
+    match request {
+        crate::goal_state::GoalRequest::Set { .. } => goal_origin(attended),
+        _ => retry_origin(session_id, attended),
+    }
+}
+
 /// The origin of `retry_last_turn`: the failed run's ([`follow_up_unattended`]), or
 /// unattended for a web access tab's retry (`attended: false`).
 pub(crate) fn retry_origin(session_id: &str, attended: Option<bool>) -> Origin {
@@ -293,6 +303,25 @@ mod tests {
 
     fn task() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn a_window_goal_control_takes_the_recorded_origin() {
+        use crate::goal_state::GoalRequest;
+        let task = task();
+        let set = GoalRequest::Set { objective: "Ship".into(), token_budget: None };
+        assert_eq!(goal_request_origin(&task, &set, None), Origin::Attended, "the window's own Set");
+        assert_eq!(goal_request_origin(&task, &set, Some(false)), Origin::Unattended);
+        assert_eq!(goal_request_origin(&task, &GoalRequest::Pause, None), Origin::Unattended, "no recorded run");
+        record_run(&task, Origin::Unattended);
+        for request in [GoalRequest::Pause, GoalRequest::Resume, GoalRequest::Clear] {
+            assert_eq!(goal_request_origin(&task, &request, None), Origin::Unattended);
+        }
+        assert!(!has_computer_run(&task));
+        record_run(&task, Origin::Attended);
+        assert_eq!(goal_request_origin(&task, &GoalRequest::Resume, None), Origin::Attended);
+        assert_eq!(goal_request_origin(&task, &GoalRequest::Resume, Some(false)), Origin::Unattended);
+        forget_session(&task);
     }
 
     #[test]

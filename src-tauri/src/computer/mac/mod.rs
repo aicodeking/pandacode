@@ -416,7 +416,8 @@ pub fn element(session: &str, bundle: &str, reference: &str) -> Result<Element, 
 /// Forgets every session's refs, trees and web-area maps and lets go of every kept app
 /// observer (`settle::release_all`): computer use was stopped or turned
 /// off (there is no hook for a session's end; at most `seen::MAX_SEEN` are kept, least
-/// recently used first out). The next act asks for a new snapshot.
+/// recently used first out, and one idle for `seen::IDLE` is let go on the next access). The
+/// next act asks for a new snapshot.
 #[cfg_attr(test, allow(dead_code))]
 pub fn forget_all() {
     seen::forget_all();

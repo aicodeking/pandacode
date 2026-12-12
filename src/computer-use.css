@@ -38,7 +38,8 @@ dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(
 .computer-approval-bundle{margin:-4px 0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);overflow-wrap:anywhere}
 .computer-approval-error{margin:10px 0 0}
 /* Missing Accessibility: the warning tone sits on the leading icon (data-state-tone), the sentence stays body text. */
-.computer-approval-stop-row{margin:8px 0 0}
+/* Stop all sits after the decisions in DOM and on screen: Tab from the parked body reaches Deny first, never this. */
+.computer-approval-stop-row{margin:12px 0 0}
 .computer-approval-access{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 .computer-approval-access[hidden]{display:none}
 .computer-approval-grant{flex:none;align-self:center;margin-left:auto}

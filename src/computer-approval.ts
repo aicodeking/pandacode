@@ -101,11 +101,11 @@ function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: Com
     <p class="dialog-description" id="computer-approval-detail">${escape(line)}</p>
     ${countdownHtml('computer-approval-countdown')}
     <p class="computer-approval-note"><span id="computer-approval-can">${can}</span><span class="computer-approval-stop">${escape(stopText(hotkey))}</span></p>
-    <p class="computer-approval-stop-row"><button type="button" class="computer-busy-stop computer-approval-stop-all" aria-describedby="computer-approval-stop-help" data-tip="${STOP_HELP}">Stop all computer actions</button><span id="computer-approval-stop-help" class="sr-only">${STOP_HELP}</span></p>
     ${request.afterStop ? `<p class="computer-approval-paused" id="computer-approval-paused">${STOP_LATCH_TEXT}</p>` : ''}
     ${accessHtml(noAccess)}
     <p class="settings-embed-error computer-approval-error" role="alert" hidden></p>
-    <div class="dialog-footer computer-approval-actions">${DECISIONS.map(({ decision, label, kind }) => `<button type="button" class="${kind}" data-decision="${decision}"${decision === 'always' ? ` data-tip="${ALWAYS_HINT}" aria-description="${ALWAYS_HINT}"` : ''}>${label}</button>`).join('')}</div>`;
+    <div class="dialog-footer computer-approval-actions">${DECISIONS.map(({ decision, label, kind }) => `<button type="button" class="${kind}" data-decision="${decision}"${decision === 'always' ? ` data-tip="${ALWAYS_HINT}" aria-description="${ALWAYS_HINT}"` : ''}>${label}</button>`).join('')}</div>
+    <p class="computer-approval-stop-row"><button type="button" class="computer-busy-stop computer-approval-stop-all" aria-describedby="computer-approval-stop-help" data-tip="${STOP_HELP}">Stop all computer actions</button><span id="computer-approval-stop-help" class="sr-only">${STOP_HELP}</span></p>`;
 }
 
 /** Listens for `computer-approval` for the app's lifetime and asks one request at a time in its own modal glass
@@ -295,6 +295,12 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   // Escape is taken on keydown: after one cancelled `cancel`, Chrome's close watcher closes the dialog on the next
   // Escape without asking, which would hide requests still waiting.
   const keydown = (event: KeyboardEvent) => {
+    // Tab from the parked body (typing was going on) goes to Deny, never to Always allow or Stop all; during the guard it stays put.
+    if (event.key === 'Tab' && document.activeElement === body && !isImeKey(event)) {
+      event.preventDefault();
+      body.querySelector<HTMLButtonElement>('[data-decision="deny"]:not(:disabled)')?.focus();
+      return;
+    }
     if (forwardTyping(event)) return;
     if (event.key !== 'Escape' || isImeKey(event)) return;
     event.preventDefault();
