@@ -6401,6 +6401,107 @@ mod tests {
         }
     }
 
+    /// Every plain `git`/`jj` spawn in the non-test code of `src-tauri/src`. Git and jj run
+    /// hooks, filters, fsmonitor and signing programs the checkout's config names, so a call
+    /// in a user checkout builds through `isolated_command`; a plain one must be listed here.
+    #[test]
+    fn plain_git_and_jj_spawns_are_only_the_allowed_ones() {
+        const ALLOWED: [(&str, &str, usize); 4] = [
+            // Only reads the sanitized PATH to pin Git; never spawned.
+            ("workspace.rs", "Command::new(\"git\")", 1),
+            // `rev-parse` runs no program the checkout names.
+            ("skills/adapter.rs", "Command::new(\"git\")", 1),
+            // `config --global --get` with no checkout: reads the user's global config only.
+            ("cloud_agents/credentials.rs", "Command::new(\"git\")", 1),
+            // `config`/`var` reads with `core.fsmonitor=false`; runs no hooks or filters.
+            ("local_models/tools/git.rs", "Command::new(\"git\")", 1),
+        ];
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(files.len() > 100, "the scan sees the whole tree");
+        let mut found = Vec::new();
+        for path in files {
+            let relative = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let source = std::fs::read_to_string(&path).unwrap();
+            if relative.split('/').any(|part| part == "tests" || part == "tests.rs" || part.ends_with("_tests.rs"))
+                || source.contains("\n#![cfg(test)]")
+                || source.starts_with("#![cfg(test)]")
+            {
+                continue;
+            }
+            let code = strip_test_modules(&source);
+            for pattern in ["Command::new(\"git\")", "Command::new(\"jj\")"] {
+                let count = code.matches(pattern).count();
+                if count > 0 {
+                    found.push((relative.clone(), pattern, count));
+                }
+            }
+        }
+        found.sort();
+        let mut allowed: Vec<_> = ALLOWED.iter().map(|(file, pattern, count)| ((*file).to_owned(), *pattern, *count)).collect();
+        allowed.sort();
+        assert_eq!(found, allowed, "a new plain git/jj spawn must use isolated_command or be allowlisted with a reason");
+    }
+
+    /// `source` without its inline `#[cfg(test)]`/`#[cfg(all(test, …))]` modules, by brace
+    /// matching that skips string and char literals.
+    fn strip_test_modules(source: &str) -> String {
+        let mut out = String::new();
+        let mut rest = source;
+        loop {
+            let next = ["#[cfg(test)]", "#[cfg(all(test"].iter().filter_map(|tag| rest.find(tag)).min();
+            let Some(at) = next else { break };
+            let after = &rest[at..];
+            let line_end = after.find('\n').map_or(after.len(), |end| end + 1);
+            let item = after[line_end..].trim_start();
+            if !(item.starts_with("mod ") && item.split_once('\n').is_some_and(|(line, _)| line.trim_end().ends_with('{'))) {
+                out.push_str(&rest[..at + line_end]);
+                rest = &rest[at + line_end..];
+                continue;
+            }
+            out.push_str(&rest[..at]);
+            let body = &rest[at + line_end..];
+            let open = body.find('{').unwrap();
+            let bytes = body.as_bytes();
+            let (mut depth, mut i, mut end) = (0usize, open, body.len());
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' => {
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != b'"' {
+                            i += if bytes[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            rest = &body[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// The non-test part of a source file.
     fn without_tests(source: &str) -> &str {
         source.find("\n#[cfg(test)]\nmod tests {").map_or(source, |end| &source[..end])

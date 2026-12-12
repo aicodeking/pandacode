@@ -230,8 +230,9 @@ test('computer approval opening while the user types never takes the keystrokes'
   const dialog = approval(page);
   await expect(dialog).toBeVisible();
   expect(await calls(page, 'computer_approval_answer')).toEqual([]);
-  // After the guard, Escape denies as before.
-  await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
+  // Typing went through, so focus never moves to Deny on a timer; Escape still denies.
+  await page.waitForTimeout(600);
+  await expect(dialog.getByRole('button', { name: 'Deny' })).not.toBeFocused();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect.poll(async () => (await calls(page, 'computer_approval_answer')).map((c: any) => c.decision)).toEqual(['deny']);
@@ -247,6 +248,34 @@ test('typing through an opening computer approval lands in the composer and neve
   await expect(approval(page)).toBeVisible();
   expect(await calls(page, 'computer_approval_answer')).toEqual([]);
   expect(await composer.inputValue()).toMatch(/words$/);
+});
+
+test('a pause while typing through a computer approval never moves focus to Deny', async ({ page }) => {
+  await openComputerApp(page);
+  const composer = prompt(page);
+  await composer.click();
+  await page.keyboard.type('please fix the');
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
+  await page.keyboard.type(' bug');
+  await page.waitForTimeout(600);
+  await page.keyboard.type(' and more');
+  await page.keyboard.press('Space');
+  await expect(approval(page)).toBeVisible();
+  expect(await calls(page, 'computer_approval_answer')).toEqual([]);
+  expect(await composer.inputValue()).toBe('please fix the bug and more ');
+});
+
+test('a computer approval arriving mid-composition opens only once the composition ends', async ({ page }) => {
+  await openComputerApp(page);
+  const composer = prompt(page);
+  await composer.click();
+  await composer.dispatchEvent('compositionstart');
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
+  await page.waitForTimeout(300);
+  await expect(approval(page)).toBeHidden();
+  await composer.dispatchEvent('compositionend');
+  await expect(approval(page)).toBeVisible();
+  expect(await calls(page, 'computer_approval_answer')).toEqual([]);
 });
 
 test('computer approval opening takes Enter only after the guard', async ({ page }) => {

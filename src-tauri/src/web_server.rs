@@ -2290,7 +2290,7 @@ fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: 
 /// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
 /// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
 /// the reply's `url` is opened by the tab instead. Every [`WEB_TURN_COMMANDS`] call is forced unattended.
-fn web_args(command: &str, args: Value) -> Value {
+pub(crate) fn web_args(command: &str, args: Value) -> Value {
     match (command, args) {
         ("remote_relay_connect_start", Value::Object(mut map)) => {
             map.insert("openBrowser".to_owned(), Value::Bool(false));
@@ -2310,7 +2310,9 @@ fn web_args(command: &str, args: Value) -> Value {
 /// `message_queue::steer_unattended`, `queue_update`, `turn_origin::goal_origin`). A new turn command goes in this list.
 /// `retry_last_turn` reads it in `turn_origin::retry_origin`, `architect_control`'s Resume in `turn_origin::resume_team`.
 /// `respond_approval` and `respond_user_input` read it in `lib.rs`'s `refuse_unattended_reply`, under the agents lock.
-const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control", "respond_approval", "respond_user_input"];
+/// `queue_restore` puts the entry back unattended (`message_queue::with_native_origin`); `clear_usage_limit`
+/// and `set_resume_at_reset` wake a held team unattended, as Connect's do (`turn_origin::resume_team`).
+const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control", "respond_approval", "respond_user_input", "queue_restore", "clear_usage_limit", "set_resume_at_reset"];
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
 /// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
@@ -3321,6 +3323,25 @@ mod tests {
     }
 
     #[test]
+    fn a_web_tab_usage_limit_wake_is_unattended() {
+        use crate::turn_origin::{resume_team, set_team, team_unattended, Origin};
+        let lead = format!("web-limit-{}", uuid::Uuid::new_v4());
+        for command in ["clear_usage_limit", "set_resume_at_reset"] {
+            set_team(&lead, Origin::Attended);
+            resume_team(&lead, None);
+            assert!(!team_unattended(&lead), "the window's {command} keeps the team's origin");
+            let forced = web_args(command, serde_json::json!({ "sessionId": lead, "attended": true }));
+            resume_team(&lead, forced["attended"].as_bool());
+            assert!(team_unattended(&lead), "a tab's {command} wakes the team unattended");
+        }
+        let lib = include_str!("lib.rs");
+        for command in ["async fn clear_usage_limit(", "async fn set_resume_at_reset("] {
+            let body = &lib[lib.find(command).unwrap()..];
+            assert!(body[..body.find("\n}\n").unwrap()].contains("turn_origin::resume_team(&session_id, attended);"), "{command}");
+        }
+    }
+
+    #[test]
     fn web_invoke_never_marks_a_turn_attended() {
         use crate::turn_origin::{send_origin, Origin};
         let task = format!("web-turn-{}", std::process::id());
@@ -3333,7 +3354,7 @@ mod tests {
             }
         }
         // An entry the window took attended still delivers unattended from a tab.
-        crate::turn_origin::mark_taken("web-attended-entry", &task, Origin::Attended);
+        crate::turn_origin::mark_taken("web-attended-entry", &task, crate::turn_origin::entry_digest("", &Value::Null), Origin::Attended);
         assert_eq!(send_origin(&task, Some("web-attended-entry"), None, Some(false)), Origin::Unattended);
         assert_eq!(send_origin(&task, Some("web-attended-entry"), None, None), Origin::Attended, "the window's own delivery");
         crate::turn_origin::delivered(Some("web-attended-entry"));

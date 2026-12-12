@@ -90,6 +90,18 @@ test('Enter and Tab on a lone Turn on computer use hint do nothing; a click stil
   await expect(page.locator('#computer-permissions-heading')).toBeVisible();
 });
 
+test('a lone hint row says no files match and follows a status change while it stays shown', async ({ page }) => {
+  await setup(page, false);
+  await draft(page).pressSequentially('Open @Saf');
+  const hint = menu(page).locator('.file-mention-hint');
+  await expect(hint).toContainText('Turn on computer use');
+  await expect(menu(page).locator('.file-mention-status')).toHaveText('No matching files in this project.');
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, accessibility: false }));
+  await draft(page).pressSequentially('a');
+  await expect(hint).toContainText('Grant Accessibility');
+  await expect(hint).toHaveAttribute('title', /^Grant Accessibility/);
+});
+
 test('a refused computer_status is not retried on every composer render', async ({ page }) => {
   // Web mode: native refuses computer_status as desktop-only, every time.
   await page.addInitScript(() => Object.defineProperty(window, '__computerFail', { get: () => 'computer_status', set: () => {}, configurable: true }));

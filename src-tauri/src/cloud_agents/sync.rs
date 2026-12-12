@@ -378,9 +378,19 @@ impl Drop for TempPath {
     }
 }
 
+/// `git -C root args` in the user's checkout. Git runs hooks, filters and fsmonitor named by
+/// the checkout's config, so it goes through the disclaim trampoline (failing closed) while
+/// Isolate agents is on, and runs plain Git otherwise.
+fn local_git_command(root: &Path, args: &[&str]) -> Result<Command> {
+    let argv = ["-C".into(), root.as_os_str().to_owned()]
+        .into_iter()
+        .chain(args.iter().map(Into::into))
+        .collect();
+    crate::workspace::isolated_command("git".into(), argv, "Git cloud sync")
+}
+
 fn local_git(root: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(args);
+    let command = local_git_command(root, args)?;
     let output =
         crate::workspace::run_process(command, "Git cloud sync", 4 * 1024 * 1024, COMMAND_TIMEOUT)?;
     let capture = crate::workspace::checked(output)?;
@@ -388,8 +398,7 @@ fn local_git(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn local_git_status(root: &Path, args: &[&str]) -> Result<bool> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(args);
+    let command = local_git_command(root, args)?;
     let output =
         crate::workspace::run_process(command, "Git cloud sync", 4 * 1024 * 1024, COMMAND_TIMEOUT)?;
     match output.status.code() {
@@ -400,11 +409,7 @@ fn local_git_status(root: &Path, args: &[&str]) -> Result<bool> {
 }
 
 fn local_has_commit(root: &Path, sha: &str) -> Result<bool> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+    let command = local_git_command(root, &["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
     let output = crate::workspace::run_process(command, "Git cloud sync", 1024, COMMAND_TIMEOUT)?;
     Ok(output.status.success())
 }

@@ -44,9 +44,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Queue entries `message_queue::take` handed out, entry id → (task, origin), until their
-/// delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
-static TAKEN: LazyLock<Mutex<HashMap<String, (String, Origin)>>> = LazyLock::new(Default::default);
+/// Queue entries `message_queue::take` handed out, entry id → (task, [`entry_digest`], origin),
+/// until their delivery succeeds ([`delivered`]) or the entry goes back to its queue ([`take_back`]).
+static TAKEN: LazyLock<Mutex<HashMap<String, Taken>>> = LazyLock::new(Default::default);
+/// A taken entry's task, content digest and origin.
+type Taken = (String, Digest, Origin);
+
+/// A queue entry's content as taken: a restore with other text or attachments is a new entry.
+pub(crate) type Digest = [u8; 32];
+
+pub(crate) fn entry_digest(text: &str, attachments: &serde_json::Value) -> Digest {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+    hasher.update(attachments.to_string().as_bytes());
+    hasher.finalize().into()
+}
 /// Each task's last launched run's origin, recorded at launch. A follow-up after a restart
 /// finds none and is unattended.
 static RUN_ORIGINS: LazyLock<Mutex<HashMap<String, Origin>>> = LazyLock::new(Default::default);
@@ -69,8 +83,8 @@ static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 static UNATTENDED_STEERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 /// Records an entry `message_queue::take` handed out, so its delivery keeps its origin.
-pub(crate) fn mark_taken(entry_id: &str, session_id: &str, origin: Origin) {
-    lock(&TAKEN).insert(entry_id.to_owned(), (session_id.to_owned(), origin));
+pub(crate) fn mark_taken(entry_id: &str, session_id: &str, digest: Digest, origin: Origin) {
+    lock(&TAKEN).insert(entry_id.to_owned(), (session_id.to_owned(), digest, origin));
 }
 
 /// The delivery of `queue_entry_id` launched: nothing will restore it, so its record goes.
@@ -80,10 +94,11 @@ pub(crate) fn delivered(queue_entry_id: Option<&str>) {
     }
 }
 
-/// A taken entry goes back to its queue: whether it is unattended (an entry native code never
-/// handed out is).
-pub(crate) fn take_back(entry_id: &str) -> bool {
-    lock(&TAKEN).remove(entry_id).is_none_or(|(_, origin)| origin.is_unattended())
+/// A taken entry goes back to its queue: whether it is unattended. An entry native code never
+/// handed out is, and so is one restored to another task or with other content than it was
+/// taken with (the webview names the id, but never lifts other text onto it).
+pub(crate) fn take_back(entry_id: &str, session_id: &str, digest: Digest) -> bool {
+    lock(&TAKEN).remove(entry_id).is_none_or(|(task, taken, origin)| task != session_id || taken != digest || origin.is_unattended())
 }
 
 /// The origin of a webview send (`send_message`, `architect_start`, `queue_add`). Unattended
@@ -106,7 +121,7 @@ pub(crate) fn send_origin(session_id: &str, queue_entry_id: Option<&str>, follow
     let follow_up = follow_up == Some(true);
     let unattended = match queue_entry_id {
         // An entry delivered to another task than it was taken for is unattended.
-        Some(id) => lock(&TAKEN).get(id).is_none_or(|(task, origin)| task != session_id || origin.is_unattended()),
+        Some(id) => lock(&TAKEN).get(id).is_none_or(|(task, _, origin)| task != session_id || origin.is_unattended()),
         None => !follow_up && attended != Some(true),
     };
     Origin::from_unattended(unattended || (follow_up && follow_up_unattended(session_id)))
@@ -256,7 +271,7 @@ pub(crate) fn steer_settled(steer_id: &str) -> bool {
 
 /// Drops every record of a deleted task.
 pub(crate) fn forget_session(session_id: &str) {
-    lock(&TAKEN).retain(|_, (session, _)| session != session_id);
+    lock(&TAKEN).retain(|_, (session, _, _)| session != session_id);
     lock(&UNATTENDED_STEERS).retain(|_, session| session != session_id);
     lock(&RUN_ORIGINS).remove(session_id);
     lock(&ATTENDED_TEAMS).remove(session_id);
@@ -267,8 +282,24 @@ pub(crate) fn forget_session(session_id: &str) {
 mod tests {
     use super::*;
 
+    const NO_DIGEST: Digest = [0; 32];
+
     fn task() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn a_restore_comes_back_attended_only_as_taken() {
+        let (task_a, task_b) = (task(), task());
+        let digest = entry_digest("hi", &serde_json::json!([]));
+        assert_ne!(digest, entry_digest("hi!", &serde_json::json!([])));
+        assert_ne!(digest, entry_digest("hi", &serde_json::json!([{ "path": "/x" }])));
+        for (restored_to, restored_digest, unattended) in [(&task_a, digest, false), (&task_b, digest, true), (&task_a, entry_digest("rm -rf", &serde_json::json!([])), true)] {
+            let entry = task();
+            mark_taken(&entry, &task_a, digest, Origin::Attended);
+            assert_eq!(take_back(&entry, restored_to, restored_digest), unattended);
+            assert!(take_back(&entry, &task_a, digest), "the record is consumed");
+        }
     }
 
     #[test]
@@ -284,7 +315,7 @@ mod tests {
     #[test]
     fn unknown_origins_fail_closed() {
         let task = task();
-        assert!(follow_up_unattended(&task) && team_unattended(&task) && take_back(&task), "nothing recorded");
+        assert!(follow_up_unattended(&task) && team_unattended(&task) && take_back(&task, &task, NO_DIGEST), "nothing recorded");
         assert_eq!(send_origin(&task, None, Some(true), None), Origin::Unattended);
         assert_eq!(send_origin(&task, None, None, None), Origin::Unattended, "a send with no flag");
         assert_eq!(send_origin(&task, None, Some(false), Some(false)), Origin::Unattended);
@@ -299,7 +330,7 @@ mod tests {
     #[test]
     fn a_deleted_task_leaves_no_records() {
         let (task, entry, steer) = (task(), task(), task());
-        mark_taken(&entry, &task, Origin::Attended);
+        mark_taken(&entry, &task, NO_DIGEST, Origin::Attended);
         steer_sent(&steer, &task);
         record_run(&task, Origin::Attended);
         set_team(&task, Origin::Attended);
@@ -313,9 +344,9 @@ mod tests {
     #[test]
     fn a_delivered_entry_is_forgotten() {
         let (task, entry) = (task(), task());
-        mark_taken(&entry, &task, Origin::Attended);
+        mark_taken(&entry, &task, NO_DIGEST, Origin::Attended);
         delivered(Some(&entry));
-        assert!(send_origin(&task, Some(&entry), None, Some(true)).is_unattended() && take_back(&entry), "gone: fails closed");
+        assert!(send_origin(&task, Some(&entry), None, Some(true)).is_unattended() && take_back(&entry, &task, NO_DIGEST), "gone: fails closed");
         delivered(None);
     }
 
@@ -353,7 +384,7 @@ mod tests {
     #[test]
     fn an_entry_taken_for_another_task_is_unattended() {
         let (task_a, task_b, entry) = (task(), task(), task());
-        mark_taken(&entry, &task_a, Origin::Attended);
+        mark_taken(&entry, &task_a, NO_DIGEST, Origin::Attended);
         assert_eq!(send_origin(&task_b, Some(&entry), None, Some(true)), Origin::Unattended);
         assert_eq!(send_origin(&task_a, Some(&entry), None, None), Origin::Attended);
     }

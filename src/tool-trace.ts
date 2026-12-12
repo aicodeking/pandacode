@@ -653,12 +653,17 @@ function dropTraces(input: string): void {
 let drewComputerEarly = false;
 /** Whether a computer call was described before computer use's rows registered, so the window must draw it again. */
 export const computerDrawnEarly = (): boolean => drewComputerEarly;
+let onComputerDrawn: (() => void) | undefined;
+/** Called once (off the render) the first time a computer row is drawn before its rows registered, in any mode. */
+export const whenComputerDrawn = (load: () => void): void => { onComputerDrawn = load; };
 
 export function describeTool(raw: Tool): Trace {
   const same = (entry: CachedTrace): boolean => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output;
   if (largeTrace && largeTrace.input === raw.input && same(largeTrace)) return largeTrace.trace;
   // A computer call drawn before its rows load (tool-trace-computer.ts) is not kept: the redraw once they register reads it in full.
-  if (computerTool(raw.name) && !computerTraceReady()) { drewComputerEarly = true; return Object.freeze(traceOf(raw)); }
+  if (computerTool(raw.name) && !computerTraceReady()) {
+    if (!drewComputerEarly && onComputerDrawn) setTimeout(onComputerDrawn);
+    drewComputerEarly = true; return Object.freeze(traceOf(raw)); }
   const hits = TRACE_CACHE.get(raw.input) ?? [];
   const hit = hits.find(same);
   if (hit) return hit.trace;

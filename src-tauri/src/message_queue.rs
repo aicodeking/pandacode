@@ -166,7 +166,7 @@ pub(crate) fn add(store: &Store, session_id: &str, text: &str, attachments: &ser
     insert(store, session_id, text, attachments, Origin::Unattended)
 }
 
-fn insert(store: &Store, session_id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
+pub(crate) fn insert(store: &Store, session_id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
     store.require_session(session_id)?;
     let encoded = validate(text, attachments)?;
     let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1").and_then(|mut query| query.query_row([session_id], |r| r.get(0))).map_err(|e| e.to_string())?;
@@ -233,13 +233,17 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let entry = withdraw(store, id)?;
     record_deliveries(&entry.session_id, 1);
-    turn_origin::mark_taken(&entry.id, &entry.session_id, turn_origin::Origin::from_unattended(entry.unattended));
+    let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
+    turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
     Ok(entry)
 }
 
-/// `queue_restore`'s entry from the webview with its origin as native code recorded it.
-fn with_native_origin(entry: QueuedMessage) -> QueuedMessage {
-    let unattended = turn_origin::take_back(&entry.id);
+/// `queue_restore`'s entry from the webview with its origin as native code recorded it: an
+/// entry restored to another task or with other text or attachments than [`take`] handed out,
+/// or from a web access tab (`attended: false`), is unattended.
+fn with_native_origin(entry: QueuedMessage, attended: Option<bool>) -> QueuedMessage {
+    let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
+    let unattended = turn_origin::take_back(&entry.id, &entry.session_id, digest) || attended == Some(false);
     QueuedMessage { unattended, ..entry }
 }
 
@@ -526,10 +530,10 @@ pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: S
 }
 
 #[tauri::command]
-pub async fn queue_restore(app: tauri::AppHandle, state: State<'_, AppState>, entry: QueuedMessage) -> Result<QueuedMessage> {
+pub async fn queue_restore(app: tauri::AppHandle, state: State<'_, AppState>, entry: QueuedMessage, attended: Option<bool>) -> Result<QueuedMessage> {
     let restored = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        restore(&store, &with_native_origin(entry))?
+        restore(&store, &with_native_origin(entry, attended))?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": restored.session_id }));
     Ok(restored)
@@ -687,3 +691,5 @@ pub(crate) fn steer_refusal(error: &str, instead: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod origin_tests;

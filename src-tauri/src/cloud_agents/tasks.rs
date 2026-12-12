@@ -389,9 +389,18 @@ pub(crate) fn forget_machine(state: Option<State>) {
     });
 }
 
+/// `git -C root args` in the user's checkout, through the disclaim trampoline (failing
+/// closed) while Isolate agents is on: `add -A` runs the checkout's filters and fsmonitor.
+fn git_command(root: &Path, args: &[&str]) -> Result<Command> {
+    let argv = ["-C".into(), root.as_os_str().to_owned()]
+        .into_iter()
+        .chain(args.iter().map(Into::into))
+        .collect();
+    workspace::isolated_command("git".into(), argv, "Git")
+}
+
 fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(args);
+    let mut command = git_command(root, args)?;
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
@@ -612,6 +621,26 @@ pub(crate) async fn cloud_agent_action(app: tauri::AppHandle, session_id: String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The snapshot's `add -A` runs the checkout's filters: it goes through the trampoline
+    /// while Isolate agents is on and runs plain Git, arguments unchanged, while it is off.
+    #[test]
+    fn non_commit_git_calls_are_isolated_only_while_active() {
+        let root = Path::new("/tmp/checkout");
+        let args = |command: &Command| command.get_args().map(ToOwned::to_owned).collect::<Vec<_>>();
+        crate::disclaim::set_isolated(false);
+        let plain = git_command(root, &["add", "-A"]).unwrap();
+        assert_eq!(plain.get_program(), "git");
+        assert_eq!(args(&plain), ["-C", "/tmp/checkout", "add", "-A"]);
+        crate::disclaim::set_isolated(true);
+        let isolated = git_command(root, &["add", "-A"]);
+        crate::disclaim::set_isolated(false);
+        let isolated = isolated.unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(isolated.get_program(), std::env::current_exe().unwrap().as_os_str());
+            assert_eq!(args(&isolated), [crate::disclaim::FLAG, "git", "-C", "/tmp/checkout", "add", "-A"]);
+        }
+    }
 
     fn repo() -> PathBuf {
         let root = std::env::temp_dir().join(format!("pandacode-cloud-repo-{}", uuid::Uuid::new_v4()));

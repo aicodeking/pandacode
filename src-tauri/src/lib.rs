@@ -2234,11 +2234,17 @@ pub(crate) fn listed_sessions(state: &AppState) -> Result<Vec<Session>> {
     Ok(reconcile_listed(&store, &agents, tasks))
 }
 #[tauri::command]
-async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool) -> Result<Session> {
+async fn set_resume_at_reset(state: State<'_, AppState>, session_id: String, enabled: bool, attended: Option<bool>) -> Result<Session> {
+    // A web access tab's (`attended: false`) resume wakes the held team unattended, as Connect's does.
+    if enabled {
+        turn_origin::resume_team(&session_id, attended);
+    }
     state.store.lock().map_err(|e| e.to_string())?.set_resume_at_reset(&session_id, enabled)
 }
 #[tauri::command]
-async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<()> {
+async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<()> {
+    // A web access tab's (`attended: false`) "Continue now" wakes the held team unattended, as Connect's does.
+    turn_origin::resume_team(&session_id, attended);
     state.store.lock().map_err(|e| e.to_string())?.clear_limited(&session_id)?;
     headless::release_limited_hold_to_reset(&session_id, |id, reason, seq| headless::emit_queue_hold(&app, id, reason, seq));
     // A team held on this limit goes now, not at the next watchdog tick.

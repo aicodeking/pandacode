@@ -98,7 +98,7 @@ import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup,
 import { mergeSavedActivity, savedHasTool } from './live-restore';
 import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
-import { computerDrawnEarly, describeTool, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
+import { computerDrawnEarly, describeTool, whenComputerDrawn, kindIcon, summarizeTools, toolKind, traceRowHtml } from './tool-trace';
 import { galleryCheckoutReaders, OWNER_ATTRIBUTES } from './design-board-owner';
 import type { DesignChange } from './design-host';
 import { choreograph, enterHeader, enterText, foldTurn, foldWait, readingTrace, revealRow } from './trace-motion';
@@ -12228,6 +12228,10 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   // Loaded once the first thread has painted (the installers replay pending prompts from computer_status). Not awaited,
   // so the jobs queued after it do not wait for the chunk.
   // Native macOS desktop only: a web-access tab's host never answers computer_status.
+  // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer); the prompts stay Mac-host only.
+  if (!computerUseHost) whenComputerDrawn(() => void import('./tool-trace-computer').then(trace => {
+    useComputerTrace(trace); shedMarkup(new Set()); renderTranscript(true);
+  }).catch(error => console.error('Computer tool rows unavailable.', error)));
   if (computerUseHost) afterBootPaint(() => { void import('./computer-ui').then(ui => {
     useComputerTrace(ui.trace);
     if (computerDrawnEarly()) { shedMarkup(new Set()); renderTranscript(true); }

@@ -22,6 +22,8 @@ export const NATIVE_TIMEOUT_SLACK_MS = 1500;
 /** When a request shows (first, or replacing the last one) its buttons stay off this long and focus waits on the body,
  *  so a click aimed at the last one, or keys typed into the composer as it opens, cannot answer it. */
 export const SWAP_GUARD_MS = 400;
+/** Longest an opening prompt waits for an IME composition to end before it shows anyway. */
+export const COMPOSE_WAIT_MS = 10_000;
 /** An "Always allow" whose save failed still applies to this task; native rejects with why and sends no
  *  `computer-approval-done`, so the prompt holds this long to say so, then settles the request itself. */
 const SAVE_FAILED_MS = 5000;
@@ -147,11 +149,22 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
       if (shown !== id) return;
       if (expired !== id && !answering) setButtons(false);
       if (queuedDeny) { queuedDeny = false; void answer('deny'); return; }
-      if (dialog.contains(document.activeElement) && document.activeElement === body) body.querySelector<HTMLElement>('[data-decision="deny"]')?.focus();
+      if (!typed && document.activeElement === body) body.querySelector<HTMLElement>('[data-decision="deny"]')?.focus();
     }, SWAP_GUARD_MS);
   }
+  /** An IME composition is in progress somewhere on the page; `composeTimer` caps the wait for it. */
+  let composing = false, composeTimer = 0;
+  const composeStart = () => { composing = true; };
+  const composeEnd = () => {
+    composing = false;
+    if (composeTimer) { clearTimeout(composeTimer); composeTimer = 0; show(); }
+  };
+  document.addEventListener('compositionstart', composeStart, true);
+  document.addEventListener('compositionend', composeEnd, true);
   /** The text field that had focus when the prompt opened; see `forwardTyping`. */
   let typingInto: HTMLTextAreaElement | HTMLInputElement | null = null;
+  /** A key was passed through to `typingInto`: focus then never moves to Deny on a timer (only Tab, click or arrows). */
+  let typed = false;
   let hotkey: ComputerHotkey | undefined, hotkeyLoaded = false, noAccess = false;
   /** Reads the stop hotkey and Accessibility state once (and again on `computer-changed`); the shown prompt updates in place. */
   function loadHotkey(): void {
@@ -176,7 +189,7 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
 
   function show(): void {
     const current = queue[0];
-    if (!current) { shown = ''; queuedDeny = false; guarded = ''; clearTimeout(guardTimer); clearInterval(ticker); if (dialog.open) dialog.close(); return; }
+    if (!current) { clearTimeout(composeTimer); composeTimer = 0; shown = ''; queuedDeny = false; guarded = ''; clearTimeout(guardTimer); clearInterval(ticker); if (dialog.open) dialog.close(); return; }
     const line = detail(current.taskTitle || taskTitle(current.sessionId) || '', queue.length - 1);
     // A request arriving behind the shown one only updates the count, so focus stays put.
     if (shown === current.id && dialog.open) {
@@ -184,6 +197,11 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
       if (queue.length !== waitingAnnounced) live.textContent = queue.length > waitingAnnounced ? `${queue.length - 1} more waiting` : '';
       waitingAnnounced = queue.length;
       before.textContent = line;
+      return;
+    }
+    // An IME composition would lose its keys to the modal: open once it ends (or after COMPOSE_WAIT_MS anyway).
+    if (!dialog.open && (composing || (document.activeElement as { isComposing?: boolean } | null)?.isComposing)) {
+      if (!composeTimer) composeTimer = window.setTimeout(() => { composeTimer = 0; composing = false; show(); }, COMPOSE_WAIT_MS);
       return;
     }
     waitingAnnounced = queue.length;
@@ -196,6 +214,7 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
     tick();
     if (!next) {
       const typing = document.activeElement;
+      typed = false;
       typingInto = typing instanceof HTMLTextAreaElement || (typing instanceof HTMLInputElement && typing.type === 'text') ? typing : null;
       live.textContent = ''; dialog.showModal(); ticker = window.setInterval(tick, 1000); guard(current.id, false); return; }
     live.textContent = `Next request: ${dialog.querySelector('#computer-approval-title')!.textContent}`;
@@ -291,6 +310,7 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
     if (event.key !== 'Backspace') field.setRangeText(event.key, start, end, 'end');
     else if (start !== end || start > 0) field.setRangeText('', start === end ? start - 1 : start, end, 'end');
     field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    typed = true;
     guard(shown, swapGuard);
     return true;
   }
@@ -359,7 +379,9 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   });
   return () => {
     disposed = true; unlisten.forEach(stop => stop());
-    clearInterval(ticker); clearTimeout(expiredTimer); clearTimeout(guardTimer);
+    clearInterval(ticker); clearTimeout(expiredTimer); clearTimeout(guardTimer); clearTimeout(composeTimer);
+    document.removeEventListener('compositionstart', composeStart, true);
+    document.removeEventListener('compositionend', composeEnd, true);
     dialog.removeEventListener('click', click);
     dialog.removeEventListener('cancel', cancel);
     dialog.removeEventListener('keydown', keydown);

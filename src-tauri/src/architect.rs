@@ -3768,11 +3768,15 @@ fn wake_lead(
     let mut steering = String::new();
     let entries = if matches!(kind, internal_turns::CoordinationKind::WorkerReview | internal_turns::CoordinationKind::Continue) {
         let budget = QUEUED_WAKE_LIMIT.saturating_sub(prompt.len() + QUEUED_USER_HEADER.len() + QUEUED_USER_END.len());
+        // An attended wake has computer tools: unattended text (Connect, an agent tool, a
+        // schedule) never folds into it, and normal queue delivery runs it as its own turn.
+        let attended = !crate::turn_origin::team_launch_origin(&team.session_id, &team.session_id).is_unattended();
         message_queue::take_all_ready(&transaction, &team.session_id, |entry| {
             // Normal queue delivery resolves attachments and slash commands. Keep these entries
             // and everything after them in place, including text that cannot fit this wake.
             let bytes = QUEUED_USER_LABEL.len() + entry.text.len() + 2;
-            if !entry.attachments.as_array().is_some_and(Vec::is_empty)
+            if (attended && entry.unattended)
+                || !entry.attachments.as_array().is_some_and(Vec::is_empty)
                 || crate::slash_commands::split_command(&entry.text).is_some()
                 || bytes > budget.saturating_sub(steering.len())
             {
@@ -5418,6 +5422,48 @@ mod pandaos_install_tests {
 mod tests;
 #[cfg(test)]
 mod json_probe;
+#[cfg(test)]
+mod lead_wake_origin_tests {
+    use super::*;
+    use crate::message_queue;
+    use crate::turn_origin::{set_team, Origin};
+
+    fn team() -> (Store, TeamSnapshot) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let lead = store.create_session(&project.id, "claude", "default", "ask").unwrap();
+        let config = serde_json::from_value(serde_json::json!({"workers":[],"maxParallel":0,"maxRounds":0,"maxAssignments":0,"workspace":"shared","summaryLimit":0})).unwrap();
+        (store, new_team(lead.id, config))
+    }
+
+    /// Queues attended, unattended, attended; wakes the lead; returns the wake prompt and what stayed queued.
+    fn wake(origin: Origin) -> (String, Vec<message_queue::QueuedMessage>) {
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        set_team(&lead, origin);
+        message_queue::insert(&store, &lead, "typed here first", &serde_json::json!([]), Origin::Attended).unwrap();
+        message_queue::add(&store, &lead, "from a phone", &serde_json::json!([])).unwrap();
+        message_queue::insert(&store, &lead, "typed here later", &serde_json::json!([]), Origin::Attended).unwrap();
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        crate::turn_origin::forget_session(&lead);
+        (scheduled.launch.prompt, message_queue::list(&store, Some(&lead)).unwrap())
+    }
+
+    #[test]
+    fn an_attended_lead_wake_never_folds_unattended_text() {
+        let (prompt, left) = wake(Origin::Attended);
+        assert!(prompt.contains("typed here first"), "attended entries still batch");
+        assert!(!prompt.contains("from a phone") && !prompt.contains("typed here later"), "the drain stops at the unattended entry");
+        assert_eq!(left.iter().map(|entry| (entry.text.as_str(), entry.unattended)).collect::<Vec<_>>(), [("from a phone", true), ("typed here later", false)]);
+    }
+
+    #[test]
+    fn an_unattended_lead_wake_folds_every_ready_entry() {
+        let (prompt, left) = wake(Origin::Unattended);
+        assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
+        assert!(left.is_empty());
+    }
+}
 #[cfg(test)]
 mod is_active_tests {
     use super::*;

@@ -156,6 +156,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
         if (file.isDir) row.classList.add('file-mention-folder');
         if (file.app) row.classList.add('file-mention-app');
         if (file.settings) row.classList.add('file-mention-hint');
+      } else if (file.settings) {
+        // A kept hint row follows the status it reports (off, then on without Accessibility).
+        row.title = file.name; row.querySelector('strong')!.textContent = file.name; row.querySelector('small')!.textContent = file.detail ?? '';
       }
       row.disabled = loading;
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
@@ -171,7 +174,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     const title = apps ? (apps === files.length ? 'Apps' : references ? 'Apps, files and GitHub' : 'Apps and files') : references ? 'Files and GitHub' : 'Project files';
     panel.querySelector('header strong')!.textContent = title;
     list.setAttribute('aria-label', title);
-    status.textContent = loading ? 'Searching…' : error || (!files.length ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
+    status.textContent = loading ? 'Searching…' : error || (files.length === hints ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
     position();
   }
   async function search(value: string, ticket: number, key: string): Promise<void> {
