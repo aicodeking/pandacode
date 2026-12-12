@@ -2167,7 +2167,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
     "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
     "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
-    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
+    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove", "bot_tunnel_candidates",
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
     "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
     "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",

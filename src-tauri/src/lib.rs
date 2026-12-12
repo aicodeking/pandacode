@@ -10616,6 +10616,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bots::channels::bot_channel_set_enabled,
         bots::channels::bot_channel_remove,
         bots::channels::bot_pairing_decide,
+        bots::channels::bot_tunnel_candidates,
         bots::channels::bot_web_link,
         bots::channels::bot_web_new_link,
         bots::guard::bot_rule_add,

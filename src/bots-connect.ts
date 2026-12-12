@@ -6,9 +6,26 @@ import type { BotDetail, Channel, ChannelKind } from './bots';
 import type { PanelContext } from './bots-panels';
 
 export interface Identity { name: string; link: string | null; invite: string | null; warnings: string[] }
+/** A tunnel tool this computer has, as `bot_tunnel_candidates` reports it. */
+export interface TunnelCandidate { id: string; label: string; stable: boolean; command: string; hint: string }
 interface Field { name: string; label: string; secret: boolean; placeholder: string; config?: boolean }
 interface Step { title: string; body: string; field?: Field }
 interface Kind { id: ChannelKind; label: string; blurb: string; minutes: string }
+
+export interface PublicEntry { id: string; kind: 'tailscale' | 'cloudflared' | 'ngrok' | 'custom'; label: string; url: string; default: boolean }
+const PUBLIC_KINDS = { tailscale: 'Tailscale', cloudflared: 'Cloudflare', ngrok: 'ngrok', custom: 'Custom' };
+function publicHost(url: string): string { try { return new URL(url).hostname.replace(/\.$/, '').toLowerCase(); } catch { return url; } }
+export function publicUrls(channel: Channel): PublicEntry[] {
+  const saved = channel.config.publicUrls;
+  const legacy = String(channel.config.publicUrl ?? '').trim();
+  const entries: PublicEntry[] = (Array.isArray(saved) && saved.length ? saved : legacy ? [{ url: legacy, default: true }] : []).map((entry, index) => ({
+    id: String(entry.id || publicHost(String(entry.url ?? '')) || `public-${index}`), kind: Object.hasOwn(PUBLIC_KINDS, entry.kind) ? entry.kind : 'custom',
+    label: String(entry.label || publicHost(String(entry.url ?? ''))), url: String(entry.url ?? '').trim().replace(/\/+$/, ''), default: entry.default === true,
+  }));
+  if (entries.length && !entries.some(entry => entry.default)) entries[0].default = true;
+  return entries;
+}
+export function defaultPublicUrl(channel: Channel): PublicEntry | null { const entries = publicUrls(channel); return entries.find(entry => entry.default) ?? entries[0] ?? null; }
 
 export const KINDS: Kind[] = [
   { id: 'web', label: 'Web chat', blurb: 'A private chat page on this computer', minutes: 'Instant' },
@@ -106,16 +123,54 @@ export function connectSection(detail: BotDetail): string {
     <div class="dialog-footer"><button type="button" class="secondary-button" data-add-kind="">Cancel</button><button type="button" class="secondary-button" data-test-channel>Test</button><button type="submit" class="primary-button">Connect ${escape(kindLabel(kind))}</button></div></form>`;
 }
 
+/** Tunnel tools this computer has, filled in after the panel first renders. */
+let tunnels: TunnelCandidate[] | null = null;
+let tunnelsFailed = false;
+let probing = false;
+
+/** Asks once which tunnel tools are installed, then re-renders the panel.
+ *
+ * A panel refresh happens on every `bots-changed` event, so this must not re-ask each
+ * time; the answer only changes when the user installs or removes a tool. */
+function probeTunnels(context: PanelContext): void {
+  if (tunnels !== null || tunnelsFailed || probing) return;
+  probing = true;
+  void context
+    .call<TunnelCandidate[]>('bot_tunnel_candidates')
+    .then(found => { tunnels = found; })
+    .catch(() => { tunnelsFailed = true; })
+    .finally(() => { probing = false; context.rerender(); });
+}
+
+/** The step that gets the chat server a public address, for the tools actually installed.
+ *
+ * Rendered before the probe answers (as a placeholder), then re-rendered with real
+ * candidates. Nothing is started: the user runs the command themselves. */
+function tunnelStep(port: number): string {
+  if (tunnelsFailed) {
+    return `<li>This computer's tunnel tools could not be checked. Run <code>tailscale serve --bg ${port}</code> or <code>cloudflared tunnel --url http://127.0.0.1:${port}</code> yourself, then paste the address below.</li>`;
+  }
+  if (tunnels === null) return '<li class="bots-tunnel-pending">Looking for Tailscale or Cloudflare Tunnel on this computer…</li>';
+  if (tunnels.length === 0) {
+    return `<li><b>Give this computer a public address.</b> Neither Tailscale nor Cloudflare Tunnel is installed. Install either one, then reopen this guide.${copy(`brew install cloudflared`, 'Copy', 'Install cloudflared')}</li>`;
+  }
+  const rows = tunnels.map(tunnel => `<li><b>${escape(tunnel.label)}</b> is installed. Run this in Terminal and keep it running:${copy(tunnel.command, 'Copy', 'Run')}${escape(tunnel.hint)}${tunnel.stable ? '' : ' <b>Paste the new address each time it changes.</b>'}</li>`).join('');
+  return `<li><b>Give this computer a public address.</b><ul>${rows}</ul></li>`;
+}
+
 /** What to do next, shown on each connected channel. */
-export function channelGuide(detail: BotDetail, channel: Channel): string {
+export function channelGuide(detail: BotDetail, channel: Channel, context: PanelContext): string {
   const identity = channel.config.identity as Identity | undefined;
   const port = detail.serverPort || PORT_DEFAULT;
+  // Only a channel that may be reached from another device needs the tunnel step.
+  if (channel.config.remote && channel.kind === 'web') probeTunnels(context);
   const warnings = (identity?.warnings ?? []).map(warning => `<p class="bots-warning">${icon('alert')}${escape(warning)}</p>`).join('');
   const paired = detail.pairings.some(pairing => pairing.channelId === channel.id && pairing.status === 'approved');
   const pairStep = paired ? '' : '<li>Send it any message. It replies with a four-digit code, which also appears under <b>People</b> below. Press <b>Approve</b> and you’re talking.</li>';
-  const publicUrl = String(channel.config.publicUrl ?? '');
+  const entries = publicUrls(channel);
+  const publicUrl = defaultPublicUrl(channel)?.url ?? '';
   // What the user is typing into the address field survives a background refresh.
-  const typedUrl = values.get(`public:${channel.id}`) ?? publicUrl;
+  const typedUrl = values.get(`public:${channel.id}`) ?? '';
   let body = '';
   switch (channel.kind) {
     case 'telegram':
@@ -135,8 +190,9 @@ export function channelGuide(detail: BotDetail, channel: Channel): string {
     case 'web':
       body = `<ol><li><button type="button" class="primary-button bots-step-button" data-web-open="${escape(channel.id)}">Open web chat</button> On this computer, that’s it.</li>
         <li><label class="bots-switch-row"><input type="checkbox" class="bots-switch" data-remote="${escape(channel.id)}" ${channel.config.remote ? 'checked' : ''}><span><b>Use from my phone and other devices</b><small>Allows the page through a private tunnel. The link still works only with its token.</small></span></label></li>
-        ${channel.config.remote ? `<li>Install Tailscale on this computer and your phone and sign in to both. Then run this in Terminal:${copy(`tailscale serve --bg ${port}`, 'Copy', 'Run')}It shows an address like <code>https://your-mac.tailnet.ts.net</code>.</li>
-        <li><label class="bots-field"><span>Paste that https address</span><span class="bots-inline-form"><input data-public-url="${escape(channel.id)}" placeholder="https://your-mac.tailnet.ts.net" value="${escape(typedUrl)}" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-save-public="${escape(channel.id)}">Save</button></span></label></li>
+        ${channel.config.remote ? `${tunnelStep(port)}
+        ${entries.map(entry => `<li data-public-entry="${escape(entry.id)}" data-default="${escape(String(entry.default))}"><span class="bots-copy-caption">${escape(PUBLIC_KINDS[entry.kind])}</span> <b>${escape(entry.label)}</b><span class="bots-copy-row"><code>${escape(entry.url)}</code>${entry.default ? '<small class="bots-hint">Default</small>' : `<button type="button" class="secondary-button" data-make-default="${escape(`${channel.id}:${entry.id}`)}">Make default</button>`}<button type="button" class="secondary-button" data-remove-public="${escape(`${channel.id}:${entry.id}`)}" aria-label="${escape(`Remove ${entry.label}`)}">Remove</button></span></li>`).join('')}
+        <li><div class="bots-field"><label for="public-${escape(channel.id)}">${entries.length ? 'Add another address' : 'Paste that https address'}</label><span class="bots-inline-form"><select data-public-kind="${escape(channel.id)}" aria-label="Address kind">${Object.entries(PUBLIC_KINDS).map(([kind, label]) => `<option value="${escape(kind)}" ${kind === (values.get(`public-kind:${channel.id}`) ?? 'custom') ? 'selected' : ''}>${escape(label)}</option>`).join('')}</select><input id="public-${escape(channel.id)}" data-public-url="${escape(channel.id)}" placeholder="https://your-mac.tailnet.ts.net" value="${escape(typedUrl)}" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-save-public="${escape(channel.id)}">Save</button></span></div></li>
         ${publicUrl ? `<li><button type="button" class="primary-button bots-step-button" data-phone-link="${escape(channel.id)}">Copy link for my phone</button> Open it on your phone; add it to your home screen to use it like an app.</li>` : ''}` : ''}</ol>`; break;
   }
   const fallback = channel.kind === 'web' ? Boolean(channel.config.remote) : !paired;
@@ -171,15 +227,39 @@ export function connectClick(target: HTMLElement, context: PanelContext): boolea
     void context.work(async () => {
       await copyToClipboard(webLink(context, data.phoneLink!).then(link => {
         const local = new URL(link);
-        return `${String(channel?.config.publicUrl ?? '')}${local.pathname}${local.hash}`;
+        return `${channel ? defaultPublicUrl(channel)?.url ?? '' : ''}${local.pathname}${local.hash}`;
       }));
       context.notify('Phone link copied. Send it to yourself and open it on your phone.');
     });
     return true;
   }
+  if (data.makeDefault || data.removePublic) {
+    const action = (data.makeDefault || data.removePublic)!;
+    const separator = action.indexOf(':');
+    const channelId = action.slice(0, separator), entryId = action.slice(separator + 1);
+    const channel = detail.channels.find(item => item.id === channelId); if (!channel) return true;
+    let entries = publicUrls(channel);
+    if (data.removePublic) entries = entries.filter(entry => entry.id !== entryId);
+    else entries = entries.map(entry => ({ ...entry, default: entry.id === entryId }));
+    if (entries.length && !entries.some(entry => entry.default)) entries[0].default = true;
+    void context.work(async () => { await context.call('bot_channel_configure', { channelId, config: { publicUrls: entries } }); await done(data.removePublic ? 'Address removed' : 'Default address saved'); });
+    return true;
+  }
   if (data.savePublic) {
-    const field = target.closest('li')?.querySelector<HTMLInputElement>(`[data-public-url="${CSS.escape(data.savePublic)}"]`);
-    void context.work(async () => { await context.call('bot_channel_configure', { channelId: data.savePublic, config: { publicUrl: field?.value ?? '' } }); values.delete(`public:${data.savePublic}`); await done('Address saved'); });
+    const channel = detail.channels.find(item => item.id === data.savePublic); if (!channel) return true;
+    const row = target.closest('li');
+    const field = row?.querySelector<HTMLInputElement>('[data-public-url]');
+    const kind = (row?.querySelector<HTMLSelectElement>('[data-public-kind]')?.value ?? 'custom') as PublicEntry['kind'];
+    const url = (field?.value ?? '').trim();
+    const entries = channel.kind === 'whatsapp' ? [] : publicUrls(channel);
+    const existing = entries.find(entry => publicHost(entry.url) === publicHost(url));
+    const entry: PublicEntry = { id: existing?.id ?? crypto.randomUUID(), kind, label: existing?.label ?? publicHost(url), url, default: existing?.default ?? !entries.length };
+    const updated = existing ? entries.map(item => item.id === existing.id ? entry : item) : [...entries, entry];
+    void context.work(async () => {
+      await context.call('bot_channel_configure', { channelId: data.savePublic, config: { publicUrls: updated } });
+      values.delete(`public:${data.savePublic}`); if (field) field.value = '';
+      await done('Address saved');
+    });
     return true;
   }
   return false;
@@ -187,6 +267,7 @@ export function connectClick(target: HTMLElement, context: PanelContext): boolea
 
 export function connectChange(target: HTMLElement, context: PanelContext): boolean {
   const input = target as HTMLInputElement;
+  if (input.dataset.publicKind) { values.set(`public-kind:${input.dataset.publicKind}`, input.value); return true; }
   if (input.dataset.remote) { void context.work(async () => { await context.call('bot_channel_configure', { channelId: input.dataset.remote, config: { remote: input.checked } }); await context.reload(); }); return true; }
   return false;
 }

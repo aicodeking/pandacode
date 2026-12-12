@@ -788,13 +788,94 @@ fn whatsapp_gets_a_shown_verify_token_and_settings_are_validated() {
     assert!(channel.config["verifyToken"].as_str().unwrap().starts_with("pandacode-"));
     assert_eq!(channel.secrets, vec!["access_token".to_owned(), "signing_secret".to_owned()]);
     let configured = channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://quiet-river.trycloudflare.com/"})).unwrap();
-    assert_eq!(configured.config["publicUrl"], "https://quiet-river.trycloudflare.com");
+    assert!(configured.config.get("publicUrl").is_none());
+    let legacy = json!({"publicUrl": " https://quiet-river.trycloudflare.com/ "});
+    let urls = channels::public_urls(&legacy);
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls[0].kind, "custom");
+    assert!(urls[0].default);
+    assert_eq!(urls[0].url, "https://quiet-river.trycloudflare.com");
+    assert_eq!(channels::public_urls(&configured.config), urls);
     assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": "http://insecure.example"})).is_err());
     assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://user:pw@example.com"})).is_err());
+    for url in ["https://example.com?token=1", "https://example.com/chat/", "https://example.com#fragment"] {
+        assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrl": url})).unwrap_err(), "Use the https:// address your tunnel or Tailscale shows, without a path or query.");
+    }
     assert!(channels::configure(&f.store, &channel.id, &json!({"remote": true})).is_err(), "remote access is a web chat setting");
     let web = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
     assert_eq!(channels::configure(&f.store, &web.id, &json!({"remote": true})).unwrap().config["remote"], true);
     assert!(channels::configure(&f.store, &web.id, &json!({"secret_names": "[]"})).is_err());
+}
+
+#[test]
+fn more_than_one_external_address_can_be_saved_with_one_default() {
+    let f = fixture();
+    let bot = bot(&f);
+    let channel = channels::add(&f.store, &bot.id, &channels::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+    let entries = json!([
+        {"id": "tail", "kind": "tailscale", "label": "Private", "url": " https://bot.example.ts.net/ ", "default": true},
+        {"id": "cloud", "kind": "cloudflared", "label": "Public", "url": "https://quiet-river.trycloudflare.com", "default": false}
+    ]);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": entries})).unwrap();
+    let mut expected = entries.clone();
+    expected[0]["url"] = json!("https://bot.example.ts.net");
+    assert_eq!(saved.config["publicUrls"], expected);
+    assert_eq!(serde_json::to_value(channels::public_urls(&saved.config)).unwrap(), expected);
+    assert_eq!(channels::default_public_url(&saved.config).unwrap().id, "tail");
+    for host in ["127.0.0.1", "127.0.0.1:47321", "localhost", "LOCALHOST.:80", "::1", "[::1]", "[::1]:47321", "bot.example.ts.net", "BOT.EXAMPLE.TS.NET.:443", "quiet-river.trycloudflare.com:443"] {
+        assert!(channels::web::host_allowed(&saved.config, host), "{host}");
+    }
+    for host in ["unknown.example", "bot.example.ts.net.evil.example", "", "localhost.evil.example"] {
+        assert!(!channels::web::host_allowed(&saved.config, host), "{host}");
+    }
+    let no_default = json!([{"url": "https://one.example"}, {"url": "https://two.example"}]);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": no_default})).unwrap();
+    assert_eq!(saved.config["publicUrls"][0], json!({"id": "one.example", "kind": "custom", "label": "one.example", "url": "https://one.example", "default": true}));
+    assert_eq!(saved.config["publicUrls"][1]["default"], false);
+    let mut two_defaults = entries.clone();
+    two_defaults[1]["default"] = json!(true);
+    assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": two_defaults})).unwrap_err(), "Only one address can be the default.");
+    for second in ["https://one.example/", "https://ONE.example:8443", "https://one.example."] {
+        assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example"}, {"url": second}]})).unwrap_err(), "That address is already saved.");
+    }
+    for url in ["", "http://example.com", "https://user:pw@example.com", "https://example.com?x=1", "https://example.com/path/", "https://example.com/path/..", "https://example.com#fragment"] {
+        assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": url}]})).is_err(), "{url}");
+    }
+    for invalid in [json!({}), json!([null]), json!([{"url": "https://one.example", "kind": "other"}]), json!([{"url": "https://one.example", "default": "true"}]), json!([{"url": "https://one.example", "id": "x".repeat(65)}]), json!([{"url": "https://one.example", "id": "same"}, {"url": "https://two.example", "id": "same"}]), json!(vec![json!({"url": "https://one.example"}); 11])] {
+        assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": invalid})).is_err());
+    }
+    let malformed = json!({"publicUrls": [null, {"url": "http://bad.example"}, {"url": "https://one.example"}, {"url": "https://one.example/"}, {"url": "https://two.example", "default": true}]});
+    assert_eq!(channels::public_urls(&malformed).len(), 2);
+    assert_eq!(channels::default_public_url(&malformed).unwrap().id, "two.example");
+    assert_eq!(channels::default_public_url(&json!({"publicUrls": no_default})).unwrap().id, "one.example");
+    assert_eq!(channels::public_urls(&json!({"publicUrls": [null], "publicUrl": "https://legacy.example/"}))[0].kind, "custom");
+    assert!(channels::default_public_url(&json!({})).is_none());
+    let replaced = channels::configure(&f.store, &channel.id, &json!({"publicUrl": "https://replacement.example"})).unwrap();
+    assert_eq!(channels::public_urls(&replaced.config).len(), 1);
+    assert!(replaced.config.get("publicUrl").is_none());
+    let cleared = channels::configure(&f.store, &channel.id, &json!({"publicUrls": []})).unwrap();
+    assert!(channels::public_urls(&cleared.config).is_empty());
+}
+
+#[test]
+fn tunnel_candidates_use_the_real_port_and_only_the_tools_present() {
+    // Nothing installed: no step at all, so the guide says to install one.
+    assert!(channels::tunnel_candidates(47321, false, false).is_empty());
+    // Only Tailscale: one stable candidate whose command carries the actual port.
+    let tailscale = channels::tunnel_candidates(47321, true, false);
+    assert_eq!(tailscale.len(), 1);
+    assert_eq!(tailscale[0].id, "tailscale");
+    assert!(tailscale[0].stable, "a serve name survives a restart");
+    assert_eq!(tailscale[0].command, "tailscale serve --bg 47321");
+    // The fallback port reaches the command, since a tunnel to 47321 would forward to nothing.
+    assert_eq!(channels::tunnel_candidates(50999, true, false)[0].command, "tailscale serve --bg 50999");
+    assert_eq!(channels::tunnel_candidates(50999, false, true)[0].command, "cloudflared tunnel --url http://127.0.0.1:50999");
+    // A quick tunnel's address changes every start, which the guide warns about.
+    let cloudflared = channels::tunnel_candidates(47321, false, true);
+    assert!(!cloudflared[0].stable);
+    // Both installed: both offered, Tailscale first as the stable one.
+    let both = channels::tunnel_candidates(47321, true, true);
+    assert_eq!(both.iter().map(|c| c.id).collect::<Vec<_>>(), vec!["tailscale", "cloudflared"]);
 }
 
 #[test]
