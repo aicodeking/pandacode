@@ -232,6 +232,8 @@ test('effort is a segmented radiogroup that saves on choice', async ({ page }) =
   await expect(group.getByRole('radio', { name: 'Default', exact: true })).toHaveAttribute('aria-checked', 'true');
   await expect(group.locator('[data-model-default]')).toHaveText('Medium');
   await expect(group.locator('.segment-thumb')).toHaveCount(1);
+  // The Default hint names the level the harness reports instead of leaving "Default" unexplained.
+  await expect(picker(page).locator('.model-menu-effort-hint')).toHaveText("Use the harness's saved setting. The harness reports Medium.");
   await group.getByRole('radio', { name: 'High', exact: true }).click();
   await expect(group.getByRole('radio', { name: 'High', exact: true })).toHaveAttribute('aria-checked', 'true');
   await expect.poll(async () => (await task(page)).reasoningEffort).toBe('high');
@@ -243,7 +245,10 @@ test('effort is a segmented radiogroup that saves on choice', async ({ page }) =
   await expect.poll(async () => (await task(page)).reasoningEffort).toBe('medium');
   await page.keyboard.press('Home');
   await expect.poll(async () => (await task(page)).reasoningEffort).toBeNull();
-  await expect(trigger(page).locator('.model-effort')).toBeHidden();
+  // With no override the label carries the harness's reported value instead of being emptied,
+  // so the pill stays in the tray (the container query decides whether the word fits).
+  await expect(trigger(page).locator('.model-effort')).toHaveText('Medium · Claude');
+  await expect(trigger(page).locator('.model-effort')).not.toHaveAttribute('hidden', '');
   await expect(picker(page)).toBeVisible();
 });
 
@@ -561,7 +566,7 @@ test('the Speed row lists a model\'s tiers and saves the choice', async ({ page 
   await speed(page).getByRole('radio', { name: 'Ultra Fast', exact: true }).click();
   await expect(speed(page).getByRole('radio', { name: 'Ultra Fast', exact: true })).toHaveAttribute('aria-checked', 'true');
   await expect.poll(async () => (await task(page)).codexSettings?.serviceTier).toBe('ultrafast');
-  await expect(trigger(page).locator('.model-effort')).toHaveText('Ultra Fast');
+  await expect(trigger(page).locator('.model-effort')).toHaveText('Medium · Codex · Ultra Fast');
   // Arrow keys stay inside the Speed group and save.
   await page.keyboard.press('ArrowLeft');
   await expect.poll(async () => (await task(page)).codexSettings?.serviceTier).toBe('priority');

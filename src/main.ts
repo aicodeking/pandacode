@@ -2,6 +2,7 @@ import { copyToClipboard } from './clipboard.ts';
 import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { revealSetting } from './settings-reveal';
+import { resolvedEffort } from './effort-label';
 import { bindThreadReordering, syncRovingFocus, threadGroupRows } from './thread-order';
 import { PROJECT_LIMIT, readCollapsed, shownTasks } from './sidebar-tree';
 import { COLLAPSED_SECTIONS_KEY, COMPLETED_OPEN_KEY, UNREVIEWED_KEY, readOpen, sectionOf, sidebarSections, type HeldSection } from './sidebar-sections';
@@ -2392,11 +2393,11 @@ function modelLabel(s?: Session, withEffort = true): string {
   const effort = withEffort && effortLabel(s);
   return effort ? `${name} · ${effort}` : name;
 }
-/** The trigger's effort word and a faster speed's name; none for a named team, whose workers set their own. */
+/** The trigger's effort word (resolved, and where it came from) and a faster speed's name; none for a named team, whose workers set their own. */
 function effortLabel(s: Session): string {
   if (teams.get(s.id)?.config.rosterOnly) return '';
   const model = selectedModel(s), tier = s.codexSettings?.serviceTier;
-  const effort = s.reasoningEffort ? model.reasoningEfforts?.find(effort => effort.id === s.reasoningEffort)?.name ?? s.reasoningEffort : '';
+  const effort = resolvedEffort(s.reasoningEffort, model, shortProvider(s.provider))?.label ?? '';
   const speed = tier ? model.speedTiers?.find(speed => speed.id === tier)?.name ?? '' : '';
   return [effort, speed].filter(Boolean).join(' · ');
 }
