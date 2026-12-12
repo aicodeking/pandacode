@@ -22,6 +22,7 @@ export interface NativeComposerSync {
   selectionStart?: number | null;
   selectionEnd?: number | null;
   baseRev?: number;
+  mergeId?: number;
   activationId?: string;
   forceText?: boolean;
   expectedRev?: number;
@@ -36,12 +37,14 @@ export interface NativeComposerSync {
   /** How long AppKit fades to a new `style`'s colours, in ms (see `fadeMs`). */
   fadeMs?: number;
 }
-export type Change = Snapshot & { composing: boolean };
-export type Action = { action: 'submit' | 'new-task' | 'escape' | 'paste' | 'key'; text?: string; key?: string; steer?: boolean; paths?: string[]; rev: number };
+export type NativeSnapshot = Snapshot & { mergeId?: number };
+export type Change = NativeSnapshot & { composing: boolean };
+export type Action = { action: 'submit' | 'new-task' | 'escape' | 'paste' | 'key';
+  text?: string; key?: string; steer?: boolean; paths?: string[]; rev: number; mergeId?: number };
 export type Submission = { text: string; rev: number };
 export type TabDirection = 'forward' | 'backward';
-export type Hidden = Snapshot & { tabForwarded?: boolean };
-export type Blur = Snapshot & { reason: 'resign' | 'window' };
+export type Hidden = NativeSnapshot & { tabForwarded?: boolean };
+export type Blur = NativeSnapshot & { reason: 'resign' | 'window'; activationId?: string };
 export type SyncResult = { rev: number; active: boolean; composing?: boolean; conflict?: Change; snapshot?: Change };
 
 /** What else can own the keyboard or hide the prompt. */
@@ -56,8 +59,12 @@ export type Host = Gate & {
   park(): void;
 };
 
+/** The page edit in flight, kept until AppKit reports whether it applied the matching merge ID. */
+export type SentMerge = { id: number; baseRev: number; web: string; merged: Snapshot; first: boolean };
 export type Editor = {
   prompt: HTMLTextAreaElement; box: Element; mirror: string; composing: boolean;
+  /** The explicit AppKit takeover that owns this editor, including after the takeover has settled. */
+  activationId: string;
   appearance?: Style; geometry?: string; pendingChange?: Change; forcing: boolean; descriptionNodes?: Element[];
   deferredWrite?: boolean;
   /** Where WebKit's caret was when AppKit took over, in textarea offsets (see `relocateLateKey`). `null` once WebKit's
@@ -67,9 +74,10 @@ export type Editor = {
   pageFirst?: boolean;
   /** The newest text AppKit reported, with its revision. A stale one is still a safe rebase base: AppKit refuses it. */
   native?: Change;
-  submission?: Submission & { session: string | undefined; cleared?: boolean };
+  submission?: Submission & { session: string | undefined; cleared?: boolean; pendingMerge?: SentMerge };
   /** `rebase`: a page edit merged onto AppKit's text after takeover (see `sync`), not a takeover itself. */
-  activation?: { session: string | undefined; id?: string; native?: Change; flushed?: boolean; keepDraftSelection?: boolean; rebase?: boolean };
+  activation?: { session: string | undefined; id?: string; native?: Change; flushed?: boolean; keepDraftSelection?: boolean; rebase?: boolean;
+    sent?: SentMerge };
   newTask?: { session: string | undefined; rev: number; change?: Change; submit?: Submission & { steer: boolean }; finished?: boolean };
 };
 
