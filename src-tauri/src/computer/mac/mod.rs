@@ -233,6 +233,9 @@ pub struct Read {
     /// The read's node tree when it read the plain window whole: what the next read after an
     /// act may merge subtrees into (`merged_read`).
     pub tree: Option<baseline::Kept>,
+    /// `seen::generation` when the read began: a stop's clear since then keeps it from
+    /// being remembered (`remember`).
+    pub generation: u64,
 }
 pub const PARTIAL: &str = "The app answered slowly or the read was stopped: this tree is partial. Narrow it with window, query, roles or root.\n";
 pub const UNKNOWN_PAGE: &str = "A web page whose address the app did not report was left out (it may be a browser extension's page); read again once the page has loaded.\n";
@@ -264,6 +267,7 @@ struct Shape {
 /// gone). A narrowed read (`Narrow`) is returned whole and nothing is remembered.
 /// `shown`: the on-screen window list when the caller holds a current one (`act::Run`).
 pub fn read(session: &str, target: &Target, max: Option<usize>, remember: bool, narrow: &Narrow, cancelled: &dyn Fn() -> bool, shown: Option<&[capture::Shown]>) -> Read {
+    let since = seen::generation();
     let bundle = &target.app.bundle_id;
     let max = max.unwrap_or(DEFAULT_NODES);
     let pid = target.app.pid;
@@ -305,7 +309,7 @@ pub fn read(session: &str, target: &Target, max: Option<usize>, remember: bool, 
     // A read cut by the element budget or missing an unreadable page still keeps its tree: a
     // merge then reads again only inside the part it read (`baseline::anchors` refuses the rest).
     let keeps = !filter.narrowed() && !limits.cut;
-    let read = record(session, bundle, &node, max, shape, false, filter);
+    let read = record_since(session, bundle, &node, max, shape, false, filter, since);
     let tree = keeps.then(|| baseline::Kept(Arc::new(baseline::Baseline { root: node, window: target.window.clone(), frame: target.frame, outside, whole, truncated: shape.truncated, unknown_page: limits.unknown_page })));
     let read = Read { areas, unknown_page: limits.unknown_page, tree, ..read };
     if remember && read.narrow.is_none() {
@@ -343,10 +347,17 @@ fn open_menus(pid: i32, shown: Option<&[capture::Shown]>) -> Vec<Element> {
 
 /// Renders a read node against the session's refs and last tree. Refs are assigned under
 /// this session's and app's own lock (`seen`); the text is built after it is released.
+#[cfg(test)]
 fn record(session: &str, bundle: &str, node: &Node<Element>, max: usize, shape: Shape, remember: bool, filter: Filter) -> Read {
+    record_since(session, bundle, node, max, shape, remember, filter, seen::generation())
+}
+
+/// `record` for a read that began at `since` (`seen::generation`).
+#[allow(clippy::too_many_arguments)]
+fn record_since(session: &str, bundle: &str, node: &Node<Element>, max: usize, shape: Shape, remember: bool, filter: Filter, since: u64) -> Read {
     let flat = filter.query.is_some() || !filter.roles.is_empty();
     let narrowed = filter.narrowed();
-    let (placed, dropped, last) = seen::with_new(session, bundle, |seen| {
+    let (placed, dropped, last) = seen::with_new(session, bundle, since, |seen| {
         seen.refs.trim();
         seen::note_areas(node, &mut seen.areas);
         let (placed, dropped) = tree::assign(node, &mut seen.refs, if flat { usize::MAX } else { filter.offset.saturating_add(max) });
@@ -370,7 +381,7 @@ fn record(session: &str, bundle: &str, node: &Node<Element>, max: usize, shape: 
         dropped
     };
     let (last, last_partial) = last.map_or((None, false), |(lines, partial)| (Some(lines), partial));
-    let read = Read { lines, dropped, last, last_partial, partial: shape.partial, truncated: shape.truncated, outside: shape.outside, max, narrow: narrowed.then(|| filter.label()), areas: None, unknown_page: false, tree: None };
+    let read = Read { lines, dropped, last, last_partial, partial: shape.partial, truncated: shape.truncated, outside: shape.outside, max, narrow: narrowed.then(|| filter.label()), areas: None, unknown_page: false, tree: None, generation: since };
     // A partial read is kept too, marked: the next diff compares only what both reads saw,
     // instead of reporting this read's changes again against an older baseline.
     if remember && !narrowed {
@@ -379,9 +390,10 @@ fn record(session: &str, bundle: &str, node: &Node<Element>, max: usize, shape: 
     read
 }
 
-/// Make `read` the tree the next read diffs against.
+/// Make `read` the tree the next read diffs against, unless everything was forgotten (a
+/// stop) since it began.
 pub fn remember(session: &str, bundle: &str, read: &Read) {
-    seen::with(session, bundle, false, |seen| {
+    seen::store(session, bundle, read.generation, |seen| {
         seen.last = Arc::new(read.lines.clone());
         seen.last_partial = read.partial;
         seen.tree = read.tree.clone();

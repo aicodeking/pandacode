@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { computerUiArmed } from './computer-use-helpers';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -264,7 +265,7 @@ test('an unattended queued entry is marked Not from this Mac only while computer
   await markUnattended();
   await expect(rows(page).first()).toHaveAccessibleName('Queued message 1: From a schedule');
   await expect(rows(page).first().getByText('Not from this Mac')).toHaveCount(0);
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await computerUiArmed(page);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   // The composer hint follows the same state.
   await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
@@ -278,7 +279,7 @@ test('an unattended queued entry is marked Not from this Mac with computer use o
   await prompt(page).fill('From a schedule');
   await prompt(page).press('Enter');
   await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await computerUiArmed(page);
   // Computer tools need only the switch: a steer into such a run is refused, so the badge says so without Accessibility.
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, accessibility: false }));
   await expect(async () => {

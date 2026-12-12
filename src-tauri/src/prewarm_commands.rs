@@ -58,6 +58,8 @@ pub(crate) async fn prewarm_claude(
     // The catalog a run builds; the stop flag only guards the placeholder, rebound on adoption.
     let stopped = Arc::new(AtomicBool::new(false));
     let (base, _) = base_tool_host_with_design(&app, &session_id, &stopped, None, false, design_tools);
+    // An attended turn adds computer tools (`attach_run`); the spare's key must list them too.
+    let base = computer::tools::prewarm_catalog(base, &app, &session_id, cloud_agents::transport::is_cloud(&session_id));
     let host = turn_tool_host(base, None, None, stopped);
     // A failure only means the turn starts cold; `prewarm` logs it.
     let remaining = providers::prewarm_agent(config, host.tools, host.approval_tools, request).await.unwrap_or(0);

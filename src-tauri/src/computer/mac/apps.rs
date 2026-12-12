@@ -252,8 +252,8 @@ pub fn clipboard_sensitive() -> bool {
     })
 }
 
-/// A clipboard bigger than this (all its items and types together) is not put back after a
-/// paste; reading stops as soon as the total passes it.
+/// A clipboard bigger than this (all its items and types together) cannot be put back after
+/// a paste, so the paste is refused; reading stops as soon as the total passes it.
 const MAX_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Types an app usually provides lazily (file promises, dynamic types): reading them makes
@@ -291,31 +291,43 @@ fn read_capped<K, T>(kinds: &[K], total: &mut usize, mut read: impl FnMut(&K) ->
 }
 
 /// Saves the clipboard to put back after a paste: every item's kept types (`kept_kinds`).
-/// A clipboard over `MAX_RESTORE_BYTES` in all is not put back (only cleared), as with any
-/// app's copy over it. A clipboard that could not be read is only cleared.
-pub fn save_clipboard() -> Clipboard {
-    pooled_or(Clipboard(Some(Vec::new())), || {
+/// A clipboard that holds something sensitive is only cleared after. One over
+/// `MAX_RESTORE_BYTES` in all, or one that could not be read, is refused (`Err`): the paste
+/// would erase it and could not put it back.
+pub fn save_clipboard() -> Result<Clipboard, String> {
+    pooled_or(Err(UNREADABLE_CLIPBOARD.into()), || {
         let items = NSPasteboard::generalPasteboard().pasteboardItems().unwrap_or_default();
         if sensitive(&clipboard_types(&items)) {
-            return Clipboard(None);
+            return Ok(Clipboard(None));
         }
-        let mut total = 0;
-        let mut saved = Vec::new();
-        for item in items.iter() {
+        let read_item = |item: Retained<NSPasteboardItem>, total: &mut usize| {
             let kinds: Vec<String> = item.types().iter().map(|kind| kind.to_string()).collect();
             let read = |kind: &&String| {
                 let kind = NSString::from_str(kind);
                 item.dataForType(&kind).map(|data| (data.length(), kind, data)).map(|(len, kind, data)| ((kind, data), len))
             };
-            let Some(entries) = read_capped(&kept_kinds(&kinds), &mut total, read) else {
-                return Clipboard(Some(Vec::new()));
-            };
-            if !entries.is_empty() {
-                saved.push(entries);
-            }
-        }
-        Clipboard(Some(saved))
+            read_capped(&kept_kinds(&kinds), total, read)
+        };
+        save_items(items.iter(), read_item).map(|saved| Clipboard(Some(saved)))
     })
+}
+
+/// Why a paste was not sent: the clipboard it would replace cannot be put back.
+pub const CLIPBOARD_TOO_BIG: &str = "The clipboard holds more than 8 MB; PandaCode won't replace it. Use type instead, or copy something smaller.";
+const UNREADABLE_CLIPBOARD: &str = "Could not read the clipboard to put it back afterwards, so nothing was pasted.";
+
+/// Every item read with `read` (its kept entries, adding to the running total); an item over
+/// the cap (`read_capped` None) refuses the whole save. Items with nothing kept are dropped.
+fn save_items<I, T>(items: impl IntoIterator<Item = I>, mut read: impl FnMut(I, &mut usize) -> Option<Vec<T>>) -> Result<Vec<Vec<T>>, String> {
+    let mut total = 0;
+    let mut saved = Vec::new();
+    for item in items {
+        let entries = read(item, &mut total).ok_or(CLIPBOARD_TOO_BIG)?;
+        if !entries.is_empty() {
+            saved.push(entries);
+        }
+    }
+    Ok(saved)
 }
 
 /// The agent's text, marked concealed and transient so clipboard managers do not keep it.
@@ -446,6 +458,15 @@ mod tests {
         assert_eq!(super::read_capped(&[1, 2], &mut total, |len| (*len != 1).then_some((*len, *len))), Some(vec![2]), "an unreadable type is left out");
         assert_eq!(super::read_capped(&[super::MAX_RESTORE_BYTES - 2], &mut total, read), Some(vec![super::MAX_RESTORE_BYTES - 2]), "exactly at the cap");
         assert_eq!(super::read_capped::<usize, usize>(&[], &mut 0, read), Some(vec![]));
+    }
+
+    #[test]
+    fn a_clipboard_too_big_to_put_back_refuses_the_paste() {
+        let read = |kinds: Vec<usize>, total: &mut usize| super::read_capped(&kinds, total, |len| Some((*len, *len)));
+        assert_eq!(super::save_items(vec![vec![10], vec![], vec![20, 5]], read), Ok(vec![vec![10], vec![20, 5]]), "items with nothing kept are dropped");
+        let over = vec![vec![super::MAX_RESTORE_BYTES - 1], vec![2]];
+        assert_eq!(super::save_items(over, read), Err(super::CLIPBOARD_TOO_BIG.to_string()), "over 8 MB across items: refused, never an empty backup");
+        assert_eq!(super::save_items(Vec::<Vec<usize>>::new(), read), Ok(vec![]), "an empty clipboard is saved as empty");
     }
 
     #[test]

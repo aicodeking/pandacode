@@ -207,7 +207,7 @@ fn append(path: &Path, entry: &Entry, tool: &str) -> std::io::Result<()> {
         std::fs::rename(path, rotated(path))?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -218,16 +218,35 @@ fn append(path: &Path, entry: &Entry, tool: &str) -> std::io::Result<()> {
     };
     #[cfg(not(unix))]
     let file = options.open(path)?;
+    // A torn last line (a crash mid-write) ends here, so it does not swallow this entry.
+    if torn(&file)? {
+        bytes.insert(0, b'\n');
+    }
     (&file).write_all(&bytes)
 }
 
-/// The newest `max` entries of the log (and its `.1`), newest first; unreadable lines skipped.
+/// Whether the file is not empty and its last byte is not a newline.
+fn torn(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0u8];
+    let mut file = file;
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
+}
+
+/// The newest `max` entries of the log (and its `.1`), newest first; unreadable lines (bad
+/// JSON or UTF-8) skipped, each file split on its own, so a torn end of `.1` stays apart.
 fn load(path: &Path, max: usize) -> Vec<Entry> {
-    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
-    let text = read(&rotated(path)) + &read(path);
-    text.lines()
+    let read = |path: &Path| std::fs::read(path).unwrap_or_default();
+    let (old, new) = (read(&rotated(path)), read(path));
+    old.split(|&b| b == b'\n')
+        .chain(new.split(|&b| b == b'\n'))
         .rev()
-        .filter_map(|line| serde_json::from_str::<Line>(line).ok())
+        .filter_map(|line| serde_json::from_slice::<Line>(line).ok())
         .take(max)
         .map(|line| Entry { at: line.time, session_id: String::new(), task_title: None, agent: line.agent, app: line.app, summary: line.summary, ok: line.outcome == Outcome::Ok, outcome: line.outcome })
         .collect()
@@ -559,6 +578,39 @@ mod tests {
         std::fs::write(&path, "not json\n").unwrap();
         assert!(load(&path, 5).len() <= 5, "a bad line is skipped");
         assert!(load(&temp_log("missing"), 5).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_torn_last_line_does_not_swallow_the_next_entry() {
+        let path = temp_log("torn");
+        std::fs::write(&path, r#"{"time":1,"agent":"x""#).unwrap();
+        let mut next = entry("after the tear".into());
+        next.at = 2;
+        append(&path, &next, "act").unwrap();
+        let loaded = load(&path, 5);
+        assert_eq!(loaded.iter().map(|e| (e.at, e.summary.as_str())).collect::<Vec<_>>(), [(2, "after the tear")]);
+        // A torn end of the rotated file stays apart from the current file's first line.
+        std::fs::write(rotated(&path), r#"{"time":1,"agent":"x""#).unwrap();
+        std::fs::write(&path, std::fs::read(&path).unwrap().split(|&b| b == b'\n').nth(1).unwrap()).unwrap();
+        assert_eq!(load(&path, 5).len(), 1, "the current file's first entry loads after a torn .1");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_invalid_utf8_line_is_skipped_and_the_rest_load() {
+        let path = temp_log("utf8");
+        let mut first = entry("first".into());
+        first.at = 1;
+        append(&path, &first, "act").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"time\":9,\"summary\":\"\xff\xfe\"}\n");
+        std::fs::write(&path, bytes).unwrap();
+        let mut last = entry("last".into());
+        last.at = 3;
+        append(&path, &last, "act").unwrap();
+        let loaded: Vec<u64> = load(&path, 5).iter().map(|e| e.at).collect();
+        assert_eq!(loaded, [3, 1], "the bad line alone is skipped");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { prompt, settings, calls, approval, openComputerApp as openComputerUi, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
+import { prompt, settings, calls, approval, openApp, computerUiArmed, openComputerApp as openComputerUi, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
 import type { Page } from '@playwright/test';
 
 /** Boot may focus the composer (focusPromptOnBoot), and a prompt opened over a focused composer leaves focus there:
@@ -97,7 +97,11 @@ test('computer approval puts the widest scope apart on the left and focuses Deny
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   const dialog = approval(page);
   const buttons = dialog.locator('.computer-approval-actions').getByRole('button');
-  await expect(buttons).toHaveText(['Always allow', 'Deny', 'Allow once', 'Allow for this task']);
+  // Stop all is last in Tab order but sits in the footer's leading slot, a quiet text button.
+  await expect(buttons).toHaveText(['Always allow', 'Deny', 'Allow once', 'Allow for this task', 'Stop all']);
+  const stopAll = (await buttons.nth(4).boundingBox())!;
+  expect(stopAll.x).toBeLessThan((await buttons.nth(0).boundingBox())!.x);
+  expect(await buttons.nth(4).evaluate(node => getComputedStyle(node).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
   await expect(dialog.getByRole('button', { name: 'Deny' })).toBeFocused();
   const always = (await buttons.nth(0).boundingBox())!, deny = (await buttons.nth(1).boundingBox())!, task = (await buttons.nth(3).boundingBox())!;
   expect(always.x).toBeLessThan(deny.x);
@@ -506,6 +510,10 @@ test('after a stop the approval says why an always-allowed app asks again, besid
   });
   expect(events.map(event => event.afterStop)).toEqual([true]);
   await expect(dialog.locator('.computer-approval-paused')).toHaveText(PAUSED);
+  // Always allow says what it does now: saved, used once computer use is back on.
+  const always = dialog.getByRole('button', { name: 'Always allow' });
+  await expect(always).toHaveAttribute('aria-description', /takes effect after you turn computer use off and on/);
+  await expect(always).toHaveAttribute('data-tip', /takes effect after you turn computer use off and on/);
   await expect(dialog).toHaveAccessibleDescription(`It can read windows in TextEdit and click, type and scroll in them, without moving your pointer. ${PAUSED} App ID: com.apple.TextEdit`);
 });
 
@@ -657,4 +665,20 @@ test('a tall approval scrolls inside its glass: the dialog stays put and the gla
   });
   expect(layout).toEqual({ scrolls: true, scrolled: true, dialogScroll: 0, covers: true });
   await expect(dialog.getByRole('button', { name: 'Deny', exact: true })).toBeInViewport();
+});
+
+test('with computer use off at launch, the prompts load on the first approval event and show it', async ({ page }) => {
+  let uiRequested = false;
+  page.on('request', request => { if (request.url().includes('/src/computer-ui.ts')) uiRequested = true; });
+  await openApp(page);
+  await computerUiArmed(page);
+  // Off and nothing open: only the launch status read ran, and the prompts' chunk was never asked for.
+  await expect.poll(() => calls(page, 'computer_status').then(list => list.length)).toBe(1);
+  expect(uiRequested).toBe(false);
+  await expect(page.locator('dialog.computer-approval')).toHaveCount(0);
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes', bundleId: 'com.apple.Notes' }));
+  await expect(approval(page).getByRole('heading', { name: 'Claude Code wants to use Notes' })).toBeVisible();
+  expect(uiRequested).toBe(true);
+  await expect(approval(page).getByRole('button', { name: 'Deny' })).toBeVisible();
+  await expect(page.locator('dialog.computer-approval')).toHaveCount(1);
 });

@@ -4,6 +4,7 @@ import { escape, icon, morph } from './dom';
 import { errorText } from './error-text';
 import { infoMark } from './tooltip';
 import { mountComputerActivity } from './computer-activity';
+import { STOP_LATCH_TEXT } from './computer-busy-text';
 
 /** `computer_status` (docs/computer-use.md). */
 /** `scope` "view" allows reading only; older entries without one are "act" (read and use). */
@@ -27,7 +28,6 @@ export type ComputerStatus = {
 /** Native `managed::LOCKED`. */
 export const MANAGED_TEXT = 'Computer use is turned off by your organization.';
 /** Shown in the approval prompt (`afterStop`) and here (`stoppedSince`) while native pauses "Always allow" after a stop. */
-export const STOP_LATCH_TEXT = 'You stopped computer actions earlier, so Always allow is paused until you turn computer use off and on, or restart PandaCode.';
 type Permission = 'accessibility' | 'screenRecording';
 type SettingsPatch = Partial<Pick<ComputerStatus, 'enabled' | 'allowTerminals' | 'allowScreenshots' | 'allowedApps' | 'isolateAgents'>>;
 
@@ -41,7 +41,7 @@ const PERMISSIONS: { kind: Permission; title: string; why: string }[] = [
   { kind: 'screenRecording', title: 'Screen Recording', why: 'Takes window screenshots. After granting it, PandaCode may need a relaunch.' },
 ];
 const SCREENSHOTS = 'Lets agents take window screenshots. With it off they read apps as text only.';
-const ISOLATE = 'Agent CLIs start without the Accessibility and Screen Recording access granted to PandaCode, so a script an agent runs cannot drive Mac apps on its own; it can still use apps through PandaCode’s computer tools. macOS then blocks them from ~/Documents, ~/Desktop and ~/Downloads without asking. Agents already running keep their access until they restart.';
+const ISOLATE = 'Agent CLIs start without the Accessibility and Screen Recording access granted to PandaCode, so a script an agent runs cannot drive Mac apps on its own; it can still use apps through PandaCode’s computer tools. macOS then blocks them, and PandaCode’s own Git calls, from ~/Documents, ~/Desktop and ~/Downloads without asking, so the Git view can fail for projects there. Agents already running keep their access until they restart.';
 const listen = subscribe as (name: string, callback: () => void) => Promise<() => void>;
 
 /** A switch whose save is in flight stays focusable (aria-disabled, not disabled) so focus and its knob slide stay put. */
@@ -104,12 +104,11 @@ function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: re
     <h3 class="settings-heading">Safety</h3>
     <div class="settings-group">
       <div class="setting-row"><div><strong>Allow terminal apps</strong><small class="ds-warn">Terminals, code editors, launchers, AI apps and remote desktops. Agents could run any command.</small><span class="sr-only">${TERMINALS}</span></div>${sw('computer-terminals', 'Allow terminal apps', status.allowTerminals)}${infoMark(TERMINALS, 'About Allow terminal apps')}</div>
-      <div class="setting-row"><div><strong>Isolate agents from PandaCode’s permissions</strong><small>Agent CLIs stop inheriting Accessibility and Screen Recording, so their scripts can’t drive apps. <span class="ds-warn">macOS then blocks them from ~/Documents, ~/Desktop and ~/Downloads.</span> Applies to agents started after you turn it on.</small>${protectedNote(protectedProjects, status.isolateAgents === true)}<span class="sr-only">${ISOLATE}</span></div>${sw('computer-isolate', 'Isolate agents from PandaCode’s permissions', status.isolateAgents === true)}${infoMark(ISOLATE, 'About Isolate agents')}</div>
+      <div class="setting-row"><div><strong>Isolate agents from PandaCode’s permissions</strong><small>Agent CLIs stop inheriting Accessibility and Screen Recording, so their scripts can’t drive apps. <span class="ds-warn">macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.</span> Applies to agents started after you turn it on.</small>${protectedNote(protectedProjects, status.isolateAgents === true)}<span class="sr-only">${ISOLATE}</span></div>${sw('computer-isolate', 'Isolate agents from PandaCode’s permissions', status.isolateAgents === true)}${infoMark(ISOLATE, 'About Isolate agents')}</div>
       <div class="setting-row"><div><strong>Allow screenshots</strong><small>Agents can see app windows as images.</small><span class="sr-only">${SCREENSHOTS}</span></div>${sw('computer-screenshots', 'Allow screenshots', status.allowScreenshots !== false)}${infoMark(SCREENSHOTS, 'About Allow screenshots')}</div>
     </div>
     <h3 class="settings-heading" id="computer-apps-heading" tabindex="-1">Always-allowed apps</h3>
-    ${status.enabled && status.stoppedSince ? `<p class="computer-apps-paused">${STOP_LATCH_TEXT}</p>` : ''}
-    <div class="settings-group computer-apps">${appsHtml(status.allowedApps, locked)}</div>`;
+    <div class="settings-group computer-apps">${status.enabled && status.stoppedSince ? `<p class="computer-apps-paused">${STOP_LATCH_TEXT}</p>` : ''}${appsHtml(status.allowedApps, locked)}</div>`;
 }
 
 /** Settings → Tools → Computer use. Reloads on `computer-changed` and when the window regains focus

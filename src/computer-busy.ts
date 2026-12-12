@@ -79,16 +79,17 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   let notice = '';
   const settingsPage = () => document.querySelector('#settings-page:not([hidden])');
   /** Settings gives the chip only the section list's width: the short form on its own line, the buttons wrapping below
-   *  (`computer-busy-narrow`), and the full line in the text's tip. */
-  const label = () => {
+   *  (`computer-busy-narrow`), and the full line in the text's tip. `short`: the short form on the chip's one line
+   *  (stacked above the handoff panel in a narrow pane), the full line in the tip. */
+  const label = (short = false) => {
     const narrow = Boolean(settingsPage());
     // Nothing runs while the user holds the apps: the chip says so, with Hand back alone.
     const holding = heldApps.length > 0 && !busyText(named);
     // Held apps while another app's batch runs: both lines show, the buttons wrap below (`computer-busy-mixed`).
     const mixed = heldApps.length > 0 && !holding && !notice;
     const full = holding ? heldText(heldApps) : notice || (mixed ? `${busyText(named)}. ${heldText(heldApps)}.` : busyText(named));
-    text.textContent = narrow && !notice ? (holding ? heldShortText(heldApps) : mixed ? `${busyShortText(named)} · ${heldShortText(heldApps)}` : busyShortText(named)) : full;
-    if (narrow && text.textContent !== full) text.dataset.tip = full; else delete text.dataset.tip;
+    text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldApps) : mixed ? `${busyShortText(named)} · ${heldShortText(heldApps)}` : busyShortText(named)) : full;
+    if ((narrow || short) && text.textContent !== full) text.dataset.tip = full; else delete text.dataset.tip;
     chip.classList.toggle('computer-busy-narrow', narrow);
     chip.classList.toggle('computer-busy-mixed', mixed && !narrow);
     // Held: nothing runs, so the dot holds still.
@@ -105,12 +106,12 @@ export function installComputerBusy(onError: (message: string) => void): () => v
 
   function place(): void {
     // An open handoff panel owns F6 (see keydown): the chip stops advertising it meanwhile.
+    if (chip.hidden) return;
     const handoffOwnsF6 = !!document.querySelector('dialog.computer-handoff[open]');
     for (const button of chip.querySelectorAll('button')) {
       if (handoffOwnsF6) button.removeAttribute('aria-keyshortcuts');
       else button.setAttribute('aria-keyshortcuts', SHORTCUT);
     }
-    if (chip.hidden) return;
     const rect = (element: Element | null) => {
       const box = element?.getBoundingClientRect();
       return box && box.width > 0 && box.height > 0 ? box : null;
@@ -125,9 +126,17 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const composer = rect(document.querySelector('.conversation-pane #composer-area'));
     let floor = Math.min(composer?.top ?? pane.bottom, pane.bottom) - GAP;
     let right = pane.right - GAP;
-    // A narrow pane: the chip would run into the handoff panel docked bottom left, so it sits above it instead.
+    // A narrow pane: the chip would run into the handoff panel docked bottom left, so it sits above it instead, in its
+    // short form, its start edge lined up with the panel's (the full line is in the text's tip).
     const handoff = rect(document.querySelector('dialog.computer-handoff[open]'));
-    if (handoff && right - chip.offsetWidth < handoff.right + GAP && handoff.top < floor) floor = handoff.top - GAP;
+    if (handoff && right - chip.offsetWidth < handoff.right + GAP && handoff.top < floor) {
+      label(true);
+      chip.style.left = `${Math.round(handoff.left)}px`;
+      chip.style.right = 'auto';
+      chip.style.bottom = `${Math.round(innerHeight - (handoff.top - GAP))}px`;
+      chip.style.setProperty('--busy-max-w', `${Math.max(120, Math.round(right - handoff.left))}px`);
+      return;
+    }
     // The app toast (an error from this chip's own Stop, say) docks bottom right too: the chip sits above it, so it stays readable.
     const toast = rect(document.querySelector('#toast:not([hidden])'));
     if (toast && toast.left < right && toast.right > right - chip.offsetWidth && toast.top < floor) floor = toast.top - GAP;

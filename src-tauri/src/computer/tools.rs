@@ -173,6 +173,30 @@ pub(crate) fn attach_run(host: Option<ToolHost>, app: tauri::AppHandle, session_
     (host, run)
 }
 
+/// The catalog a prewarmed spare is keyed and launched with. The composer asks for a spare, so
+/// it carries the computer tool definitions an attended local turn of this task gets from
+/// [`attach_run`] (same decision, same order), and that turn adopts it. An unattended or cloud
+/// turn's catalog has no computer tools, so its warm key never matches such a spare. Adoption
+/// rebinds the run's own host; until then the spare's computer calls are refused.
+pub(crate) fn prewarm_catalog(base: Option<ToolHost>, app: &tauri::AppHandle, session_id: &str, cloud: bool) -> Option<ToolHost> {
+    spare_catalog(base, !cloud && offered(super::settings().enabled, false, || unattended(app, session_id)))
+}
+
+fn spare_catalog(base: Option<ToolHost>, enabled: bool) -> Option<ToolHost> {
+    attach(base, enabled, |_| Arc::new(|_, _| Box::pin(async { Err("Computer tools start with the turn.".to_string()) })))
+}
+
+/// The tool lists of a prewarmed spare and of a turn, `attended` or not, with computer use on.
+#[cfg(test)]
+pub(crate) fn spare_and_turn_tools(base: ToolHost, attended: bool) -> (Vec<Value>, Vec<Value>) {
+    let spare = spare_catalog(Some(base.clone()), true).unwrap().tools;
+    // Attended and on is `offered`'s macOS answer (`unattended_turns_get_no_computer_tools`);
+    // unattended asks the real gate, which refuses on every platform.
+    let enabled = attended || offered(true, true, || false);
+    let turn = attach(Some(base), enabled, |base| base.unwrap().handler).unwrap().tools;
+    (spare, turn)
+}
+
 /// Whether a run's admission marks it as holding computer tools until its host exists: only
 /// when its host could get them (switch on, macOS, attended, not a cloud agent). The host's
 /// own check ([`attach_run`]) then confirms or clears the mark.

@@ -1,10 +1,15 @@
 //! Text for an `act` batch: typing, keys, paste and text selection, each checked against
 //! password fields first.
-use std::{sync::Mutex, thread::sleep, time::Duration};
+use std::{
+    sync::{Mutex, TryLockError},
+    thread::sleep,
+    time::Duration,
+};
 
 use super::{concealed, menu::menu_shortcuts, Run};
 use crate::computer::actions::{enters_text, inserts_whole, next_piece, pastes, secure_key_allowed, secure_key_refusal, secure_refusal, shortcut_refused, typing_refused, utf16_range_of, COMMAND, CONTROL, OPTION};
 use crate::computer::activity::Failure;
+use crate::computer::mac::ax::{EditMark, Element};
 use crate::computer::mac::{apps, input, settle};
 use crate::computer::policy::EXTENSION_REFUSAL;
 
@@ -173,8 +178,30 @@ impl Run<'_> {
         let mark = into.as_ref().and_then(|field| field.edit_mark());
         // ⌘V where this layout has V (key 9 is "." on Dvorak), before the clipboard is touched.
         let (flags, v_key) = paste_key()?;
-        let lock = CLIPBOARD.lock().unwrap_or_else(|p| p.into_inner());
-        let saved = apps::save_clipboard();
+        under_clipboard(&CLIPBOARD, |waited| self.clipboard_check(waited, into.as_ref()), || self.paste_held(text, into.as_ref(), mark.as_ref(), (flags, v_key)))
+    }
+
+    /// Run once the clipboard lock is held, before anything is written: a stop always ends
+    /// the paste here; after a wait for another paste, the app's policy and focus are read
+    /// again too (a protected app may have come forward, focus may have moved).
+    fn clipboard_check(&self, waited: bool, into: Option<&Element>) -> Result<(), Failure> {
+        if let Some(stop) = self.halted() {
+            return Err(stop);
+        }
+        if !waited {
+            return Ok(());
+        }
+        (self.guard)().map_err(|error| error.prefixed("Not pasted: "))?;
+        match self.focused()? {
+            Some((_, field)) if field.secure => Err(Failure::refused(secure_refusal("The focused field"))),
+            focused if focused.as_ref().map(|(element, _)| element) != into => Err(Failure::not_done(FOCUS_MOVED)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The paste itself, under the clipboard lock: save, write, ⌘V, hold, restore.
+    fn paste_held(&self, text: &str, into: Option<&Element>, mark: Option<&EditMark>, (flags, v_key): (u64, u16)) -> Result<String, Failure> {
+        let saved = apps::save_clipboard().map_err(Failure::not_done)?;
         let (ours, written) = apps::set_clipboard(text);
         settle::reset(self.pid());
         let result = written.and_then(|()| input::key(self.pid(), flags, v_key));
@@ -182,14 +209,13 @@ impl Run<'_> {
         // hold, even on a stop: restoring early could paste the user's clipboard.
         let mut confirmed = false;
         if result.is_ok() {
-            let moved = || pasted(mark.as_ref(), || into.as_ref().and_then(|field| field.edit_mark()));
-            confirmed = settle::await_value(self.pid(), into.as_ref(), PASTE_HOLD, &moved) || settle::await_value(self.pid(), into.as_ref(), PASTE_LATE, &moved);
+            let moved = || pasted(mark, || into.and_then(|field| field.edit_mark()));
+            confirmed = settle::await_value(self.pid(), into, PASTE_HOLD, &moved) || settle::await_value(self.pid(), into, PASTE_LATE, &moved);
         } else {
             sleep(PASTE_HOLD);
         }
         // A copy the user made during the hold stays: only our own write is put back.
         let restored = apps::restore_clipboard(saved, ours);
-        drop(lock);
         Ok(result.map(|()| paste_report(text.chars().count(), confirmed, restored))?)
     }
 
@@ -253,6 +279,24 @@ impl Run<'_> {
     }
 }
 
+/// Why a paste that waited for another paste's clipboard was not sent.
+const FOCUS_MOVED: &str = "focus moved while this paste waited for another paste to finish, so nothing was pasted; take a new snapshot and paste again.";
+
+/// Holds `lock` (one paste at a time) and runs `check` once it is held, then `then` under
+/// it; a failed check returns before `then`, so nothing is written or posted. `check` is
+/// told whether the lock had to be waited for.
+fn under_clipboard<T>(lock: &Mutex<()>, check: impl FnOnce(bool) -> Result<(), Failure>, then: impl FnOnce() -> Result<T, Failure>) -> Result<T, Failure> {
+    let (held, waited) = match lock.try_lock() {
+        Ok(held) => (held, false),
+        Err(TryLockError::Poisoned(poisoned)) => (poisoned.into_inner(), false),
+        Err(TryLockError::WouldBlock) => (lock.lock().unwrap_or_else(|p| p.into_inner()), true),
+    };
+    check(waited)?;
+    let result = then();
+    drop(held);
+    result
+}
+
 /// Whether focus must move to `element`: unless it is the `focused` one (unreadable counts as not).
 fn focus_moves<E: PartialEq>(focused: Option<E>, element: &E) -> bool {
     focused.as_ref() != Some(element)
@@ -281,7 +325,12 @@ fn paste_report(chars: usize, moved: bool, restored: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{focus_moves, paste_key, paste_report, pasted};
+    use super::{focus_moves, paste_key, paste_report, pasted, under_clipboard};
+    use crate::computer::activity::Failure;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Mutex,
+    };
     use crate::computer::actions::{with_layout, Layout, COMMAND};
     use std::sync::Arc;
 
@@ -320,5 +369,41 @@ mod tests {
         let unconfirmed = paste_report(5, false, true);
         assert!(unconfirmed.starts_with("paste not confirmed") && !unconfirmed.contains("pasted 5"), "{unconfirmed}");
         assert!(paste_report(5, false, false).contains("left as it is"));
+    }
+
+    #[test]
+    fn paste_waiting_for_clipboard_lock_stops_without_posting() {
+        let lock = Mutex::new(());
+        let (stop, writes) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let check = |_waited: bool| if stop.load(Ordering::SeqCst) { Err(Failure::not_done("stopped by the user.")) } else { Ok(()) };
+        let write = || {
+            writes.fetch_add(1, Ordering::SeqCst);
+            Ok("pasted")
+        };
+        let held = lock.lock().unwrap();
+        let (started, on_start) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let paste = scope.spawn(|| {
+                started.send(()).unwrap();
+                under_clipboard(&lock, check, write)
+            });
+            on_start.recv().unwrap();
+            // The stop comes while the paste can only be waiting for (or about to take) the lock.
+            stop.store(true, Ordering::SeqCst);
+            drop(held);
+            paste.join().unwrap()
+        });
+        assert_eq!(result.map_err(|f| f.message), Err("Not done: stopped by the user.".to_string()));
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "no clipboard write and no ⌘V after the stop");
+        stop.store(false, Ordering::SeqCst);
+        assert_eq!(under_clipboard(&lock, check, write).map_err(|f| f.message), Ok("pasted"), "no stop: the paste goes");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_paste_that_waited_for_the_lock_is_told_so() {
+        let lock = Mutex::new(());
+        let waited = |expect: bool| move |waited: bool| if waited == expect { Ok(()) } else { Err(Failure::from("wrong wait")) };
+        assert!(under_clipboard(&lock, waited(false), || Ok(())).is_ok(), "a free lock: no wait, so no re-read of policy and focus");
     }
 }

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { approval, handoff, openComputerApp, openComputerSettings, settings } from './computer-use-helpers';
+import { approval, computerUiArmed, handoff, openComputerApp, openComputerSettings, settings } from './computer-use-helpers';
 
 const busy = (page: Page, value = true) => page.evaluate(v => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: v }), value);
 const chip = (page: Page) => page.getByRole('group', { name: 'Computer use' });
@@ -12,6 +12,9 @@ const focusIsVisible = (page: Page) => page.evaluate(() => {
 test('a computer use UI chunk that fails to load says so', async ({ page }) => {
   await page.route(/\/src\/computer-ui\.ts/, route => route.abort());
   await page.goto('/');
+  // Computer use is off in the preview: the first approval loads the chunk, which fails.
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   await expect(page.getByText('Computer use couldn’t load. Restart PandaCode to answer computer use requests.')).toBeVisible({ timeout: 20_000 });
 });
 
@@ -113,6 +116,6 @@ test('Isolate agents names Downloads and warns about a protected project before 
   await settings(page).getByRole('tab', { name: 'Computer use', exact: true }).click();
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
   await expect(panel.getByRole('switch', { name: 'Isolate agents from PandaCode’s permissions' })).not.toBeChecked();
-  await expect(panel).toContainText('macOS then blocks them from ~/Documents, ~/Desktop and ~/Downloads.');
+  await expect(panel).toContainText('macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.');
   await expect(panel.locator('.computer-isolate-projects')).toHaveText('Turning this on would stop agents in inbox from reading its folder. Move it out of ~/Documents, ~/Desktop or ~/Downloads first.');
 });

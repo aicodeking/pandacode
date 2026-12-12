@@ -3780,13 +3780,16 @@ const QUEUED_WAKE_LIMIT: usize = 120 * 1024;
 /// Whether the lead's next turn would get computer tools (switch on, macOS, attended, not a
 /// cloud agent), the same gate as its admission mark. Only then does a wake stop folding at
 /// unattended queued text; with computer use off every ready entry folds, as before.
-fn lead_gets_computer_tools(lead: &str) -> bool {
+/// `store` is the caller's held guard: `transport::is_cloud` would lock it again and deadlock.
+/// An unreadable cloud column counts as cloud, so the gate fails closed.
+fn lead_gets_computer_tools(store: &Store, lead: &str) -> bool {
     let origin = crate::turn_origin::team_launch_origin(lead, lead);
+    let cloud = !matches!(crate::cloud_agents::load(store, lead), Ok(None));
     #[cfg(test)]
     if let Some(on) = lead_wake_origin_tests::COMPUTER_USE.with(std::cell::Cell::get) {
-        return on && !origin.is_unattended();
+        return on && !cloud && !origin.is_unattended();
     }
-    crate::computer::tools::admission_marks(origin, crate::cloud_agents::transport::is_cloud(lead))
+    crate::computer::tools::admission_marks(origin, cloud)
 }
 
 /// Reserves an architect turn that PandaCode starts itself and saves the team, unless that many turns
@@ -3821,7 +3824,7 @@ fn wake_lead(
         let budget = QUEUED_WAKE_LIMIT.saturating_sub(prompt.len() + QUEUED_USER_HEADER.len() + QUEUED_USER_END.len());
         // An attended wake has computer tools: unattended text (Connect, an agent tool, a
         // schedule) never folds into it, and normal queue delivery runs it as its own turn.
-        let attended = lead_gets_computer_tools(&team.session_id);
+        let attended = lead_gets_computer_tools(store, &team.session_id);
         message_queue::take_all_ready(&transaction, &team.session_id, |entry| {
             // Normal queue delivery resolves attachments and slash commands. Keep these entries
             // and everything after them in place, including text that cannot fit this wake.
@@ -5525,8 +5528,24 @@ mod lead_wake_origin_tests {
     fn computer_use_off_in_tests_means_no_lead_gets_tools() {
         COMPUTER_USE.with(|on| on.set(None));
         crate::turn_origin::set_team("lead-gate-test", Origin::Attended);
-        assert!(!lead_gets_computer_tools("lead-gate-test"), "the real gate: tests run with computer use off");
+        assert!(!lead_gets_computer_tools(&team().0, "lead-gate-test"), "the real gate: tests run with computer use off");
         crate::turn_origin::forget_session("lead-gate-test");
+    }
+
+    /// Reads the cloud column through the caller's store (no second lock): a local attended lead
+    /// gets the tools, the same lead marked cloud never does.
+    #[test]
+    fn a_cloud_lead_never_gets_computer_tools() {
+        COMPUTER_USE.with(|on| on.set(Some(true)));
+        let (store, team) = team();
+        let lead = team.session_id.clone();
+        set_team(&lead, Origin::Attended);
+        assert!(lead_gets_computer_tools(&store, &lead), "a local attended lead");
+        let cloud = crate::cloud_agents::State { provider: "daytona".into(), stage: "ready".into(), ..Default::default() };
+        crate::cloud_agents::save(&store, &lead, Some(&cloud)).unwrap();
+        assert!(!lead_gets_computer_tools(&store, &lead), "a cloud lead");
+        crate::turn_origin::forget_session(&lead);
+        COMPUTER_USE.with(|on| on.set(None));
     }
 
     /// Computer use off folds a phone's text into an attended lead's turn; turning it on before that turn
@@ -5541,7 +5560,7 @@ mod lead_wake_origin_tests {
         let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
         assert!(scheduled.launch.prompt.contains("from a phone"), "computer use off still folds everything");
         COMPUTER_USE.with(|on| on.set(Some(true)));
-        assert!(!lead_gets_computer_tools(&lead), "the fold taints the team");
+        assert!(!lead_gets_computer_tools(&store, &lead), "the fold taints the team");
         let origin = |launch: &Launch| crate::turn_origin::queued_launch_origin(&launch.admission.parent, &launch.sid, launch.queued);
         assert_eq!(origin(&scheduled.launch), Origin::Unattended, "the first launch");
         // The watchdog's relaunch reads the saved turn back.

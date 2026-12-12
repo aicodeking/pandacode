@@ -12,6 +12,28 @@ test('recent activity that fails to load offers Retry', async ({ page }) => {
   await expect(list.getByRole('alert')).toHaveCount(0);
 });
 
+test('a failed activity load keeps its heading on the card and a content-width Retry', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__computerFail = 'computer_activity'; });
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  const list = panel.locator('.computer-activity-list');
+  await expect(list.getByRole('alert')).toHaveText('Computer use isn’t responding.');
+  const retry = list.locator('.computer-activity-retry');
+  const [retryBox, listBox] = [await retry.boundingBox(), await list.boundingBox()];
+  expect(retryBox!.width).toBeLessThan(listBox!.width / 2);
+  // Joined to its card like Permissions: the hidden log error sits below the card, not between.
+  expect(await page.evaluate(() => {
+    const style = (selector: string) => getComputedStyle(document.querySelector(selector)!);
+    const heading = style('.computer-activity .settings-heading'), reference = style('#computer-permissions-heading');
+    return [heading.minHeight, heading.borderTopWidth, reference.borderTopWidth !== '0px'];
+  })).toEqual(await page.evaluate(() => {
+    const reference = getComputedStyle(document.querySelector('#computer-permissions-heading')!);
+    return [reference.minHeight, reference.borderTopWidth, true];
+  }));
+  await retry.click();
+  await expect(panel.locator('.computer-activity-row')).toHaveCount(3);
+});
+
 test('a live entry during a failed load keeps the error and Retry up, then joins the list after Retry', async ({ page }) => {
   await page.addInitScript(() => { (window as any).__computerFail = 'computer_activity'; });
   await openComputerSettings(page);

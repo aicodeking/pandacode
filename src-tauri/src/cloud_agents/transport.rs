@@ -396,4 +396,180 @@ mod tests {
         assert_eq!(super::checked_environment(vars).unwrap().len(), 4);
         assert!(super::checked_environment(Vec::new()).unwrap().is_empty());
     }
+
+    /// Whether a `let … store.lock()` guard bound in `body` (one function, up to a call) is
+    /// still in scope at its end: its block has not closed, and an `if let`/`while let` guard
+    /// only inside its own block.
+    fn store_guard_open(body: &str) -> bool {
+        let mut offset = 0;
+        body.split_inclusive('\n').any(|line| {
+            let start = offset;
+            offset += line.len();
+            let trimmed = line.trim_start();
+            if !(trimmed.contains("let ") && line.contains("store.lock()")) {
+                return false;
+            }
+            let scoped = trimmed.starts_with("if let ") || trimmed.starts_with("while let ");
+            let mut depth = 0i32;
+            for c in body[start..].chars() {
+                depth += match c { '{' => 1, '}' => -1, _ => 0 };
+                if depth < 0 {
+                    return false;
+                }
+            }
+            !scoped || depth > 0
+        })
+    }
+
+    #[test]
+    fn the_guard_scan_sees_held_and_released_store_locks() {
+        assert!(store_guard_open("fn a() {\n    let store = state.store.lock()?;\n    x(\n"));
+        assert!(store_guard_open("fn a() {\n    if let Ok(store) = state.store.lock() {\n        x(\n"));
+        assert!(!store_guard_open("fn a() {\n    let s = {\n        let store = state.store.lock()?;\n        y\n    };\n    x(\n"));
+        assert!(!store_guard_open("fn a() {\n    if let Ok(store) = state.store.lock() {\n        y\n    }\n    x(\n"));
+        assert!(!store_guard_open("fn a() {\n    state.store.lock().unwrap().touch();\n    x(\n"), "a temporary guard ends with its statement");
+    }
+
+    /// Sync functions that use `is_cloud`, each checked up its whole call stack for a held store
+    /// guard: (file under src/, function, why no caller can hold `state.store`).
+    const SYNC_CALLERS: &[(&str, &str, &str)] = &[
+        ("providers/mcp_host.rs", "stdio_servers", "called only from run_launched_process (async), through crate::blocking"),
+        ("providers/warm.rs", "may_adopt", "called only from take_for_run, called only from run_inner_with (async)"),
+        ("providers.rs", "check_launch_target", "`is_cloud` is its parameter; run_inner_with (async) passes the real one"),
+    ];
+
+    /// The byte index of the `}` closing the block opened at `open`, skipping braces in
+    /// strings, char literals and line comments.
+    fn block_end(code: &str, open: usize) -> Option<usize> {
+        let bytes = code.as_bytes();
+        let (mut depth, mut i) = (0i32, open);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if bytes.get(i + 1) == Some(&b'\\') => i += code[i + 2..].find('\'').map_or(0, |end| end + 2),
+                b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+                b'/' if bytes.get(i + 1) == Some(&b'/') => i += code[i..].find('\n').unwrap_or(0),
+                b'r' if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') || (bytes[i - 1] == b'b' && (i < 2 || !bytes[i - 2].is_ascii_alphanumeric())) => {
+                    let hashes = bytes[i + 1..].iter().take_while(|&&b| b == b'#').count();
+                    if bytes.get(i + 1 + hashes) == Some(&b'"') {
+                        let end = format!("\"{}", "#".repeat(hashes));
+                        let body = i + 2 + hashes;
+                        i = body + code[body..].find(&end)? + end.len() - 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// `code` with every inline `#[cfg(test)] mod … { … }` blanked out (newlines kept, so
+    /// line numbers hold). Panics on an unclosed block rather than hiding the rest of the file.
+    fn without_test_modules(code: &str) -> String {
+        let mut out = code.to_owned();
+        let mut from = 0;
+        while let Some(at) = code[from..].find("#[cfg(test)]").map(|i| i + from) {
+            from = at + 1;
+            let item = code[at..].lines().skip(1).map(str::trim_start).find(|line| !line.starts_with("#["));
+            if !item.is_some_and(|line| line.starts_with("mod ") && line.trim_end().ends_with('{')) {
+                continue;
+            }
+            let open = at + code[at..].find('{').unwrap();
+            let close = block_end(code, open).unwrap_or_else(|| panic!("unclosed test module at byte {at}"));
+            // Byte for byte, so offsets into `code` still index `out`.
+            let blank: String = code[at..=close].chars().map(|c| if c == '\n' { "\n".into() } else { " ".repeat(c.len_utf8()) }).collect();
+            out.replace_range(at..=close, &blank);
+            from = close;
+        }
+        out
+    }
+
+    /// `is_cloud` locks the store, and `std::sync::Mutex` is not reentrant: a caller that
+    /// already holds the store guard deadlocks (and with it whatever else it holds, such as
+    /// the agents registry). A guard can be held by:
+    /// 1. the function using `is_cloud` itself (`store_guard_open`);
+    /// 2. any function above it. A guard is `!Send`, so no caller of an `async fn` holds one
+    ///    across awaiting it in a spawned task or Tauri command: the compiler refuses. A sync
+    ///    function has no such check (`lead_gets_computer_tools`, called under `wake_lead`'s
+    ///    store, deadlocked every review wake), so a sync use must be listed in `SYNC_CALLERS`
+    ///    after an audit of its callers.
+    ///
+    /// A function that has the store reads `cloud_agents::load(&store, …)` instead.
+    #[test]
+    fn non_test_code_calls_is_cloud_only_through_an_unlocked_store() {
+        fn scan(dir: &std::path::Path, root: &std::path::Path, held: &mut Vec<String>, sync: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    scan(&path, root, held, sync);
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.contains("tests") {
+                    continue;
+                }
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                // The whole file: lib.rs has inline test modules long before its last function.
+                let code = without_test_modules(&std::fs::read_to_string(&path).unwrap());
+                for (at, _) in code.match_indices("is_cloud") {
+                    let (before, after) = (&code[..at], &code[at + "is_cloud".len()..]);
+                    let word = |c: char| c.is_alphanumeric() || c == '_';
+                    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+                    if before.ends_with("fn ")
+                        || before.ends_with(word)
+                        || after.starts_with(word)
+                        || after.trim_start().starts_with(':')
+                        || before[line_start..].trim_start().starts_with("//")
+                    {
+                        continue;
+                    }
+                    let (function, header) = before
+                        .rmatch_indices('\n')
+                        .map(|(i, _)| i + 1)
+                        .find_map(|i| {
+                            let line = before[i..].lines().next().unwrap_or("").trim_start();
+                            let line = line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub(super) ")).or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+                            (line.starts_with("fn ") || line.starts_with("async fn ")).then_some((i, line))
+                        })
+                        .unwrap_or((0, ""));
+                    let place = format!("{relative}:{}", before.lines().count());
+                    if store_guard_open(&before[function..]) {
+                        held.push(place.clone());
+                    }
+                    let fn_name = header.trim_start_matches("async ").trim_start_matches("fn ").split(['(', '<']).next().unwrap_or("");
+                    if !header.starts_with("async ") && !SYNC_CALLERS.iter().any(|&(file, f, _)| file == relative && f == fn_name) {
+                        sync.push(format!("{place} in fn {fn_name}"));
+                    }
+                }
+            }
+        }
+        let (mut held, mut sync) = (Vec::new(), Vec::new());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        scan(&src, &src, &mut held, &mut sync);
+        assert!(held.is_empty(), "is_cloud called with the store locked (it locks it again): {held:?}");
+        assert!(sync.is_empty(), "is_cloud used in a sync function: a caller may hold the store. Pass the held store and use cloud_agents::load, or audit every caller and add it to SYNC_CALLERS: {sync:?}");
+    }
+
+    #[test]
+    fn the_scan_skips_inline_test_modules_only() {
+        let code = "fn a() {}\n#[cfg(test)]\n#[path = \"x.rs\"]\nmod t;\n#[cfg(test)]\nmod tests {\n    fn b() { is_cloud(\"é\") }\n}\nfn c() {}\n";
+        let kept = without_test_modules(code);
+        assert!(!kept.contains("is_cloud") && kept.contains("mod t;") && kept.contains("fn c()"), "{kept}");
+        assert_eq!(kept.lines().count(), code.lines().count());
+        let tricky = "{ let a = \"}\"; let b = '}'; let c = '\\''; // }\n let d = r#\"}\"\"#; let r = br\"}\"; }";
+        assert_eq!(block_end(tricky, 0), Some(tricky.len() - 1));
+    }
 }

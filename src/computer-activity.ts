@@ -56,7 +56,7 @@ async function revealLog(): Promise<void> {
 
 /** Settings → Computer use → Recent activity: `computer_activity()` (newest first), then each `computer-activity` event prepended. */
 export function mountComputerActivity(host: HTMLElement): () => void {
-  host.innerHTML = '<div class="settings-heading"><h3 id="computer-activity-title">Recent activity</h3><button type="button" class="ds-btn computer-activity-log" data-tip="Show the activity log file">Open log</button></div><p class="computer-activity-log-error settings-embed-error" role="alert" hidden></p><div class="settings-group computer-activity-list"><p class="dialog-loading">Loading…</p></div>';
+  host.innerHTML = '<div class="settings-heading"><h3 id="computer-activity-title">Recent activity</h3><button type="button" class="ds-btn computer-activity-log" data-tip="Show the activity log file">Open log</button></div><div class="settings-group computer-activity-list"><p class="dialog-loading">Loading…</p></div><p class="computer-activity-log-error settings-embed-error" role="alert" hidden></p>';
   const list = host.querySelector<HTMLElement>('.computer-activity-list')!;
   const logError = host.querySelector<HTMLElement>('.computer-activity-log-error')!;
   host.querySelector('.computer-activity-log')!.addEventListener('click', () => {

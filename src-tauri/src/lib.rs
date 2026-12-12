@@ -3682,6 +3682,8 @@ fn prepare_send_from(
     }
     check_run_available(state, &agents, session_id)?;
     architect::refuse_worker(&store, session_id)?;
+    // Read with the held store: `transport::is_cloud` locks it again and would deadlock.
+    let cloud = cloud_agents::load(&store, session_id)?.is_some();
     let prepared = prepare_task_run_locked(
         &store,
         &mut agents,
@@ -3692,7 +3694,7 @@ fn prepare_send_from(
         tx,
         stopped,
         RunAdmission {
-            computer_tools: computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(session_id)),
+            computer_tools: computer::tools::admission_marks(origin, cloud),
             ..RunAdmission::default()
         },
     )?;

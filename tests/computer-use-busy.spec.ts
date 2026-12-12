@@ -194,6 +194,11 @@ test('in a narrow pane the busy chip stacks above the handoff panel', async ({ p
     const b = document.querySelector('dialog.computer-handoff')!.getBoundingClientRect();
     return a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
   })).toBe(true);
+  // Stacked, it takes the short form (the full line is its tip) and lines its start edge up with the panel.
+  const text = page.locator('.computer-busy .computer-busy-text');
+  await expect(text).toHaveText('Using Safari');
+  await expect(text).toHaveAttribute('data-tip', 'Codex is using Safari');
+  expect(await page.evaluate(() => Math.abs(document.querySelector('.computer-busy')!.getBoundingClientRect().left - document.querySelector('dialog.computer-handoff')!.getBoundingClientRect().left))).toBeLessThanOrEqual(1);
 });
 
 test('at 1100 px the busy chip raised above the handoff panel stays clear of the action dock', async ({ page }) => {

@@ -135,6 +135,9 @@ embedded editor engine.
 - **Run and preview.** The Run button starts the project's `pandacode-run.sh` and opens
   its preview. See [run project](docs/run-project.md).
 - **Simulators.** iOS Simulator and Android emulator tools for agents.
+- **Computer use on your Mac.** Agents read and operate Mac apps through Accessibility
+  and window screenshots. Off by default, you approve each app, and Stop ends it at any
+  time. See [computer use](docs/computer-use.md).
 - **Attachments and documents.** Images, PDFs, documents, folders and a built-in mockup
   sketcher ([attachments](docs/attachments.md)), per-project
   [moodboards](docs/moodboards.md), and PDF, Word and spreadsheet viewers in file tabs.
@@ -309,6 +312,12 @@ Voice dictation inserts a draft without sending it. Transcribe on your computer 
 - **Your code stays on your machine.** Projects, conversations and settings are
   stored locally in SQLite. Prompts go only to the coding CLI or service you
   pick, under that provider's own terms.
+- **Computer use is off by default.** When you turn it on, screenshots and window
+  contents of the apps you approve go to the agent's model provider. Each action is
+  logged locally in `computer-activity.jsonl` (readable only by you). Agents inherit
+  PandaCode's Accessibility and Screen Recording grants unless Settings → Tools →
+  Computer use → **Isolate agents** is on. See [computer use](docs/computer-use.md)
+  and [SECURITY.md](SECURITY.md).
 - **It only talks to services you choose.** Provider keys (GLM, MiMo, Alibaba Token Plan, DeepSeek, Command Code, cloud
   sandboxes, bot channels, connection secrets) are sent only to that provider.
   On macOS they live in `secrets.json` in PandaCode's app data folder, readable

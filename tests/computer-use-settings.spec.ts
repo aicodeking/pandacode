@@ -328,6 +328,13 @@ test('an always answer announces computer-changed before it settles, and open Se
   await expect(panel.getByRole('button', { name: 'Remove Notes' })).toBeVisible();
 });
 
+/** A heading joined to its card takes the card header's min-height and top hairline, like Permissions'. */
+const headingJoins = (page: Page, selector: string) => page.evaluate(selector => {
+  const style = (element: Element) => getComputedStyle(element);
+  const heading = style(document.querySelector(selector)!), reference = style(document.querySelector('#computer-permissions-heading')!);
+  return heading.minHeight === reference.minHeight && heading.borderTopWidth === reference.borderTopWidth && reference.borderTopWidth !== '0px';
+}, selector);
+
 test('Settings notes the paused Always allow after a stop, and turning computer use off and on clears it', async ({ page }) => {
   await openComputerSettings(page);
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
@@ -338,8 +345,9 @@ test('Settings notes the paused Always allow after a stop, and turning computer 
   await page.evaluate(() => (window as any).__previewComputerStop());
   const note = panel.locator('.computer-apps-paused');
   await expect(note).toHaveText(PAUSED);
-  // Near the always-allowed list: right under its heading.
-  await expect(panel.locator('#computer-apps-heading + .computer-apps-paused')).toHaveCount(1);
+  // Inside the always-allowed card, first, so its heading still joins the card.
+  await expect(panel.locator('#computer-apps-heading + .computer-apps > .computer-apps-paused:first-child')).toHaveCount(1);
+  expect(await headingJoins(page, '#computer-apps-heading')).toBe(true);
   await enable.click();
   await expect(enable).not.toBeChecked();
   await expect(note).toHaveCount(0);
@@ -437,7 +445,7 @@ test('Isolate agents toggle saves isolateAgents, with computer use on or off', a
   await expect(isolate).not.toBeChecked();
   // Native isolates whenever the setting is on, so the switch works with computer use off too.
   await expect(isolate).toBeEnabled();
-  await expect(isolate.locator('xpath=..').locator('small .ds-warn')).toHaveText('macOS then blocks them from ~/Documents, ~/Desktop and ~/Downloads.');
+  await expect(isolate.locator('xpath=..').locator('small .ds-warn')).toHaveText('macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.');
   await isolate.click();
   await expect(isolate).toBeChecked();
   await expect.poll(async () => (await calls(page, 'computer_set_settings')).at(-1)).toEqual({ settings: { isolateAgents: true } });

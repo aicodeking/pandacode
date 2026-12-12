@@ -14,6 +14,9 @@
 /* A switch whose save is in flight: it keeps focus and its knob slide (aria-disabled, not disabled); only it dims. */
 .computer-settings .settings-switch[aria-disabled="true"]{opacity:.7;cursor:progress}
 .computer-activity{margin-top:12px}
+/* Retry after a failed load: its own width, inset like the error line above it (as `.named-connections-list>.ds-btn`). */
+.computer-activity-list>.computer-activity-retry{align-self:flex-start;margin:0 var(--ds-row-pad-x) 6px}
+.computer-activity-log-error{margin:8px 0 0}
 .computer-app-scope{height:18px;margin-inline-start:6px;vertical-align:1px}
 .computer-activity-row>div{align-items:center}
 .computer-activity-text{display:flex;flex-direction:column;min-width:0}
@@ -44,8 +47,7 @@ dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(
 .computer-approval-bundle{margin:-4px 0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);overflow-wrap:anywhere}
 .computer-approval-error{margin:10px 0 0}
 /* Missing Accessibility: the warning tone sits on the leading icon (data-state-tone), the sentence stays body text. */
-/* Stop all sits after the decisions in DOM and on screen: Tab from the parked body reaches Deny first, never this. */
-.computer-approval-stop-row{margin:12px 0 0}
+/* Stop all is last in the footer's DOM (Tab from the parked body reaches Deny first, never this) but shows in its leading slot. */
 .computer-approval-access{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 .computer-approval-access[hidden]{display:none}
 .computer-approval-grant{flex:none;align-self:center;margin-inline-start:auto}
@@ -54,8 +56,11 @@ dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(
 .computer-approval-access>.computer-permission-icon{margin-top:3px}
 .computer-approval-actions{flex-wrap:wrap;justify-content:flex-end}
 /* The widest scope sits apart on the left, quiet, so it is never the reflex click. */
-dialog.computer-approval .computer-approval-always{margin-inline-end:auto;background:transparent;border-color:transparent;box-shadow:none;color:var(--muted)}
-dialog.computer-approval .computer-approval-always:not(:disabled):hover{background:var(--ds-row-hover);color:var(--text)}
+dialog.computer-approval .computer-approval-always{margin-inline-end:auto}
+/* Both are quiet text buttons (tight padding, so the five fit one row at the dialog's width). */
+dialog.computer-approval .computer-approval-actions>:is(.computer-approval-always,.computer-approval-stop-all){padding-inline:6px;background:transparent;border-color:transparent;box-shadow:none;color:var(--muted)}
+dialog.computer-approval :is(.computer-approval-always,.computer-approval-stop-all):not(:disabled):hover{background:var(--ds-row-hover);color:var(--text)}
+dialog.computer-approval .computer-approval-stop-all{order:-1;margin-inline-end:var(--space-2)}
 /* --scrim already carries the light and dark tones; only the blur goes. */
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:none;-webkit-backdrop-filter:none}}
 
@@ -120,8 +125,6 @@ html[data-ready] .computer-busy:not([hidden]){animation:computer-busy-in 160ms v
 .computer-busy-mixed .computer-busy-text{flex:1 1 calc(100% - 24px);white-space:normal}
 .computer-busy-stop{flex:none;min-height:calc(var(--control) - 8px);padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full);
   background:var(--ds-raised);color:var(--text);font:inherit;font-weight:var(--weight-medium);cursor:pointer;transition:background-color 120ms var(--ds-ease-out)}
-/* In the approval dialog it is a plain control, not the chip's pill. */
-.computer-busy-stop.computer-approval-stop-all{border-radius:var(--ds-control-radius)}
 /* A chip that is not a pill (narrow, mixed) has control-radius buttons to match its card corners. */
 :is(.computer-busy-narrow,.computer-busy-mixed) .computer-busy-stop{border-radius:var(--ds-control-radius)}
 .computer-busy-stop:hover:not(:disabled){background:var(--ds-row-hover)}

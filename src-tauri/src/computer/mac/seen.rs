@@ -52,9 +52,17 @@ pub(super) const IDLE: Duration = Duration::from_secs(10 * 60);
 type Map = HashMap<(String, String), Arc<Slot>>;
 static SEEN: Mutex<Option<Map>> = Mutex::new(None);
 static TICK: AtomicU64 = AtomicU64::new(0);
+/// Bumped by `forget_all` under the map's lock: a read that began before (`generation`)
+/// keeps nothing, so a stop's clear is not undone by a read still in flight.
+static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
 fn map() -> std::sync::MutexGuard<'static, Option<Map>> {
     SEEN.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What a read takes as it begins and hands to its stores (`with_new`, `remember`).
+pub(super) fn generation() -> u64 {
+    FORGOTTEN.load(Ordering::SeqCst)
 }
 
 fn key(session: &str, bundle: &str) -> (String, String) {
@@ -63,9 +71,22 @@ fn key(session: &str, bundle: &str) -> (String, String) {
 
 /// `f` on the remembered state of (session, bundle), if any; `touch` counts it as a use.
 pub(super) fn with<R>(session: &str, bundle: &str, touch: bool, f: impl FnOnce(&mut Seen) -> R) -> Option<R> {
+    with_in(&SEEN, &FORGOTTEN, session, bundle, touch, None, f)
+}
+
+/// `with` for a store from a read that began at generation `since`: None, untouched, once
+/// everything was forgotten since.
+pub(super) fn store<R>(session: &str, bundle: &str, since: u64, f: impl FnOnce(&mut Seen) -> R) -> Option<R> {
+    with_in(&SEEN, &FORGOTTEN, session, bundle, false, Some(since), f)
+}
+
+fn with_in<R>(seen: &Mutex<Option<Map>>, forgotten: &AtomicU64, session: &str, bundle: &str, touch: bool, since: Option<u64>, f: impl FnOnce(&mut Seen) -> R) -> Option<R> {
     let now = Instant::now();
     let slot = {
-        let mut map = map();
+        let mut map = seen.lock().unwrap_or_else(|p| p.into_inner());
+        if since.is_some_and(|since| since != forgotten.load(Ordering::SeqCst)) {
+            return None;
+        }
         let map = map.as_mut()?;
         sweep(map, now);
         map.get(&key(session, bundle)).cloned()?
@@ -78,11 +99,21 @@ pub(super) fn with<R>(session: &str, bundle: &str, touch: bool, f: impl FnOnce(&
 }
 
 /// `with`, making the entry (evicting the least recently used past `MAX_SEEN`) when there is
-/// none. The shared map is released before the entry is locked.
-pub(super) fn with_new<R>(session: &str, bundle: &str, f: impl FnOnce(&mut Seen) -> R) -> R {
+/// none. The shared map is released before the entry is locked. A read that began before
+/// everything was forgotten (`since` is not the `generation`) runs `f` on a fresh state that
+/// is not kept: its refs are not remembered.
+pub(super) fn with_new<R>(session: &str, bundle: &str, since: u64, f: impl FnOnce(&mut Seen) -> R) -> R {
+    with_new_in(&SEEN, &FORGOTTEN, session, bundle, since, f)
+}
+
+fn with_new_in<R>(seen: &Mutex<Option<Map>>, forgotten: &AtomicU64, session: &str, bundle: &str, since: u64, f: impl FnOnce(&mut Seen) -> R) -> R {
     let now = Instant::now();
     let slot = {
-        let mut map = map();
+        let mut map = seen.lock().unwrap_or_else(|p| p.into_inner());
+        if since != forgotten.load(Ordering::SeqCst) {
+            drop(map);
+            return f(&mut empty());
+        }
         let map = map.get_or_insert_with(HashMap::new);
         sweep(map, now);
         let first = map.is_empty();
@@ -103,10 +134,14 @@ fn slot_in(map: &mut Map, key: (String, String), cap: usize, now: Instant) -> Ar
     if !map.contains_key(&key) {
         tree::evict_oldest(map, cap, |slot| slot.used.load(Ordering::Relaxed));
     }
-    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), at: Mutex::new(now), seen: Mutex::new(Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None, stale: false }) });
+    let fresh = || Arc::new(Slot { used: AtomicU64::new(0), at: Mutex::new(now), seen: Mutex::new(empty()) });
     let slot = map.entry(key).or_insert_with(fresh).clone();
     use_slot(&slot, now);
     slot
+}
+
+fn empty() -> Seen {
+    Seen { refs: Refs::default(), last: Arc::default(), last_partial: false, areas: HashMap::new(), tree: None, web: None, stale: false }
 }
 
 /// Counts `slot` as used at `now`, for the eviction and the idle sweep.
@@ -162,9 +197,14 @@ pub(super) fn forget_session(session: &str) {
     }
 }
 
-/// Forgets every session's state.
+/// Forgets every session's state, and what any read still in flight would store.
 pub(super) fn forget_all() {
-    map().take();
+    forget_all_in(&SEEN, &FORGOTTEN);
+}
+fn forget_all_in(seen: &Mutex<Option<Map>>, forgotten: &AtomicU64) {
+    let mut map = seen.lock().unwrap_or_else(|p| p.into_inner());
+    forgotten.fetch_add(1, Ordering::SeqCst);
+    map.take();
 }
 
 #[cfg(test)]
@@ -191,7 +231,7 @@ mod tests {
         let first = slot_in(&mut Map::new(), ("a".into(), "app".into()), MAX_SEEN, Instant::now());
         let _held = first.seen.lock().unwrap();
         // Another session's entry and the shared map are free while `a` indexes.
-        with_new("seen-test-b", "app", |seen| seen.last_partial = true);
+        with_new("seen-test-b", "app", generation(), |seen| seen.last_partial = true);
         assert_eq!(with("seen-test-b", "app", false, |seen| seen.last_partial), Some(true));
     }
 
@@ -218,6 +258,20 @@ mod tests {
         assert!(sweep_kept(&mut map, t0 + IDLE / 2), "fresh: kept, keep waking");
         assert!(!sweep_kept(&mut map, t0 + IDLE), "idle: let go, the thread may park");
         assert!(map.is_some_and(|map| map.is_empty()));
+    }
+
+    #[test]
+    fn a_read_in_flight_across_a_stop_keeps_nothing() {
+        let (seen, forgotten) = (Mutex::new(None), AtomicU64::new(0));
+        let since = forgotten.load(Ordering::SeqCst); // the read begins
+        forget_all_in(&seen, &forgotten); // Stop
+        assert!(with_new_in(&seen, &forgotten, "s", "app", since, |seen| !seen.last_partial), "the read still renders, on a fresh state");
+        assert_eq!(with_in(&seen, &forgotten, "s", "app", false, Some(since), |seen| seen.stale = false), None, "its remember stores nothing");
+        assert!(seen.lock().unwrap().as_ref().is_none_or(|map| map.is_empty()), "no slot came back");
+        // A read that begins after the stop is kept as usual.
+        let since = forgotten.load(Ordering::SeqCst);
+        with_new_in(&seen, &forgotten, "s", "app", since, |seen| seen.last_partial = true);
+        assert_eq!(with_in(&seen, &forgotten, "s", "app", false, Some(since), |seen| seen.last_partial), Some(true));
     }
 
     #[test]

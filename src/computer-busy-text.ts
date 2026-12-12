@@ -21,6 +21,8 @@ export function busyText(busy: readonly Busy[]): string {
   if (!first) return '';
   return `${using(first)}${rest.length ? ` and ${rest.length} more ${rest.length === 1 ? 'app' : 'apps'}` : ''}`;
 }
+/** Said after a stop (native `STOPPED_SINCE`), in Settings and in the approval prompt. */
+export const STOP_LATCH_TEXT = 'You stopped computer actions earlier, so Always allow is paused until you turn computer use off and on, or restart PandaCode.';
 /** What Stop does (native `stop_all`: stops every batch and latches `STOPPED_SINCE`, which clears the task grants). */
 export const STOP_HELP = 'Stops every agent’s computer actions now. Apps you set to Always allow will ask again until you turn computer use off and on, or restart PandaCode.';
 /** What Take over does (native `takeover::take_over`: ends the running batches and holds their apps until Hand back). */
@@ -47,4 +49,3 @@ export function busyTitle(busy: readonly Busy[]): string {
   const rest = byApp(busy).slice(1);
   return rest.length ? `${STOP_HELP} Also: ${rest.map(using).join('; ')}.` : STOP_HELP;
 }
-

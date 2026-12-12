@@ -760,3 +760,35 @@ fn editing_a_project_config_file_changes_the_warm_launch_key() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn computer_base() -> ToolHost {
+    ToolHost {
+        tools: vec![json!({"type":"function","name":"pandacode_title","inputSchema":{"type":"object"}})],
+        approval_tools: Default::default(),
+        handler: std::sync::Arc::new(|_, _| Box::pin(async { Ok(json!(null)) })),
+    }
+}
+
+fn computer_tool(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("pandacode_computer_")))
+}
+
+#[test]
+fn an_attended_computer_turn_adopts_its_prewarmed_spare() {
+    let config = crate::providers::tests::config("claude");
+    let (spare, turn) = crate::computer::tools::spare_and_turn_tools(computer_base(), true);
+    assert!(computer_tool(&spare), "the spare lists the computer tools the turn will have");
+    assert_eq!(key(&config, &spare), key(&config, &turn));
+    // Any other tool change still starts cold.
+    let mut other = turn.clone();
+    other.push(json!({"type":"function","name":"pandacode_other"}));
+    assert_ne!(key(&config, &spare), key(&config, &other));
+}
+
+#[test]
+fn an_unattended_turn_has_no_computer_tools_and_never_adopts_a_computer_spare() {
+    let config = crate::providers::tests::config("claude");
+    let (spare, turn) = crate::computer::tools::spare_and_turn_tools(computer_base(), false);
+    assert!(!computer_tool(&turn));
+    assert_ne!(key(&config, &spare), key(&config, &turn));
+}

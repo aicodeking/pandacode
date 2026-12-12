@@ -19,9 +19,15 @@ export async function openApp(page: Page): Promise<void> {
 
 /** Computer use's UI loads after the first paint (main.ts `afterBootPaint`); the busy chip is its last installer. */
 export const computerUiReady = (page: Page) => page.locator('.computer-busy-live').waitFor({ state: 'attached', timeout: BOOT_TIMEOUT });
-/** `openApp`, then waits for computer use's prompts and chip to install (specs that fire their events right away). */
+/** main.ts listens for computer use events (preview flag `__computerUiArmed`); the first one loads the prompts and chip. */
+export const computerUiArmed = (page: Page) => page.waitForFunction(() => (window as any).__computerUiArmed === true, null, { timeout: BOOT_TIMEOUT });
+/** `openApp`, then installs computer use's prompts and chip and waits for them (specs that fire their events right away).
+ *  Computer use is off in the preview, so main.ts would load them only on the first event or when it is turned on:
+ *  the preview seam `__loadComputerUi` loads them with computer use still off. */
 export async function openComputerApp(page: Page): Promise<void> {
   await openApp(page);
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__loadComputerUi());
   await computerUiReady(page);
   // Boot may focus the composer; approval specs expect nothing editable focused so Deny takes focus after the guard.
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());

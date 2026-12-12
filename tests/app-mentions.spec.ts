@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { BOOT_TIMEOUT } from './computer-use-helpers';
+import { BOOT_TIMEOUT, computerUiArmed } from './computer-use-helpers';
 
 const menu = (page: Page) => page.locator('.file-mention-menu:not([aria-hidden="true"])');
 const draft = (page: Page) => page.locator('#app-mention-fixture');
@@ -123,8 +123,8 @@ test('a refused computer_status is not retried on every composer render', async 
   await page.addInitScript(() => Object.defineProperty(window, '__computerFail', { get: () => 'computer_status', set: () => {}, configurable: true }));
   await page.goto('/');
   await expect(page.locator('#prompt')).toBeEnabled({ timeout: BOOT_TIMEOUT });
-  // Computer use's lazy UI reads the status once as it installs (the busy chip is its last installer).
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  // The launch status read runs once main.ts listens for computer use events; refused, it loads no prompts.
+  await computerUiArmed(page);
   await page.waitForTimeout(300);
   await page.evaluate(() => { (window as any).__computerCalls = []; });
   for (let i = 0; i < 5; i++) {

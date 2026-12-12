@@ -32,6 +32,7 @@ pub fn subtree_budget(anchored: usize) -> usize {
 /// nothing notified (`settle::notified` already refuses a list that may have lost some).
 /// `deadline`: the read's whole time, shared with the full read that follows a failed merge.
 pub fn merged_read(session: &str, target: &Target, notified: &[Element], cancelled: &dyn Fn() -> bool, deadline: Instant) -> Option<Read> {
+    let since = super::seen::generation();
     let (bundle, pid) = (&target.app.bundle_id, target.app.pid);
     let armed = super::settle::armed_at(pid)?;
     if super::input::posted_since(armed) && super::may_show_web(bundle, Some(pid)) {
@@ -72,7 +73,7 @@ pub fn merged_read(session: &str, target: &Target, notified: &[Element], cancell
     // A base cut by the element budget or missing a page stays so: the merge read nothing
     // past what it held.
     let shape = super::Shape { partial: false, truncated: base.truncated, outside: base.outside };
-    let read = super::record(session, bundle, &merged, super::DEFAULT_NODES, shape, false, super::Filter::default());
+    let read = super::record_since(session, bundle, &merged, super::DEFAULT_NODES, shape, false, super::Filter::default(), since);
     let tree = Kept(Arc::new(Baseline { root: merged, window: target.window.clone(), frame: target.frame, outside: base.outside, whole, truncated: base.truncated, unknown_page: base.unknown_page }));
     Some(Read { areas, unknown_page: base.unknown_page, tree: Some(tree), ..read })
 }

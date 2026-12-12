@@ -3,8 +3,8 @@ import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { escape, icon, isImeKey } from './dom';
 import { errorText } from './error-text';
-import { STOP_LATCH_TEXT, type ComputerHotkey, type ComputerStatus } from './computer-settings';
-import { STOP_HELP } from './computer-busy-text.ts';
+import type { ComputerHotkey, ComputerStatus } from './computer-settings';
+import { STOP_HELP, STOP_LATCH_TEXT } from './computer-busy-text.ts';
 
 /** `computer-approval` event: an agent's first use of an app this task (docs/computer-use.md). */
 /** `scope`: "view" asks to read the app only (snapshot); "act" (the default for older builds) to use it. */
@@ -50,6 +50,8 @@ export const withDeadline = <T extends { expiresAt?: number }>(request: T, fallb
   ({ ...request, expiresAt: typeof request.expiresAt === 'number' && Number.isFinite(request.expiresAt) ? request.expiresAt : Date.now() + fallbackMs });
 /** Widest scope first as a quiet button on the left; then Deny (focused once the open guard ends), Allow once and the primary task allow. */
 const ALWAYS_HINT = 'In every task. Still asks when you’re away.';
+/** After a stop native still saves the app, but it is used only once computer use is turned back on. */
+const ALWAYS_PAUSED_HINT = 'Saves the app now. It takes effect after you turn computer use off and on, or restart PandaCode.';
 const DECISIONS: { decision: ComputerDecision; label: string; kind: string }[] = [
   { decision: 'always', label: 'Always allow', kind: 'secondary-button computer-approval-always' },
   { decision: 'deny', label: 'Deny', kind: 'secondary-button' },
@@ -93,6 +95,7 @@ function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: Com
   const app = escape(request.app || request.bundleId || 'this app');
   const agent = escape(request.agent?.trim() || 'The agent');
   const view = request.scope === 'view';
+  const hint = request.afterStop ? ALWAYS_PAUSED_HINT : ALWAYS_HINT;
   const can = view ? `It can read windows in ${app}, but not click or type in them.` : `It can read windows in ${app} and click, type and scroll in them, without moving your pointer.`;
   return `<div class="computer-approval-glass" aria-hidden="true"></div>
     <div class="dialog-heading"><h2 id="computer-approval-title">${agent} wants to ${view ? 'read' : 'use'} ${app}</h2></div>
@@ -104,8 +107,7 @@ function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: Com
     ${request.afterStop ? `<p class="computer-approval-paused" id="computer-approval-paused">${STOP_LATCH_TEXT}</p>` : ''}
     ${accessHtml(noAccess)}
     <p class="settings-embed-error computer-approval-error" role="alert" hidden></p>
-    <div class="dialog-footer computer-approval-actions">${DECISIONS.map(({ decision, label, kind }) => `<button type="button" class="${kind}" data-decision="${decision}"${decision === 'always' ? ` data-tip="${ALWAYS_HINT}" aria-description="${ALWAYS_HINT}"` : ''}>${label}</button>`).join('')}</div>
-    <p class="computer-approval-stop-row"><button type="button" class="computer-busy-stop computer-approval-stop-all" aria-describedby="computer-approval-stop-help" data-tip="${STOP_HELP}">Stop all computer actions</button><span id="computer-approval-stop-help" class="sr-only">${STOP_HELP}</span></p>`;
+    <div class="dialog-footer computer-approval-actions">${DECISIONS.map(({ decision, label, kind }) => `<button type="button" class="${kind}" data-decision="${decision}"${decision === 'always' ? ` data-tip="${hint}" aria-description="${hint}"` : ''}>${label}</button>`).join('')}<button type="button" class="secondary-button computer-approval-stop-all" aria-label="Stop all computer actions" aria-describedby="computer-approval-stop-help" data-tip="${STOP_HELP}">Stop all</button><span id="computer-approval-stop-help" class="sr-only">${STOP_HELP}</span></div>`;
 }
 
 /** Listens for `computer-approval` for the app's lifetime and asks one request at a time in its own modal glass

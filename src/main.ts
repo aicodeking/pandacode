@@ -171,7 +171,7 @@ import type { MentionEntry } from './file-mentions';
 import { useComputerTrace } from './tool-trace-summary';
 import { computerTraceReady } from './tool-trace-pandacode-catalog';
 import { holdsComputerCall } from './computer-calls';
-import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, startAppsAvailable } from './app-mentions';
+import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, launchComputerStatus, resetLaunchComputerStatus, setComputerUseOn, startAppsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
 import { bindFileLinkContext, configureFileLinks, isPreviewableFile, refreshFileLinks, type FileLinkContext, type ResolvedFile } from './file-links';
@@ -12229,28 +12229,53 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   afterBootPaint(() => call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   afterBootPaint(ensureDefaultTeam);
   window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
-  // Computer use's UI loads off the startup bundle. Computer tool rows drawn before it registers (generic rows) are drawn again;
-  // the prompts install in this order, as the busy chip observes the handoff dialog.
+  // Computer use's UI loads off the startup bundle. Computer tool rows drawn before they register (generic rows) are drawn again.
   const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
-  // Loaded once the first thread has painted (the installers replay pending prompts from computer_status). Not awaited,
-  // so the jobs queued after it do not wait for the chunk.
-  // Native macOS desktop only: a web-access tab's host never answers computer_status.
-  // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer); the prompts stay Mac-host only.
-  if (!computerUseHost) whenComputerDrawn(() => void import('./tool-trace-computer').then(trace => {
+  // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer, Mac with computer use off).
+  whenComputerDrawn(() => void import('./tool-trace-computer').then(trace => {
     useComputerTrace(trace); renderTranscript(true);
   }).catch(error => console.error('Computer tool rows unavailable.', error)));
-  if (computerUseHost) afterBootPaint(() => { void import('./computer-ui').then(ui => {
-    useComputerTrace(ui.trace);
-    if (computerDrawnEarly()) renderTranscript(true);
-    ui.installComputerApproval(taskTitle);
-    ui.installComputerHandoff(taskTitle);
-    ui.installComputerBusy(notifyError);
-    // The `@` hint's status read joins the installers' one shared computer_status read, then the composer re-renders.
+  // Native macOS desktop only (a web-access tab's host never answers computer_status). After first paint only the `@`
+  // hint's status read runs; the prompts (computer-ui) load when it says computer use or Isolate agents is on, or something is open, or
+  // when a computer use event arrives later. The installers subscribe, then read the status again and replay on top.
+  if (computerUseHost) afterBootPaint(() => {
+    let loading = false;
+    const offs: (() => void)[] = [];
+    const loadUi = () => {
+      if (loading) return;
+      loading = true;
+      offs.splice(0).forEach(off => off());
+      resetLaunchComputerStatus();
+      void import('./computer-ui').then(ui => {
+        useComputerTrace(ui.trace);
+        if (computerDrawnEarly()) renderTranscript(true);
+        // In this order: the busy chip observes the handoff dialog.
+        ui.installComputerApproval(taskTitle);
+        ui.installComputerHandoff(taskTitle);
+        ui.installComputerBusy(notifyError);
+      }).catch(error => {
+        console.error('Computer use UI unavailable.', error);
+        notifyError('Computer use couldn’t load. Restart PandaCode to answer computer use requests.');
+      });
+    };
+    const listening = ['computer-changed', 'computer-approval', 'computer-handoff', 'computer-busy'].map(name =>
+      (subscribe as (name: string, callback: () => void) => Promise<() => void>)(name, loadUi)
+        .then(off => { if (loading) off(); else offs.push(off); }).catch(error => console.warn(`Computer use: ${name} unavailable.`, error)));
+    type LaunchStatus = { enabled?: boolean; isolationActive?: boolean; approvals?: unknown[]; handoffs?: unknown[]; busy?: unknown[]; held?: unknown[] };
+    // Shared with the `@` hint's read (startAppsAvailable). Read once the events above are heard, so anything opened
+    // before then is in the answer, and anything after it loads the UI.
+    // Dev preview seams (tests/computer-use-helpers.ts): armed once the events above are heard; `__loadComputerUi` installs
+    // the prompts with computer use still off. `import.meta.env.DEV` drops them from production builds (tests/bundle.test.mjs).
+    if (import.meta.env.DEV && preview) void Promise.all(listening).then(() => Object.assign(window, { __computerUiArmed: true, __loadComputerUi: loadUi }));
+    void launchComputerStatus<LaunchStatus>(Promise.all(listening)).then(status => {
+      if (loading) return; // An event got there first: the busy installer's own read sets the switch.
+      setComputerUseOn(status?.enabled === true);
+      const open = [status?.approvals, status?.handoffs, status?.busy, status?.held].some(list => Array.isArray(list) && list.length > 0);
+      // Isolate agents works with computer use off: the busy installer keeps its tool-row hint in step.
+      if (status?.enabled === true || status?.isolationActive === true || open) loadUi();
+    }).catch(error => console.warn('Computer use status unavailable.', error));
     startAppsAvailable();
-  }).catch(error => {
-    console.error('Computer use UI unavailable.', error);
-    notifyError('Computer use couldn’t load. Restart PandaCode to answer computer use requests.');
-  }); });
+  });
   // The stop hotkey or the menu bar's Stop computer actions: prompts close on their own, so say it worked.
   afterBootPaint(() => subscribe('computer-stopped' as 'sessions-changed', () => notify('Stopped computer actions. Always-allowed apps will ask again.')));
   // A dropped or lagged event stream may have missed anything: reload the list, the open thread and its queue.

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { prompt, openApp, holdRun, held } from './computer-use-helpers';
+import { prompt, openApp, holdRun, held, computerUiArmed, computerUiReady } from './computer-use-helpers';
 
 test('Steer on an unattended queued entry into a run with computer tools says Not delivered and keeps it queued', async ({ page }) => {
   // Holds the preview run so the task stays running, as tests/message-queue.spec.ts does.
@@ -57,7 +57,7 @@ test('a failed steer native could not queue says it was not delivered and not qu
 test('Send now on an unattended entry into a computer run keeps it queued with the user copy, no stop and no send', async ({ page }) => {
   await holdRun(page);
   // The badge shows only while computer use is on.
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await computerUiArmed(page);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
   await prompt(page).fill('From a schedule');
@@ -120,7 +120,7 @@ test('an unattended queued entry is marked Not from this Mac, with why', async (
   // Computer use off (the preview default): the mark means nothing to the user, so no badge.
   await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1: From a schedule');
   await expect(queue.getByText('Not from this Mac')).toHaveCount(0);
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await computerUiArmed(page);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
   await mark();
@@ -175,8 +175,10 @@ test('a user-typed steer that fails is queued again attended, even in a run an u
 
 test('computer_act rows name hold, mouse_down, mouse_up, a path drag and back/forward clicks', async ({ page }) => {
   await openApp(page);
-  // The rows register when computer use's lazy UI loads, after the first paint.
-  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  // The rows register when computer use's lazy UI loads: here once computer use is turned on.
+  await computerUiArmed(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  await computerUiReady(page);
   const rows = await page.evaluate(async () => {
     const { pandacodeTrace } = await import('/src/tool-trace-pandacode.ts' as string);
     const act = (step: Record<string, unknown>) => { const t = pandacodeTrace('computer_act', { app: 'Figma', actions: [step] }, '', false); return `${t.verb} ${t.object}`.trim(); };
@@ -231,10 +233,11 @@ test('a computer row drawn before the lazy computer UI loads is drawn again as a
 messages['session-1'].push({ id: 99001, sessionId: 'session-1', role: 'tool', createdAt: Date.now(), content: encodeTool({ id: 'held-act', name: 'pandacode_computer_act', status: 'completed', input: JSON.stringify({ app: 'Figma', actions: [{ type: 'click', ref: 'e5' }] }), output: '{"ok":true}' }) });
 ` });
   });
-  // Hold computer use's lazy chunk: until it registers, the row reads as a generic PandaCode tool.
+  // Hold the computer rows' lazy chunk (computer use is off, so only the drawn row asks for it): until it registers,
+  // the row reads as a generic PandaCode tool.
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
-  await page.route('**/src/computer-ui.ts*', async route => { await held; await route.continue(); });
+  await page.route('**/src/tool-trace-computer.ts*', async route => { await held; await route.continue(); });
   await openApp(page);
   const card = page.locator('[data-tool-name="pandacode_computer_act"]'), row = card.locator('> summary');
   await expect(card).toHaveCount(1);

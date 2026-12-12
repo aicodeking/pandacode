@@ -47,3 +47,5 @@ export function launchComputerStatus<T>(listening: Promise<unknown> = Promise.re
     .then(() => call<T>('computer_status', {}));
   return launchRead as Promise<T>;
 }
+/** The next `launchComputerStatus` makes a fresh read: for installers that load after the launch read answered. */
+export function resetLaunchComputerStatus(): void { launchRead = undefined; gates = []; }
