@@ -176,12 +176,12 @@ embedded editor engine.
   Ask first lock, require one of 12 prompting harnesses and block Agent Teams and worker
   dispatch. See [PandaOS](docs/pandaos.md).
 - **Local VMs and cloud sandboxes.** Headless macOS/Linux VMs on Apple silicon (Tart),
-  and Daytona, Docker, DigitalOcean, Vultr, Hetzner, RunPod, Cloudflare, AWS and Google
-  Colab machines that agents can drive.
+  and Daytona, Docker, DigitalOcean, Vultr, Hetzner, RunPod, Vast.ai, Cloudflare, AWS and
+  Google Colab machines that agents can drive.
 - **Cloud agents.** Pick a cloud provider in a New task's **Run on** menu and the
   agent runs on a machine in your own account (Daytona, Docker, DigitalOcean, Vultr,
-  Hetzner, RunPod, Cloudflare, AWS, Google Cloud, Google Colab, E2B, Modal, Vercel Sandbox,
-  CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, boat, InstaBox). PandaCode
+  Hetzner, RunPod, Vast.ai, Cloudflare, AWS, Google Cloud, Google Colab, E2B, Modal, Vercel
+  Sandbox, CodeSandbox, Runloop, Blaxel, Tensorlake, Freestyle, boat, InstaBox). PandaCode
   installs the harness there, copies your login, and keeps the run going while your
   laptop sleeps; changes come back to a local worktree. See
   [cloud agents](docs/cloud-agents.md).
