@@ -448,3 +448,88 @@ test('reduced motion leaves no card animations', async ({ page }) => {
   await expect(page.locator('#stream-region .turn-card')).toHaveCount(0, { timeout: 8000 });
   expect(await animations()).toBe(0);
 });
+
+test('a same-turn redraw keeps the painted live reply on screen, even while the reader types', async ({ page }) => {
+  const errors = await open(page);
+  await liveEvent(page, step('one', 'running'));
+  // The preview's own task runs too, so it takes the steer (preview.ts steer_task).
+  await page.evaluate(() => (window as any).__previewSetStatus(document.querySelector<HTMLElement>('.task-item.selected')!.dataset.id, 'running'));
+  const reply = Array.from({ length: 60 }, (_, i) => `## Part ${i}\n\nParagraph ${i} with **bold** words and \`code\` that keep the reply long.`).join('\n\n');
+  expect(reply.length).toBeGreaterThan(4096);
+  await liveEvent(page, { kind: 'text', text: reply });
+  const text = page.locator('#stream-region .turn-card-reply .live-text');
+  await expect(text.locator('h2').last()).toHaveText('Part 59');
+  // Queue a message, then keep typing: Steer (below) redraws the whole transcript mid-turn (renderTranscript).
+  const prompt = page.locator('#prompt');
+  await prompt.fill('Also check the tests');
+  await prompt.press('Enter');
+  const steer = page.getByRole('button', { name: 'Steer now: Also check the tests' });
+  await expect(steer).toBeVisible();
+  await prompt.pressSequentially('Still typ');
+  // Wait for the visible Markdown tail to paint, then sample through the new bubble and two more paints.
+  const frames = await page.evaluate(async () => {
+    const afterPaint = () => new Promise<void>(resolve => requestAnimationFrame(() => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+      channel.port2.postMessage(0);
+    }));
+    await afterPaint();
+    const transcript = document.querySelector<HTMLElement>('#transcript')!;
+    const replySelector = '#stream-region .turn-card-reply .live-text';
+    const before = transcript.querySelector(replySelector);
+    const sample = () => {
+      const now = transcript.querySelector(replySelector);
+      const heading = now?.querySelector('h2:last-of-type');
+      const paragraph = now?.querySelector('p:last-of-type');
+      const viewport = transcript.getBoundingClientRect();
+      const inView = (element: Element | null | undefined) => {
+        const rect = element?.getBoundingClientRect();
+        return Boolean(rect && rect.height > 0 && rect.top >= viewport.top && rect.bottom <= viewport.bottom);
+      };
+      return {
+        steerAppeared: [...transcript.querySelectorAll('.user-message')].at(-1)?.textContent?.includes('Also check the tests') ?? false,
+        sameReply: now !== null && now === before,
+        markdown: now?.classList.contains('markdown') ?? false,
+        heading: heading?.textContent,
+        paragraph: paragraph?.textContent,
+        bold: paragraph?.querySelector('strong')?.textContent,
+        code: paragraph?.querySelector('code')?.textContent,
+        tailInView: inView(heading) && inView(paragraph),
+      };
+    };
+    const rows = [sample()];
+    document.querySelector<HTMLButtonElement>('[aria-label="Steer now: Also check the tests"]')!.click();
+    const deadline = performance.now() + 5000;
+    let afterSteer = 0;
+    do {
+      await afterPaint();
+      const frame = sample();
+      rows.push(frame);
+      afterSteer = frame.steerAppeared ? afterSteer + 1 : 0;
+    } while (afterSteer < 3 && performance.now() < deadline);
+    return { rows, afterSteer };
+  });
+  expect(frames.rows[0].steerAppeared).toBe(false);
+  expect(frames.afterSteer, 'The new Steer bubble should appear and stay through two more paints').toBe(3);
+  for (const [index, frame] of frames.rows.entries()) {
+    expect(frame, `Paint sample ${index}`).toMatchObject({
+      sameReply: true,
+      markdown: true,
+      heading: 'Part 59',
+      paragraph: 'Paragraph 59 with bold words and code that keep the reply long.',
+      bold: 'bold',
+      code: 'code',
+      tailInView: true,
+    });
+  }
+  await expect(page.locator('#transcript .user-message').last()).toContainText('Also check the tests');
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toHaveValue('Still typ');
+  // The kept reply goes on streaming.
+  await liveEvent(page, { kind: 'text', text: '\n\n## Part 60\n\nThe newest paragraph.' });
+  await expect(text.locator('h2').last()).toHaveText('Part 60');
+  await expect(text).toContainText('The newest paragraph.');
+  await prompt.pressSequentially('ing');
+  await expect(prompt).toHaveValue('Still typing');
+  expect(errors).toEqual([]);
+});

@@ -3718,6 +3718,7 @@ function drawTranscript(preservePosition: boolean): void {
   }
   notePaneSession(s.id);
   releaseTranscriptHold(transcript, true);
+  const heldReply = liveReplyToKeep(liveRegion, s.id);
   unobserveStreamThought(liveRegion);
   const showTaskPage = (html: string) => {
     transcript.innerHTML = html;
@@ -3786,7 +3787,8 @@ function drawTranscript(preservePosition: boolean): void {
   const seed = pageIn && rowsSeed?.sessionId === s.id && (rowsSeed.first === null || ids.some(list => list.includes(rowsSeed!.first!))) ? rowsSeed.first : undefined;
   if (pageIn || rowsSeed?.sessionId !== s.id) rowsSeed = undefined;
   const from = bot ? 0 : windowStart(ids, intact ? rowsView.first : seed), env = markupEnv(s.id, Boolean(bot));
-  const { rows: drawn, added } = drawRows(transcript, intact && !bot ? rowsView.rows : left?.rows ?? [], saved.slice(from).map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)), `${emptyHtml}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div>${bot ? '<div id="team-progress-host" class="turn-changes-row" hidden></div>' : ''}`);
+  const { rows: drawn, added: drawnAdded } = drawRows(transcript, intact && !bot ? rowsView.rows : left?.rows ?? [], saved.slice(from).map(turn => savedTurnHtml(turn, s.id, Boolean(bot), env)), `${emptyHtml}${earlier ? turnLeadHtml(earlier) : ''}<div id="stream-region"></div>${bot ? '<div id="team-progress-host" class="turn-changes-row" hidden></div>' : ''}`);
+  const added = heldReply && running && !bot ? keepLiveRegion(transcript, drawnAdded, heldReply) : drawnAdded;
   transcriptTailSpacer(transcript);
   tagDesignOwner(transcript, s);
   if (left) tagTranscriptRows(transcript.children, s);
@@ -3837,6 +3839,38 @@ const handoffTop = (top: number, liveTop: number): number =>
 const wakeOpenTraces = new Set<string>();
 /** Formatted rows renderTranscript just took down, for the live card's earlier rows to reuse. */
 let reusableMarkdown: Map<string, HTMLElement> | undefined;
+/** Live regions a redraw put back with their painted reply, for paintStream to rebuild around it (graftLiveReply). */
+const heldReplies = new WeakMap<HTMLElement, StreamParts>();
+/** The open thread's painted live reply, when a redraw of the same running turn can keep it: a fresh `.live-text`
+ *  formats again from empty over several frames (fewer while typing), blanking a long reply meanwhile. */
+function liveReplyToKeep(region: HTMLElement | null, sessionId: string): StreamParts | undefined {
+  const parts = region?.dataset.sessionId === sessionId ? streamParts.get(region) : undefined, current = state.streams.get(sessionId);
+  if (!region || !parts?.card || !current || finishingStreams.has(sessionId) || wakeHolds.has(sessionId) || !transcriptVisible()) return undefined;
+  const { painted } = parts;
+  return !parts.message.hidden && painted?.stream === current && painted.seq === current.liveMsgSeq
+    && parts.activity.dataset.turnKey === current.turnKey && parts.card.contains(parts.output) ? parts : undefined;
+}
+/** Puts the live region back in place of the empty one drawRows appended; paintStream rebuilds it around the reply. */
+function keepLiveRegion(transcript: HTMLElement, added: ChildNode[], held: StreamParts): ChildNode[] {
+  const fresh = transcript.querySelector<HTMLElement>(':scope > #stream-region'), region = held.card?.parentElement;
+  if (!fresh || !region || region.id !== 'stream-region') return added;
+  fresh.replaceWith(region);
+  heldReplies.set(region, held);
+  return added.map(node => node === fresh ? region : node);
+}
+/** Draws a kept live region afresh except for its reply: the reply, its card and the region stay the same elements,
+ *  since streaming-markdown watches that ancestor path, and keep the formatted text on screen. */
+function graftLiveReply(region: HTMLElement, html: string, held: StreamParts): boolean {
+  const next = document.createElement('template'); next.innerHTML = html;
+  const card = next.content.firstElementChild, reply = card?.querySelector(':scope > .turn-card-reply');
+  const kept = held.card?.querySelector(':scope > .turn-card-reply');
+  if (!card?.matches('.turn-card.is-live') || !reply || !kept || held.card?.parentElement !== region) return false;
+  reply.replaceWith(kept);
+  held.card.replaceChildren(...card.childNodes);
+  card.replaceWith(held.card);
+  region.replaceChildren(next.content);
+  return true;
+}
 function handOffCard(transcript: HTMLElement, shown: Set<string | undefined>, live: DOMRect, pinned: boolean, traceOpen: boolean, focus?: string, reopened = false, hadFoot = false): void {
   const card = [...transcript.querySelectorAll<HTMLElement>('[data-turn-card]')].at(-1);
   if (!card || shown.has(card.dataset.turnCard)) return;
@@ -4221,14 +4255,20 @@ function paintStream(region: HTMLElement, sessionId: string, transcript: HTMLEle
     // Bot threads and the side panel keep their chat rows; every other turn streams into its card (turn-card.ts).
     const switches = captureAccountSwitches(region);
     unobserveStreamThought(region);
-    region.innerHTML = (!main || botForThread() ? thinkingHtml + trace() + liveMessageHtml + '<div class="live-errors thread-errors"></div>'
+    const html = (!main || botForThread() ? thinkingHtml + trace() + liveMessageHtml + '<div class="live-errors thread-errors"></div>'
       : `<section class="turn-card is-live">${trace(timeHtml(Date.now() - workStart(current), true), earlier?.activity.length ? liveEarlierFold(earlier, current.earlier!.tools) : '')}${thinkingHtml}${replyHtml(SKELETON_HTML + liveMessageHtml, current.turnKey, '', true)}${earlier ? workerSlot(earlier, sessionId) + cardErrorsHtml(earlier, sessionId) + dismissedNoteHtml(earlier) : ''}<div id="team-progress-host" hidden></div><div class="live-errors thread-errors turn-card-errors"></div>${earlier ? cardFootHtml(sessionId, earlierChangeSets(earlier)) : ''}</section>${earlier ? notesHtml(earlier, shownThread()) : ''}`) + '<div class="live-account-switches"></div><div class="live-approvals"></div><div class="live-inputs"></div>';
+    // A same-turn redraw (renderTranscript) keeps the reply already painted, its Markdown included.
+    const held = heldReplies.get(region); heldReplies.delete(region);
+    const keep = held && main && !finishing && !botForThread() && held.painted?.stream === current && held.painted.seq === current.liveMsgSeq
+      && held.activity.dataset.turnKey === current.turnKey && graftLiveReply(region, html, held);
+    if (!keep) region.innerHTML = html;
     paintAccountSwitches(region.querySelector<HTMLElement>('.live-account-switches')!, current.accountSwitches);
     restoreAccountSwitches(region, switches);
     if (earlier) paintSavedMarkdown(region, state.messages, reusableMarkdown ?? new Map(), context, followTranscript);
     watchReplies(region);
     region.dataset.sessionId = sessionId; region.dataset.revision = '-1';
     streamParts.set(region, parts = queryStreamParts(region));
+    if (keep) parts.painted = held.painted;
     thinkingResize.observe(parts.thought);
     if (main) refreshTeamProgress();
   }
@@ -8886,6 +8926,8 @@ async function showInspectorViews(anchor: HTMLElement): Promise<void> {
 }
 /** One Changes view lives while the Changes tab shows the same checkout, so folds, scroll and loaded diffs survive refreshes. */
 let changesView: ChangesView | undefined, changesViewKey = '';
+/** The workspace whose file explorer drawInspector last mounted: a refresh of that same workspace keeps it on screen. */
+let filesViewKey = '';
 function disposeChangesView(): void { changesView?.dispose(); changesView = undefined; changesViewKey = ''; }
 /* The Changes view (and its stylesheet) loads with the first inspector that shows it, not with the window. */
 let changesModule: typeof import('./changes-view') | undefined, changesModuleLoad: Promise<void> | undefined;
@@ -9064,6 +9106,9 @@ function drawInspector(): void {
   if (state.inspectorTab === 'search' && !state.selectedKind) { searchPanel.show(target); return; }
   // A refresh keeps the mounted Changes view on screen until the new status arrives.
   if (state.inspectorLoading && changesView) return;
+  // So does a refresh of the files it shows: the tree morphs once the listing arrives.
+  const filesKey = `${workspaceKey()}\0${workspacePath()}`;
+  if (state.inspectorLoading && state.inspectorTab === 'files' && !state.selectedKind && filesViewKey === filesKey && target.querySelector(':scope>.file-explorer')) return;
   if (state.inspectorLoading) { target.innerHTML = `<div class="inspector-empty" role="status">${icon('refresh')}<p>${state.inspectorTab === 'changes' ? 'Loading changes…' : 'Loading files…'}</p></div>`; return; }
   const loadError = state.inspectorTab === 'changes' ? state.gitError : state.filesError;
   if (loadError) {
@@ -9092,6 +9137,7 @@ function drawInspector(): void {
     // Morphed once the tree is up, so a folder's chevron survives to turn.
     const tree = `<section class="file-explorer" aria-label="File explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(projectTitle(project()))}</span><div class="file-explorer-tools">${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div></section>`;
     if (target.querySelector(':scope>.file-explorer')) morph(target, tree, 6); else target.innerHTML = tree;
+    filesViewKey = filesKey;
     return;
   }
   if (state.jj?.isRepo && !state.jj.colocated) {

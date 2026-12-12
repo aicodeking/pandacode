@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const window = globalThis.window = new EventTarget();
@@ -617,6 +619,7 @@ test('transcript replacements transfer visibility and release the old thread fai
       $: () => transcript, state, captureTools: () => new Map(), captureToolGroups: () => [],
       captureTurns: () => [], captureChangeCards: () => new Map(), captureAccountSwitches: () => [],
       readingTranscriptTool: () => false, releaseTranscriptHold() {}, unobserveStreamThought() {},
+      liveReplyToKeep: () => undefined,
       botThread: { noteThread() {}, welcomeHtml: () => 'bot welcome', decorateTranscript() {} },
       projectsListed: scenario.projectsListed ?? true, project: () => ({}), icon: () => '',
       newTaskView: () => true, botForThread: () => scenario.bot, isRunning: () => false,
@@ -1078,4 +1081,19 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   assertRuntimeLabels('1m 8s');
   harness.shedThreadMemory(true);
   assert.equal(harness.stateFlags.workTimerParked, false, 'open streaming thread stays unparked');
+});
+
+test('native code never forces WebKit process suspension or re-arms it with a helper web view', async () => {
+  // A forced suspension makes WebKit hide the page until its next update: a blank window frame.
+  const { readdir } = await import('node:fs/promises');
+  const root = fileURLToPath(new URL('../src-tauri/src/', import.meta.url));
+  const files = (await readdir(root, { recursive: true })).filter(file => file.endsWith('.rs'));
+  assert.ok(files.includes(join('memory_release', 'macos.rs')), 'scans the idle memory release');
+  const suspension = /_processWillSuspend|_processDidResume/;
+  const helper = /_doAfterActivityStateUpdate|_setRelatedWebView/;
+  const hits = files.filter(file => {
+    const source = readFileSync(join(root, file), 'utf8');
+    return suspension.test(source) || (file.startsWith(`memory_release${sep}`) && helper.test(source));
+  });
+  assert.deepEqual(hits, []);
 });

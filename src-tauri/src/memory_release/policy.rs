@@ -8,8 +8,7 @@ mod attempt;
 mod pace;
 
 pub(super) use attempt::{
-    combine, evict_label, pool_gc_allowed, release_method, release_scope, reserve_helper, run_attempt, view_can_release, Outcome,
-    ReleaseMethod, Skip,
+    combine, pool_gc_allowed, release_method, release_scope, run_attempt, view_can_release, Outcome, ReleaseMethod, Skip,
 };
 #[cfg(test)]
 use attempt::hold_reason;
@@ -48,12 +47,6 @@ const MAX_BACKOFF_SHIFT: u32 = 3;
 /// that never passes the HID system (Screen Sharing, text expanders, Switch Control). Pointer
 /// moves count in neither.
 const TYPING_WITHIN: Duration = Duration::from_secs(2);
-/// How long a release waits for the helper web view's activity-state update after attaching it.
-/// A minimised or occluded window may never deliver it; the helper is then detached and the
-/// all-views release falls back to JavaScript GC. Main-only releases stay armed for a retry.
-/// Shorter than `MAIN_WAIT`, so the watcher never withdraws it first.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) const HELPER_WAIT: Duration = Duration::from_secs(1);
 /// The longest page input age a report may carry; older input is as good as none.
 const MAX_INPUT_AGE_MS: f64 = 86_400_000.0;
 /// Bounds on a report: more ids than any window shows, or longer ids than PandaCode makes, are refused.
@@ -355,10 +348,6 @@ pub(super) struct Policy {
     output_sequence: u64,
     /// Output arrived since launch or since the last completed release (`ran`).
     unreleased_output: bool,
-    /// An all-views release could only run the JavaScript GC because the view was occluded, so
-    /// WebKit's suspension release is still owed: one more release once the page is visible again.
-    suspend_owed: bool,
-    unavailable: bool,
     armed: bool,
     quiet_since: Option<Instant>,
     finished_turn: bool,
@@ -384,9 +373,6 @@ impl Policy {
         signals: Signals,
         finished_at: Option<Instant>,
     ) -> Decision {
-        if self.unavailable {
-            return Decision::NotArmed;
-        }
         let new_output = signals.output_sequence != self.output_sequence;
         if new_output {
             self.output_sequence = signals.output_sequence;
@@ -422,11 +408,6 @@ impl Policy {
         }
         self.was_streaming = signals.streaming;
         if switched_after_output || hid_after_output || (became_visible && self.unreleased_output) {
-            self.armed = true;
-        }
-        // A suspension owed from a GC-only release on an occluded view is paid once the page is
-        // visible again: one all-views release through the normal quiet and input gates.
-        if became_visible && self.suspend_owed {
             self.armed = true;
         }
         // Never fire a release on an occluded window when no output arrived since the last release.
@@ -527,21 +508,14 @@ impl Policy {
         self.last_release = Some((now, decision));
     }
 
-    /// Missing SPI is permanent: nothing output could arm is left, so output stops waking the
-    /// watcher too. Shutdown and an all-views release that found nothing new on an occluded view
-    /// disarm without retrying; a suspension still owed survives that, to be paid once visible.
-    /// Every other skip, including a main-only release that found its view occluded, counts as a
-    /// failed attempt and retries with capped backoff until a genuine state change starts another
-    /// episode: a covered window must not cost a shed and a main-thread round trip every few
-    /// seconds for as long as the stream lasts.
+    /// Shutdown and an all-views release that found nothing new on an occluded view disarm without
+    /// retrying. Every other skip, including a main-only release that found its view occluded,
+    /// counts as a failed attempt and retries with capped backoff until a genuine state change
+    /// starts another episode: a covered window must not cost a shed and a main-thread round trip
+    /// every few seconds for as long as the stream lasts.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn finish_attempt(&mut self, now: Instant, decision: Decision, outcome: Outcome, released_sequence: u64) -> Pace {
         match outcome {
-            Outcome::Skipped(Skip::NoSpi) => {
-                self.unavailable = true;
-                WAKE.mute_output();
-                return Pace::UntilWoken;
-            }
             Outcome::Skipped(Skip::Shutdown) => return Pace::UntilWoken,
             Outcome::Skipped(Skip::Occluded) if decision != Decision::ReleaseBackground => {
                 self.armed = false;
@@ -554,8 +528,6 @@ impl Policy {
             _ => {}
         }
         if outcome.ran() {
-            // The GC released what the output added, but only a visible view can run the suspension.
-            self.suspend_owed = outcome == Outcome::RanGcOccluded;
             self.ran(now, decision, released_sequence);
         } else {
             self.failed_attempts = (self.failed_attempts + 1).min(MAX_ATTEMPTS);
