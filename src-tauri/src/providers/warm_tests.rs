@@ -76,6 +76,24 @@ fn a_warm_agent_is_used_only_for_the_exact_launch_it_was_started_for() {
 }
 
 #[test]
+fn the_claude_settings_a_launch_carries_key_a_warm_spare() {
+    let base = crate::providers::tests::config("claude");
+    let none = std::collections::BTreeSet::new();
+    let mut fast = base.clone();
+    fast.codex_settings = Some(json!({"serviceTier": "fast"}));
+    assert_ne!(
+        key_with_disabled(&base, &[], "", &none, &[], None),
+        key_with_disabled(&fast, &[], "", &none, &[], None)
+    );
+    // The opt-in changes the same value, so the next turn starts cold.
+    assert_eq!(super::super::claude_settings(&base, false), None);
+    assert_eq!(
+        super::super::claude_settings(&base, true).as_deref().map(|text| serde_json::from_str::<Value>(text).unwrap()),
+        Some(json!({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}}))
+    );
+}
+
+#[test]
 fn toggling_colab_mcp_starts_the_next_turn_cold() {
     let config = crate::providers::tests::config("claude");
     let none = std::collections::BTreeSet::new();

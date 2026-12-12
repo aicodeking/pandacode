@@ -265,6 +265,8 @@ fn key_with_disabled(
     stdio: &[mcp_host::Stdio],
     executable: Option<(&Path, Option<cli_versions::BinaryStamp>)>,
 ) -> String {
+    // The `--settings` value the launch carries: the opt-in changes it, so the next turn starts cold.
+    let settings = super::claude_settings(config, crate::provider_settings::claude_code_mode());
     json!({
         "namedConnection": connection,
         "provider": config.provider, "model": config.model, "effort": config.reasoning_effort,
@@ -273,6 +275,7 @@ fn key_with_disabled(
         // Claude's fast mode rides `--settings` on the command line.
         "serviceTier": config.codex_settings.as_ref().map(|settings| settings["serviceTier"].clone()),
         "disabledSkills": disabled,
+        "launchSettings": settings,
         // The login a process starts with (API key or subscription) is fixed at spawn.
         "connection": format!("{:?}", crate::provider_settings::claude_connection_mode()),
         // A saved environment variable change starts the next turn cold.
