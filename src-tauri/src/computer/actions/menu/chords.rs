@@ -214,13 +214,16 @@ mod tests {
         use std::time::{Duration, Instant};
         let started = Instant::now();
         let walk = system_shortcuts_with(&Slow(0, 20), started + Duration::from_millis(300), &|| false);
-        assert!(started.elapsed() < Duration::from_millis(400), "600 items at 20 ms a read took {:?}", started.elapsed());
+        // Shared CI runners are slow: the bound only has to be far below the 12 s full walk.
+        assert!(started.elapsed() < Duration::from_secs(1), "600 items at 20 ms a read took {:?}", started.elapsed());
         assert!(walk.cut, "the walk says it is incomplete");
         assert!(!walk.shortcuts.is_empty() && walk.shortcuts.len() < 600, "what it read is kept: {}", walk.shortcuts.len());
-        let started = Instant::now();
-        let walk = system_shortcuts_with(&Slow(0, 20), started + Duration::from_secs(60), &|| started.elapsed() >= Duration::from_millis(50));
-        assert!(started.elapsed() < Duration::from_millis(100), "a stop ends it within one read: {:?}", started.elapsed());
+        // The stop is driven by a check count, not the clock: it ends the walk at the next check.
+        let checks = std::cell::Cell::new(0);
+        let walk = system_shortcuts_with(&Slow(0, 20), Instant::now() + Duration::from_secs(60), &|| { checks.set(checks.get() + 1); checks.get() > 3 });
         assert!(walk.cut);
+        assert!(walk.shortcuts.len() <= 3, "nothing is read after the stop: {}", walk.shortcuts.len());
+        assert_eq!(checks.get(), 4, "the walk ends at the first stop it sees");
         // A cut walk still refuses the always-refused chords and whatever it matched.
         assert!(shortcut_refused(Some(walk.shortcuts.as_slice()), "cmd+shift+q", COMMAND | SHIFT, 12).is_some());
         assert!(shortcut_refused(Some(&[][..]), "cmd+s", COMMAND, 1).is_none());

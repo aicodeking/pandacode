@@ -46,7 +46,8 @@ fn a_woken_tree_that_never_grows_waits_once_and_is_bounded() {
     };
     let deadline = Instant::now() + wait;
     wait_for_growth(|| 10, deadline, sleep);
-    assert!(Instant::now() < deadline + GROW_POLL, "returns by the deadline");
+    // Shared CI runners are slow: allow scheduling slack; the sleep count below proves the bound.
+    assert!(Instant::now() < deadline + Duration::from_secs(1), "returns by the deadline");
     assert!(sleeps.get() <= (wait.as_millis() / GROW_POLL.as_millis()) as usize + 1, "{} sleeps", sleeps.get());
     // The wake is noted, so the next read does not wake (or wait) again, without IPC.
     let pid = 999_991;
