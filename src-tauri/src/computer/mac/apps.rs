@@ -206,22 +206,48 @@ pub fn installed_bundle(query: &str) -> Option<(String, String)> {
 }
 
 /// Start an app in the background (`open -g`: no activation; with `hidden`, `-j` also hides
-/// it) and wait until it runs.
-pub fn launch(bundle: &str, hidden: bool) -> Result<App, String> {
+/// it) and wait until it runs. `stopped` (why the call must stop, once it must) is asked
+/// while `open` runs and on every poll after: a stop ends the launch as not done.
+pub fn launch_until(bundle: &str, hidden: bool, stopped: &dyn Fn() -> Option<&'static str>) -> Result<App, String> {
     let mut command = Command::new("/usr/bin/open");
     command.args(if hidden { &["-g", "-j", "-b"][..] } else { &["-g", "-b"][..] }).arg(bundle);
-    let output = crate::workspace::run_process(command, "open", 64 * 1024, Duration::from_secs(20))?;
+    let running = || stopped().map_or(Ok(()), |why| Err(why.to_string()));
+    let output = crate::workspace::run_process_with_input_until(command, "open", 64 * 1024, Instant::now() + OPEN_CAP, None, &running);
+    if let Some(why) = stopped() {
+        return Err(crate::computer::activity::Failure::not_done(why).message);
+    }
+    let output = output.map_err(String::from)?;
     if !output.status.success() {
         return Err(format!("Could not launch {bundle}: {}", String::from_utf8_lossy(&output.stderr.bytes).trim()));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(app) = find_exact(bundle) {
-            return Ok(app);
+    wait_running(|| find_exact(bundle), Instant::now() + RUNNING_CAP, stopped, std::thread::sleep).ok_or_else(|| format!("{bundle} did not start within 10 seconds."))?
+}
+
+/// `launch_until` that only its caps stop (the eval runner).
+#[cfg(test)]
+pub fn launch(bundle: &str, hidden: bool) -> Result<App, String> {
+    launch_until(bundle, hidden, &|| None)
+}
+
+const OPEN_CAP: Duration = Duration::from_secs(20);
+const RUNNING_CAP: Duration = Duration::from_secs(10);
+const RUNNING_POLL: Duration = Duration::from_millis(100);
+
+/// Polls `find` every `RUNNING_POLL` until it finds the app (Some(Ok)), a stop (Some(Err),
+/// not done for its reason) or `deadline` (None).
+fn wait_running<T>(find: impl Fn() -> Option<T>, deadline: Instant, stopped: &dyn Fn() -> Option<&'static str>, mut sleep: impl FnMut(Duration)) -> Option<Result<T, String>> {
+    loop {
+        if let Some(why) = stopped() {
+            return Some(Err(crate::computer::activity::Failure::not_done(why).message));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if let Some(found) = find() {
+            return Some(Ok(found));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        sleep(RUNNING_POLL);
     }
-    Err(format!("{bundle} did not start within 10 seconds."))
 }
 
 /// Marker types (nspasteboard.org): concealed and transient items are secrets or one-shot
@@ -384,10 +410,24 @@ fn still_ours(now: isize, ours: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, targetable_accessory, App, NSApplicationActivationPolicy};
+    use super::{pick, targetable_accessory, wait_running, App, NSApplicationActivationPolicy};
 
     fn named(name: &str, bundle_id: &str) -> App {
         App { name: name.into(), bundle_id: bundle_id.into(), pid: 1, active: false, hidden: false }
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_launched_app() {
+        let polls = std::cell::Cell::new(0);
+        let stopped = || (polls.get() >= 3).then_some("stopped by the user.");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let waited = wait_running(|| None::<App>, deadline, &stopped, |_| polls.set(polls.get() + 1));
+        assert_eq!(waited.map(|r| r.map(|a| a.pid)), Some(Err("Not done: stopped by the user.".to_string())));
+        assert_eq!(polls.get(), 3, "the stop is seen on the first poll after it");
+        let found = wait_running(|| Some(7), deadline, &|| None, |_| panic!("found at once: no sleep"));
+        assert_eq!(found, Some(Ok(7)));
+        let past = std::time::Instant::now();
+        assert_eq!(wait_running(|| None::<i32>, past, &|| None, |_| panic!("past the deadline: no sleep")), None);
     }
 
     #[test]

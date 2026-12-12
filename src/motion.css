@@ -117,7 +117,7 @@ html[data-window-inactive] :is(.task-indicator,.thinking-dots,.turn-card-skeleto
   .team-progress-spinner,.agents-dock-trigger>.icon,.agents-dock-orb .icon,.action-dock [data-action="run-project"]>.icon,.usage-refresh>.icon,
   .cp-dot,.cp-icon>.icon,.council-glyph,.council-switch,.council-pulse,.support-spinner,.architect-glyph-pulse,.bots-dot,.account-pool-pulse,
   .gh-ghost,.gh-stage,.pull-actions .icon,.pull-check-icon>.icon,.lineage-spinner,.bot-row-skeleton,.bot-badge i,.subagent-state,
-  :is(.new-task-button,.new-chat-button,.welcome .primary-button)>.icon,[data-sm-toggle],.skill-row-skeleton,.board-running,.voice-dot,.web-conn-dot),
+  :is(.new-task-button,.new-chat-button,.welcome .primary-button)>.icon,[data-sm-toggle],.skill-row-skeleton,.board-running,.voice-dot,.web-conn-dot,.computer-handoff-chip-dot),
 html[data-window-inactive] :is(.bots-ring,.gh-status,.pp-thumb,.task-indicator.running)::before,html[data-window-inactive] .saver-switch::after{animation-play-state:paused!important}
 /* Compositing layers. Every composited layer is flushed to the GPU process on each commit, a keystroke's included, so
    a surface that is not on screen holds none. The voice waveform (voice-wave-canvas.ts, voice-dictation.css) is a 2D

@@ -201,10 +201,12 @@ impl Run<'_> {
 
     /// The paste itself, under the clipboard lock: save, write, ⌘V, hold, restore.
     fn paste_held(&self, text: &str, into: Option<&Element>, mark: Option<&EditMark>, (flags, v_key): (u64, u16)) -> Result<String, Failure> {
-        let saved = apps::save_clipboard().map_err(Failure::not_done)?;
-        let (ours, written) = apps::set_clipboard(text);
-        settle::reset(self.pid());
-        let result = written.and_then(|()| input::key(self.pid(), flags, v_key));
+        let save = || apps::save_clipboard().map_err(Failure::not_done);
+        let post = || {
+            settle::reset(self.pid());
+            input::key(self.pid(), flags, v_key)
+        };
+        let (saved, ours, result) = save_write_post(save, || apps::set_clipboard(text), || self.halted(), post, apps::restore_clipboard)?;
         // Held until the field changes (the app has read the clipboard), else the whole
         // hold, even on a stop: restoring early could paste the user's clipboard.
         let mut confirmed = false;
@@ -297,6 +299,27 @@ fn under_clipboard<T>(lock: &Mutex<()>, check: impl FnOnce(bool) -> Result<(), F
     result
 }
 
+/// The paste's clipboard steps, under the clipboard lock: `save` the clipboard, `write` the
+/// text (our change count and whether it was written), then ⌘V with `post`. The save can
+/// read megabytes, so a stop (`halted`) is asked again right before posting: on one the saved
+/// clipboard goes straight back (`restore`) and nothing is posted. Otherwise returns what the
+/// restore after the hold needs and how the write and post went.
+fn save_write_post<S, O>(
+    save: impl FnOnce() -> Result<S, Failure>,
+    write: impl FnOnce() -> (O, Result<(), String>),
+    halted: impl FnOnce() -> Option<Failure>,
+    post: impl FnOnce() -> Result<(), String>,
+    restore: impl FnOnce(S, O) -> bool,
+) -> Result<(S, O, Result<(), String>), Failure> {
+    let saved = save()?;
+    let (ours, written) = write();
+    if let Some(stop) = halted() {
+        restore(saved, ours);
+        return Err(stop);
+    }
+    Ok((saved, ours, written.and_then(|()| post())))
+}
+
 /// Whether focus must move to `element`: unless it is the `focused` one (unreadable counts as not).
 fn focus_moves<E: PartialEq>(focused: Option<E>, element: &E) -> bool {
     focused.as_ref() != Some(element)
@@ -325,7 +348,8 @@ fn paste_report(chars: usize, moved: bool, restored: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{focus_moves, paste_key, paste_report, pasted, under_clipboard};
+    use super::{focus_moves, paste_key, paste_report, pasted, save_write_post, under_clipboard};
+    use crate::computer::mac::input::{self, Event};
     use crate::computer::activity::Failure;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -398,6 +422,36 @@ mod tests {
         stop.store(false, Ordering::SeqCst);
         assert_eq!(under_clipboard(&lock, check, write).map_err(|f| f.message), Ok("pasted"), "no stop: the paste goes");
         assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stop_during_clipboard_save_posts_no_paste() {
+        let lock = Mutex::new(());
+        let (stop, restored) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let paste = || {
+            under_clipboard(&lock, |_| Ok(()), || {
+                // The stop comes while the clipboard is being saved, after the lock's check.
+                let save = || {
+                    stop.store(true, Ordering::SeqCst);
+                    Ok("saved")
+                };
+                let halted = || stop.load(Ordering::SeqCst).then(|| Failure::not_done("stopped by the user."));
+                let restore = |saved: &str, ours: isize| {
+                    assert_eq!((saved, ours), ("saved", 7), "the saved clipboard, over our own write");
+                    restored.fetch_add(1, Ordering::SeqCst);
+                    true
+                };
+                save_write_post(save, || (7, Ok(())), halted, || input::key(1, COMMAND, 9), restore)
+            })
+        };
+        let (result, events) = input::recording(paste);
+        assert_eq!(result.map(|_| ()).map_err(|f| f.message), Err("Not done: stopped by the user.".to_string()));
+        assert!(!events.iter().any(|event| matches!(event, Event::Key { .. })), "no ⌘V after the stop: {events:?}");
+        assert_eq!(restored.load(Ordering::SeqCst), 1, "the saved clipboard went back at once");
+        // No stop: ⌘V goes, and the restore is left for after the hold.
+        let (posted, events) = input::recording(|| save_write_post(|| Ok("saved"), || (7, Ok(())), || None, || input::key(1, COMMAND, 9), |_, _| panic!("not restored before the hold")));
+        assert_eq!(posted.map_err(|f| f.message), Ok(("saved", 7, Ok(()))));
+        assert!(events.contains(&Event::Key { code: 9, down: true, flags: COMMAND }), "{events:?}");
     }
 
     #[test]

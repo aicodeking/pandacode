@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { prompt, settings, calls, approval, openComputerApp, handoff, overlaps, watchTimedOut, sawTimedOut, held } from './computer-use-helpers';
 
-for (const [label, done] of [['Done — hand back', true], ['Not done', false]] as const) {
+for (const [label, done] of [['Done — hand back', true], ['Can’t do it', false]] as const) {
   test(`computer handoff answers done:${done}`, async ({ page }) => {
     await openComputerApp(page);
     const id = await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: '<b>Sign in</b> to your bank', taskTitle: 'Pay the bill' }));
@@ -12,7 +12,13 @@ for (const [label, done] of [['Done — hand back', true], ['Not done', false]] 
     // Non-modal: the composer stays usable.
     await prompt(page).fill('still here');
     await expect(prompt(page)).toHaveValue('still here');
-    await panel.getByRole('button', { name: label }).click();
+    const button = panel.getByRole('button', { name: label, exact: true });
+    // "Can’t do it" ends the wait, so it says what it tells the agent.
+    if (!done) {
+      await expect(button).toHaveAttribute('data-tip', 'Tells the agent you couldn’t finish this step.');
+      await expect(button).toHaveAttribute('aria-description', 'Tells the agent you couldn’t finish this step.');
+    }
+    await button.click();
     await expect(panel).toBeHidden();
     await expect.poll(() => calls(page, 'computer_handoff_answer')).toEqual([{ id, done }]);
   });

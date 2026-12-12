@@ -5566,7 +5566,7 @@ async fn run_inner_with(
     // Switches, the installed-skill scan and OpenCode's agent files are read off the runtime.
     // Unrecoverable switches never refuse a launch: they deny or ask (`launch_disabled`).
     let (prepared, host, spare, disabled, opencode_agents) = crate::blocking(move || {
-        if let Some(spare) = warm::take_for_run(&config, host.as_ref()) {
+        if let Some(spare) = crate::disclaim::launching(&config.session_id, || warm::take_for_run(&config, host.as_ref())) {
             config.cwd = external_path(&config.cwd);
             return Ok((config, host, Some(spare), Default::default(), Default::default()));
         }
@@ -5644,7 +5644,7 @@ async fn run_inner_with(
         })?;
     config.cwd = external_path(&config.cwd);
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
-    let mut command = provider_command(&config.provider, &path)?;
+    let mut command = crate::disclaim::launching(&config.session_id, || provider_command(&config.provider, &path))?;
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
     let mut command = {
         let (config, disabled, agents) =

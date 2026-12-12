@@ -201,7 +201,12 @@ pub(crate) fn spare_and_turn_tools(base: ToolHost, attended: bool) -> (Vec<Value
 /// when its host could get them (switch on, macOS, attended, not a cloud agent). The host's
 /// own check ([`attach_run`]) then confirms or clears the mark.
 pub(crate) fn admission_marks(origin: crate::turn_origin::Origin, cloud: bool) -> bool {
-    !cloud && offered(super::settings().enabled, origin.is_unattended(), || false)
+    admission_marks_with(origin, || cloud)
+}
+
+/// [`admission_marks`] asking `cloud` (which may lock the store) only when the switch is on.
+pub(crate) fn admission_marks_with(origin: crate::turn_origin::Origin, cloud: impl FnOnce() -> bool) -> bool {
+    offered(super::settings().enabled, origin.is_unattended(), || false) && !cloud()
 }
 
 fn has_computer_tools(host: Option<&ToolHost>) -> bool {

@@ -59,22 +59,23 @@ fn await_window(probe: impl Fn() -> (bool, bool), deadline: Instant, stopped: im
 
 /// Starts `bundle` without bringing it forward (hidden too when `hidden`), puts the user's app
 /// back in front if it came forward anyway (the note says so), and lists the launch in the
-/// activity.
-async fn background_launch(app: &tauri::AppHandle, session: &str, bundle: &str, name: &str, hidden: bool) -> Result<(App, String), String> {
-    let (session_id, id) = (session.to_string(), bundle.to_string());
+/// activity. A stop ends the launch as not done.
+async fn background_launch(app: &tauri::AppHandle, session: &str, stop: &Stop, bundle: &str, name: &str, hidden: bool) -> Result<(App, String), String> {
+    let (session_id, id, stop) = (session.to_string(), bundle.to_string(), stop.clone());
     let (handle, shown) = (app.clone(), name.to_string());
     let result = native(move || {
         present("pandacode_computer_app", Some("launch")).map_err(|f| f.message)?;
         // The agent's name is a database lookup: here, off the async runtime.
         let _busy = Busy::of(&handle, &session_id, &shown, &id);
         let front = apps::frontmost();
-        let launched = mac::apps::launch(&id, hidden)?;
+        let launched = mac::apps::launch_until(&id, hidden, &|| stop.why())?;
         let note = FocusGuard::new(&session_id, launched.clone(), front).check().map(|n| format!(" {n}.")).unwrap_or_default();
         Ok((launched, note))
     })
     .await;
     match &result {
         Ok(_) => activity::record_as(app, session, "app", name, &format!("Launched {name}{}", if hidden { " hidden" } else { "" }), Outcome::Ok),
+        Err(error) if error.starts_with(activity::NOT_DONE) => activity::record_as(app, session, "app", name, &format!("Not done in {name}: {}", activity::body(error)), Outcome::NotDone),
         Err(error) => activity::record_as(app, session, "app", name, &format!("Could not launch {name}: {error}"), Outcome::Failed),
     }
     result
@@ -135,7 +136,7 @@ pub(super) async fn manage(app: &tauri::AppHandle, session: &str, stop: &Stop, a
         // The app's own name, not the agent's words, is what the prompt and "always" keep.
         permit(app, session, stop, ("app", Scope::Act), &bundle, &name, None, purpose.as_deref()).await?;
         // Hidden and in the background (`open -g -j`), as T3 Code does.
-        let (launched, note) = background_launch(app, session, &bundle, &name, true).await?;
+        let (launched, note) = background_launch(app, session, stop, &bundle, &name, true).await?;
         if first_window(launched.pid, stop).await? == FirstWindow::None {
             return Ok(json!(format!("{} ({}) is running, hidden and in the background, with no window yet: a snapshot needs one (its menu, e.g. File > New, or pandacode_computer_app activate may open one).{note}", launched.name, launched.bundle_id)));
         }

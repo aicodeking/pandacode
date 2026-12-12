@@ -10,6 +10,8 @@ export type ComputerHandoffRequest = { id: string; sessionId: string; taskTitle?
 type Pending = ComputerHandoffRequest & { expiresAt: number };
 /** Native gives up after 280 s, inside the 300 s an idle MCP call survives (assumed when an older build sends no `expiresAt`). */
 const EXPIRES_MS = 280_000;
+/** "Can’t do it" ends the wait: native tells the agent the user did not finish (src-tauri/src/computer/handoff.rs). */
+const CANT_HELP = 'Tells the agent you couldn’t finish this step.';
 const agentName = (request: ComputerHandoffRequest) => request.agent?.trim() || 'The agent';
 /** Moves focus into the panel and back out, like the toast's F6 (which wins while a toast shows). */
 const SHORTCUT = 'F6';
@@ -37,7 +39,7 @@ function requestHtml(request: ComputerHandoffRequest, line: string): string {
     ${countdownHtml('computer-handoff-countdown')}
     <p class="computer-approval-note">It waits while you work${request.app ? ` in ${escape(request.app)}` : ''}. Hand back when you’re done.</p>
     <p class="settings-embed-error computer-handoff-error" role="alert" hidden></p>
-    <div class="dialog-footer computer-approval-actions"><button type="button" class="secondary-button" data-done="false">Not done</button><button type="button" class="primary-button" data-done="true" aria-keyshortcuts="${SHORTCUT}">Done — hand back</button></div></div>`;
+    <div class="dialog-footer computer-approval-actions"><button type="button" class="secondary-button" data-done="false" data-tip="${CANT_HELP}" aria-description="${CANT_HELP}">Can’t do it</button><button type="button" class="primary-button" data-done="true" aria-keyshortcuts="${SHORTCUT}">Done — hand back</button></div></div>`;
 }
 
 /** Gap between the panel and what it docks against. */

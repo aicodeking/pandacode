@@ -8,11 +8,16 @@ import { isMac } from './platform';
 export const APPS_AVAILABLE_EVENT = 'pandacode-computer-apps';
 /** Computer use runs on the macOS desktop only; a web-access tab's host never answers `computer_status`. */
 export const computerUseHost = !webMode && isMac;
-let available = false, started = false, on = false;
+let available = false, on = false;
 
-/** Whether the computer-use switch is on (Accessibility aside): computer-busy.ts sets it from its launch and
- *  `computer-changed` status reads. Cheap enough for every composer render. */
-export const computerUseOn = (): boolean => on || available;
+/** An unattended queued entry's "Not from this Mac" badge and Steer title (message-queue.ts), registered by computer
+ *  use's lazy launch chunk (app-mention-search.ts) before anything there can turn the switch on. */
+export type UnattendedMarks = (id: string, failure: string | undefined) => { refused: boolean; steerTitle: string; badge: string };
+let marks: UnattendedMarks | undefined;
+export function useUnattendedMarks(next: UnattendedMarks): void { marks = next; }
+/** The marks while the computer-use switch is on (Accessibility aside), else undefined: computer-busy.ts sets the switch
+ *  from its launch and `computer-changed` status reads. Cheap enough for every composer render. */
+export const unattendedMarks = (): UnattendedMarks | undefined => on || available ? marks : undefined;
 export function setComputerUseOn(next: boolean): void { on = next; }
 
 /** Each status read's answer (app-mention-search.ts). */
@@ -22,18 +27,10 @@ export function setAppsAvailable(next: boolean): void {
   window.dispatchEvent(new Event(APPS_AVAILABLE_EVENT));
 }
 
-/** Last known answer to "would `@` offer apps?". False until main.ts calls `startAppsAvailable()` after first paint;
+/** Last known answer to "would `@` offer apps?". False until computer use's launch read (app-mention-search.ts `startComputerUse`, after first paint);
  *  then kept current by `computer-changed` and by opening the picker. Cheap enough for every composer render. */
 export function appsAvailable(): boolean {
   return available;
-}
-
-/** One status read after first paint (shared with the prompt installers), then `computer-changed` keeps it current. */
-export function startAppsAvailable(): void {
-  if (started || !computerUseHost) return;
-  started = true;
-  // A refusal is kept: `computer-changed` and opening the picker re-read the status.
-  void import('./app-mention-search').then(module => module.watchStatus()).catch(() => {});
 }
 
 let gates: Promise<unknown>[] = [];

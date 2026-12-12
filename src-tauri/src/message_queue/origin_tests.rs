@@ -91,6 +91,25 @@ fn a_follow_up_takes_its_runs_origin_and_fails_closed() {
     assert!(add.contains("letorigin=turn_origin::send_origin(&session_id,None,follow_up,attended);") && add.contains(",origin,)"), "{add}");
 }
 
+/// The run's steer events skip the store lock unless `settle_steer` could re-queue: the same
+/// outcomes and the same record ends as calling it for every steer.
+#[test]
+fn only_a_failed_steer_takes_the_store_lock() {
+    let (store, task) = store();
+    let steer = |id: &str, status: &str| crate::providers::AgentEvent { session_id: task.clone(), kind: "steer".into(), text: format!("steer {id}"), request_id: None, data: Some(json!({"id": id, "status": status})), tool: None };
+    let (delivered, failed) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+    turn_origin::steer_sent(&delivered, &task);
+    turn_origin::steer_sent(&failed, &task);
+    assert!(!crate::steer_needs_store(&steer(&delivered, "pending")), "in flight: nothing to settle");
+    assert!(!crate::steer_needs_store(&steer(&delivered, "delivered")));
+    assert!(!turn_origin::steer_settled(&delivered), "a delivered steer's record ends without the store");
+    let mut event = steer(&failed, "failed");
+    assert!(crate::steer_needs_store(&event) && settle_steer(&store, &mut event), "a failed one is re-queued under the lock");
+    let mut malformed = steer(&failed, "failed");
+    malformed.data = Some(json!({"status": "failed"}));
+    assert!(!crate::steer_needs_store(&malformed) && !settle_steer(&store, &mut malformed));
+}
+
 #[test]
 fn a_failed_unattended_steer_is_queued_again_unattended() {
     let (store, task) = store();
@@ -113,6 +132,7 @@ fn a_failed_unattended_steer_is_queued_again_unattended() {
     assert!(mine.data.as_ref().unwrap().get("requeued").is_none());
     assert_eq!(list(&store, Some(&task)).unwrap().len(), 1);
     assert!(include_str!("../lib.rs").contains("message_queue::settle_steer(&db, &mut e)"));
+    assert!(include_str!("../lib.rs").contains("if e.kind == \"steer\" && steer_needs_store(&e) {"));
     // The webview queues again every failed steer native code did not, so nothing typed is lost: attended only for
     // its own (`known?.own || drawn`), otherwise with no origin, which native reads as unattended.
     let ops = include_str!("../../../src/message-queue-ops.ts");
@@ -198,7 +218,8 @@ fn a_run_refuses_unattended_steers_from_admission_before_its_host_exists() {
     assert!(mark < prepare.find("agents.insert(").unwrap());
     let launch = &lib[lib.find("async fn launch_operation_admitted(").unwrap()..];
     let launch = &launch[..launch.find("\n}\n").unwrap()];
-    assert!(launch.contains("let computer_tools = computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(&session_id));") && launch.contains("computer_tools,\n"));
+    // The cloud lookup (a store lock and a query) runs only with computer use on.
+    assert!(launch.contains("let computer_tools = computer::tools::admission_marks_with(origin, || cloud_agents::transport::is_cloud(&session_id));") && launch.contains("computer_tools,\n"));
     let send = &lib[lib.find("fn prepare_send_from(").unwrap()..];
     let send = &send[..send.find("\n}\n").unwrap()];
     assert!(send.contains("let cloud = cloud_agents::load(&store, session_id)?.is_some();") && send.contains("computer_tools: computer::tools::admission_marks(origin, cloud),"));

@@ -88,7 +88,7 @@ pub(super) struct Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop();
     }
 }
 impl Server {
@@ -413,7 +413,10 @@ pub(super) fn zcode_mcp_servers(extra: &[Stdio]) -> Vec<Value> {
 }
 
 impl Server {
+    /// Ends the server and forgets the agent's pid (every run end: `stop` or drop). Until
+    /// then the pid can't be reused: the run reaps its agent (`child.wait()`) only after this.
     pub(super) fn stop(&self) {
+        self.set_root(None);
         self.task.abort();
     }
     pub(super) fn approve(&self, id: &str, approved: bool) -> bool {
@@ -1371,6 +1374,27 @@ mod tests {
         assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
         let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
         assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
+    /// A run's end forgets its agent's pid, so a process that later gets the same pid is refused.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_stopped_or_dropped_server_forgets_the_agent_pid() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let host = || ToolHost { tools: vec![json!({"type":"function","name":crate::session_titles::TOOL,"description":"d","inputSchema":{"type":"object"}})], approval_tools: HashSet::new(), handler: Arc::new(|_, _| Box::pin(async { Ok(json!({})) })) };
+        let in_run = |root: &Arc<std::sync::atomic::AtomicU32>| Caller { port, server_port, root: root.load(Ordering::SeqCst) }.in_run();
+        let server = Server::start_for_run(host(), "task".into(), Arc::new(|_| {}), "ask").await.unwrap().unwrap();
+        server.set_root(Some(std::process::id()));
+        assert!(in_run(&server.root), "the live agent (this process) is answered");
+        server.stop();
+        assert!(!in_run(&server.root), "after stop the same pid is refused");
+        let dropped = Server::start_for_run(host(), "task".into(), Arc::new(|_| {}), "ask").await.unwrap().unwrap();
+        dropped.set_root(Some(std::process::id()));
+        let root = dropped.root.clone();
+        drop(dropped);
+        assert!(!in_run(&root), "after drop (an early return) the same pid is refused");
     }
     /// The listener binds only 127.0.0.1 (`Server::start`), so `[::1]` can't reach it, but a
     /// dual-stack client's AF_INET6 socket can, through the IPv4-mapped address.

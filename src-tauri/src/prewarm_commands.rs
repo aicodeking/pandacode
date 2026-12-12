@@ -42,24 +42,28 @@ pub(crate) async fn prewarm_claude(
         let (app, sid) = (app.clone(), session_id.clone());
         blocking(move || {
             let state = app.state::<AppState>();
-            let Some((config, design_bot_mode)) = ({
+            let Some((config, design_bot_mode, cloud)) = ({
                 let store = state.store.lock().map_err(|e| e.to_string())?;
-                prewarm_launch_inputs(&store, &sid)?
+                // Read with the held store (`transport::is_cloud` would lock it again), and only
+                // with computer use on. Off or unreadable counts as cloud: no computer tools.
+                let cloud = !computer::settings().enabled || cloud_agents::load(&store, &sid).map_or(true, |cloud| cloud.is_some());
+                prewarm_launch_inputs(&store, &sid)?.map(|(config, mode)| (config, mode, cloud))
             }) else {
                 return Ok(None);
             };
-            Ok(Some(finalize_prewarm_launch(config, &design_bot_mode)))
+            let (config, design_tools) = finalize_prewarm_launch(config, &design_bot_mode);
+            Ok(Some((config, design_tools, cloud)))
         })
         .await?
     };
-    let Some((config, design_tools)) = shaped.filter(|(config, _)| providers::warms(config)) else {
+    let Some((config, design_tools, cloud)) = shaped.filter(|(config, _, _)| providers::warms(config)) else {
         return Ok(Some(0));
     };
     // The catalog a run builds; the stop flag only guards the placeholder, rebound on adoption.
     let stopped = Arc::new(AtomicBool::new(false));
     let (base, _) = base_tool_host_with_design(&app, &session_id, &stopped, None, false, design_tools);
     // An attended turn adds computer tools (`attach_run`); the spare's key must list them too.
-    let base = computer::tools::prewarm_catalog(base, &app, &session_id, cloud_agents::transport::is_cloud(&session_id));
+    let base = computer::tools::prewarm_catalog(base, &app, &session_id, cloud);
     let host = turn_tool_host(base, None, None, stopped);
     // A failure only means the turn starts cold; `prewarm` logs it.
     let remaining = providers::prewarm_agent(config, host.tools, host.approval_tools, request).await.unwrap_or(0);

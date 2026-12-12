@@ -4680,7 +4680,7 @@ async fn launch_operation_admitted(
         }
     }
     let (io, tx) = RunIo::new();
-    let computer_tools = computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(&session_id));
+    let computer_tools = computer::tools::admission_marks_with(origin, || cloud_agents::transport::is_cloud(&session_id));
     let prepared = blocking_snapshot(|| {
         // Both registry locks and the turn's writes: off the Tokio core, so other tasks keep streaming.
         prepare_task_run_in_project(
@@ -4783,6 +4783,21 @@ fn apply_run_instructions_with_design(
         config.prompt.push_str(&instructions);
     }
     None
+}
+
+/// Whether `message_queue::settle_steer` needs the store for steer event `e`: only a failed
+/// steer can be queued again. Any other settled one ends its unattended record here, as
+/// `settle_steer` would, so most steers skip the store lock.
+pub(crate) fn steer_needs_store(e: &AgentEvent) -> bool {
+    let Some((id, status)) = e.data.as_ref().and_then(|data| Some((data["id"].as_str()?, data["status"].as_str()?))) else { return false };
+    match status {
+        "pending" => false,
+        "failed" => true,
+        _ => {
+            turn_origin::steer_settled(id);
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5031,7 +5046,7 @@ async fn start_prepared_run(
                 return;
             }
             // An unattended steer the run did not take is queued again here, unattended.
-            if e.kind == "steer" {
+            if e.kind == "steer" && steer_needs_store(&e) {
                 let requeued = store_sink.lock().is_ok_and(|db| message_queue::settle_steer(&db, &mut e));
                 if requeued {
                     let _ = app_sink.emit("queue-changed", serde_json::json!({"sessionId": e.session_id}));
@@ -9910,12 +9925,13 @@ async fn start_checked_harness_terminal(
     session_id: String,
     cols: u16,
     rows: u16,
+    attended: Option<bool>,
 ) -> Result<String> {
     {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         check_pandaos_install_run(&store, &store.session(&session_id)?)?;
     }
-    task_controls::start_harness_terminal(app, state, session_id, cols, rows).await
+    task_controls::start_harness_terminal_as(app, state, session_id, cols, rows, Origin::from_unattended(attended == Some(false))).await
 }
 
 #[tauri::command]
@@ -9926,6 +9942,7 @@ async fn start_terminal(
     session_id: Option<String>,
     cols: u16,
     rows: u16,
+    attended: Option<bool>,
 ) -> Result<String> {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
@@ -9941,7 +9958,8 @@ async fn start_terminal(
             .lock()
             .map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        terminal::start(app.clone(), terms, &root, cols, rows)
+        // Only an explicit `false` (a web tab, Connect) is unattended: the window's own shells send nothing.
+        terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(attended == Some(false)))
     })
     .await?;
     // terminal.list on a phone groups shells by task; the webview adopts the ones it did not
@@ -9973,6 +9991,7 @@ async fn write_terminal(
     state: State<'_, AppState>,
     terminal_id: String,
     data: String,
+    attended: Option<bool>,
 ) -> Result<()> {
     let terms = state.terminals.clone();
     let store = state.store.clone();
@@ -9984,7 +10003,7 @@ async fn write_terminal(
             let store = store.lock().map_err(|e| e.to_string())?;
             check_pandaos_install_run(&store, &store.session(&session_id)?)?;
         }
-        terminal::write(&terms, &terminal_id, &data)
+        terminal::write_from(&terms, &terminal_id, &data, Origin::from_unattended(attended == Some(false)))
     }).await
 }
 #[tauri::command]

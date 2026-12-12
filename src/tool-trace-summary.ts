@@ -2,10 +2,10 @@ import { icon } from './dom.ts';
 import { brandFor } from './trace-brands.ts';
 import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { pandacodeFamily, pandacodeTool } from './tool-trace-pandacode.ts';
-import { browserScreenshot, shellSummaryNoun, specialSummaryNoun } from './tool-trace-intent.ts';
-import type { Fields, Tool, TraceKind } from './tool-trace.ts';
-import { isNotDoneOutput, useComputerRules } from './tool-trace-errors.ts';
+import { computer, computerOutcome } from './tool-trace-errors.ts';
 import { CATALOG, COMPUTER_HELPERS } from './tool-trace-pandacode-catalog.ts';
+import { browserScreenshot, shellSummaryNoun, specialSummaryNoun } from './tool-trace-intent.ts';
+import type { Tool, TraceKind } from './tool-trace.ts';
 import {
   describeTool, failedVerb, kindIcon, kindNouns, mcpAction, mcpParts, shellCommand, toolBlocked, toolDenied, toolFailed, toolInterrupted, traceIcon,
   traceKind, toolUnavailable,
@@ -63,17 +63,15 @@ const REPEATED: Record<string, string> = {
 };
 /** Screenshots of a simulator, VM or browser count with the images an agent viewed. */
 const SCREENSHOT_TOOLS = /^(?:vm_screenshot|simulator_screenshot|capture_browser|jev_screenshot)$/;
-/** Host computer use's screenshot rule, nouns, catalog entries and outcome rules load with its lazy UI
+/** Host computer use's outcome and screenshot rules, nouns and catalog entries load with its lazy rows
  *  (tool-trace-computer.ts) and register here: main.ts, the launcher and the gallery call this once it loads. */
-let computerScreenshot: ((own: string, input: Fields) => boolean) | undefined;
 export function useComputerTrace(module: typeof import('./tool-trace-computer.ts')): void {
-  useComputerRules(module.computerRules);
-  if (CATALOG.computer_act) return;
+  if (computer.outcome) return;
+  Object.assign(computer, module.computerRules);
   Object.assign(CATALOG, module.computerTrace(COMPUTER_HELPERS));
   FAMILY_NOUNS.computer = module.computerNouns.family;
   TOOL_NOUNS.computer_handoff = module.computerNouns.handoff;
   REPEATED.computer = module.computerNouns.repeated;
-  computerScreenshot = module.computerScreenshot;
 }
 
 function joinPhrases(parts: string[]): string {
@@ -84,7 +82,7 @@ function joinPhrases(parts: string[]): string {
 function mcpNoun(tool: Tool): SummaryNoun | undefined {
   const own = pandacodeTool(tool.name) ?? '';
   if (TOOL_NOUNS[own]) return { key: own, noun: TOOL_NOUNS[own] };
-  if (SCREENSHOT_TOOLS.test(own) || computerScreenshot?.(own, fieldsOf(tool.input)) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
+  if (SCREENSHOT_TOOLS.test(own) || computer.screenshot?.(own, fieldsOf(tool.input)) || browserScreenshot(tool.name, fieldsOf(tool.input))) return { key: 'image', noun: kindNouns('image') };
   const family = pandacodeFamily(tool.name);
   if (family && FAMILY_NOUNS[family]) return { key: family, noun: FAMILY_NOUNS[family] };
   const action = mcpAction(mcpParts(tool.name).tool);
@@ -216,7 +214,7 @@ function interruptedOnly(count: number, blocked: number, denied: number, notDone
 export function summarizeGroup(tools: (Tool | undefined)[], options: { live?: boolean } = {}): GroupSummary {
   const ran = tools.filter(tool => !(tool && toolBlocked(tool)));
   const denied = tools.filter(tool => tool && toolDenied(tool)).length;
-  const notDone = tools.filter(tool => tool && isNotDoneOutput(tool.status, tool.output, tool.name)).length;
+  const notDone = tools.filter(tool => tool && computerOutcome(tool.status, tool.output, tool.name) === 'Not done').length;
   const blocked = tools.length - ran.length - denied - notDone;
   if (!ran.length) return refusedOnly(blocked, denied, notDone);
   const checked = (tool: Tool) => CHECK_OUTCOME.test(describeTool(tool).verb);

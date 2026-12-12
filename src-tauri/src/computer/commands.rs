@@ -78,7 +78,8 @@ pub async fn computer_stop(app: tauri::AppHandle) -> Result<(), String> {
 /// What agents did with the computer since launch, newest first (at most 200).
 #[tauri::command]
 pub async fn computer_activity() -> Result<Vec<activity::Entry>, String> {
-    Ok(activity::list())
+    // The first call reads the log: file IO, kept off the async runtime.
+    crate::blocking(|| Ok(activity::list())).await
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

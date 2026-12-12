@@ -20,6 +20,8 @@ pub(super) fn ensure_column(db: &mut Connection) -> Result<()> {
     if present(db)? {
         return Ok(());
     }
+    #[cfg(test)]
+    race::run();
     let upgrade = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -30,4 +32,23 @@ pub(super) fn ensure_column(db: &mut Connection) -> Result<()> {
             .map_err(|e| e.to_string())?;
     }
     upgrade.commit().map_err(|e| e.to_string())
+}
+
+/// Test seam: runs once between the first check and the write transaction, so a test can let
+/// another connection add the column there.
+#[cfg(test)]
+pub(super) mod race {
+    use std::cell::RefCell;
+
+    thread_local!(static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None));
+
+    pub(in crate::storage) fn set(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
 }

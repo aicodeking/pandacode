@@ -406,7 +406,9 @@ mod tests {
             let start = offset;
             offset += line.len();
             let trimmed = line.trim_start();
-            if !(trimmed.contains("let ") && line.contains("store.lock()")) {
+            // A guard taken inside a closure (`|state| …store.lock()…`) ends with the closure.
+            let bound = trimmed.find("let ").zip(trimmed.find("store.lock()")).is_some_and(|(at, lock)| at < lock && !trimmed[at..lock].contains('|'));
+            if !bound {
                 return false;
             }
             let scoped = trimmed.starts_with("if let ") || trimmed.starts_with("while let ");
@@ -428,14 +430,54 @@ mod tests {
         assert!(!store_guard_open("fn a() {\n    let s = {\n        let store = state.store.lock()?;\n        y\n    };\n    x(\n"));
         assert!(!store_guard_open("fn a() {\n    if let Ok(store) = state.store.lock() {\n        y\n    }\n    x(\n"));
         assert!(!store_guard_open("fn a() {\n    state.store.lock().unwrap().touch();\n    x(\n"), "a temporary guard ends with its statement");
+        assert!(!store_guard_open("fn a() {\n    let s = app.state().and_then(|state| load(&*state.store.lock().ok()?));\n    x(\n"), "a closure's guard ends with it");
+        assert!(store_guard_open("fn a() {\n    let store = state.store.lock().map_err(|e| e.to_string())?;\n    x(\n"), "a closure after the lock");
     }
 
-    /// Sync functions that use `is_cloud`, each checked up its whole call stack for a held store
-    /// guard: (file under src/, function, why no caller can hold `state.store`).
-    const SYNC_CALLERS: &[(&str, &str, &str)] = &[
-        ("providers/mcp_host.rs", "stdio_servers", "called only from run_launched_process (async), through crate::blocking"),
-        ("providers/warm.rs", "may_adopt", "called only from take_for_run, called only from run_inner_with (async)"),
-        ("providers.rs", "check_launch_target", "`is_cloud` is its parameter; run_inner_with (async) passes the real one"),
+    /// A sync helper that locks `state.store`: the file under src/ defining it, its name, the
+    /// paths other files call it by, and its audited sync callers: (file, function, why no
+    /// caller up that function's whole call stack can hold `state.store`). A sync caller that
+    /// itself reaches the lock for its callers is an entry of its own.
+    struct Locker {
+        file: &'static str,
+        name: &'static str,
+        paths: &'static [&'static str],
+        sync_callers: &'static [(&'static str, &'static str, &'static str)],
+    }
+
+    const LOCKERS: &[Locker] = &[
+        Locker {
+            file: "cloud_agents/transport.rs",
+            name: "is_cloud",
+            paths: &["transport::is_cloud"],
+            sync_callers: &[
+                ("providers/mcp_host.rs", "stdio_servers", "called only from run_launched_process (async), through crate::blocking"),
+                ("providers/warm.rs", "may_adopt", "called only from take_for_run, called only from run_inner_with (async)"),
+            ],
+        },
+        Locker { file: "cloud_agents/transport.rs", name: "cloud_provider", paths: &["transport::cloud_provider"], sync_callers: &[] },
+        Locker {
+            file: "computer/tools.rs",
+            name: "unattended",
+            paths: &["tools::unattended"],
+            sync_callers: &[
+                ("computer/tools.rs", "with_computer", "an entry below"),
+                ("computer/tools.rs", "prewarm_catalog", "an entry below"),
+            ],
+        },
+        Locker { file: "computer/tools.rs", name: "with_computer", paths: &["tools::with_computer"], sync_callers: &[("computer/tools.rs", "attach_run", "an entry below")] },
+        Locker { file: "computer/tools.rs", name: "attach_run", paths: &["tools::attach_run"], sync_callers: &[] },
+        Locker { file: "computer/tools.rs", name: "prewarm_catalog", paths: &["tools::prewarm_catalog"], sync_callers: &[] },
+        Locker { file: "computer/cursor.rs", name: "label", paths: &["cursor::label"], sync_callers: &[("computer/cursor.rs", "point", "an entry below")] },
+        Locker { file: "computer/cursor.rs", name: "point", paths: &["cursor::point"], sync_callers: &[("computer.rs", "agent_point", "an entry below")] },
+        Locker { file: "computer.rs", name: "agent_point", paths: &["computer::agent_point", "super::agent_point"], sync_callers: &[("computer/run.rs", "run_act", "an entry below")] },
+        Locker { file: "computer/run.rs", name: "run_act", paths: &["run::run_act"], sync_callers: &[] },
+        Locker {
+            file: "computer/approval.rs",
+            name: "task",
+            paths: &["approval::task"],
+            sync_callers: &[("computer/activity.rs", "writer", "the use is in the thread `writer` spawns, whose only frames are its own")],
+        },
     ];
 
     /// The byte index of the `}` closing the block opened at `open`, skipping braces in
@@ -497,25 +539,63 @@ mod tests {
         out
     }
 
-    /// `is_cloud` locks the store, and `std::sync::Mutex` is not reentrant: a caller that
-    /// already holds the store guard deadlocks (and with it whatever else it holds, such as
-    /// the agents registry). A guard can be held by:
-    /// 1. the function using `is_cloud` itself (`store_guard_open`);
+    /// The uses of `locker` in `code` (file `relative`, test modules blanked): its place,
+    /// whether a store guard is open there, and the enclosing function's name if that is sync.
+    /// Other files call it by one of its `paths`; its own file also by its bare name.
+    fn locker_uses(relative: &str, code: &str, locker: &Locker) -> Vec<(String, bool, Option<String>)> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut uses = Vec::new();
+        for (at, _) in code.match_indices(locker.name) {
+            let (before, after) = (&code[..at], &code[at + locker.name.len()..]);
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            let qualified = locker.paths.iter().map(|path| &path[..path.len() - locker.name.len()]).any(|prefix| before.ends_with(prefix) && !before[..before.len() - prefix.len()].ends_with(word));
+            let bare = relative == locker.file && !before.ends_with("::") && !before.ends_with('.') && after.trim_start().starts_with('(');
+            if before.ends_with("fn ")
+                || before.ends_with(word)
+                || after.starts_with(word)
+                || after.trim_start().starts_with(':')
+                || before[line_start..].trim_start().starts_with("//")
+                || !(qualified || bare)
+            {
+                continue;
+            }
+            let (function, header) = before
+                .rmatch_indices('\n')
+                .map(|(i, _)| i + 1)
+                .chain([0])
+                .find_map(|i| {
+                    let line = before[i..].lines().next().unwrap_or("").trim_start();
+                    let line = line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub(super) ")).or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+                    (line.starts_with("fn ") || line.starts_with("async fn ")).then_some((i, line))
+                })
+                .unwrap_or((0, ""));
+            let fn_name = header.trim_start_matches("async ").trim_start_matches("fn ").split(['(', '<']).next().unwrap_or("");
+            let sync = (!header.starts_with("async ")).then(|| fn_name.to_owned());
+            uses.push((format!("{relative}:{}", before.lines().count()), store_guard_open(&before[function..]), sync));
+        }
+        uses
+    }
+
+    /// Each [`LOCKERS`] helper locks the store, and `std::sync::Mutex` is not reentrant: a
+    /// caller that already holds the store guard deadlocks (and with it whatever else it
+    /// holds, such as the agents registry). A guard can be held by:
+    /// 1. the function using the helper itself (`store_guard_open`);
     /// 2. any function above it. A guard is `!Send`, so no caller of an `async fn` holds one
     ///    across awaiting it in a spawned task or Tauri command: the compiler refuses. A sync
     ///    function has no such check (`lead_gets_computer_tools`, called under `wake_lead`'s
-    ///    store, deadlocked every review wake), so a sync use must be listed in `SYNC_CALLERS`
-    ///    after an audit of its callers.
+    ///    store, deadlocked every review wake), so a sync use must be listed in the helper's
+    ///    `sync_callers` after an audit of its callers.
     ///
-    /// A function that has the store reads `cloud_agents::load(&store, …)` instead.
+    /// A function that has the store reads it through the held guard instead, e.g.
+    /// `cloud_agents::load(&store, …)` for `is_cloud`.
     #[test]
-    fn non_test_code_calls_is_cloud_only_through_an_unlocked_store() {
-        fn scan(dir: &std::path::Path, root: &std::path::Path, held: &mut Vec<String>, sync: &mut Vec<String>) {
+    fn non_test_code_calls_store_locking_helpers_only_through_an_unlocked_store() {
+        fn scan(dir: &std::path::Path, root: &std::path::Path, held: &mut Vec<String>, sync: &mut Vec<String>, audited: &mut std::collections::HashSet<(&'static str, &'static str)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 if path.is_dir() {
-                    scan(&path, root, held, sync);
+                    scan(&path, root, held, sync, audited);
                     continue;
                 }
                 if !name.ends_with(".rs") || name.contains("tests") {
@@ -524,43 +604,46 @@ mod tests {
                 let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                 // The whole file: lib.rs has inline test modules long before its last function.
                 let code = without_test_modules(&std::fs::read_to_string(&path).unwrap());
-                for (at, _) in code.match_indices("is_cloud") {
-                    let (before, after) = (&code[..at], &code[at + "is_cloud".len()..]);
-                    let word = |c: char| c.is_alphanumeric() || c == '_';
-                    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-                    if before.ends_with("fn ")
-                        || before.ends_with(word)
-                        || after.starts_with(word)
-                        || after.trim_start().starts_with(':')
-                        || before[line_start..].trim_start().starts_with("//")
-                    {
-                        continue;
-                    }
-                    let (function, header) = before
-                        .rmatch_indices('\n')
-                        .map(|(i, _)| i + 1)
-                        .find_map(|i| {
-                            let line = before[i..].lines().next().unwrap_or("").trim_start();
-                            let line = line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub(super) ")).or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
-                            (line.starts_with("fn ") || line.starts_with("async fn ")).then_some((i, line))
-                        })
-                        .unwrap_or((0, ""));
-                    let place = format!("{relative}:{}", before.lines().count());
-                    if store_guard_open(&before[function..]) {
-                        held.push(place.clone());
-                    }
-                    let fn_name = header.trim_start_matches("async ").trim_start_matches("fn ").split(['(', '<']).next().unwrap_or("");
-                    if !header.starts_with("async ") && !SYNC_CALLERS.iter().any(|&(file, f, _)| file == relative && f == fn_name) {
-                        sync.push(format!("{place} in fn {fn_name}"));
+                for locker in LOCKERS {
+                    for (place, open, sync_fn) in locker_uses(&relative, &code, locker) {
+                        if open {
+                            held.push(format!("{} at {place}", locker.name));
+                        }
+                        let Some(sync_fn) = sync_fn else { continue };
+                        match locker.sync_callers.iter().find(|&&(file, f, _)| file == relative && f == sync_fn) {
+                            Some(&(file, f, _)) => {
+                                audited.insert((file, f));
+                            }
+                            None => sync.push(format!("{} at {place} in fn {sync_fn}", locker.name)),
+                        }
                     }
                 }
             }
         }
-        let (mut held, mut sync) = (Vec::new(), Vec::new());
+        let (mut held, mut sync, mut audited) = (Vec::new(), Vec::new(), std::collections::HashSet::new());
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        scan(&src, &src, &mut held, &mut sync);
-        assert!(held.is_empty(), "is_cloud called with the store locked (it locks it again): {held:?}");
-        assert!(sync.is_empty(), "is_cloud used in a sync function: a caller may hold the store. Pass the held store and use cloud_agents::load, or audit every caller and add it to SYNC_CALLERS: {sync:?}");
+        scan(&src, &src, &mut held, &mut sync, &mut audited);
+        assert!(held.is_empty(), "a store-locking helper called with the store locked (it locks it again): {held:?}");
+        assert!(sync.is_empty(), "a store-locking helper used in a sync function: a caller may hold the store. Use the held store (e.g. cloud_agents::load), or audit every caller and add it to the helper's sync_callers: {sync:?}");
+        let stale: Vec<_> = LOCKERS.iter().flat_map(|l| l.sync_callers.iter().map(move |&(file, f, _)| (l.name, file, f))).filter(|&(_, file, f)| !audited.contains(&(file, f))).collect();
+        assert!(stale.is_empty(), "audited sync callers that no longer use their helper: {stale:?}");
+    }
+
+    /// Every [`LOCKERS`] entry is found when misused: called by path from another file and
+    /// bare in its own, inside a sync function and under a held guard.
+    #[test]
+    fn the_locker_scan_flags_each_helper() {
+        for locker in LOCKERS {
+            let elsewhere = locker.paths.iter().map(|path| ("elsewhere.rs", format!("fn caller() {{\n    let store = state.store.lock()?;\n    crate::x::{path}(a);\n}}\n")));
+            let own = format!("fn {}() {{}}\nfn caller() {{\n    let store = state.store.lock()?;\n    {}(a);\n}}\n", locker.name, locker.name);
+            for (file, code) in elsewhere.chain([(locker.file, own)]) {
+                let uses = locker_uses(file, &code, locker);
+                assert_eq!(uses.len(), 1, "{} in {file}: {uses:?}", locker.name);
+                assert!(uses[0].1 && uses[0].2.as_deref() == Some("caller"), "{} in {file}: {uses:?}", locker.name);
+            }
+            let unrelated = format!("fn caller() {{\n    x.{0}(a);\n    other::{0}(a);\n    {0}(a);\n    let {0}_x = 1;\n}}\n", locker.name);
+            assert!(locker_uses("elsewhere.rs", &unrelated, locker).is_empty(), "{}: a method, another module's or a local name", locker.name);
+        }
     }
 
     #[test]

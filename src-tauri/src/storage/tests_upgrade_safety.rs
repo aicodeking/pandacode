@@ -581,3 +581,25 @@ fn queued_rows_from_before_or_after_a_rollback_are_unattended() {
     assert!(snapshot(&store.db, true) == before);
     assert_eq!(crate::message_queue::list(&store, Some(&session)).unwrap().len(), 2);
 }
+
+#[test]
+fn unattended_column_added_by_another_instance_mid_upgrade_is_kept() {
+    let (fixture, mut a) = TestDatabase::v37();
+    batch(&a, "ALTER TABLE queued_messages DROP COLUMN unattended; PRAGMA user_version=37;");
+    // Instance B holds the write lock with the column added but not yet committed.
+    let b = Connection::open(fixture.path()).unwrap();
+    batch(&b, "BEGIN IMMEDIATE; ALTER TABLE queued_messages ADD COLUMN unattended INTEGER NOT NULL DEFAULT 1;");
+    let committed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = committed.clone();
+    // A's first check saw no column; B commits before A opens its write transaction.
+    queued_unattended::race::set(move || {
+        batch(&b, "COMMIT");
+        flag.set(true);
+    });
+
+    assert_eq!(queued_unattended::ensure_column(&mut a), Ok(()));
+    assert!(committed.get(), "the race hook did not run");
+    let names = columns(&a, "queued_messages");
+    assert_eq!(names.iter().filter(|name| *name == "unattended").count(), 1);
+    assert_eq!(version(&a), 37);
+}

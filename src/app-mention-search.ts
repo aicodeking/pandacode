@@ -1,6 +1,23 @@
-import { call, subscribe } from './bridge';
-import { launchComputerStatus, setAppsAvailable } from './app-mentions';
+import { call, preview, subscribe } from './bridge';
+import { launchComputerStatus, resetLaunchComputerStatus, setAppsAvailable, setComputerUseOn, useUnattendedMarks } from './app-mentions';
 import type { MentionEntry } from './file-mentions';
+import { escape } from './dom';
+
+/** Why an unattended queued entry is marked: native keeps it out of runs that use computer tools. */
+export const UNATTENDED_HELP = 'PandaCode can’t confirm this was sent at this Mac, so it won’t get computer tools.';
+// Registered before anything here can turn the switch on (app-mentions.ts `unattendedMarks`). QueueView does not know whether the
+// run uses computer tools, so Steer stays and its title says it may be refused, until native has refused this entry once.
+useUnattendedMarks((id, failure) => {
+  const refused = failure !== undefined;
+  const helpId = `queue-unattended-${escape(id)}`;
+  // One badge: "Not from this Mac" already says why a steer is refused, so the refusal joins its help text.
+  const help = refused ? `${UNATTENDED_HELP} ${escape(failure)}` : UNATTENDED_HELP;
+  return {
+    refused,
+    steerTitle: 'Steer message (refused if this run uses computer tools: it is not from this Mac)',
+    badge: `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not from this Mac</span><span class="sr-only" id="${helpId}">${help}</span>`,
+  };
+});
 
 type Status = { supported?: boolean; enabled?: boolean; accessibility?: boolean };
 let listening = false;
@@ -28,9 +45,62 @@ function listen(): void {
 }
 
 /** app-mentions.ts's first `appsAvailable()`: keep the answer current, and read it once (a failed read is retried there). */
-export function watchStatus(): Promise<boolean> {
+function watchStatus(): Promise<boolean> {
   listen();
   return readStatus(launchComputerStatus<Status>());
+}
+
+type LaunchStatus = { enabled?: boolean; isolationActive?: boolean; approvals?: unknown[]; handoffs?: unknown[]; busy?: unknown[]; held?: unknown[] };
+/** What main.ts lends computer use's launch: task titles for the prompts, its error toast, the prompts' chunk (main.ts
+ *  imports it, so the launcher's graph, which reaches this module through file-mentions.ts, never does), and `loaded`
+ *  (register the computer tool rows and redraw any drawn before them). */
+export type ComputerApp = {
+  taskTitle(id: string): string | undefined;
+  notifyError(text: string): void;
+  importUi(): Promise<typeof import('./computer-ui')>;
+  loaded(trace: typeof import('./tool-trace-computer')): void;
+};
+
+/** Computer use's launch on the native macOS desktop, run by main.ts after first paint (kept off the startup bundle).
+ *  One status read feeds the `@` hint and decides whether the prompts (computer-ui) load now: when computer use or
+ *  Isolate agents is on, or something is open; otherwise the first computer use event loads them. The installers
+ *  subscribe, then read the status again and replay on top. */
+export function startComputerUse(app: ComputerApp): void {
+  let loading = false;
+  const offs: (() => void)[] = [];
+  const loadUi = () => {
+    if (loading) return;
+    loading = true;
+    offs.splice(0).forEach(off => off());
+    resetLaunchComputerStatus();
+    void app.importUi().then(ui => {
+      app.loaded(ui.trace);
+      // In this order: the busy chip observes the handoff dialog.
+      ui.installComputerApproval(app.taskTitle);
+      ui.installComputerHandoff(app.taskTitle);
+      ui.installComputerBusy(app.notifyError);
+    }).catch(error => {
+      console.error('Computer use UI unavailable.', error);
+      app.notifyError('Computer use couldn’t load. Restart PandaCode to answer computer use requests.');
+    });
+  };
+  const listening = ['computer-changed', 'computer-approval', 'computer-handoff', 'computer-busy'].map(name =>
+    (subscribe as (name: string, callback: () => void) => Promise<() => void>)(name, loadUi)
+      .then(off => { if (loading) off(); else offs.push(off); }).catch(error => console.warn(`Computer use: ${name} unavailable.`, error)));
+  // Dev preview seams (tests/computer-use-helpers.ts): armed once the events above are heard; `__loadComputerUi` installs
+  // the prompts with computer use still off. `import.meta.env.DEV` drops them from production builds (tests/bundle.test.mjs).
+  if (import.meta.env.DEV && preview) void Promise.all(listening).then(() => Object.assign(window, { __computerUiArmed: true, __loadComputerUi: loadUi }));
+  // Shared with the `@` hint's read below (same task). Read once the events above are heard, so anything opened before
+  // then is in the answer, and anything after it loads the UI.
+  void launchComputerStatus<LaunchStatus>(Promise.all(listening)).then(status => {
+    if (loading) return; // An event got there first: the busy installer's own read sets the switch.
+    setComputerUseOn(status?.enabled === true);
+    const open = [status?.approvals, status?.handoffs, status?.busy, status?.held].some(list => Array.isArray(list) && list.length > 0);
+    // Isolate agents works with computer use off: the busy installer keeps its tool-row hint in step.
+    if (status?.enabled === true || status?.isolationActive === true || open) loadUi();
+  }).catch(error => console.warn('Computer use status unavailable.', error));
+  // A refusal is kept: `computer-changed` and opening the picker re-read the status.
+  void watchStatus().catch(() => {});
 }
 
 /** Running Mac apps offered behind `@` while host computer use is on and Accessibility is granted (docs/computer-use.md).

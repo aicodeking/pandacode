@@ -102,6 +102,9 @@ pub struct Terminal {
     harness_session: Option<String>,
     run_script: bool,
     run_launch: Option<Arc<crate::run_script::RunLaunch>>,
+    /// Started behind the disclaim trampoline: it does not hold PandaCode's Accessibility and
+    /// Screen Recording grants, so a web tab or Connect may drive it while computer use is on.
+    isolated: bool,
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -550,18 +553,23 @@ fn emit_output(app: &AppHandle, id: &str, data: String) {
     );
 }
 
-pub fn start(
+/// A shell for `origin`. One nobody at this Mac opened (a web tab, Connect) runs isolated
+/// while computer use is on, or is refused (`disclaim::forced`); otherwise as before.
+pub fn start_as(
     app: AppHandle,
     terms: Terminals,
     root: &Path,
     cols: u16,
     rows: u16,
+    origin: crate::turn_origin::Origin,
 ) -> Result<String, String> {
     let cmd = shell_command(
         cfg!(windows),
         &|name| std::env::var_os(name),
         &crate::providers::executable,
     );
+    let forced = crate::disclaim::forced(origin.is_unattended());
+    let cmd = isolated_shell(cmd, forced, std::env::current_exe())?;
     start_command(
         app,
         terms,
@@ -605,6 +613,21 @@ pub(crate) fn run_script_preview(
         .and_then(|terminal| terminal.run_launch.clone())
         .ok_or("The Run terminal is closed or does not match this launch.")?;
     launch.preview(root, session)
+}
+
+/// `cmd` behind the disclaim trampoline when `forced`; refused when that can't be done.
+fn isolated_shell(cmd: CommandBuilder, forced: bool, exe: std::io::Result<PathBuf>) -> Result<CommandBuilder, String> {
+    if !forced {
+        return Ok(cmd);
+    }
+    let mut argv = cmd.get_argv().clone().into_iter();
+    let program = argv.next().unwrap_or_default();
+    let (program, args) = crate::disclaim::wrap_if(true, exe, program, argv.collect()).map_err(|cause| {
+        format!("Computer use is on, so a terminal opened from another device starts isolated, but PandaCode couldn't start it isolated: {cause}.")
+    })?;
+    let mut wrapped = CommandBuilder::new(program);
+    wrapped.args(args);
+    Ok(wrapped)
 }
 
 fn shell_command(
@@ -705,7 +728,7 @@ pub(crate) fn reserve_live_harness(
 }
 
 /// Reads SQLite, skill settings and skill folders: call only inside `crate::blocking`
-/// (`task_controls::start_harness_terminal`), never on the async runtime or under global locks.
+/// (`task_controls::start_harness_terminal_as`), never on the async runtime or under global locks.
 pub(crate) fn prepare_harness_command(
     context: &HarnessContext<'_>,
     root: &Path,
@@ -781,7 +804,7 @@ fn claude_console_scrubs_model_aliases_for_subscription_or_an_explicit_model() {
 }
 
 /// Reads SQLite, skill settings and skill folders: `start_harness` runs only inside
-/// `crate::blocking` (`task_controls::start_harness_terminal`), never on the async runtime.
+/// `crate::blocking` (`task_controls::start_harness_terminal_as`), never on the async runtime.
 fn harness_command(context: &HarnessContext<'_>, root: &Path) -> Result<HarnessCommand, String> {
     check_antigravity_connection(context)?;
     crate::skill_manager::begin_launch(context.session_id);
@@ -1651,16 +1674,17 @@ fn start_command(
     let writer = Arc::new(Mutex::new(writer));
     // A disclaimed harness (disclaim.rs) becomes the program after the flag: name the process
     // it turns into.
-    let program = match &cmd {
+    let (isolated, program) = match &cmd {
         TerminalCommand::Portable(cmd) => {
             let argv = cmd.get_argv();
-            if argv.get(1).is_some_and(|a| a == crate::disclaim::FLAG) { argv.get(2) } else { argv.first() }
-                .map(OsString::as_os_str)
+            let isolated = argv.get(1).is_some_and(|a| a == crate::disclaim::FLAG);
+            (isolated, if isolated { argv.get(2) } else { argv.first() }.map(OsString::as_os_str))
         }
         #[cfg(unix)]
         TerminalCommand::Pinned(cmd) => {
             let mut args = cmd.get_args();
-            if args.next().is_some_and(|a| a == crate::disclaim::FLAG) { args.next() } else { Some(cmd.get_program()) }
+            let isolated = args.next().is_some_and(|a| a == crate::disclaim::FLAG);
+            (isolated, if isolated { args.next() } else { Some(cmd.get_program()) })
         }
     };
     let shell_name = program
@@ -1753,6 +1777,7 @@ fn start_command(
                     harness_session: log_session.clone(),
                     run_script,
                     run_launch: run_launch.clone(),
+                    isolated,
                 },
             );
         }
@@ -1898,13 +1923,25 @@ fn size(cols: u16, rows: u16) -> PtySize {
         pixel_height: 0,
     }
 }
-pub fn write(terms: &Terminals, id: &str, data: &str) -> Result<(), String> {
+pub(crate) const DRIVEN_AT_THE_MAC: &str = "This terminal was opened at the Mac; it can't be driven remotely while computer use is on.";
+
+/// Types `data` into terminal `id` for `origin`. While computer use is on, an unattended writer (a web tab, Connect)
+/// may only drive a terminal that started isolated: any other holds PandaCode's grants.
+pub fn write_from(terms: &Terminals, id: &str, data: &str, origin: crate::turn_origin::Origin) -> Result<(), String> {
+    write_checked(terms, id, data, crate::disclaim::forced(origin.is_unattended()))
+}
+
+fn write_checked(terms: &Terminals, id: &str, data: &str, isolated_only: bool) -> Result<(), String> {
     if data.len() > 64 * 1024 {
         return Err("Terminal input exceeds 64 KiB.".into());
     }
     let writer = {
         let terms = terms.lock().map_err(|e| e.to_string())?;
-        terms.get(id).ok_or("Terminal is closed.")?.writer.clone()
+        let terminal = terms.get(id).ok_or("Terminal is closed.")?;
+        if isolated_only && !terminal.isolated {
+            return Err(DRIVEN_AT_THE_MAC.into());
+        }
+        terminal.writer.clone()
     };
     let mut writer = writer.lock().map_err(|e| e.to_string())?;
     writer
@@ -2680,6 +2717,7 @@ mod tests {
                 harness_session: None,
                 run_script: false,
                 run_launch: None,
+                isolated: false,
             },
         )])));
         ready_rx
@@ -2755,6 +2793,27 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_writer_drives_only_isolated_terminals_while_computer_use_is_on() {
+        let shell = shell("printf ready; read line; printf got-$line; read line");
+        let refused = write_checked(&shell.terms, &shell.id, "osascript\n", true).unwrap_err();
+        assert_eq!(refused, DRIVEN_AT_THE_MAC, "a terminal opened at the Mac");
+        write_checked(&shell.terms, &shell.id, "local\n", false).unwrap();
+        shell.terms.lock().unwrap().get_mut(&shell.id).unwrap().isolated = true;
+        write_checked(&shell.terms, &shell.id, "remote\n", true).unwrap();
+        shell.terms.lock().unwrap().get_mut(&shell.id).unwrap().isolated = false;
+        // Tests run without `computer::setup`: computer use reads off, so nothing is refused.
+        write_from(&shell.terms, &shell.id, "", crate::turn_origin::Origin::Unattended).unwrap();
+        crate::disclaim::set_computer_use(Some(true));
+        let remote = write_from(&shell.terms, &shell.id, "", crate::turn_origin::Origin::Unattended);
+        let local = write_from(&shell.terms, &shell.id, "", crate::turn_origin::Origin::Attended);
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(remote.is_err(), cfg!(target_os = "macos"), "{remote:?}");
+        local.unwrap();
+        close(&shell.terms, &shell.id).unwrap();
+        shell.exited.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
     fn terminal_activity_treats_a_run_script_as_busy_even_between_child_processes() {
         let shell = shell("printf ready; read line");
         shell.terms.lock().unwrap().get_mut(&shell.id).unwrap().run_script = true;
@@ -2812,7 +2871,7 @@ mod tests {
         let id = shell.id.clone();
         let (write_tx, write_rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let _ = write_tx.send(write(&terms, &id, &"x".repeat(64 * 1024)));
+            let _ = write_tx.send(write_from(&terms, &id, &"x".repeat(64 * 1024), crate::turn_origin::Origin::Attended));
         });
         assert!(
             write_rx.recv_timeout(Duration::from_millis(150)).is_err(),
@@ -3068,6 +3127,35 @@ mod platform_tests {
             shell_command(false, &|_| Some(OsString::new()), &|_| None).get_argv()[0],
             "/bin/sh"
         );
+    }
+
+    #[test]
+    fn a_remote_terminal_starts_isolated_while_computer_use_is_on() {
+        let env = |name: &str| (name == "SHELL").then(|| "/bin/zsh".into());
+        let shell = || shell_command(false, &env, &|_| None);
+        let exe = || Ok(PathBuf::from("/app/pandacode"));
+        let wrapped = isolated_shell(shell(), true, exe()).unwrap();
+        assert_eq!(wrapped.get_argv(), &["/app/pandacode", crate::disclaim::FLAG, "/bin/zsh", "-l"].map(OsString::from));
+        let plain = isolated_shell(shell(), false, exe()).unwrap();
+        assert_eq!(plain.get_argv(), shell().get_argv(), "not forced: unchanged");
+        let unknown = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        let refused = isolated_shell(shell(), true, unknown).unwrap_err();
+        assert!(refused.contains("couldn't start it isolated"), "{refused}");
+        // Tests run without `computer::setup`: computer use reads off, so nothing is forced.
+        assert!(!crate::disclaim::forced(true));
+        crate::disclaim::set_computer_use(Some(true));
+        let (web, local) = (crate::disclaim::forced(true), crate::disclaim::forced(false));
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(web, cfg!(target_os = "macos"), "a web or Connect terminal is wrapped while on");
+        assert!(!local, "a terminal opened at the Mac is unchanged");
+    }
+
+    #[test]
+    fn a_harness_console_builds_its_command_inside_the_origin_scope() {
+        // `prepare_harness_command` builds through `providers::std_command`, which
+        // `providers::launch` tests isolate inside an unattended scope while computer use is on.
+        let controls = include_str!("task_controls.rs").split_whitespace().collect::<String>();
+        assert!(controls.contains("crate::disclaim::launching_as(origin.is_unattended(),||terminal::prepare_harness_command(&context,&cwd))?"));
     }
 
     #[test]

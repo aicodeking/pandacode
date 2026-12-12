@@ -17,7 +17,7 @@ export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
 export type SendOrigin = { attended: true } | { followUp: true };
 const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
 /** Native refused a queued entry nobody at this Mac wrote into a run with computer tools (`Not delivered: …`). */
-const NOT_FROM_YOU = "This message didn't come from you at this Mac, so it can't go into a run that uses your apps. It will send when the run ends.";
+const NOT_FROM_YOU = 'This message didn’t come from you at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.';
 
 /** The workspace state the queue reads and writes (src/main.ts's `state`). */
 export interface QueueState {

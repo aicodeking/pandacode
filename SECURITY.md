@@ -38,7 +38,13 @@ Computer use on the host Mac (off by default; see
   by default**; once you opt in it applies whether or not computer use is on (the grants
   stay on PandaCode either way), and it fails closed: if the private macOS call is missing,
   any spawn step fails or PandaCode can't find its own executable, the process does not
-  start, and is never started unisolated. An isolated process also loses PandaCode's file
+  start, and is never started unisolated. While computer use is on, isolation is forced,
+  whatever the setting says, for every agent run nobody at this Mac started (schedules,
+  bots, Connect, web access tabs, agent tools) and for terminals and harness consoles a web
+  tab or paired device opens; such a caller also can't type into a terminal opened at the
+  Mac. Those agents in `~/Documents`, `~/Desktop` or `~/Downloads` are then blocked by
+  macOS. PandaCode's own short agent calls outside a run (commit message drafts,
+  catalogs, probes) are not isolated. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
   projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It
   does not restart processes already running, and leaves your own terminals and `gh` calls

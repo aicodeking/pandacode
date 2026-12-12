@@ -185,7 +185,7 @@ impl Run for Open {
                 Target::Task(session_id) => Some(session_id.clone()),
                 Target::Project(_) => None,
             };
-            let terminal_id = crate::start_terminal(ctx.app.clone(), ctx.state(), project_id, session_id.clone(), self.cols, self.rows).await?;
+            let terminal_id = crate::start_terminal(ctx.app.clone(), ctx.state(), project_id, session_id.clone(), self.cols, self.rows, Some(false)).await?;
             slot.started = Some(terminal_id.clone());
             drop(slot);
             if let Some(session_id) = &session_id {
@@ -230,7 +230,8 @@ impl Run for Write {
             require_full_access(ctx.full_access)?;
             ensure_visible(&ctx.state(), &self.terminal_id).await?;
             let terms = ctx.state().terminals.clone();
-            crate::blocking(move || crate::terminal::write(&terms, &self.terminal_id, &self.data)).await?;
+            // A paired device is unattended: while computer use is on it only types into an isolated terminal.
+            crate::blocking(move || crate::terminal::write_from(&terms, &self.terminal_id, &self.data, crate::turn_origin::Origin::Unattended)).await?;
             Ok(json!({}))
         })
     }
@@ -397,6 +398,14 @@ mod tests {
             let body = &body[..body.find("\n}\n").unwrap()];
             assert!(body.contains("ensure_visible(&ctx.state(), &self.terminal_id).await?"), "{method}");
         }
+    }
+
+    #[test]
+    fn a_phone_types_as_an_unattended_writer() {
+        let source = include_str!("terminal.rs");
+        let body = &source[source.find("impl Run for Write").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("crate::terminal::write_from(&terms, &self.terminal_id, &self.data, crate::turn_origin::Origin::Unattended)"));
     }
 
     #[test]

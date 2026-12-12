@@ -18,6 +18,22 @@ test('a computer use UI chunk that fails to load says so', async ({ page }) => {
   await expect(page.getByText('Computer use couldn’t load. Restart PandaCode to answer computer use requests.')).toBeVisible({ timeout: 20_000 });
 });
 
+test('the chip and its dot stay still under reduced motion, and the dot pauses while the window is inactive', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openComputerApp(page);
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Claude Code', busy: true }));
+  const dot = chip(page).locator('.computer-handoff-chip-dot');
+  await expect(page.locator('.computer-busy')).toHaveCSS('animation-name', 'none');
+  await expect(dot).toHaveCSS('animation-name', 'none');
+
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await expect(dot).not.toHaveCSS('animation-name', 'none');
+  await expect(dot).toHaveCSS('animation-play-state', 'running');
+  // scenes/page-state.ts sets it while the document is hidden; the infinite pulse holds its frame (motion.css).
+  await page.evaluate(() => { document.documentElement.dataset.windowInactive = ''; });
+  await expect(dot).toHaveCSS('animation-play-state', 'paused');
+});
+
 test('in Settings, keyboard Take over, Let agents back in and Stop keep focus on a visible control', async ({ page }) => {
   await openComputerSettings(page);
   await busy(page);

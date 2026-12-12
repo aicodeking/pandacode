@@ -110,21 +110,25 @@ test('computer-use outcomes are classified by their prefix, never by message tex
   assert.equal(isBlockedOutput('completed', 'Denied: x', 'mcp__pandacode__pandacode_computer_act'), false);
 });
 
-test('a completed handoff the user did not finish reads Not done, quietly, without the prefix', async () => {
+test('a completed handoff the user did not finish reads in the person\'s words; the card keeps native\'s text quietly', async () => {
   const { pandacodeCard } = await import('../src/tool-trace-pandacode.ts');
   const fields = { app: 'Safari', reason: 'Sign in to your bank' };
-  const notDone = 'Not done: user did not finish the step. Ask them what to do next.';
+  const notDone = 'Not done: User did not finish the step. Ask them what to do next.';
   const trace = pandacodeTrace('computer_handoff', fields, notDone, false);
-  assert.equal(`${trace.verb} ${trace.object}`, 'Not done: user did not finish the step.');
-  assert.equal(trace.note, 'Sign in to your bank');
+  assert.equal(`${trace.verb} ${trace.object}`, 'You couldn’t finish: Sign in to your bank');
+  assert.equal(trace.note, undefined);
   const card = pandacodeCard('computer_handoff', fields, notDone, 'completed');
-  assert.match(card, /class="tool-trace-note is-blocked">user did not finish the step\./);
+  assert.match(card, /class="tool-trace-note is-blocked">User did not finish the step\./);
   assert.doesNotMatch(card, /Not done:|is-error/);
-  assert.equal(row('computer_handoff', {}, 'Not done: user stopped the task or computer use.'), 'Not done: user stopped the task or computer use.');
+  assert.equal(row('computer_handoff', {}, 'Not done: User stopped the task or computer use. Wait for the user\'s next turn.'), 'Stopped');
+  assert.equal(row('computer_handoff', fields, 'Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'No answer yet: Sign in to your bank');
+  // Any other not-done result (cancelled, taken over) keeps its first sentence, with what was asked as its note.
+  const other = pandacodeTrace('computer_handoff', fields, 'Not done: The tool call was cancelled before it finished.', false);
+  assert.deepEqual([`${other.verb} ${other.object}`, other.note], ['Not done: The tool call was cancelled before it finished.', 'Sign in to your bank']);
 
   const done = 'User finished: they say the step is done. Take a new snapshot before acting.';
   const finished = pandacodeTrace('computer_handoff', fields, done, false);
-  assert.equal(`${finished.verb} ${finished.object}`, 'Asked you to take over: Sign in to your bank');
+  assert.equal(`${finished.verb} ${finished.object}`, 'You handed back: Sign in to your bank');
   assert.equal(finished.note, undefined);
   assert.match(pandacodeCard('computer_handoff', fields, done, 'completed'), /User finished: they say the step is done/);
   assert.equal(row('computer_handoff', fields, '', true), 'Asking you to take over: Sign in to your bank');
@@ -177,7 +181,7 @@ test('a successful act with a refused screenshot reads as the act, with the refu
 });
 
 test('a not-done handoff row shows only the first sentence', () => {
-  assert.equal(row('computer_handoff', { reason: 'Sign in' }, 'Not done: user did not finish the step. Call pandacode_computer_handoff again when ready.'), 'Not done: user did not finish the step.');
+  assert.equal(row('computer_handoff', { reason: 'Sign in' }, 'Not done: Another app took over. Call pandacode_computer_handoff again when ready.'), 'Not done: Another app took over.');
 });
 
 test('a shell failure printing a computer prefix stays failed; a computer one is blocked', async () => {

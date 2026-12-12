@@ -17,6 +17,12 @@
 //! and `~/Downloads` (no prompt),
 //! where most projects live. The computer use setting `isolateAgents` drives it, whether or
 //! not computer use itself is on (the grants stay on PandaCode either way).
+//!
+//! One exception is forced: while computer use is on, a launch nobody at this Mac asked for
+//! (an unattended run, see `launching`, or a terminal a web tab or Connect opened, see
+//! `forced`) starts isolated whatever `isolateAgents` says, or not at all. Otherwise it
+//! would inherit PandaCode's Accessibility and Screen Recording grants and could drive the
+//! Mac (`osascript`, `screencapture`) past computer use's approvals, app list and Stop.
 
 use std::ffi::OsString;
 
@@ -41,23 +47,95 @@ pub(crate) fn set_isolated(on: bool) {
     ISOLATED.with(|cell| cell.set(on));
 }
 
-/// Whether agent processes are started disclaimed: on macOS whenever opted in, independent
-/// of the computer use switch and the organization's lock.
-pub(crate) fn active() -> bool {
+fn opted_in() -> bool {
     #[cfg(not(test))]
     let on = ISOLATED.load(std::sync::atomic::Ordering::SeqCst);
     #[cfg(test)]
     let on = ISOLATED.with(|cell| cell.get());
-    cfg!(target_os = "macos") && on
+    on
+}
+
+thread_local! {
+    /// Whether the launch being built on this thread is for an unattended run (`launching`).
+    static UNATTENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `launch` (synchronous: building a run's agent command, or keying the warm spare it
+/// may adopt) as a launch for `session_id`'s run, whose origin native code recorded at
+/// admission (`turn_origin::record_run`; none recorded reads unattended). Agent commands
+/// built inside (`wrap`, `active`) start isolated for an unattended run while computer use
+/// is on. Synchronous on purpose: the scope can't leak across an await or another thread.
+pub(crate) fn launching<T>(session_id: &str, launch: impl FnOnce() -> T) -> T {
+    launching_as(crate::turn_origin::follow_up_unattended(session_id), launch)
+}
+
+/// `launching` with the origin given.
+pub(crate) fn launching_as<T>(unattended: bool, launch: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNATTENDED.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(UNATTENDED.with(|cell| cell.replace(unattended)));
+    launch()
+}
+
+/// Whether agent processes started here are disclaimed: on macOS whenever opted in
+/// (independent of the computer use switch and the organization's lock), and inside an
+/// unattended `launching` scope while computer use is on.
+pub(crate) fn active() -> bool {
+    active_for(UNATTENDED.with(|cell| cell.get()))
+}
+
+/// `active` for a launch whose origin the caller knows.
+pub(crate) fn active_for(unattended: bool) -> bool {
+    // The settings lock is read only for an unattended launch.
+    decide(opted_in(), unattended && computer_use_on())
+}
+
+/// Whether computer use forces this launch isolated (unattended while computer use is on),
+/// leaving the opt-in aside: for plain terminals, which `isolateAgents` never covered.
+pub(crate) fn forced(unattended: bool) -> bool {
+    decide(false, unattended && computer_use_on())
+}
+
+fn computer_use_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = COMPUTER_USE.with(|cell| cell.get()) {
+        return on;
+    }
+    crate::computer::switches().enabled
+}
+
+#[cfg(test)]
+thread_local! {
+    static COMPUTER_USE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: computer use reads `on` on this thread (`None`: the real switch, off in tests).
+#[cfg(test)]
+pub(crate) fn set_computer_use(on: Option<bool>) {
+    COMPUTER_USE.with(|cell| cell.set(on));
+}
+
+/// Opted in, or forced: an unattended launch while computer use is on.
+fn decide(opted_in: bool, forced: bool) -> bool {
+    cfg!(target_os = "macos") && (opted_in || forced)
 }
 
 /// `(program, args)` routed through the trampoline when `active()`, else unchanged. Errors
 /// (naming the cause) when isolation is on but PandaCode's own path can't be resolved.
 pub(crate) fn wrap(program: OsString, args: Vec<OsString>) -> Result<(OsString, Vec<OsString>), String> {
-    if !active() {
+    wrap_if(active(), std::env::current_exe(), program, args)
+}
+
+/// `(program, args)` behind the trampoline when `on`, PandaCode's path read from `exe`.
+pub(crate) fn wrap_if(on: bool, exe: std::io::Result<std::path::PathBuf>, program: OsString, args: Vec<OsString>) -> Result<(OsString, Vec<OsString>), String> {
+    if !on {
         return Ok((program, args));
     }
-    wrap_in(std::env::current_exe(), program, args)
+    wrap_in(exe, program, args)
 }
 
 fn wrap_in(exe: std::io::Result<std::path::PathBuf>, program: OsString, args: Vec<OsString>) -> Result<(OsString, Vec<OsString>), String> {
@@ -191,6 +269,54 @@ mod tests {
         }
         let (program, args) = wrap("/bin/claude".into(), vec!["-p".into()]).unwrap();
         assert_eq!((program, args), (OsString::from("/bin/claude"), vec![OsString::from("-p")]), "not opted in: unchanged");
+    }
+
+    #[test]
+    fn computer_use_forces_isolation_only_for_unattended_launches() {
+        let mac = cfg!(target_os = "macos");
+        // (opted in, computer use on, unattended) -> isolated
+        for (opted, computer, unattended, isolated) in [
+            (false, true, true, mac),   // forced: unattended while computer use is on
+            (false, true, false, false), // attended: follows the setting
+            (true, true, false, mac),
+            (false, false, true, false), // computer use off: as before
+            (true, false, true, mac),
+            (true, false, false, mac),
+        ] {
+            assert_eq!(decide(opted, computer && unattended), isolated, "{opted} {computer} {unattended}");
+        }
+    }
+
+    #[test]
+    fn launching_scopes_the_origin_to_the_call() {
+        let seen = || UNATTENDED.with(|cell| cell.get());
+        assert!(!seen(), "outside a launch: attended, git and the run script unchanged");
+        assert!(launching_as(true, || !launching_as(false, seen) && seen()), "nested scopes restore");
+        assert!(!seen());
+        let task = uuid::Uuid::new_v4().to_string();
+        assert!(launching(&task, seen), "no recorded run reads unattended");
+        crate::turn_origin::record_run(&task, crate::turn_origin::Origin::Attended);
+        assert!(!launching(&task, seen));
+        crate::turn_origin::record_run(&task, crate::turn_origin::Origin::Unattended);
+        assert!(launching(&task, seen));
+        let caught = std::panic::catch_unwind(|| launching_as(true, || panic!("launch failed")));
+        assert!(caught.is_err() && !seen(), "a panicking launch restores the scope");
+        // Tests run without `computer::setup`: computer use reads off, so nothing is forced.
+        assert!(!launching_as(true, active));
+        set_computer_use(Some(true));
+        let (unattended, attended) = (launching_as(true, active), launching_as(false, active));
+        set_computer_use(None);
+        assert_eq!(unattended, cfg!(target_os = "macos"), "forced while computer use is on");
+        assert!(!attended, "attended follows Isolate agents (off)");
+    }
+
+    #[test]
+    fn a_forced_launch_is_refused_without_the_trampoline() {
+        let unknown = || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        let error = wrap_if(true, unknown(), "/bin/claude".into(), Vec::new()).unwrap_err();
+        assert!(error.contains("own path"), "{error}");
+        let plain = wrap_if(false, unknown(), "/bin/claude".into(), Vec::new()).unwrap();
+        assert_eq!(plain.0, "/bin/claude", "not isolated: the exe is never needed");
     }
 
     #[test]

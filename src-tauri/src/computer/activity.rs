@@ -116,17 +116,8 @@ pub struct Entry {
 
 static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 
-/// The list, with the log's newest entries read in on first use (never in tests, which must
-/// not read the user's log).
 fn entries() -> MutexGuard<'static, VecDeque<Entry>> {
-    static LOADED: Once = Once::new();
-    let mut entries = ENTRIES.lock().unwrap_or_else(|p| p.into_inner());
-    LOADED.call_once(|| {
-        if let Some(path) = log_path().filter(|_| !cfg!(test)) {
-            entries.extend(load(&path, LOADED_AT_START));
-        }
-    });
-    entries
+    ENTRIES.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn push(entry: Entry) {
@@ -135,9 +126,34 @@ fn push(entry: Entry) {
     entries.truncate(MAX_ENTRIES);
 }
 
-/// Newest first.
+/// Newest first, with the log's newest entries read in on the first call (never in tests,
+/// which must not read the user's log). That read is file IO: call this off the async
+/// runtime. The list's lock is not held while reading, so the writer goes on recording.
 pub fn list() -> Vec<Entry> {
+    static LOADED: Once = Once::new();
+    LOADED.call_once(|| {
+        if let Some(path) = log_path().filter(|_| !cfg!(test)) {
+            let loaded = load(&path, LOADED_AT_START);
+            merge_loaded(&mut entries(), loaded);
+        }
+    });
     entries().iter().cloned().collect()
+}
+
+/// An entry as its log line keeps it, to match a recorded entry with one read back.
+fn logged(entry: &Entry) -> (u64, &str, &str, String, Outcome) {
+    (entry.at, &entry.agent, &entry.app, redacted(&entry.summary), entry.outcome)
+}
+
+/// Puts entries read from the log behind those recorded while it was read. The writer
+/// appends each entry to the log after adding it to the list, so one recorded during the
+/// read may be in both: those read back are dropped (`logged` matches them; `redacted` is
+/// idempotent, so a read-back summary matches the recorded one).
+fn merge_loaded(entries: &mut VecDeque<Entry>, loaded: Vec<Entry>) {
+    let recorded: Vec<_> = entries.iter().map(logged).collect();
+    let older: Vec<Entry> = loaded.into_iter().filter(|entry| !recorded.contains(&logged(entry))).collect();
+    entries.extend(older);
+    entries.truncate(MAX_ENTRIES);
 }
 
 pub const LOG_FILE: &str = "computer-activity.jsonl";
@@ -594,6 +610,26 @@ mod tests {
         std::fs::write(rotated(&path), r#"{"time":1,"agent":"x""#).unwrap();
         std::fs::write(&path, std::fs::read(&path).unwrap().split(|&b| b == b'\n').nth(1).unwrap()).unwrap();
         assert_eq!(load(&path, 5).len(), 1, "the current file's first entry loads after a torn .1");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_entry_recorded_while_the_log_loads_is_kept_once() {
+        let path = temp_log("merge");
+        let mut older = entry("older".into());
+        older.at = 1;
+        append(&path, &older, "act").unwrap();
+        // Recorded during the read: added to the list, then appended before the read got there.
+        let mut during = entry("typed “secret” into Notes".into());
+        during.at = 2;
+        append(&path, &during, "act").unwrap();
+        // And one whose append came after the read: in the list only.
+        let mut after = entry("after".into());
+        after.at = 3;
+        let mut list = VecDeque::from([after.clone(), during.clone()]);
+        merge_loaded(&mut list, load(&path, 5));
+        let merged: Vec<(u64, &str)> = list.iter().map(|e| (e.at, e.summary.as_str())).collect();
+        assert_eq!(merged, [(3, "after"), (2, "typed “secret” into Notes"), (1, "older")], "newest first, the read-back copy of 2 dropped");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

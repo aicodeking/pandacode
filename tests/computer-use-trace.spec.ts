@@ -27,7 +27,7 @@ test('Steer on an unattended queued entry into a run with computer tools says No
     (window as any).__previewComputerRuns = [entries[0].sessionId];
   });
   await queue.getByRole('button', { name: 'Steer now: From a schedule' }).click();
-  await expect(page.locator('#toast')).toContainText("This message didn't come from you at this Mac, so it can't go into a run that uses your apps. It will send when the run ends.");
+  await expect(page.locator('#toast')).toContainText('This message didn’t come from you at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
   await expect(queue.locator('.queue-text')).toHaveText(['From a schedule']);
   const steers = await page.evaluate(() => (window as any).__steerCalls.filter((c: any) => c.command === 'steer_task' || c.command === 'queue_take_steered'));
   expect(steers.map((c: any) => [c.command, Boolean(c.args.queueEntryId)])).toEqual([['steer_task', true]]);
@@ -70,7 +70,7 @@ test('Send now on an unattended entry into a computer run keeps it queued with t
     (window as any).__previewComputerRuns = [entries[0].sessionId];
   });
   await queue.getByRole('button', { name: 'Send now: From a schedule' }).click();
-  await expect(page.locator('#toast')).toContainText("This message didn't come from you at this Mac, so it can't go into a run that uses your apps. It will send when the run ends.");
+  await expect(page.locator('#toast')).toContainText('This message didn’t come from you at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
   await expect(page.locator('#toast')).not.toContainText('queue_message');
   await expect(queue.locator('.queue-text')).toHaveText(['From a schedule']);
   // Native refused it: Steer is gone, and the row keeps one badge that says why.

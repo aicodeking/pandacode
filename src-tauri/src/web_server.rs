@@ -2290,7 +2290,7 @@ fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: 
 /// A [`WEB_TURN_COMMANDS`] call whose args are not a JSON object is refused: [`web_args`] can only
 /// force `attended: false` into an object, so null or array args would pass through unforced.
 fn refuse_non_object_turn_args(command: &str, args: &Value) -> std::result::Result<(), &'static str> {
-    if WEB_TURN_COMMANDS.contains(&command) && !args.is_object() { Err("Invalid arguments.") } else { Ok(()) }
+    if forced_unattended(command) && !args.is_object() { Err("Invalid arguments.") } else { Ok(()) }
 }
 
 /// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
@@ -2302,7 +2302,7 @@ pub(crate) fn web_args(command: &str, args: Value) -> Value {
             map.insert("openBrowser".to_owned(), Value::Bool(false));
             Value::Object(map)
         }
-        (command, Value::Object(mut map)) if WEB_TURN_COMMANDS.contains(&command) => {
+        (command, Value::Object(mut map)) if forced_unattended(command) => {
             map.insert("attended".to_owned(), Value::Bool(false));
             Value::Object(map)
         }
@@ -2324,6 +2324,15 @@ const WEB_TURN_COMMANDS: &[&str] = &[
     "respond_approval", "respond_user_input", "queue_restore", "clear_usage_limit", "set_resume_at_reset", "architect_configure",
     "architect_set_council", "architect_council_accept", "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
 ];
+
+/// Terminals a tab opens or types into are unattended too (`attended: false`, as Connect's): while
+/// computer use is on such a shell or harness console starts isolated, and a tab can't type into a
+/// terminal that holds PandaCode's grants (`terminal::start_as`, `write_from`, `task_controls::start_harness_terminal_as`).
+const WEB_TERMINAL_COMMANDS: &[&str] = &["start_terminal", "start_harness_terminal", "write_terminal"];
+
+fn forced_unattended(command: &str) -> bool {
+    WEB_TURN_COMMANDS.contains(&command) || WEB_TERMINAL_COMMANDS.contains(&command)
+}
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
 /// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
@@ -3427,6 +3436,17 @@ mod tests {
             assert_eq!(team_launch_origin(&lead, &lead), Origin::Unattended, "a tab's {name}");
             crate::turn_origin::forget_session(&lead);
         }
+    }
+
+    #[test]
+    fn web_terminals_are_forced_unattended() {
+        for command in WEB_TERMINAL_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "terminalId": "t", "data": "x", "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
+        }
+        assert!(web_args("resize_terminal", serde_json::json!({})).get("attended").is_none(), "other commands keep their args");
     }
 
     #[test]

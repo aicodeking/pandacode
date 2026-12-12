@@ -1,12 +1,11 @@
 import type { ToolActivity } from './types';
 import { brandFor } from './trace-brands.ts';
 import { pandacodeTool, pandacodeTrace } from './tool-trace-pandacode.ts';
-import { computerTraceReady } from './tool-trace-pandacode-catalog.ts';
 import { fieldsOf, normalizeTool } from './tool-names.ts';
 import { parseFields, type Fields } from './tool-fields.ts';
 import { ROW_TEXT, basename, clip, lines, strings, unwrapHarness } from './tool-text.ts';
 import {
-  blockedVerb, computerOutcome, computerTool, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
+  blockedVerb, computer, computerOutcome, computerTool, type ComputerOutcome, editFailureReason, isBlockedOutput, isDeniedOutput, isInterruptedOutput, unavailableToolName, withoutInterrupt,
 } from './tool-trace-errors.ts';
 import { exitCode, missingProgram, neverStarted, searchFoundNothing, unknownToolName, type ExitAnswer } from './tool-trace-outcome.ts';
 import {
@@ -459,17 +458,17 @@ function tidySeparators(object: string): string {
   return [lead, ...kept].join(' · ');
 }
 
-/** How a call was refused before it ran: a harness rule (`Blocked: …`) or the user (`Denied: …`). */
-type Refusal = 'Blocked' | 'Denied' | undefined;
+/** How a call was refused before it ran: a harness rule (`Blocked: …`), the user (`Denied: …`), or a computer call's own
+ *  outcome (`Refused: …`, `Not done: …`, `Denied: …`). */
+type Refusal = 'Blocked' | ComputerOutcome | undefined;
 function refusalOf(tool: Tool): Refusal {
-  if (!isBlockedOutput(tool.status, tool.output, tool.name)) return undefined;
-  return isDeniedOutput(tool.status, tool.output, tool.name) ? 'Denied' : 'Blocked';
+  if (!isBlockedOutput(tool.status, tool.output)) return undefined;
+  return isDeniedOutput(tool.status, tool.output) ? 'Denied' : 'Blocked';
 }
 
-/** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a refusal. */
-function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal, computer?: ComputerOutcome): string {
-  // A computer tool's row (computerActRow) may already lead with its own outcome: it stays, with its reason.
-  if (computer) return verb.startsWith(`${computer}:`) ? verb : blockedVerb(failedVerb(verb), computer);
+/** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a
+ *  refusal. A computer tool's row (computerActRow) may already lead with its own outcome (traceOf passes it `settled`). */
+function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal): string {
   if (refusal) return settled && verb.startsWith(refusal) ? verb : blockedVerb(failedVerb(verb), refusal);
   return failed && !settled ? failedVerb(verb) : verb;
 }
@@ -537,7 +536,8 @@ function unknownTool(tool: Tool): Parts | undefined {
 /** A shell call whose outcome is its row: refused (`Denied: npm install …`), interrupted, stopped by a signal, or never started. */
 function shellOutcome(tool: Tool, fields: Fields, failed: boolean, refusal: Refusal): Parts | undefined {
   const command = shellCommand(tool.input, fields);
-  if (refusal) return refusedShell(command, tool.output, refusal);
+  // A shell is never a computer tool, so its refusal is a harness's or the user's.
+  if (refusal) return refusedShell(command, tool.output, refusal as 'Blocked' | 'Denied');
   if (isInterruptedOutput(tool.status, tool.output)) return interruptedShell(command);
   if (!failed) return stoppedShell(tool, command) ?? backgroundedShell(command, cleanOutput(tool.output)) ?? missingShell(command, tool.output);
   const unstarted = harnessUnstarted(command, tool.output);
@@ -661,7 +661,8 @@ export function describeTool(raw: Tool): Trace {
   const same = (entry: CachedTrace): boolean => entry.name === raw.name && entry.status === raw.status && entry.output === raw.output;
   if (largeTrace && largeTrace.input === raw.input && same(largeTrace)) return largeTrace.trace;
   // A computer call drawn before its rows load (tool-trace-computer.ts) is not kept: the redraw once they register reads it in full.
-  if (computerTool(raw.name) && !computerTraceReady()) {
+  // (`computer.outcome` registers with them; importing the catalog's computerTraceReady here would make an import cycle.)
+  if (computerTool(raw.name) && !computer.outcome) {
     if (!drewComputerEarly && onComputerDrawn) setTimeout(onComputerDrawn);
     drewComputerEarly = true; return Object.freeze(traceOf(raw)); }
   const hits = TRACE_CACHE.get(raw.input) ?? [];
@@ -719,12 +720,12 @@ function traceOf(raw: Tool): Trace {
   const nothing = foundNothing(tool, kind);
   const interrupted = isInterruptedOutput(tool.status, tool.output);
   const failed = tool.status === 'failed' && !nothing && !interrupted && !signalStop(tool, kind) && !toolUnavailable(tool);
-  const refusal = refusalOf(tool);
+  const computer = computerOutcome(tool.status, tool.output, tool.name);
+  const refusal = computer ?? refusalOf(tool);
   const fields = fieldsOf(tool.input);
   // A refusal's text says nothing about what the call did, so the row reads as if it had no output; a search that found
   // nothing reads without its exit code.
   // A computer tool's refusal is the exception: its row reads the reason from it.
-  const computer = computerOutcome(tool.status, tool.output, tool.name);
   const cleaned = refusal && !computer ? '' : cleanOutput(interrupted ? withoutInterrupt(tool.output) : tool.output);
   const output = nothing ? exitCode(cleaned).body : cleaned;
   // Rows read as finished sentences even while they run (the leading glyph pulse marks the running turn); a failed row leads with `Couldn't …`.
@@ -745,15 +746,11 @@ function traceOf(raw: Tool): Trace {
   const chips = described.chips ? { chips: described.chips.map(chip => placeChip(chip) ?? chip) } : {};
   return {
     ...described, ...chips, ...(described.chip ? { chip: placeChip(described.chip) } : {}), ...(inVm ? { family: 'vm' } : {}), ...(shot ? { image: shot } : {}), kind,
-    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled, refusal, computer), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
-    ...(tally ? { tally } : {}), ...(refusal ? notDoneOr(computer) : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
+    verb: interrupted ? interruptedVerb(verb, settled, tool.input) : rowVerb(verb, failed, settled || !!computer, refusal), object: proseQuotes(object.replace(/^ · /, described.chip || described.chips?.length ? '· ' : ''), kind, described.mono),
+    ...(tally ? { tally } : {}), ...(refusal ? computer === 'Not done' ? { icon: 'stop', quiet: true } : { icon: 'shield', blocked: true } : interrupted ? { icon: 'stop', quiet: true, interrupted: true } : {}), ...(code !== undefined ? { exit: code } : {}),
     ...(produced && !inVm && tool.status === 'completed' && code === undefined ? { produced } : {}),
   };
 }
-
-/** A refusal's look: the shield, except a computer call that stopped unfinished (`Not done: …`), which nobody refused. */
-const notDoneOr = (computer: ComputerOutcome | undefined): Partial<Trace> =>
-  computer === 'Not done' ? { icon: 'stop', quiet: true } : { icon: 'shield', blocked: true };
 
 /** A call of a tool the session does not have (`No such tool available: X`): quiet, never a failure. */
 export function toolUnavailable(tool: Tool): boolean { return unavailableToolName(tool.status, tool.output) !== ''; }

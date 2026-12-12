@@ -1,7 +1,7 @@
 import type { ComputerTraceHelpers } from './tool-trace-pandacode-catalog.ts';
 import type { Fields } from './tool-trace.ts';
 import type { Out, Row, Spec } from './tool-trace-pandacode-parts.ts';
-import type { ComputerRules } from './tool-trace-errors.ts';
+import type { ComputerOutcome, ComputerRules } from './tool-trace-errors.ts';
 
 /* Rows and cards for host computer use (pandacode_computer_*), kept off the startup bundle: main.ts and the launcher load
    this module and hand `computerTrace` to the catalog (useComputerTrace), which until then reads a call by its catalog
@@ -15,12 +15,19 @@ export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from
 let isolationActive = false;
 export function setIsolationActive(on: boolean): void { isolationActive = on; }
 
-/** Computer use's outcome leads (tool-trace-errors.ts registers them): `lead` captures the outcome, `prefix` is stripped
- *  from a reason, and the Isolate agents hint goes under a failed call's error. */
+/** The `pandacode_computer_*` tool under any harness's name (`mcp__pandacode__pandacode_computer_act`). */
+const COMPUTER_TOOL = /pandacode_computer_/;
+const OUTCOME_LEAD = /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?(Refused|Denied|Not done): /;
+const OUTCOME_PREFIX = /^(?:Error:\s*)?(?:Refused|Denied|Not done):\s*/;
+/** Computer use's trace rules (tool-trace-errors.ts `computer`, registered by useComputerTrace): the outcome a failed
+ *  computer call leads with, its prefix stripped from a reason, the Isolate agents hint under a failed call's error, and
+ *  which calls return an image. */
 export const computerRules: ComputerRules = {
-  lead: /^\s*(?:<tool_use_error>\s*)?(?:Error:\s*)?(Refused|Denied|Not done): /,
-  prefix: /^(?:Error:\s*)?(?:Refused|Denied|Not done):\s*/,
+  outcome: (status, output, name) => status === 'failed' && name !== undefined && COMPUTER_TOOL.test(name)
+    ? OUTCOME_LEAD.exec(output)?.[1] as ComputerOutcome | undefined : undefined,
+  strip: (text, name) => name === undefined || COMPUTER_TOOL.test(name) ? text.replace(OUTCOME_PREFIX, '') : text,
   isolationHint: output => isolationActive && NOT_PERMITTED.test(output.slice(0, 4000)) ? `<p class="tool-trace-note tool-trace-isolation-hint">${ISOLATION_HINT}</p>` : '',
+  screenshot: computerScreenshot,
 };
 
 /** Its catalog entries (tool-trace-pandacode-catalog.ts), built over the catalog's helpers. */
@@ -96,9 +103,20 @@ export function computerTrace(helpers: ComputerTraceHelpers): Record<string, Spe
   const NOT_DONE = /^\s*Not done:\s*/;
   /** Its first sentence only: the rest (`Call pandacode_computer_handoff again…`) is for the agent. */
   const handoffNotDone = (o: Out): string => NOT_DONE.test(o.text) ? firstSentence(o.text.replace(NOT_DONE, '')) || 'Not done.' : '';
-  /** `Asked you to take over: Sign in`; a handoff the user did not finish reads `Not done: <why>`, with what was asked as its note. */
+  /** Native's handoff results (src-tauri/src/computer/handoff.rs `result`) are written for the agent; the row says what
+   *  happened in the person's words, and the card keeps native's text. */
+  const HANDOFF_OUTCOMES: [RegExp, string][] = [
+    [/^\s*User finished\b/i, 'You handed back'],
+    [/^\s*Not done:\s*User did not finish\b/i, 'You couldn’t finish'],
+    [/^\s*Not done:\s*User has not finished yet\b/i, 'No answer yet'],
+    [/^\s*Not done:\s*User stopped\b/i, 'Stopped'],
+  ];
+  /** `You couldn’t finish: Sign in` (what was asked after the outcome); any other not-done result (cancelled, taken
+   *  over) reads `Not done: <why>`, with what was asked as its note; still waiting, `Asking you to take over: Sign in`. */
   function computerHandoffRow(f: Fields, o: Out): Row {
     const asked = clip(field(f, 'reason'), ROW_TEXT);
+    const outcome = HANDOFF_OUTCOMES.find(([pattern]) => pattern.test(o.text))?.[1];
+    if (outcome) return asked ? { verbs: [`${outcome}:`, `${outcome}:`], object: asked } : { verbs: [outcome, outcome] };
     const notDone = handoffNotDone(o);
     if (notDone) return { verbs: ['Not done:', 'Not done:'], object: clip(notDone, ROW_TEXT), ...(asked ? { note: asked } : {}) };
     return asked ? { verbs: ['Asking you to take over:', 'Asked you to take over:'], object: asked } : {};
@@ -176,7 +194,7 @@ export const computerNouns = {
   repeated: 'the computer',
 };
 /** A computer snapshot is a text tree unless it asked for a screenshot; an act batch is an image only with `screenshot: true`. */
-export function computerScreenshot(own: string, input: Fields): boolean {
+function computerScreenshot(own: string, input: Fields): boolean {
   if (own === 'computer_act') return input.screenshot === true;
   return own === 'computer_snapshot' && /^(?:screenshot|both)$/.test(String(input.mode ?? ''));
 }
