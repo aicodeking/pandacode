@@ -5,7 +5,7 @@ import { revealSetting } from './settings-reveal';
 import { bindThreadReordering, syncRovingFocus, threadGroupRows } from './thread-order';
 import { readCollapsed, shownTasks } from './sidebar-tree';
 import { COLLAPSED_SECTIONS_KEY, COMPLETED_OPEN_KEY, UNREVIEWED_KEY, readOpen, sectionOf, sidebarSections, type HeldSection } from './sidebar-sections';
-import { PER_PROJECT, PROJECT_ORDER_KEY, SORT_KEY, activityAt, compareManual, matchesFilter, readProjectOrder, readSort, taskComparator, type SidebarSort } from './sidebar-sort';
+import { PER_PROJECT, SORT_KEY, activityAt, compareManual, matchesFilter, readSort, taskComparator, type SidebarSort } from './sidebar-sort';
 import './styles.css';
 import { voiceButtonHtml } from './voice-pill';
 import './design-system.css';
@@ -949,7 +949,6 @@ const collapsedSections = readCollapsed(localStorage, COLLAPSED_SECTIONS_KEY);
 const COMPLETED_FIRST = 10, COMPLETED_PAGE = 25;
 let completedShown = COMPLETED_FIRST;
 let sidebarSort: SidebarSort = readSort(localStorage);
-let projectOrder: string[] = readProjectOrder(localStorage);
 /** "3:45 PM" from "Resets 3:45 PM"; nothing when the harness did not report a reset time. */
 function limitReset(until: number | null | undefined, now: number): string {
   return until ? resetLabel(until, now).replace(/^Resets /, '') : '';
@@ -963,7 +962,6 @@ bindThreadReordering($('#navigation'), {
   busy: () => orderingBusy,
   dragging: active => { sidebarDragging = active; if (!active) renderNavigation(); },
   reorder: (ids, focus) => run(reorderThreads(ids, focus)),
-  reorderFolders: (ids, focus) => reorderFolders(ids, focus),
   menu: (row, point) => run(showSidebarTaskMenu(row, point)),
   folderMenu: (heading, point) => run(showFolderMenu(heading, point)),
 });
@@ -10192,13 +10190,6 @@ function showRemoveProject(project: Project): Promise<boolean> {
       })());
     });
   });
-}
-/** Projects: Manual. Saves the dragged folder order; projects not in it lead, newest first. */
-function reorderFolders(ids: string[], focus: string): void {
-  projectOrder = [...ids, ...projectOrder.filter(id => !ids.includes(id))];
-  try { localStorage.setItem(PROJECT_ORDER_KEY, JSON.stringify(projectOrder)); } catch { /* per-launch preference only */ }
-  renderNavigation();
-  $('#navigation').querySelector<HTMLElement>(`.folder-heading[data-project="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
 }
 /** Sort and view: task order and tasks per section. Saved per window. */
 async function showSidebarSort(anchor: HTMLElement): Promise<void> {
