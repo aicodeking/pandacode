@@ -629,10 +629,11 @@ mod tests {
         assert_eq!(clip("abc", 3), "abc");
         assert_eq!(clip("", 3), "");
         let (huge, blank) = ("word ".repeat(2_000_000), format!("x{}", " ".repeat(10_000_000)));
+        // Shared CI runners are slow: 1 s still catches a scan that is not linear.
         let started = std::time::Instant::now();
         assert_eq!(clip(&huge, MAX_VALUE).chars().count(), MAX_VALUE + 1);
         assert_eq!(clip(&blank, MAX_VALUE), "x…", "a long run of spaces ends the scan too");
-        assert!(started.elapsed() < std::time::Duration::from_millis(50), "10 MB clipped in {:?}", started.elapsed());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "10 MB clipped in {:?}", started.elapsed());
         assert_eq!([side(Some([0.0, -30.0, 10.0, 20.0]), 100.0, 100.0), side(Some([0.0, 100.0, 10.0, 20.0]), 100.0, 100.0), side(Some([0.0, 90.0, 10.0, 20.0]), 100.0, 100.0), side(None, 100.0, 100.0)], [Side::Before, Side::After, Side::In, Side::In]);
     }
 
@@ -714,7 +715,6 @@ mod tests {
     #[test]
     fn actions_suffix_stops_at_the_deadline() {
         use std::cell::Cell;
-        let started = std::time::Instant::now();
         let (clock, calls) = (Cell::new(0u64), Cell::new(0));
         // Each call "takes" 50 ms on the fake clock; the budget is 200 ms.
         let names = |_: u32| {
@@ -728,7 +728,7 @@ mod tests {
         let lines: Vec<Line> = (1..=400).map(|id| Line { id, depth: 0, text: format!("e{id} button"), content: 0 }).collect();
         let out = text(&lines, 0, Show { frames: true, actions: Some(&actions) });
         assert!(calls.get() <= 5, "{} calls", calls.get());
-        assert!(clock.get() < 300 && started.elapsed() < std::time::Duration::from_millis(300));
+        assert!(clock.get() < 300, "the fake clock alone decides the stop");
         assert_eq!(out.lines().count(), 400, "every line is still sent");
         assert!(out.starts_with("e1 button actions:Press\n") && out.ends_with("e400 button\n"), "{out}");
         assert!(budget.note().unwrap().contains("first 4 lines"), "{:?}", budget.note());

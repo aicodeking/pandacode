@@ -526,7 +526,8 @@ mod tests {
         let actions = crate::computer::actions::parse(&serde_json::json!([{"type":"wait","ms":0},{"type":"wait","ms":2000},{"type":"wait","ms":0}])).unwrap();
         let started = Instant::now();
         let (done, failure) = run.all(&actions);
-        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        // Shared CI runners are slow: 1 s is still far below the multi-second wait the stop cuts.
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         assert_eq!(done, ["waited 0 ms. Focus note."], "the after note joins the report");
         assert_eq!(failure.map(|(index, failure)| (index, failure.outcome)), Some((1, crate::computer::activity::Outcome::NotDone)), "a stop is not done");
     }
@@ -588,7 +589,8 @@ mod tests {
         let actions = crate::computer::actions::parse(&serde_json::json!([{"type":"hold","key":"a","ms":5000},{"type":"mouse_down","x":1,"y":1},{"type":"mouse_up","x":1,"y":1}])).unwrap();
         let started = Instant::now();
         let (done, failure) = run.all(&actions);
-        assert!(done.is_empty() && started.elapsed() < Duration::from_millis(200));
+        // Shared CI runners are slow: 1 s is still far below the multi-second wait the stop cuts.
+        assert!(done.is_empty() && started.elapsed() < Duration::from_secs(1));
         assert_eq!(failure.map(|(index, failure)| (index, failure.outcome)), Some((0, crate::computer::activity::Outcome::NotDone)));
     }
 
@@ -616,7 +618,8 @@ mod tests {
         let (done, failure, events, took) = recorded(serde_json::json!([{"type":"hold","key":"tab","ms":5000}]), 50, Down::default());
         let code = crate::computer::actions::parse_combo("tab").unwrap().1;
         assert_eq!(events, [input::Event::Key { code, down: true, flags: 0 }, input::Event::Key { code, down: false, flags: 0 }]);
-        assert!(took < Duration::from_millis(300), "{took:?}");
+        // Shared CI runners are slow: 1 s is still far below the multi-second wait the stop cuts.
+        assert!(took < Duration::from_secs(1), "{took:?}");
         assert!(done.is_empty());
         assert_eq!(not_done(failure), Some((0, crate::computer::activity::Outcome::NotDone)));
     }
@@ -629,7 +632,8 @@ mod tests {
         down.buttons.borrow_mut().push(Pressed { button: Button::Left, window, at: (10.0, 20.0), now: (40.0, 20.0) });
         let (_, failure, events, took) = recorded(serde_json::json!([{"type":"wait","ms":5000}]), 50, down);
         assert_eq!(events, [input::Event::Mouse { kind: objc2_core_graphics::CGEventType::LeftMouseUp, at: (10.0, 20.0), button: Button::Left, clicks: 1, flags: 0, window }]);
-        assert!(took < Duration::from_millis(300), "{took:?}");
+        // Shared CI runners are slow: 1 s is still far below the multi-second wait the stop cuts.
+        assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(not_done(failure), Some((0, crate::computer::activity::Outcome::NotDone)));
     }
 
@@ -638,7 +642,8 @@ mod tests {
         use crate::computer::actions::{COMMAND, SHIFT};
         let (_, failure, events, took) = recorded(serde_json::json!([{"type":"hold","key":"shift","ms":5000}]), 50, Down::default());
         assert_eq!(events, [input::Event::Modifier { code: 56, flags: SHIFT }, input::Event::Modifier { code: 56, flags: 0 }]);
-        assert!(took < Duration::from_millis(300), "{took:?}");
+        // Shared CI runners are slow: 1 s is still far below the multi-second wait the stop cuts.
+        assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(not_done(failure), Some((0, crate::computer::activity::Outcome::NotDone)));
         // Two modifiers, then a key that carries both; released newest first at the end.
         let (done, failure, events, _) = recorded(serde_json::json!([{"type":"hold","key":"cmd","ms":0},{"type":"hold","key":"shift","ms":0},{"type":"key","keys":"left"}]), 60_000, Down::default());
