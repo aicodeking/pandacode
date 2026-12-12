@@ -3,9 +3,9 @@ import { decodeHandoff, historicalProvider } from './provider-handoff';
 import { ACCOUNT_SWITCH_PREFIX, accountSwitchDetail } from './account-switch-note';
 import { revealSetting } from './settings-reveal';
 import { bindThreadReordering, syncRovingFocus, threadGroupRows } from './thread-order';
-import { PROJECT_LIMIT, readCollapsed, shownTasks } from './sidebar-tree';
+import { readCollapsed, shownTasks } from './sidebar-tree';
 import { COLLAPSED_SECTIONS_KEY, COMPLETED_OPEN_KEY, UNREVIEWED_KEY, readOpen, sectionOf, sidebarSections, type HeldSection } from './sidebar-sections';
-import { PER_PROJECT, PROJECT_ORDER_KEY, SORT_KEY, compareManual, matchesFilter, readProjectOrder, readSort, taskComparator, type SidebarSort } from './sidebar-sort';
+import { PER_PROJECT, PROJECT_ORDER_KEY, SORT_KEY, activityAt, compareManual, matchesFilter, readProjectOrder, readSort, taskComparator, type SidebarSort } from './sidebar-sort';
 import './styles.css';
 import { voiceButtonHtml } from './voice-pill';
 import './design-system.css';
@@ -865,6 +865,7 @@ async function setTeam(task: Session, on: boolean, render = true): Promise<boole
   }
 }
 const ACTIVITY_WINDOW = 24 * 60 * 60 * 1000;
+const FILTER_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>';
 /** Sort arrows for the sidebar's sort and view menu. */
 const SORT_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3"/></svg>';
 restoreSolidSurfaces();
@@ -881,10 +882,10 @@ const softwareRenderer = (new URLSearchParams(location.search).get('gpu') === 'p
 const $app = document.querySelector<HTMLDivElement>('#app')!;
 $app.innerHTML = `<div class="workspace${state.inspector ? '' : ' inspector-closed'}" data-tauri-drag-region>
   <aside id="workspace-sidebar" class="sidebar" aria-label="Projects and tasks">
-    <div class="brand" data-tauri-drag-region><button type="button" class="brand-name" aria-label="Replay PandaCode animation" data-tauri-drag-region="false">PandaCode</button>${button('view-menu', 'Workspace view: Conversation', 'thread', 'view-menu', 'id="view-menu" aria-haspopup="menu" aria-expanded="false"')}</div>
-    <div class="sidebar-actions"><button class="new-task-button" data-action="new-task">${icon('plus')}<span>New task</span><kbd>${shortcut('N')}</kbd></button><button class="new-chat-button" data-action="new-chat" title="New chat (no project)">${icon('chat')}<span>New chat</span></button><button class="search-trigger" data-action="search">${icon('search')}<span>Search</span><kbd>${shortcut('K')}</kbd></button></div>
-    <div class="sidebar-projects"><button id="project-filter" class="project-filter" data-action="filter-projects" aria-label="Filter projects" aria-haspopup="dialog" aria-expanded="false"><span data-filter-label>All projects</span>${icon('down')}</button><button id="sidebar-sort" class="icon-button sidebar-sort" data-action="sidebar-sort" aria-label="Sort and view" title="Sort and view" aria-haspopup="menu" aria-expanded="false">${SORT_ICON}</button>${button('import-conversations', 'Import conversations', 'download', 'import-trigger')}${button('add-project', 'Open project', 'plus')}</div>
-    <div class="sidebar-search">${icon('search')}<input id="sidebar-filter" type="search" aria-label="Filter tasks" placeholder="Filter tasks" autocomplete="off" spellcheck="false" maxlength="200" aria-keyshortcuts="/"><button type="button" class="sidebar-search-clear" data-action="clear-sidebar-filter" tabindex="-1" aria-label="Clear filter" title="Clear filter">${icon('close')}</button></div>
+    <div class="brand" data-tauri-drag-region><button type="button" class="brand-name" aria-label="Replay PandaCode animation" data-tauri-drag-region="false">PandaCode</button>${button('view-menu', 'Workspace view: Conversation', 'thread', 'view-menu', 'id="view-menu" data-tip="Workspace view: Conversation" aria-haspopup="menu" aria-expanded="false"')}</div>
+    <div class="sidebar-actions"><button class="new-task-button" data-action="new-task" aria-label="New task ${shortcut('N')}" aria-keyshortcuts="Meta+N Control+N" data-tip="New task (${shortcut('N')})">${icon('plus')}<span>New task</span><kbd>${shortcut('N')}</kbd></button><button class="new-chat-button" data-action="new-chat" aria-label="New chat" data-tip="New chat (no project)">${icon('chat')}<span>New chat</span></button><button class="search-trigger" data-action="search" aria-label="Search everything" aria-keyshortcuts="Meta+K Control+K" data-tip="Search everything (${shortcut('K')})">${icon('search')}<span>Search</span><kbd>${shortcut('K')}</kbd></button></div>
+    <div class="sidebar-projects"><button id="project-filter" class="project-filter" data-action="filter-projects" aria-label="Filter projects" aria-haspopup="dialog" aria-expanded="false"><span data-filter-label>All projects</span>${icon('down')}</button><button id="sidebar-sort" class="icon-button sidebar-sort" data-action="sidebar-sort" aria-label="Sort and view" data-tip="Sort and view" aria-haspopup="menu" aria-expanded="false">${SORT_ICON}</button>${button('import-conversations', 'Import conversations', 'download', 'import-trigger', 'data-tip="Import conversations"')}${button('add-project', 'Open project', 'plus', '', 'data-tip="Open project"')}</div>
+    <div class="sidebar-search">${FILTER_ICON}<input id="sidebar-filter" type="search" aria-label="Filter tasks" placeholder="Filter tasks" autocomplete="off" spellcheck="false" maxlength="200" aria-keyshortcuts="/"><button type="button" class="sidebar-search-clear" data-action="clear-sidebar-filter" tabindex="-1" aria-label="Clear filter" data-tip="Clear filter">${icon('close')}</button></div>
     <div class="navigation-frame"><div id="navigation" class="navigation"></div></div>
     <section id="sidebar-bots-panel" class="bots-panel" aria-label="Bots"></section>
     <div id="sidebar-bots" class="sidebar-bots"></div>
@@ -955,11 +956,6 @@ function limitReset(until: number | null | undefined, now: number): string {
 }
 /** A last run that ended badly: an error, or cut short by a restart. */
 const FAILED_STATUS = new Set(['error', 'interrupted']);
-/** Long branch names keep their tail ("…ant-search"), where branches usually differ. */
-function branchLabel(branch: string): string {
-  const chars = [...branch], tail = chars.length > 14 ? chars.slice(-8).join('') : '';
-  return `<span class="task-branch-name"><span class="task-branch-head">${escape(tail ? chars.slice(0, -8).join('') : branch)}</span>${tail ? `<span class="task-branch-tail">${escape(tail)}</span>` : ''}</span>`;
-}
 /** Threads whose turn finished out of sight (shown unread until opened); read on first draw. */
 let unreviewed: Set<string> | undefined;
 function saveUnreviewed(): void { try { localStorage.setItem(UNREVIEWED_KEY, JSON.stringify([...unreviewed ?? []])); } catch { /* per-launch only */ } }
@@ -986,7 +982,14 @@ const { loadGithub, github } = createLazyGithub({
     return { provider: harness.id, model: rememberedModel(harness.id) };
   },
   upsert: saved => { upsertSession(saved); pullView.forget(saved.id); },
-  changed: () => { renderNavigation(); renderHeader(); },
+  changed: () => {
+    renderNavigation(); renderHeader();
+    // Repository discovery can finish after the prompt is drawn. Dictation restores current guidance on unlock.
+    const prompt = promptField();
+    if (!prompt || prompt.disabled || prompt.readOnly || prompt.dataset.sessionId !== state.sessionId) return;
+    const description = promptDescription();
+    if (prompt.getAttribute('aria-description') !== description) prompt.setAttribute('aria-description', description);
+  },
   showPull: task => openPullRequest(task.id),
   pullMerged: (task, link, prevState) => { run(maybeAutoSettle(task.id, link, prevState, link.state)); },
 }, report);
@@ -1284,14 +1287,14 @@ const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
 }, report);
 window.addEventListener('pandacode-github-change', () => { renderComposer(); renderHeader(); renderInspector(); });
 window.addEventListener('focus', () => void github.refreshLinks(state.projectId));
+const QUEUE_PROMPT_DESCRIPTION = 'Enter to queue for when the agent finishes.';
 /** The prompt's aria-description, shared by the composer render and dictation's restore, so the bot-steering and
  * GitHub-mention wording is the same everywhere. */
 function promptDescription(): string {
   const running = isRunning(), task = session(), bot = running ? botForThread() : undefined;
   let enter = 'Enter to send.';
   if (running) {
-    const steering = task && !teams.get(task.id) ? ' Command Enter to steer the running turn.' : '';
-    enter = `Enter to queue for when the agent finishes.${steering}`;
+    enter = task && !teams.get(task.id) ? steerHints(task).description : QUEUE_PROMPT_DESCRIPTION;
   }
   if (bot) {
     const steer = bot.whileWorking === 'steer';
@@ -2858,7 +2861,8 @@ function taskSignal(s: Session, now: number): { status: string; statusLabel: str
   const status = live && (live.approvals.size || live.inputs.size) || s.status === 'waiting_approval' ? 'attention' : isRunning(s.id) && !teamHeld(s.id) ? 'running' : limitActive(s, now) ? 'limited' : FAILED_STATUS.has(s.status) ? 'failed' : '';
   const statusLabel = status === 'attention' ? answer ? 'Needs your answer' : 'Needs approval' : status === 'limited' ? `Usage limit · ${resetLabel(s.limitedUntil, now)}` : status === 'failed' ? s.status === 'interrupted' ? 'Interrupted' : 'Failed' : 'Running';
   // States that need you say so in a word; running shows its clock, the rest their age.
-  const word = status === 'attention' ? answer ? 'Answer' : 'Approval' : status === 'failed' ? statusLabel : status === 'limited' ? (limitReset(s.limitedUntil, now) ? `Limited · ${limitReset(s.limitedUntil, now)}` : 'Limited') : '';
+  const reset = status === 'limited' ? limitReset(s.limitedUntil, now) : '';
+  const word = status === 'attention' ? answer ? 'Answer' : 'Approval' : status === 'failed' ? statusLabel : status === 'limited' ? (reset ? `Limited · ${reset}` : 'Limited') : '';
   return { status, statusLabel, word };
 }
 function renderNavigation(): void {
@@ -2870,12 +2874,17 @@ function renderNavigation(): void {
   // Preserve the native drag source while agent updates arrive in the background.
   if (sidebarDragging) return;
   const now = Date.now();
-  const filterLabel = $('#project-filter').querySelector('[data-filter-label]')!;
+  const projectFilter = $('#project-filter');
+  const filterLabel = projectFilter.querySelector('[data-filter-label]')!;
   const filtered = projectOf(state.projectFilter);
   const filterName = filtered ? projectTitle(filtered) : 'All projects';
   if (filterLabel.textContent !== filterName) filterLabel.textContent = filterName;
+  if (projectFilter.getAttribute('aria-description') !== filterName) {
+    projectFilter.setAttribute('aria-description', filterName);
+    projectFilter.dataset.tip = `Filter projects · ${filterName}`;
+  }
   // A chosen project leads with its own icon.
-  const filterIcon = filtered ? projectAppIcon(filtered.id, filtered.name) : '';
+  const filterIcon = filtered ? projectAppIcon(filtered.id, filterName) : '';
   const shownIcon = filterLabel.previousElementSibling;
   if ((shownIcon?.outerHTML ?? '') !== filterIcon) { shownIcon?.remove(); if (filterIcon) filterLabel.insertAdjacentHTML('beforebegin', filterIcon); }
   const filterField = $('#sidebar-filter') as HTMLInputElement;
@@ -2901,59 +2910,76 @@ function renderNavigation(): void {
     active: s => isRunning(s.id) || limitActive(s, now) || failed(s) && seen.has(s.id),
     selectedId: state.sessionId, hold: sectionHold?.id === state.sessionId ? sectionHold.section : undefined,
   });
-  const visible = sections.rest;
   renderBots();
-  /** `card`: two lines (where, then what) for Active, Finished and Pinned; otherwise one line. */
-  const row = (s: Session, card = false, reorderable = false, showProject = false): string => {
+  const single = Boolean(state.projectFilter);
+  // Every section uses the same row. The project filter already identifies a single project's tasks.
+  const row = (s: Session, reorderable = false): string => {
     const p = projectOf(s.projectId);
-    const activityAt = lastActivity(s);
-    const live = state.streams.get(s.id);
-    const startedAt = live?.startedAt ?? s.lastPromptAt;
-    const working = isRunning(s.id) && !teamHeld(s.id);
-    const elapsed = working && startedAt != null ? formatDuration(now - startedAt) : '';
-    const age = elapsed || (activityAt == null ? '' : responseAge(activityAt, now));
+    const project = isChatProject(p) ? 'Chat' : projectTitle(p) || 'Project';
+    const agent = authorName(s.provider);
+    const tile = single ? '' : projectAppIcon(s.projectId, project);
     const { status, statusLabel, word } = taskSignal(s, now);
     const unread = seen.has(s.id) && s.id !== state.sessionId;
-    const checkout = s.worktreePath ? s.worktreePath.split(/[\\/]/).filter(Boolean).pop() ?? (p ? projectTitle(p) : 'Project') : p ? projectTitle(p) : 'Project';
+    const indicator = status || (unread ? 'unread' : '');
+    const label = status ? statusLabel : unread ? 'Unread' : '';
+    const mark = indicator ? `<span class="task-indicator ${indicator}" role="img" aria-label="${escape(label)}"></span>` : '<span class="task-indicator" aria-hidden="true"></span>';
+    const startedAt = state.streams.get(s.id)?.startedAt ?? s.lastPromptAt;
+    const elapsed = status === 'running' && startedAt != null ? formatDuration(now - startedAt) : '';
+    const last = activityAt(s);
+    const age = elapsed || responseAge(last, now);
+    // Only the reset suffix can collapse. The indicator and the task's name retain the full state.
+    const [decision, reset] = word ? word.split(' · ') : [];
+    const signal = word
+      ? `<span class="task-status ${status}" aria-hidden="true">${escape(decision)}${reset ? `<span class="task-reset"> · ${escape(reset)}</span>` : ''}</span>`
+      : `<span class="task-age${elapsed ? ' task-runtime' : ''}"${elapsed ? ` data-started-at="${startedAt}" title="Working for ${elapsed}"` : ` title="${lastActivity(s) == null ? 'Created' : 'Last message'}: ${escape(new Date(last).toLocaleString())}"`}>${age}</span>`;
     const link = s.pullRequest ?? s.issue;
-    const linkMark = link ? `<span class="task-link ${link.kind === 'pull' ? 'pull' : 'issue'}" title="${escape(`${link.kind === 'pull' ? 'Pull request' : 'Issue'} #${link.number}: ${link.title}`)}">#${link.number}</span>` : '';
-    // Worktree tasks show their branch; the worktree mark keeps its accessible name either way.
+    const linkLabel = link ? `${link.kind === 'pull' ? 'Pull request' : 'Issue'} #${link.number}: ${link.title}` : '';
+    const linkMark = link ? `<span class="task-link ${link.kind === 'pull' ? 'pull' : 'issue'}" title="${escape(linkLabel)}">#${link.number}</span>` : '';
     const worktreeMark = (s.worktreePath ? `<span class="task-worktree" role="img" aria-label="Worktree" title="${escape(s.worktreePath)}">${icon('worktree')}</span>` : '')
       + (s.cloud ? `<span class="task-cloud" role="img" aria-label="Runs on ${escape(s.cloud.label)}" title="Runs on a ${escape(s.cloud.label)} cloud machine">${cloudIcon()}</span>` : '')
       + (s.remoteDevice ? `<span class="task-cloud task-remote" role="img" aria-label="Runs on ${escape(s.remoteDevice.name)}" title="Runs on ${escape(s.remoteDevice.name)}">${icon('monitor')}</span>` : '');
-    const branch = s.worktreePath || s.cloud || s.remoteDevice ? `<span class="task-branch">${worktreeMark}${s.worktreeBranch ? branchLabel(s.worktreeBranch) : ''}</span>` : '';
-    const signals = `${status ? `<span class="task-indicator ${status}" role="img" aria-label="${statusLabel}" title="${statusLabel}"></span>` : unread ? '<span class="task-indicator unread" role="img" aria-label="Unread" title="Unread"></span>' : '<span class="task-indicator" aria-hidden="true"></span>'}${word ? `<span class="task-status ${status}" aria-hidden="true">${word}</span>` : ''}${age && !word ? `<span class="task-age${elapsed ? ' task-runtime' : ''}"${elapsed ? ` data-started-at="${startedAt}"` : ''} title="${elapsed ? `Working for ${elapsed}` : `Last message: ${escape(new Date(activityAt!).toLocaleString())}`}">${age}</span>` : ''}${wakeGlyph(s.id)}`;
     const stage = taskStage(s), done = stage === 'completed';
     const selected = s.id === state.sessionId;
     const unreadable = unreadableFields(s);
     const savedFields = unreadable.length ? `Unreadable saved fields: ${unreadable.join(', ')}` : '';
-    const button = `<button class="task-item${card ? '' : ' task-oneline'}${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${escape(s.id)}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-description="${shortProvider(s.provider)}" title="${escape([s.title, showProject || card ? chatTask(s) ? 'Chat' : projectTitle(p) : '', s.worktreeBranch ?? '', savedFields].filter(Boolean).join('\n'))}">`;
-    const pin = s.pinned ? `<span class="task-pin" role="img" aria-label="Pinned">${icon('pin')}</span>` : '';
-    const projectLabel = `<span class="task-project">${escape(p ? projectTitle(p) : 'Project')}</span>`;
-    // Row actions sit beside the row's button (buttons cannot nest), over its right edge. They
-    // are not Tab stops: ⌘↩ completes and the menu key or ⇧F10 opens the menu.
+    const location = s.cloud?.label ?? s.remoteDevice?.name;
+    const summary = [agent, s.pinned && 'Pinned', label, done && 'Settled', !elapsed && age].filter(Boolean).join(' · ');
+    const detail = escape([summary, s.worktreeBranch, s.worktreePath && `Worktree: ${s.worktreePath}`, location && `Runs on ${location}`, linkLabel, savedFields].filter(Boolean).join('\n'));
+    // Keep the project on its own line in the native title and beside the agent in the shared tip.
+    const heading = escape(`${s.title}\n${project}`);
+    const tip = `${heading} · ${detail}${elapsed ? ` · ${elapsed}` : ''}`;
     const title = escape(s.title), id = escape(s.id), busy = isRunning(s.id) || configuringSession(s.id);
-    const tick = busy ? '' : `<button class="task-action task-check${done ? ' checked' : ''}" data-action="${done ? 'sidebar-reopen' : 'sidebar-complete'}" data-task="${id}" tabindex="-1" aria-label="${done ? 'Reopen' : 'Settle'}: ${title}" title="${done ? 'Reopen task' : 'Settle task'}">${icon('check')}</button>`;
-    // Delete and the rest sit in the row's menu.
-    const extra = `<button class="task-action task-more" data-action="sidebar-more" data-task="${id}" tabindex="-1" aria-haspopup="menu" aria-label="Task actions: ${title}" title="Task actions">${icon('more')}</button>`;
-    const wrap = (content: string) => `<div class="task-row${card ? '' : ' task-row-oneline'}" id="task-row-${id}" data-stage="${stage}">${content}<span class="task-actions">${tick}${extra}</span></div>`;
-    // One line: the title, then the worktree mark, linked PR or issue, status, age and harness.
-    // A flat list names each row's project: its icon first, its name after the title.
-    if (!card && showProject) return wrap(`${button}<span class="task-line task-top">${projectAppIcon(s.projectId, p?.name ?? '')}<span class="task-title">${title}</span><span class="task-project-name" aria-hidden="true">${escape(chatTask(s) ? 'Chat' : p ? projectTitle(p) : 'Project')}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${signals}${providerLogo(s.provider, 'task-provider')}</span></button>`);
-    if (!card) return wrap(`${button}<span class="task-line task-top"><span class="task-title">${title}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${signals}${providerLogo(s.provider, 'task-provider')}</span></button>`);
-    // Two lines: where (app icon, checkout, status, age), then what (title, branch, PR, harness).
-    return wrap(`${button}<span class="task-line task-head">${projectAppIcon(s.projectId, p?.name ?? '')}<span class="task-checkout">${escape(checkout)}</span>${pin}${signals}</span>`
-      + `<span class="task-line task-top"><span class="task-title">${title}</span>${branch}${linkMark}${projectLabel}${providerLogo(s.provider, 'task-provider')}</span></button>`);
+    // An explicit button name replaces its descendants. Keep the scheduled wake-up as its description.
+    const wake = wakeGlyph(s.id).replace('<span ', () => `<span id="task-wake-${id}" `);
+    const description = wake ? `aria-describedby="task-wake-${id}"` : 'aria-description="Shift+F10 opens task actions"';
+    const button = `<button class="task-item task-oneline${selected ? ' selected' : ''}${unread ? ' unread' : ''}" data-action="select-task" data-id="${id}" data-activity="${activeTask(s, now) ? 'active' : 'inactive'}" draggable="true" data-reorderable="${reorderable}" data-pinned="${Boolean(s.pinned)}" tabindex="-1" ${reorderable ? 'aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''} ${selected ? 'aria-current="page"' : ''} aria-label="${tip}" data-tip="${tip}" title="${heading}\n${detail}" ${description}>`;
+    const pin = s.pinned ? `<span class="task-pin" role="img" aria-label="Pinned">${icon('pin')}</span>` : '';
+    const projectLabel = `<span class="task-project">${escape(project)}</span>`;
+    // Row actions sit beside the button. Keep the shortcut names stable and describe the agent separately.
+    const agentLabel = escape(agent);
+    const tick = busy ? '' : `<button class="task-action task-check${done ? ' checked' : ''}" data-action="${done ? 'sidebar-reopen' : 'sidebar-complete'}" data-task="${id}" tabindex="-1" aria-label="${done ? 'Reopen' : 'Settle'}: ${title}" aria-description="${agentLabel}" data-tip="${done ? 'Reopen' : 'Settle'}: ${title} · ${agentLabel}">${icon('check')}</button>`;
+    // Key More so morph never reuses a live menu anchor for a newly available Settle button.
+    const extra = `<button id="task-more-${id}" class="task-action task-more" data-action="sidebar-more" data-task="${id}" tabindex="-1" aria-haspopup="menu" aria-label="Task actions: ${title}" aria-description="${agentLabel}" data-tip="Task actions: ${title} · ${agentLabel}">${icon('more')}</button>`;
+    return `<div class="task-row task-row-oneline" id="task-row-${id}" data-stage="${stage}">${button}<span class="task-line task-top" title="">`
+      + `${providerLogo(s.provider, 'task-provider')}${tile}<span class="task-title">${title}</span>${worktreeMark}${linkMark}${pin}${projectLabel}${mark}${signal}${wake}`
+      + `</span></button><span class="task-actions">${tick}${extra}</span></div>`;
   };
-  const single = Boolean(state.projectFilter);
-  const heading = (key: string, label: string, count: number) => `<div class="group-heading section-heading">${label}<span class="section-count">${count}</span></div>`;
   const filtering = Boolean(state.query.trim());
-  // Active, Finished, Chats and Tasks fold from their headings (saved in collapsedSections); a line
-  // runs from the label to the count. `rows` draws only while open.
-  const section = (key: string, label: string, name: string, count: number, rows: () => string) => {
+  // Active and Finished fold independently. Only Finished is capped, in either project scope.
+  const section = (key: 'active' | 'review', label: string) => {
+    const tasks = sections[key], count = tasks.length;
     if (!count) return '';
     const open = filtering || !collapsedSections.has(key);
-    return `<section class="task-group sidebar-section ${key}-group" data-thread-group="${key}" aria-label="${name}"><button class="group-heading section-heading section-fold" data-action="toggle-section" data-section="${key}" tabindex="-1" aria-expanded="${open}" aria-controls="${key}-tasks">${label}<span class="section-rule" aria-hidden="true"></span><span class="section-count">${count}</span>${icon('chevron')}</button><div id="${key}-tasks" class="task-list" ${open ? '' : 'hidden'}>${open ? rows() : ''}</div></section>`;
+    let content = '';
+    if (open) {
+      const expanded = state.expandedFolders.has(key);
+      const rows = filtering || key === 'active' ? tasks : shownTasks(tasks, expanded, state.sessionId, sidebarSort.perProject);
+      content = rows.map(s => row(s, key === 'review' && manual)).join('');
+      if (key === 'review' && !filtering && (count > rows.length || expanded && count > sidebarSort.perProject)) {
+        content += `<button class="folder-more" data-action="toggle-folder-more" data-project="review" tabindex="-1">${expanded ? 'Show less' : `Show ${count - rows.length} more`}</button>`;
+      }
+    }
+    return `<section class="task-group sidebar-section ${key}-group" data-thread-group="${key}" aria-label="${label} tasks"><button class="group-heading section-heading section-fold" data-action="toggle-section" data-section="${key}" tabindex="-1" aria-expanded="${open}" aria-controls="${key}-tasks">${label}<span class="section-rule" aria-hidden="true"></span><span class="section-count">${count}</span>${icon('chevron')}</button><div id="${key}-tasks" class="task-list" ${open ? '' : 'hidden'}>${content}</div></section>`;
   };
   // While filtering, every match shows: closed sections open and limits lift, for this draw only
   // (nothing is saved).
@@ -2963,68 +2989,41 @@ function renderNavigation(): void {
   const completedMore = sections.completed.length - completedRows.length;
   const completedSection = sections.completed.length
     ? `<section class="task-group sidebar-section completed-group" data-thread-group="completed" aria-label="Settled tasks"><button class="group-heading section-heading section-toggle" data-action="toggle-completed" tabindex="-1" aria-expanded="${completedVisible}" aria-controls="completed-tasks">${icon('chevron')}Settled<span class="section-count">${sections.completed.length}</span></button><div id="completed-tasks" class="task-list" ${completedVisible ? '' : 'hidden'}>${completedVisible ? completedRows.map(s => row(s)).join('') + (completedMore ? `<button class="folder-more" data-action="completed-more" tabindex="-1">Show ${Math.min(COMPLETED_PAGE, completedMore)} more</button>` : '') : ''}</div></section>` : '';
-  const sectioned = sections.active.length + sections.review.length + sections.completed.length;
-  // Pinned keeps the order you gave it, whatever the task sort.
-  const pinned = visible.filter(s => s.pinned).sort(compareManual);
-  // "Show N more" / "Show less" under a capped list; `key` is a project id, "chats" or "all".
-  const moreButton = (key: string, total: number, shown: number, expanded: boolean, limit: number) => !filtering && (total > shown || expanded && total > limit)
-    ? `<button class="folder-more" data-action="toggle-folder-more" data-project="${escape(key)}" tabindex="-1">${expanded ? 'Show less' : `Show ${total - shown} more`}</button>` : '';
-  const capped = (key: string, tasks: Session[], limit: number) => {
-    const expanded = state.expandedFolders.has(key);
-    const rows = filtering ? tasks : shownTasks(tasks, expanded, state.sessionId, limit);
-    return { rows, more: moreButton(key, tasks.length, rows.length, expanded, limit) };
-  };
-  // All projects: no folders, only sections. Projectless chats, then every other task, each row
-  // naming its project; a chosen project filter hides chats.
-  const chats = single ? [] : visible.filter(s => !s.pinned && chatTask(s));
-  const others = single ? [] : visible.filter(s => !s.pinned && !chatTask(s));
-  const listed = (key: string, tasks: Session[], showProject: boolean) => () => {
-    const { rows, more } = capped(key, tasks, sidebarSort.perProject);
-    return rows.map(s => row(s, false, manual, showProject)).join('') + more;
-  };
-  const chatGroup = section('chats', 'Chats', 'Chats', chats.length, listed('chats', chats, false));
-  const tasksGroup = section('all', 'Tasks', 'Tasks', others.length, listed('all', others, true));
-  // A selected project is already named by the filter above: list its tasks flat, with room for more.
-  const project = single ? projectOf(state.projectFilter) : undefined;
-  const projectTasks = project ? visible.filter(s => !s.pinned && s.projectId === project.id) : [];
-  const projectList = project && (projectTasks.length || !filtering && !sectioned && !pinned.length) ? (() => {
-    const { rows, more } = capped(project.id, projectTasks, PROJECT_LIMIT);
-    const list = rows.map(s => row(s, false, manual)).join('') || '<div class="no-tasks">No tasks yet</div>';
-    return `<section class="task-group folder-group single-project" data-thread-group="project:${escape(project.id)}" data-project="${escape(project.id)}" aria-label="${escape(projectTitle(project))} tasks"><div class="task-list">${list}${more}</div></section>`;
-  })() : '';
+  // sidebarSections puts every unpinned task (including chats) in one of the three sections.
+  const pinned = sections.rest.sort(compareManual);
+  const pinnedGroup = pinned.length ? `<section class="task-group pinned-group" data-thread-group="pinned" aria-label="Pinned tasks"><div class="group-heading section-heading">Pinned<span class="section-count">${pinned.length}</span></div><div class="task-list">${pinned.map(s => row(s, true)).join('')}</div></section>` : '';
+  let empty = '';
+  if (!matching.length) {
+    if (!userProjects().length) empty = projectsListed ? '<div class="sidebar-empty">Open a project to get started.</div>' : '';
+    else if (filtering) empty = '<div class="no-tasks sidebar-no-match">No tasks match</div>';
+    else if (single && filtered) empty = `<section class="task-group folder-group single-project" data-thread-group="project:${escape(filtered.id)}" data-project="${escape(filtered.id)}" aria-label="${escape(filterName)} tasks"><div class="task-list"><div class="no-tasks">No tasks yet</div></div></section>`;
+  }
   const nav = $('#navigation');
   nav.setAttribute('aria-busy', String(orderingBusy));
-  const menuTrigger = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
-  const retainedRow = menuTrigger && nav.contains(menuTrigger) && menuTrigger.matches('.task-item') ? menuTrigger : null;
-  const retainedMore = menuTrigger && nav.contains(menuTrigger) && menuTrigger.matches('.task-more') ? menuTrigger : null;
+  const selector = (button: HTMLElement) => ['id', 'action', 'project', 'section', 'task']
+    .map(key => button.dataset[key] ? `[data-${key}="${CSS.escape(button.dataset[key])}"]` : '').join('');
   const focused = nav.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
-  const focusSelector = focused?.dataset.id ? `[data-id="${CSS.escape(focused.dataset.id)}"]` : focused?.dataset.action ? `[data-action="${CSS.escape(focused.dataset.action)}"]${focused.dataset.project ? `[data-project="${CSS.escape(focused.dataset.project)}"]` : ''}${focused.dataset.section ? `[data-section="${CSS.escape(focused.dataset.section)}"]` : ''}${focused.dataset.task ? `[data-task="${CSS.escape(focused.dataset.task)}"]` : ''}` : '';
-  const pinnedGroup = pinned.length ? `<section class="task-group pinned-group" data-thread-group="pinned" aria-label="Pinned tasks">${heading('pinned', 'Pinned', pinned.length)}<div class="task-list">${pinned.map(s => row(s, !single, true)).join('')}</div></section>` : '';
-  const empty = filtering ? '<div class="no-tasks sidebar-no-match">No tasks match</div>' : '';
-  // Morph rather than replace: unchanged rows keep their nodes, so nothing flickers.
-  // Rows sit one level deeper than before (.task-row around .task-item), so morph one level deeper.
-  retainedMore?.remove();
-  morph(nav, !userProjects().length && !chats.length && !pinned.length && !sectioned ? (projectsListed ? '<div class="sidebar-empty">Open a project to get started.</div>' : '')
-    : `${pinnedGroup}${section('active', 'Active', 'Active tasks', sections.active.length, () => sections.active.map(s => row(s, !single)).join(''))}${section('review', 'Finished', 'Finished tasks', sections.review.length, () => { const { rows, more } = capped('review', sections.review, sidebarSort.perProject); return rows.map(s => row(s, !single, manual)).join('') + more; })}${chatGroup}${tasksGroup}${projectList}${filtering && !matching.length ? empty : ''}${completedSection}`, 6);
-  if (retainedRow) {
-    const replacement = nav.querySelector<HTMLElement>(`.task-item[data-id="${CSS.escape(retainedRow.dataset.id!)}"]`);
-    if (replacement) {
-      // Keep the menu's real anchor connected through background task updates.
-      retainedRow.innerHTML = replacement.innerHTML; retainedRow.className = replacement.className;
-      retainedRow.title = replacement.title;
-      retainedRow.dataset.pinned = replacement.dataset.pinned; retainedRow.dataset.reorderable = replacement.dataset.reorderable;
-      if (replacement.hasAttribute('aria-current')) retainedRow.setAttribute('aria-current', 'page'); else retainedRow.removeAttribute('aria-current');
-      replacement.replaceWith(retainedRow);
+  const focusSelector = focused ? selector(focused) : '';
+  const trigger = choiceMenuAnchor ?? pendingMenuOpen?.anchor;
+  const anchor = trigger?.matches('.task-item, .task-more') && nav.contains(trigger) ? trigger : null;
+  // These attributes belong to the pending or open menu, not the sidebar markup.
+  const menuState = anchor ? [...anchor.attributes].filter(attr => ['aria-busy', 'aria-controls', 'aria-expanded'].includes(attr.name)) : [];
+  morph(nav, matching.length ? pinnedGroup + section('active', 'Active') + section('review', 'Finished') + completedSection : empty, 6);
+  if (anchor) {
+    const replacement = nav.querySelector<HTMLElement>(selector(anchor));
+    if (!replacement) closeChoiceMenu();
+    else {
+      // A move between sections can replace the button. Keep the menu's actual anchor and
+      // transfer the new content and attributes, including additions and removals of wake-ups.
+      if (replacement !== anchor) {
+        for (const name of anchor.getAttributeNames()) if (!replacement.hasAttribute(name)) anchor.removeAttribute(name);
+        for (const { name, value } of replacement.attributes) anchor.setAttribute(name, value);
+        anchor.replaceChildren(...replacement.childNodes);
+        replacement.replaceWith(anchor);
+      }
+      for (const { name, value } of menuState) anchor.setAttribute(name, value);
       nav.dispatchEvent(new Event('scroll'));
-    } else closeChoiceMenu();
-  }
-  if (retainedMore) {
-    const replacement = nav.querySelector<HTMLElement>(`.task-more[data-task="${CSS.escape(retainedMore.dataset.task!)}"]`);
-    if (replacement) {
-      retainedMore.setAttribute('aria-label', replacement.getAttribute('aria-label') ?? 'Task actions');
-      replacement.replaceWith(retainedMore);
-      nav.dispatchEvent(new Event('scroll'));
-    } else closeChoiceMenu();
+    }
   }
   // The list's scrollport ends where the docked Settled section starts, so rows never pass under it.
   const dock = nav.querySelector<HTMLElement>(':scope > .completed-group');
@@ -4958,9 +4957,13 @@ function refreshWorkTimers(): void {
   }
   for (const timer of document.querySelectorAll<HTMLElement>('.task-runtime')) {
     const elapsed = formatDuration(now - Number(timer.dataset.startedAt));
-    if (timer.textContent !== elapsed) timer.textContent = elapsed;
-    const title = `Working for ${elapsed}`;
-    if (timer.title !== title) timer.title = title;
+    const previous = timer.textContent;
+    if (previous === elapsed) continue;
+    timer.textContent = elapsed;
+    timer.title = `Working for ${elapsed}`;
+    const row = timer.closest<HTMLElement>('.task-item');
+    // Only the elapsed suffix changes. Preserve the shared tip's compact project and agent line.
+    if (row?.dataset.tip && previous) row.ariaLabel = row.dataset.tip = row.dataset.tip.slice(0, -previous.length) + elapsed;
   }
 }
 function unparkWorkTimer(): void {
@@ -5018,9 +5021,38 @@ function attachmentBar(s: Session): string {
     + boardItems.map(item => `<span>${icon('images')}${escape(item.name)}<button type="button" data-action="detach-moodboard" data-id="${escape(item.id)}" aria-label="Remove moodboard ${escape(item.name)}">${icon('close')}</button></span>`).join('')
     + attachments.chips(s.id);
 }
+/** Only prompt items and project files force a plain draft into the queue. Use the captured items at submit. */
+function hasQueueAttachments(promptItems: PromptAttachment[]): boolean {
+  return promptItems.length > 0 || state.attachments.length > 0;
+}
+const QUEUE_ATTACHMENT_HINTS = {
+  text: 'Queue', label: 'Queue with attachment', title: `Queue with attachment (${shortcut('Enter')})`,
+  placeholder: 'Queue a follow-up…', description: 'Enter to queue. Messages with attachments are queued.',
+};
+const STEER_HINTS = {
+  text: 'Steer', label: 'Steer the running turn', title: `Steer: send into the running turn (${shortcut('Enter')})`,
+  placeholder: 'Queue a follow-up · ⌘↩ steers now', description: `${QUEUE_PROMPT_DESCRIPTION} Command Enter to steer the running turn.`,
+};
+function queuesWithAttachment(s: Session | undefined): boolean {
+  return Boolean(s && hasQueueAttachments(attachments.list(s.id)) && !botForThread() && !remoteOffline(s));
+}
+function steerHints(s: Session) {
+  return queuesWithAttachment(s) ? QUEUE_ATTACHMENT_HINTS : STEER_HINTS;
+}
 function renderAttachmentBar(): void {
   const s = session(), bar = document.querySelector<HTMLElement>('#attachments');
-  if (s && bar) bar.innerHTML = attachmentBar(s); else renderComposer();
+  if (!s || !bar) { renderComposer(); return; }
+  bar.innerHTML = attachmentBar(s);
+  const action = document.querySelector<HTMLButtonElement>('#composer .steer-button'), prompt = promptField();
+  if (!action || !prompt || botForThread()) return;
+  const hints = steerHints(s);
+  if (action.getAttribute('aria-label') === hints.label) return;
+  action.setAttribute('aria-label', hints.label);
+  action.title = hints.title;
+  action.querySelector('span')!.textContent = hints.text;
+  prompt.placeholder = hints.placeholder;
+  if (!prompt.readOnly) prompt.setAttribute('aria-description', promptDescription());
+  syncSteerAvailability();
 }
 /** Brings back a thread's kept prompt attachments when it is shown, so a restart returns the draft whole.
  * A capture pruned since it was attached can no longer be sent: its chip says so until it is removed. */
@@ -5422,7 +5454,8 @@ function renderComposer(): void {
   const stripSlot = `#composer .design-mode-strip-slot[data-session-id="${CSS.escape(s.id)}"]`;
   const stripFocus = document.activeElement?.closest<HTMLElement>(`${stripSlot} [data-action]`);
   const toolbarHtml = composerToolbarContents(s, modelLocked, running || togglingTeam);
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${running && !team ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="Steer: send into the running turn (${shortcut('Enter')})" aria-label="Steer the running turn">${STEER_ICON}<span class="sr-only">Steer</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (team ? 'Queue a follow-up…' : 'Queue a follow-up · ⌘↩ steers now') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const steer = running && !team ? steerHints(s) : undefined;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -5550,13 +5583,13 @@ function renderComposer(): void {
 }
 /** Last synced state of `.steer-button`: `null` when no steer bar is mounted, else whether prompt had non-whitespace text. */
 let steerPromptState: boolean | null = null;
-/** Steer with nothing typed stays pressable (it focuses the prompt) but says it has nothing to send. */
+/** An attachment can queue on its own. Empty Steer stays pressable to focus the prompt. */
 function syncSteerAvailability(): void {
   const steer = document.querySelector<HTMLElement>('#composer-area .steer-button'), prompt = promptField();
   if (!steer || !prompt) { steerPromptState = null; return; }
   const hasText = Boolean(prompt.value.trim());
   steerPromptState = hasText;
-  const disabled = String(!hasText);
+  const disabled = String(!hasText && !queuesWithAttachment(session()));
   if (steer.getAttribute('aria-disabled') !== disabled) steer.setAttribute('aria-disabled', disabled);
 }
 document.addEventListener('input', event => {
@@ -5637,7 +5670,7 @@ function renderBoardView(): void {
   const viewMenu = $('#view-menu'), current = WORKSPACE_VIEWS.find(view => view.id === state.view)!;
   const viewIcons = `${icon(current.icon)}${icon('down')}`, viewName = `Workspace view: ${current.label}`;
   if (!showsHtml(viewMenu, viewIcons)) viewMenu.innerHTML = viewIcons;
-  if (viewMenu.getAttribute('aria-label') !== viewName) { viewMenu.setAttribute('aria-label', viewName); viewMenu.title = viewName; }
+  if (viewMenu.getAttribute('aria-label') !== viewName) { viewMenu.setAttribute('aria-label', viewName); viewMenu.dataset.tip = viewMenu.title = viewName; }
   syncGithubHub(hub);
   const pane = $('.conversation-pane');
   const paneWasHidden = pane.hidden;
@@ -5757,7 +5790,7 @@ function renderSidebarVisibility(): void {
   toggle.setAttribute('aria-expanded', String(!collapsed));
   const label = collapsed ? 'Show sidebar' : 'Hide sidebar';
   toggle.setAttribute('aria-label', label);
-  toggle.title = `${label} (${shortcut('B')})`;
+  toggle.dataset.tip = toggle.title = `${label} (${shortcut('B')})`;
   const utilityHost = board || collapsed ? $('.header-leading') : $('.sidebar-bottom');
   for (const id of ['support-button', 'agent-usage-button']) {
     const utility = $(`#${id}`);
@@ -7349,7 +7382,7 @@ function restoreComposer(s: Session, text: string, promptItems: ReturnType<typeo
 /** Sends the composer's text into the running turn; anything that cannot steer is queued instead. */
 function steerFromComposer(): Promise<void> { return submitRunningDraft('steer'); }
 async function steerDraft(s: Session, text: string, promptItems: ReturnType<typeof attachments.list>): Promise<void> {
-  const hasAttachments = promptItems.length > 0 || state.attachments.length > 0;
+  const hasAttachments = hasQueueAttachments(promptItems);
   const bot = sidebarBots.find(item => item.desktopSession === s.id);
   if (bot?.whileWorking === 'steer') return enqueueDraft(s, text, promptItems, true);
   if (bot && (hasAttachments || (state.browserAttachments.get(s.id) ?? []).length || (state.moodboardAttachments.get(s.id) ?? []).length)) {
@@ -10202,7 +10235,7 @@ let projectFilterMenu: { setItems(items: ChoiceOptions['items']): void } | undef
 function projectFilterItems(): ChoiceOptions['items'] {
   return [
     { id: '', label: 'All projects', icon: 'folder', selected: !state.projectFilter },
-    ...userProjects().map(p => ({ id: p.id, label: projectTitle(p), description: p.path, leading: projectAppIcon(p.id, p.name), selected: p.id === state.projectFilter })),
+    ...userProjects().map(p => ({ id: p.id, label: projectTitle(p), description: p.path, leading: projectAppIcon(p.id, projectTitle(p)), selected: p.id === state.projectFilter })),
   ];
 }
 async function showProjectFilter(anchor: HTMLElement): Promise<void> {
@@ -12414,6 +12447,8 @@ function providersLanded(found: Provider[], generation: number, force = false): 
   if (!Array.isArray(found)) throw new Error('The agent harness list was not readable.');
   // A pending or failed refresh leaves this answer usable. A newer successful one has already replaced it.
   if (generation < appliedProviderListGeneration) return;
+  // A first launch can paint sidebar labels with short names before the provider list arrives.
+  const sidebarNamesChanged = found.some(entry => entry.name !== authorName(entry.id));
   state.providers = mergeProviderList(found, (entry, previous) => force ? previous.path === entry.path : modelCatalogs.has(entry.id));
   appliedProviderListGeneration = generation;
   keepProviderCatalog(state.providers);
@@ -12425,6 +12460,7 @@ function providersLanded(found: Provider[], generation: number, force = false): 
   // Names painted from the last launch's list (or the built-in short names) change in place: no transcript redraw, so a
   // menu open over it stays open.
   refreshModelLabels(); refreshAuthorNames(); refreshDefaultAgent(); renderHeader(); refreshTeamProgress();
+  if (sidebarNamesChanged) navigationAfterPaint();
   settingsView?.providersChanged(state.providers);
   agentUpdates.providersChanged();
   if (s) architectView?.setTask(s.id, teams.get(s.id) ?? null, state.providers);

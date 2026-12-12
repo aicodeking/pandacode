@@ -1149,21 +1149,25 @@ test('chooses a project filter from its anchored menu using the keyboard', async
   await expect(page.locator('#navigation .task-item')).toHaveCount(4);
 });
 
-test('all projects: no folder headings; Finished rows are cards that lead with their project icon', async ({ page }) => {
+test('Finished rows lead with the agent and show the project icon in All projects', async ({ page }) => {
   const tasks = page.locator('#navigation [data-thread-group="review"]');
   await expect(page.locator('#navigation .folder-heading')).toHaveCount(0);
   await expect(page.locator('#navigation [data-thread-group="all"], #navigation [data-thread-group="chats"]')).toHaveCount(0);
-  await expect(tasks.locator('.task-item .task-head > .task-app-icon').first()).toBeVisible();
-  await expect(tasks.locator('.task-item .task-top .task-title').first()).toBeVisible();
-  await expect(tasks.locator('.task-item .task-top .task-provider').first()).toBeVisible();
-  // One project on its own is named by the filter, which shows its icon: one line per task too.
+  const first = tasks.locator('.task-item').first();
+  const line = first.locator(':scope > .task-line.task-top:only-child');
+  await expect(line.locator(':scope > .task-provider[data-provider="claude"]:first-child')).toBeVisible();
+  await expect(line.locator('.task-provider + .task-app-icon')).toBeVisible();
+  await expect(line.locator('.task-app-icon + .task-title')).toHaveText('Make search feel instant');
+  await expect(first).toHaveAccessibleName(/Make search feel instant.*orbit.*Claude Code/);
+  await expect(first).not.toHaveAccessibleDescription(/Make search feel instant/);
+  // A single project keeps its icon on the filter and its full name on each task.
   await chooseProjectFilter(page, 'pandacode');
   await expect(page.locator('#project-filter > .task-app-icon')).toHaveCount(1);
   await expect(page.locator('#project-filter')).toHaveText('pandacode');
-  await expect(page.locator('#navigation .task-item .task-checkout')).toHaveCount(0);
-  await expect(page.locator('#navigation .task-item .task-top .task-title')).toHaveText(['Explore the project']);
-  await expect(page.locator('#navigation .task-item .task-meta')).toHaveCount(0);
-  await expect(page.locator('#navigation .task-item .task-top .task-provider')).toHaveCount(1);
+  await expect(page.locator('#navigation .task-item .task-app-icon')).toHaveCount(0);
+  await expect(tasks.locator('.task-item')).toHaveCount(1);
+  await expect(line.locator(':scope > .task-provider[data-provider="codex"]:first-child + .task-title')).toHaveText('Explore the project');
+  await expect(first).toHaveAccessibleName(/Explore the project.*pandacode.*Codex/);
   for (const height of await page.locator('#navigation .task-item').evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))) expect(height).toBeLessThan(36);
   await chooseProjectFilter(page, 'All projects');
   await expect(page.locator('#project-filter > .task-app-icon')).toHaveCount(0);
@@ -2548,7 +2552,7 @@ test('lists pending tasks of every project in Finished, which folds and stays fo
   const tasks = page.getByRole('region', { name: 'Finished tasks', exact: true });
   await expect(tasks.locator('.task-title')).toHaveText(['Make search feel instant', 'Refine the navigation', 'Add keyboard shortcuts', 'Explore the project']);
   await expect(activeRows(page).locator('.task-title')).toHaveText(['Make search feel instant']);
-  // The row names its project, visibly once the sidebar is wide enough and always for assistive technology.
+  // The project name stays available even when a narrow sidebar hides its tile.
   await expect(taskRow(page, 'session-4').locator('.task-project')).toHaveText('pandacode');
   const toggle = tasks.getByRole('button', { name: /^Finished/ });
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');

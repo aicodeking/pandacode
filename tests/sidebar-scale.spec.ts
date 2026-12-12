@@ -1,43 +1,53 @@
 import { expect, test } from '@playwright/test';
 
-test('sidebar task rows keep default-scale heights and do not overlap at --ui-scale 1.6', async ({ page }) => {
-  await page.goto('/');
-  const taskItem = page.locator('#navigation .task-item:not(.task-oneline)').first();
-  await expect(taskItem).toBeVisible({ timeout: 30_000 });
+test('sidebar task rows are 32px in both scopes and do not vertically clip at --ui-scale 1.6', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('pandacode.sidebar.completedOpen', 'true'));
+  await page.goto('/?sections');
+  const tasks = page.locator('#navigation .task-item');
+  await expect(tasks).toHaveCount(21, { timeout: 30_000 }); // 1 pinned, 4 active, 6 finished, 10 settled.
 
-  const measure = () => taskItem.evaluate(el => {
-    const row = el.getBoundingClientRect();
-    const top = el.querySelector<HTMLElement>('.task-top')!.getBoundingClientRect();
-    const head = el.querySelector<HTMLElement>('.task-head')!.getBoundingClientRect();
-    const title = el.querySelector<HTMLElement>('.task-title')!.getBoundingClientRect();
-    const subtitle = el.querySelector<HTMLElement>('.task-checkout')!.getBoundingClientRect();
-    return {
-      rowHeight: row.height,
-      topHeight: top.height,
-      headHeight: head.height,
-      topBottom: top.bottom,
-      headTop: head.top,
-      titleBottom: title.bottom,
-      subtitleTop: subtitle.top,
-      titleHeight: title.height,
-      subtitleHeight: subtitle.height,
-    };
-  });
-
-  const atDefault = await measure();
-  expect(atDefault.topHeight).toBeCloseTo(20, 1);
-  expect(atDefault.headHeight).toBeCloseTo(18, 1);
-  expect(atDefault.rowHeight).toBeCloseTo(49, 1);
-  expect(atDefault.topBottom).toBeLessThanOrEqual(atDefault.headTop + 0.5);
-
-  await page.evaluate(() => document.documentElement.style.setProperty('--ui-scale', '1.6'));
-  await expect(page.locator('html')).toHaveCSS('--ui-scale', '1.6');
-
-  const atScaled = await measure();
-  expect(atScaled.topBottom).toBeLessThanOrEqual(atScaled.headTop + 0.5);
-  expect(atScaled.titleBottom).toBeLessThanOrEqual(atScaled.subtitleTop + 0.5);
-  expect(atScaled.titleHeight).toBeLessThanOrEqual(atScaled.topHeight + 0.5);
-  expect(atScaled.subtitleHeight).toBeLessThanOrEqual(atScaled.headHeight + 0.5);
+  for (const scope of ['All projects', 'orbit']) {
+    if (scope === 'orbit') {
+      await page.getByRole('button', { name: 'Filter projects', exact: true }).click();
+      await page.getByRole('dialog', { name: 'Filter projects' }).getByRole('menuitemradio', { name: /^orbit\b/ }).click();
+      await expect(page.locator('#project-filter')).toContainText('orbit');
+      await expect(tasks.locator('.task-app-icon')).toHaveCount(0);
+    }
+    await expect(page.locator('#navigation .task-group:has(.task-item)')).toHaveCount(4);
+    await expect(page.locator('#navigation .task-head, #navigation .task-checkout')).toHaveCount(0);
+    for (const scale of [1, 1.6]) {
+      await page.evaluate(value => document.documentElement.style.setProperty('--ui-scale', String(value)), scale);
+      await expect(page.locator('html')).toHaveCSS('--ui-scale', String(scale));
+      const issues = await tasks.evaluateAll((items, scale) => {
+        const issues: string[] = [];
+        for (const item of items) {
+          const id = item.getAttribute('data-id');
+          const row = item.getBoundingClientRect();
+          const line = item.querySelector<HTMLElement>(':scope > .task-line.task-top:only-child')!;
+          const top = line.getBoundingClientRect();
+          const title = line.querySelector<HTMLElement>(':scope > .task-title')!;
+          if (line.querySelectorAll(':scope > .task-provider').length !== 1) issues.push(`${id}: missing or duplicate provider`);
+          if (scale === 1 && row.height !== 32) issues.push(`${id}: ${row.height}px row`);
+          if (Math.abs(parseFloat(getComputedStyle(title).fontSize) - 14 * scale) > 0.1) issues.push(`${id}: title did not scale`);
+          // The screen reader's project label is intentionally clipped.
+          for (const part of [item, line, ...line.querySelectorAll(':scope > :not(.task-project)')]) {
+            const box = part.getBoundingClientRect();
+            if (!box.height && part.matches('.task-app-icon, .task-pin, .task-age:not(.task-runtime)')) continue;
+            if (!box.height) issues.push(`${id}: missing ${part.className}`);
+            // The indicator paints a larger glyph over its dot-sized layout slot.
+            const clipped = !part.matches('.task-indicator') && part.scrollHeight > part.clientHeight + 1;
+            if (box.top < row.top - 0.5 || box.bottom > row.bottom + 0.5 || clipped) {
+              issues.push(`${id}: clipped ${part.className}`);
+            }
+          }
+          if (!title.clientHeight || title.clientHeight > top.height + 0.5) issues.push(`${id}: title outside line`);
+        }
+        return issues;
+      }, scale);
+      expect(issues, `${scope}, ${scale}×`).toEqual([]);
+    }
+    await page.evaluate(() => document.documentElement.style.setProperty('--ui-scale', '1'));
+  }
 });
 
 test('scaled sidebar, model picker, settings and inspector controls do not vertically clip at --ui-scale 1.6', async ({ page }) => {
@@ -56,7 +66,7 @@ test('scaled sidebar, model picker, settings and inspector controls do not verti
     }).toPass();
   };
 
-  // Filter to a single project so .task-oneline rows render, and verify default-scale 32px height.
+  // A chosen project omits the project tile and keeps the same default 32px height.
   await chooseProjectFilter(/^orbit\b/);
   const onelineItem = page.locator('#navigation .task-item.task-oneline').first();
   await expect(onelineItem).toBeVisible();
@@ -102,7 +112,7 @@ test('scaled sidebar, model picker, settings and inspector controls do not verti
     }
   }
 
-  // Switch back to All projects to also verify two-line task rows, group headings and dock badge at 1.6x.
+  // Switch back to All projects to verify paired marks, group headings and dock badge at 1.6x.
   await chooseProjectFilter('All projects');
   const taskItems = page.locator('#navigation .task-item');
   await expect(taskItems.first()).toBeVisible();

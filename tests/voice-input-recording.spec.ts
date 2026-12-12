@@ -33,29 +33,35 @@ test.describe('voice input', () => {
   });
 
   test('permission wait locks the draft and submission, then restores accessible guidance', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('pandacode.github', 'off'));
     await open(page, 'start-delayed'); await prompt(page).fill('keep waiting draft');
-    const original = await prompt(page).getAttribute('aria-description');
+    const guidance = 'Enter to send. Shift Enter for a new line. Type @ to mention a project file.';
+    await expect(prompt(page)).toHaveAttribute('aria-description', guidance);
     await page.getByRole('button', { name: 'Start dictation', exact: true }).click();
     await expect(pill(page)).toHaveAttribute('data-phase', 'starting'); await expect(prompt(page)).toHaveJSProperty('readOnly', true);
+    await page.waitForFunction(() => (window as any).__voiceState().held.length === 1);
     await prompt(page).focus(); await page.keyboard.type('lost'); await page.keyboard.press('Enter');
     await expect(prompt(page)).toHaveValue('keep waiting draft'); await expect(pill(page)).toHaveAttribute('data-phase', 'starting');
     await page.getByRole('button', { name: 'Send message', exact: true }).click();
     await expect(pill(page)).toHaveAttribute('data-phase', 'starting');
-    await expect(prompt(page)).not.toHaveAttribute('aria-description', /Enter to send/);
+    await expect(prompt(page)).toHaveAttribute('aria-description', 'Starting microphone. Enter does not send. Escape cancels dictation.');
     await pill(page).getByRole('button', { name: 'Cancel dictation', exact: true }).click();
-    await expect(prompt(page)).toHaveAttribute('aria-description', original!);
+    await expect(prompt(page)).toHaveAttribute('aria-description', guidance);
     await page.evaluate(() => { const w = window as any; for (const id of w.__voiceState().held) w.__voiceStartRelease(id); });
   });
 
   test('clicking the waveform preserves the locked selection and recording guidance', async ({ page }) => {
-    await open(page, 'delayed'); await prompt(page).fill('keep selected text');
-    const original = await prompt(page).getAttribute('aria-description');
+    await open(page, 'delayed');
+    // The prompt can become editable before GitHub discovers the preview repository.
+    const guidance = 'Enter to send. Shift Enter for a new line. Type @ to mention a project file, issue, or pull request.';
+    await expect(prompt(page)).toHaveAttribute('aria-description', guidance);
+    await prompt(page).fill('keep selected text');
     await prompt(page).evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(5, 13)); await start(page);
-    await expect(prompt(page)).toHaveAttribute('aria-description', /Enter.*stop.*Escape.*cancel/i);
+    await expect(prompt(page)).toHaveAttribute('aria-description', 'Dictation recording. Enter stops and transcribes. Escape cancels dictation.');
     await page.locator('.voice-wave-canvas').click({ position: { x: 5, y: 5 } });
     await pill(page).getByRole('button', { name: 'Stop and transcribe', exact: true }).click();
     await page.keyboard.type('typed'); await expect(prompt(page)).toHaveValue('keep typed text');
-    await expect(prompt(page)).toHaveAttribute('aria-description', original!);
+    await expect(prompt(page)).toHaveAttribute('aria-description', guidance);
     await pill(page).getByRole('button', { name: 'Cancel dictation', exact: true }).click(); await release(page);
   });
 

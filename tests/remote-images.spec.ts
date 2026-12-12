@@ -22,7 +22,12 @@ async function newTaskOnStudio(page: Page) {
     // preview records in `__remoteStarts`.
     const marker = /switch\s*\(command\)\s*\{/;
     expect(source).toMatch(marker);
-    await route.fulfill({ response, body: previewBody(source.replace(marker, match => `(window.__calls ??= []).push({ command, args: structuredClone(args) });\n${match}`)) });
+    await route.fulfill({ response, body: previewBody(source.replace(marker, match => `(window.__calls ??= []).push({ command, args: structuredClone(args) });
+      if (window.__holdMirrorRun && command === 'send_message') {
+        Object.assign(session(args.sessionId), { status: 'running', draft: false });
+        return;
+      }
+      ${match}`)) });
   });
   await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
@@ -84,6 +89,40 @@ test('the first prompt to another computer carries its pasted image', async ({ p
   const sent = await calls(page, 'send_message');
   expect(sent.at(-1).imageIds).toEqual(started[0].imageIds);
   await expect(page.locator('#toast')).not.toContainText('can’t be sent');
+});
+
+test('a file alone on a running online mirror queues with the steering shortcut', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__holdMirrorRun = true; });
+  await startWithImage(page);
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
+  const field = prompt(page), action = page.locator('#composer .steer-button');
+  const attach = () => pasteImage(page, 'follow-up.png');
+  await attach();
+  await expect(chips(page)).toHaveCount(1);
+  await expect(field).toHaveValue('');
+  await expect(field).toHaveAttribute('placeholder', 'Queue a follow-up…');
+  await expect(field).toHaveAccessibleDescription(/^Enter to queue\. Messages with attachments are queued\./);
+  await expect(action).toHaveAccessibleName('Queue with attachment');
+  await expect(action).toHaveAttribute('title', /^Queue with attachment \((⌘|Ctrl) Enter\)$/);
+  await expect(action).toHaveAttribute('aria-disabled', 'false');
+
+  await chips(page).getByRole('button', { name: 'Remove follow-up.png' }).click();
+  await expect(action).toHaveAccessibleName('Steer the running turn');
+  await expect(action).toHaveAttribute('aria-disabled', 'true');
+  await expect(field).toHaveAttribute('placeholder', /steers now/);
+  await expect(field).toHaveAccessibleDescription(/Command Enter to steer the running turn/);
+  await attach();
+  await expect(action).toHaveAccessibleName('Queue with attachment');
+  await field.press('ControlOrMeta+Enter');
+  await expect(page.locator('#composer .queue-text')).toHaveText('(attachments only)');
+  expect(await calls(page, 'queue_add')).toEqual([expect.objectContaining({
+    sessionId: (await starts(page))[0].sessionId, text: '',
+    attachments: [expect.objectContaining({ kind: 'image', name: 'follow-up.png' })],
+  })]);
+  expect(await calls(page, 'steer_task')).toEqual([]);
+  await expect(chips(page)).toHaveCount(0);
+  await expect(action).toHaveAccessibleName('Steer the running turn');
+  await expect(action).toHaveAttribute('aria-disabled', 'true');
 });
 
 test('a follow-up on a mirror sends images from paste, drop and the + menu, with documents inline', async ({ page }) => {

@@ -911,7 +911,19 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
     removeAttribute: name => attrs.delete(name),
     hasAttribute: name => attrs.has(name),
   };
-  const runtimeEl = { dataset: { startedAt: String(startedAt) }, textContent: '0s', title: '' };
+  const taskTitle = 'Offline sync\nOrbit\nCodex · Running';
+  const taskTip = elapsed => `Offline sync\nOrbit · Codex · Running · ${elapsed}`;
+  const task = { title: taskTitle, dataset: { tip: taskTip('0s') }, ariaLabel: taskTip('0s') };
+  const runtimeEl = {
+    dataset: { startedAt: String(startedAt) }, textContent: '0s', title: 'Working for 0s',
+    closest: selector => selector === '.task-item' ? task : null,
+  };
+  const assertRuntimeLabels = elapsed => {
+    assert.equal(runtimeEl.title, `Working for ${elapsed}`);
+    assert.equal(task.ariaLabel, taskTip(elapsed));
+    assert.equal(task.dataset.tip, taskTip(elapsed));
+    assert.equal(task.title, taskTitle);
+  };
   const prevGetById = document.getElementById;
   const prevDocEl = document.documentElement;
   const prevActive = Object.getOwnPropertyDescriptor(document, 'activeElement');
@@ -1021,6 +1033,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   assert.equal(attrs.has('data-idle-shed'), false);
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(runtimeEl.textContent, '0s', 'typing wake defers synchronous .task-runtime DOM writes');
+  assertRuntimeLabels('0s');
   assert.equal(scheduled, 2);
   assert.equal(classes.has('nav-parked'), true, 'non-sidebar wake keeps #navigation parked');
 
@@ -1037,6 +1050,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   assert.equal(attrs.has('data-idle-shed'), false);
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(runtimeEl.textContent, '7s');
+  assertRuntimeLabels('7s');
 
   harness.shedThreadMemory(true);
   harness.wakeIdleShed({ immediate: false });
@@ -1044,18 +1058,24 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
   harness.shedThreadMemory(true);
   assert.equal(timers.size, 0, 'a newer idle shed cancels the pending timer');
   assert.equal(attrs.has('data-idle-shed'), true);
+  now += 60_000;
   harness.wakeIdleShed();
   assert.equal(attrs.has('data-idle-shed'), false, 'a pointer wake is immediate');
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(classes.has('nav-parked'), true);
+  assert.equal(runtimeEl.textContent, '1m 7s');
+  assertRuntimeLabels('1m 7s');
 
   // When the open thread starts streaming, updateWorkTimer unparks automatically and idle shed does not park it.
   harness.shedThreadMemory(true);
   assert.equal(harness.stateFlags.workTimerParked, true);
+  now += 1000;
   state.streams.set('open', mkStream(now - 2000));
   harness.updateWorkTimer();
   assert.equal(harness.stateFlags.workTimerParked, false);
   assert.equal(harness.stateFlags.hasTimer, true);
+  assert.equal(runtimeEl.textContent, '1m 8s');
+  assertRuntimeLabels('1m 8s');
   harness.shedThreadMemory(true);
   assert.equal(harness.stateFlags.workTimerParked, false, 'open streaming thread stays unparked');
 });

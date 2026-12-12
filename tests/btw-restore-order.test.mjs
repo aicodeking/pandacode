@@ -157,8 +157,10 @@ for (const failure of ['request', 'event before reply', 'event after reply', 're
       remoteRefusal: () => failure === 'remote refusal',
       restoreComposer: (s, text, _items, _paths, id) => { full.value = ledger.restore(s.id, text, full.value, id).text; },
     });
+    const composerState = { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map() };
     const steer = mainFunction('steerDraft', {
-      state: { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map() },
+      state: composerState,
+      hasQueueAttachments: mainFunction('hasQueueAttachments', { state: composerState }),
       sidebarBots: [], teams: new Map(), isRunning: () => true,
       voiceDictation: { beginSubmit: () => () => {} }, clearComposerNote() {}, renderComposer() {},
       clearComposerDraft: () => { const id = ledger.note('side', full.value); full.value = ''; return id; },

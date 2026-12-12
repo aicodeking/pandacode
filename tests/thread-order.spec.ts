@@ -211,6 +211,24 @@ test.describe('thread order', () => {
     await expect(row(page, 'session-3')).toBeFocused();
   });
 
+  test('Escape returns focus to the task when its open More menu moves from Finished to Active', async ({ page }) => {
+    await open(page);
+    const task = row(page, 'session-3');
+    const more = page.locator('#task-more-session-3');
+    await expect(group(page, 'review').locator(task)).toBeVisible();
+    await task.hover();
+    await more.click();
+    await expect(menu(page)).toBeVisible();
+    await page.evaluate(() => (window as any).__threadOrderEmit('agent-event', { sessionId: 'session-3', kind: 'text', text: 'Background agent is working.' }));
+    await expect(group(page, 'active').locator(task)).toBeVisible();
+    await page.mouse.move(0, 0);
+    await expect(more).toHaveAttribute('aria-expanded', 'true');
+    await expect(menu(page).getByRole('menuitem', { name: 'Pin task', exact: true })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu(page)).toBeHidden();
+    await expect(task).toBeFocused();
+  });
+
   test('a stale task details response cannot undo a newer pin or saved rank', async ({ page }) => {
     await open(page);
     await page.evaluate(() => { (window as any).__holdThreadDetails = 'session-2'; });
@@ -281,10 +299,12 @@ test.describe('thread order', () => {
     await page.keyboard.press('Escape');
     await expect(page.locator('#navigation .folder-heading')).toHaveCount(0);
     await expect.poll(() => ids(page, 'review')).toEqual(['session-1', 'session-2', 'session-3', 'session-4']);
-    // Finished rows are cards: the first line names the project with its icon, as does the tooltip.
-    await expect(row(page, 'session-4').locator('.task-head .task-app-icon')).toBeVisible();
-    await expect(row(page, 'session-4').locator('.task-checkout')).toHaveText('pandacode');
-    await expect(row(page, 'session-4')).toHaveAttribute('title', /\npandacode/);
+    const task = row(page, 'session-4');
+    await expect(task.locator('.task-top > .task-provider[data-provider="codex"]:first-child + .task-app-icon')).toBeVisible();
+    await expect(task.locator('.task-project')).toHaveText('pandacode');
+    await expect(task).toHaveAccessibleName(/Explore the project.*pandacode.*Codex/);
+    await task.hover({ position: { x: 16, y: 16 } });
+    await expect(page.getByRole('tooltip')).toContainText(/Explore the project\s+pandacode.*Codex/);
   });
 
   test('a right-click opens the task menu at the pointer; the … button keeps it on the row', async ({ page }) => {
