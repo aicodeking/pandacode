@@ -161,6 +161,23 @@ fn steering_an_unattended_entry_into_a_computer_run_is_refused() {
     assert!(command[..command.find("pub(crate)asyncfnsteer_task_from(").unwrap()].contains("steer_unattended(&*state.store.lock().map_err(|e|e.to_string())?,&session_id,queue_entry_id.as_deref(),attended)?"));
 }
 
+/// With computer use off (the default, and in tests), admission marks no run: an unattended
+/// steer (an agent tool, Connect, a bot) still reaches an attended run during its setup.
+#[test]
+fn with_computer_use_off_admission_marks_no_run() {
+    assert!(!crate::computer::settings().enabled, "tests run with computer use off");
+    let marks = crate::computer::tools::admission_marks(Origin::Attended, false);
+    assert!(!marks && !crate::computer::tools::admission_marks(Origin::Unattended, false));
+    let (state, project_id) = crate::concurrent_task_tests::test_state();
+    let task = state.store.lock().unwrap().create_session(&project_id, "claude", "sonnet", "full").unwrap().id;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let admission = crate::RunAdmission { computer_tools: marks, ..Default::default() };
+    let prepared = crate::prepare_task_run_in_project(&state, task.clone(), Some("hi".into()), Vec::new(), tx, stopped, admission).unwrap();
+    assert!(refuse_unattended_into_computer_run(&task, Origin::Unattended).is_ok(), "accepted during setup");
+    drop(prepared);
+}
+
 #[test]
 fn a_run_refuses_unattended_steers_from_admission_before_its_host_exists() {
     let (state, project_id) = crate::concurrent_task_tests::test_state();
@@ -181,7 +198,8 @@ fn a_run_refuses_unattended_steers_from_admission_before_its_host_exists() {
     assert!(mark < prepare.find("agents.insert(").unwrap());
     let launch = &lib[lib.find("async fn launch_operation_admitted(").unwrap()..];
     let launch = &launch[..launch.find("\n}\n").unwrap()];
-    assert!(launch.contains("let computer_tools = !origin.is_unattended() && !cloud_agents::transport::is_cloud(&session_id);") && launch.contains("computer_tools,\n"));
+    assert!(launch.contains("let computer_tools = computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(&session_id));") && launch.contains("computer_tools,\n"));
+    assert!(lib[lib.find("fn prepare_send_from(").unwrap()..].contains("computer_tools: computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(session_id)),"));
     let source = include_str!("../message_queue.rs").split_whitespace().collect::<String>();
     let steer = &source[source.find("pub(crate)asyncfnsteer_task_from(").unwrap()..];
     let (locked, refused, sent) = (steer.find("lock_agents(&state.agents)").unwrap(), steer.find("refuse_unattended_into_computer_run(&session_id,origin)?").unwrap(), steer.find("agent.send(").unwrap());

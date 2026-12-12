@@ -23,6 +23,8 @@ export const computerUiReady = (page: Page) => page.locator('.computer-busy-live
 export async function openComputerApp(page: Page): Promise<void> {
   await openApp(page);
   await computerUiReady(page);
+  // Boot may focus the composer; approval specs expect nothing editable focused so Deny takes focus after the guard.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
 }
 
 export async function openComputerSettings(page: Page): Promise<void> {

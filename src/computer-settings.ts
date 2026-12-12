@@ -169,6 +169,13 @@ export function mountComputerSettings(host: HTMLElement): () => void {
     }
   }
   const refresh = () => { if (!busy) void run('computer_status'); };
+  /** Window focus and `computer-changed`: re-read without `busy`, so no control is disabled and focus stays put. A user
+   *  action that starts meanwhile wins: its result is newer. */
+  const background = () => {
+    if (busy || !status) { refresh(); return; }
+    call<ComputerStatus>('computer_status').then(next => { if (!busy) { status = next; fail(); } },
+      err => { if (!busy) fail(errorText(err, 'Computer use settings couldn’t be loaded.')); }).finally(render);
+  };
   const save = (patch: SettingsPatch) => run('computer_set_settings', { settings: patch }, status ? { ...status, ...patch } : undefined);
 
   /** Native drops `bundleId` from its current list (contract-r14): sending a whole list would overwrite a concurrent
@@ -194,15 +201,15 @@ export function mountComputerSettings(host: HTMLElement): () => void {
   }
   body.addEventListener('change', change);
   body.addEventListener('click', click);
-  window.addEventListener('focus', refresh);
+  window.addEventListener('focus', background);
   let unlisten: (() => void) | undefined;
-  void listen('computer-changed', refresh).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(err => fail(errorText(err)));
+  void listen('computer-changed', background).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(err => fail(errorText(err)));
   refresh();
   void loadProjects();
   return () => {
     disposed = true;
     unlisten?.(); stopActivity();
-    window.removeEventListener('focus', refresh);
+    window.removeEventListener('focus', background);
     body.removeEventListener('change', change);
     body.removeEventListener('click', click);
   };

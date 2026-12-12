@@ -67,11 +67,12 @@ export function mountComputerActivity(host: HTMLElement): () => void {
     });
   });
   let entries: ComputerActivity[] = [], disposed = false, loaded = false;
-  const pending: ComputerActivity[] = [];
+  /** Live entries held (newest last) until a load succeeds; a failed load keeps its error and Retry up. */
+  let pending: ComputerActivity[] = [];
   const render = () => { if (!disposed) list.innerHTML = listHtml(entries); };
   const append = (event: unknown) => {
     if (!validActivity(event)) return;
-    if (!loaded) { pending.push(event); return; }
+    if (!loaded) { pending = [...pending, event].slice(-SHOWN); return; }
     entries = [event, ...entries].slice(0, SHOWN); render();
   };
   let unlisten: (() => void) | undefined;
@@ -80,14 +81,12 @@ export function mountComputerActivity(host: HTMLElement): () => void {
     // Entries that arrived while loading and aren't in the result yet go on top.
     const fetched = (Array.isArray(result) ? result : []).filter(validActivity);
     const fresh = pending.filter(entry => !fetched.some(old => old.at === entry.at && old.summary === entry.summary)).reverse();
-    entries = [...fresh, ...fetched].slice(0, SHOWN); loaded = true; render();
+    entries = [...fresh, ...fetched].slice(0, SHOWN); pending = []; loaded = true; render();
   }).catch(err => {
-    loaded = true;
     if (!disposed) list.innerHTML = `<p class="settings-embed-error" role="alert">${escape(errorText(err, 'Recent activity couldn’t be loaded.'))}</p><button type="button" class="ds-btn computer-activity-retry">Retry</button>`;
   });
   list.addEventListener('click', event => {
     if (!(event.target as Element).closest('.computer-activity-retry')) return;
-    loaded = false; pending.length = 0; pending.push(...entries); entries = [];
     list.innerHTML = '<p class="dialog-loading">Loading…</p>';
     void load();
   });

@@ -48,7 +48,7 @@ impl<W> Cache<W> {
     /// registered or `renew` is false (the settle after an `arm` reuses a partial one; the next
     /// `arm` makes it again). Idle ones are let go first.
     pub(super) fn find(&mut self, now: Instant, pid: i32, started: Option<u64>, renew: bool) -> Found<W> {
-        self.entries.retain(|e| now.saturating_duration_since(e.used) < IDLE);
+        drop(self.sweep(now));
         let Some(started) = started else {
             self.entries.retain(|e| e.pid != pid);
             return Found::Failed;
@@ -71,6 +71,19 @@ impl<W> Cache<W> {
             }
             None => Found::Failed,
         }
+    }
+    /// Lets go of every observer unused for `IDLE` at `now` (the observer thread runs it on
+    /// its own, so an app the agent left stops notifying without another act).
+    /// The ones let go are returned, so the caller can drop them outside its lock.
+    pub(super) fn sweep(&mut self, now: Instant) -> Vec<Entry<W>> {
+        let (gone, kept) = std::mem::take(&mut self.entries).into_iter().partition(|e| now.saturating_duration_since(e.used) >= IDLE);
+        self.entries = kept;
+        gone
+    }
+    /// Every observer, taken out (computer use was stopped or turned off); dropping them
+    /// releases them.
+    pub(super) fn take_all(&mut self) -> Vec<Entry<W>> {
+        std::mem::take(&mut self.entries)
     }
     /// Keeps what `make` gave for `pid` (a failure too), letting the least recently used go
     /// beyond `KEPT`.
@@ -158,5 +171,40 @@ mod tests {
         assert_eq!(cache.entries.len(), KEPT);
         assert_eq!(cache.find(t0, 0, Some(1), false), Found::Make, "the least recently used went");
         assert!(matches!(cache.find(t0, KEPT as i32, Some(1), false), Found::Kept(_)));
+    }
+
+    /// Counts its drops, standing in for an observer whose drop removes its source.
+    struct Released<'a>(&'a Cell<u32>);
+    impl Drop for Released<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn stop_and_turn_off_release_every_observer() {
+        let (released, t0) = (Cell::new(0), Instant::now());
+        let mut cache = Cache::new();
+        for pid in 0..3 {
+            cache.keep(t0, pid, 1, Some((Released(&released), true)));
+        }
+        drop(cache.take_all());
+        assert!(cache.entries.is_empty());
+        assert_eq!(released.get(), 3);
+    }
+
+    #[test]
+    fn the_sweep_releases_idle_observers_without_another_act() {
+        let (released, t0) = (Cell::new(0), Instant::now());
+        let mut cache = Cache::new();
+        cache.keep(t0, 1, 1, Some((Released(&released), true)));
+        cache.keep(t0 + IDLE / 2, 2, 1, Some((Released(&released), true)));
+        drop(cache.sweep(t0 + IDLE - Duration::from_millis(1)));
+        assert_eq!((cache.entries.len(), released.get()), (2, 0), "both still in use");
+        drop(cache.sweep(t0 + IDLE));
+        assert_eq!((released.get(), cache.entries.iter().map(|e| e.pid).collect::<Vec<_>>()), (1, vec![2]), "only the idle one went");
+        drop(cache.sweep(t0 + IDLE / 2 + IDLE));
+        assert!(cache.entries.is_empty());
+        assert_eq!(released.get(), 2);
     }
 }

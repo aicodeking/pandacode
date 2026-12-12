@@ -163,6 +163,24 @@ test('computer use settings refresh on computer-changed and explain unsupported 
   await expect(panel.getByRole('switch')).toHaveCount(0);
 });
 
+test('a background refresh (computer-changed, window focus) never disables the controls or drops focus', async ({ page }) => {
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  const screenshots = panel.getByRole('switch', { name: 'Allow screenshots' });
+  await screenshots.focus();
+  await page.evaluate(() => {
+    (window as any).__sawDisabled = false;
+    const body = document.querySelector('.computer-settings-body')!;
+    new MutationObserver(() => { if (body.querySelector('input:disabled, button:disabled')) (window as any).__sawDisabled = true; })
+      .observe(body, { subtree: true, childList: true, attributes: true });
+    (window as any).__previewComputerStatus({ allowTerminals: true });
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(panel.getByRole('switch', { name: 'Allow terminal apps' })).toBeChecked();
+  await expect(panel.getByRole('switch', { name: 'Allow screenshots' })).toBeFocused();
+  expect(await page.evaluate(() => (window as any).__sawDisabled)).toBe(false);
+});
+
 test('computer use settings warn when the stop hotkey is not registered', async ({ page }) => {
   await openComputerSettings(page);
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });

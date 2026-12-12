@@ -189,6 +189,15 @@ pub fn window(pid: i32, frame: [f64; 4], id: Option<u32>, region: Option<[f64; 4
     Ok((jpeg, scale))
 }
 
+/// The `source` rectangle (window points of a window `width` points wide) of a window
+/// capture in backing pixels, at the capture's density (2x on Retina), resized to `w`×`h`.
+/// The crop is clamped to the image, so a region at the window's edge is not overrun.
+fn crop_resize(image: &image::DynamicImage, width: f64, source: [f64; 4], (w, h): (u32, u32)) -> image::RgbImage {
+    let density = f64::from(image.width()) / width.max(1.0);
+    let at = |v: f64| (v * density).round().max(0.0) as u32;
+    image.crop_imm(at(source[0]), at(source[1]), at(source[2]).max(1), at(source[3]).max(1)).resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgb8()
+}
+
 /// `screencapture -l` of window `id`, cropped to `source` (window points of the `frame`-sized
 /// window) and resized to `w`×`h`.
 fn screencapture(window_id: u32, frame: [f64; 4], source: [f64; 4], (w, h): (u32, u32)) -> Result<Vec<u8>, String> {
@@ -203,11 +212,7 @@ fn screencapture(window_id: u32, frame: [f64; 4], source: [f64; 4], (w, h): (u32
         return Err(format!("screencapture failed: {}", String::from_utf8_lossy(&output.stderr.bytes).trim()));
     }
     let image = image::load_from_memory(&bytes.map_err(|e| format!("No screenshot was written: {e}"))?).map_err(|e| e.to_string())?;
-    // The PNG is in backing pixels: crop the source rectangle at that density.
-    let density = f64::from(image.width()) / frame[2].max(1.0);
-    let at = |v: f64| (v * density).round().max(0.0) as u32;
-    let image = image.crop_imm(at(source[0]), at(source[1]), at(source[2]).max(1), at(source[3]).max(1));
-    let resized = image.resize_exact(w, h, image::imageops::FilterType::Triangle).to_rgb8();
+    let resized = crop_resize(&image, frame[2], source, (w, h));
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&resized).map_err(|e| e.to_string())?;
     Ok(jpeg)
@@ -393,6 +398,33 @@ mod sck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The screencapture fallback crops a region of a window PNG at its density: a window
+    /// 100x50 points, red on its left half, blue top right, green bottom right.
+    #[test]
+    fn the_screencapture_fallback_crops_the_region_at_the_capture_density() {
+        let color = |x: u32, y: u32, density: u32| match (x < 50 * density, y < 25 * density) {
+            (true, _) => image::Rgb([255, 0, 0]),
+            (false, true) => image::Rgb([0, 0, 255]),
+            (false, false) => image::Rgb([0, 255, 0]),
+        };
+        for density in [1, 2] {
+            let window = image::RgbImage::from_fn(100 * density, 50 * density, |x, y| color(x, y, density));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgb8(window).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let image = image::load_from_memory(&png).unwrap();
+            let only = |region: [f64; 4], size: (u32, u32), want: [u8; 3]| {
+                let out = crop_resize(&image, 100.0, region, size);
+                assert_eq!(out.dimensions(), size, "{density}x {region:?}");
+                assert!(out.pixels().all(|p| p.0 == want), "{density}x {region:?}: every pixel from the region");
+            };
+            only([0.0, 0.0, 50.0, 50.0], (25, 25), [255, 0, 0]);
+            only([50.0, 25.0, 50.0, 25.0], (40, 20), [0, 255, 0]);
+            only([60.0, 0.0, 40.0, 25.0], (80, 50), [0, 0, 255]);
+            // Past the window's edge: clamped to the capture, still the requested size.
+            only([80.0, 30.0, 40.0, 40.0], (16, 8), [0, 255, 0]);
+        }
+    }
 
     #[test]
     fn pointer_events_go_to_the_window_under_the_point() {

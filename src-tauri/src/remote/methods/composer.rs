@@ -919,7 +919,7 @@ impl Run for ResumeAtReset {
                 // A resumed lead dispatches workers, which run in full access.
                 allow_remote_team_for(&state, &self.session_id, ctx.full_access).await?;
                 // Nobody at this Mac resumes it: the held team wakes unattended, as `team.resume` does.
-                crate::turn_origin::set_team(&self.session_id, crate::turn_origin::Origin::Unattended);
+                crate::turn_origin::wake_unattended(&self.session_id);
             }
             let task = state.store.lock().map_err(|e| e.to_string())?.set_resume_at_reset(&self.session_id, self.on)?;
             let _ = ctx.app.emit("sessions-changed", ());
@@ -947,7 +947,7 @@ impl Run for ClearLimit {
             // Waking a held lead dispatches workers, which run in full access.
             allow_remote_team_for(&state, &self.session_id, ctx.full_access).await?;
             // Nobody at this Mac wakes it: a held team goes on unattended, as `team.resume` does.
-            crate::turn_origin::set_team(&self.session_id, crate::turn_origin::Origin::Unattended);
+            crate::turn_origin::wake_unattended(&self.session_id);
             state.store.lock().map_err(|e| e.to_string())?.clear_limited(&self.session_id)?;
             crate::headless::release_limited_hold_to_reset(&self.session_id, |id, reason, seq| crate::headless::emit_queue_hold(ctx.app, id, reason, seq));
             crate::architect::wake(ctx.app.clone());

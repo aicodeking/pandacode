@@ -1882,7 +1882,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             // Approving lets a lead run the tool and dispatch full-access workers. Declining is allowed
             // without the switch: the lead's turn goes on, but the phone adds no text and approves nothing.
             allow_remote_approval(&state, &session_id, &request_id, approve, full_access).await?;
-            crate::respond_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
+            crate::unattended_approval(app.clone(), state, session_id.clone(), request_id.clone(), approve).await?;
             answered(app, session_id, "approval_cancelled", request_id);
             Ok(json!({}))
         }
@@ -1897,7 +1897,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 let _agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
                 allow_unattended_answer(&session_id, &response)?;
             }
-            crate::respond_user_input(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
+            crate::unattended_answer(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
             answered(app, session_id, "input_cancelled", request_id);
             Ok(json!({}))
         }
@@ -5774,9 +5774,15 @@ mod tests {
         for (run, change) in [("impl Run for ClearLimit", "clear_limited("), ("impl Run for ResumeAtReset", "set_resume_at_reset(")] {
             let body = &composer[composer.find(run).unwrap()..];
             let body = &body[..body.find("\n}\n").unwrap()];
-            let mark = body.find("crate::turn_origin::set_team(&self.session_id, crate::turn_origin::Origin::Unattended);").unwrap_or_else(|| panic!("{run}"));
+            let mark = body.find("crate::turn_origin::wake_unattended(&self.session_id);").unwrap_or_else(|| panic!("{run}"));
             assert!(mark < body.find(change).unwrap(), "{run}: before the wake");
         }
+        // A solo task's later follow-up continue takes the last run's origin: the wake leaves it unattended.
+        let task = uuid::Uuid::new_v4().to_string();
+        crate::turn_origin::record_run(&task, Origin::Attended);
+        crate::turn_origin::wake_unattended(&task);
+        assert!(crate::turn_origin::send_origin(&task, None, Some(true), None).is_unattended());
+        crate::turn_origin::forget_session(&task);
     }
 
     /// A phone answer with text never reaches a run with computer tools; a decline still does.
@@ -5790,7 +5796,7 @@ mod tests {
         assert!(allow_unattended_answer(&task, &json!({"action": "decline"})).is_ok());
         assert!(allow_unattended_answer(&task, &json!({"answers": {}})).is_ok());
         let arm = &include_str!("host.rs")[include_str!("host.rs").find("Call::Answer { session_id, request_id, response } => {").unwrap()..];
-        assert!(arm.find("allow_unattended_answer(&session_id, &response)?").unwrap() < arm.find("crate::respond_user_input(").unwrap());
+        assert!(arm.find("allow_unattended_answer(&session_id, &response)?").unwrap() < arm.find("crate::unattended_answer(").unwrap());
     }
 
     /// A phone may decline a computer tool's approval but never approve it.

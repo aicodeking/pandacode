@@ -10,7 +10,7 @@ import { markupCache } from '../src/transcript-rows.ts';
  * fails: check every value the changed code reads; anything that is not the turn's own messages must be in savedTurnHtml's
  * `parts` or in `markupEnv`. Then record the new hash below. */
 const PINNED = {
-  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'errorsOpenKey', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
+  'src/main.ts': ['turnHtml', 'turnCardHtml', 'turnLeadHtml', 'notesHtml', 'workerSlot', 'turnWorkerStart', 'cardless', 'cardErrorsHtml', 'errorsOpenKey', 'computerRedrawn', 'savedErrorsHtml', 'errorRowHtml', 'dismissAllHtml', 'dismissedNoteHtml', 'liveErrorOpen', 'cardFootHtml', 'earlierChangeSets', 'savedActivityHtml', 'savedTurnActivity', 'markupEnv', 'savedTurnHtml',
     'messageHtml', 'activityHtml', 'accountSwitchHtml', 'userContent', 'foldedLabelHtml', 'changesRow', 'changesFoot', 'steerStateHtml'],
   'src/message-actions.ts': ['messageActionsHtml'],
   'src/schedules-thread.ts': ['scheduledMark', 'workflowStep'],
@@ -23,7 +23,7 @@ const PINNED = {
   'src/turn-card.ts': ['replyHtml', 'timeHtml'],
   'src/transcript-host.ts': ['lastHandoff', 'turnMessages', 'markupShared'],
 };
-const RECORDED = '994f98260a06ce35';
+const RECORDED = 'a8dd4d4faf99910f';
 
 /** A top-level function's text in `file`, from its declaration to the next top-level statement. */
 function functionText(file, name) {
@@ -37,6 +37,14 @@ function functionText(file, name) {
 test('turnHtml and its inputs are as the markup cache was last checked against', () => {
   const hash = createHash('sha256').update(Object.entries(PINNED).flatMap(([file, names]) => names.map(name => functionText(file, name))).join('\n')).digest('hex').slice(0, 16);
   assert.equal(hash, RECORDED, 'turnHtml or a function it draws with changed: put any new input in savedTurnHtml `parts` or `markupEnv`, then record this hash in tests/transcript-markup.test.mjs');
+});
+
+test('whether the computer rows have loaded is a cache key of each turn holding a computer call', () => {
+  // Computer calls drawn before tool-trace-computer loads are generic rows; once it loads, those turns (and only those)
+  // must miss the cache, or the generic markup is served forever.
+  assert.match(functionText('src/main.ts', 'savedTurnHtml'), /const parts = \[.*\bcomputerRedrawn\(messages\)\];/);
+  const key = functionText('src/main.ts', 'computerRedrawn');
+  for (const read of ['computerDrawnEarly()', 'computerTraceReady()', "'pandacode_computer_'"]) assert.ok(key.includes(read), `computerRedrawn reads ${read}`);
 });
 
 test('the markup cache holds while parts and env are the same, and only then', () => {

@@ -3322,6 +3322,21 @@ mod tests {
         assert_eq!(web_args("echo", other.clone()), other);
     }
 
+    /// A tab's resume-at-reset on a solo task: the desktop timer's later `followUp: true` send
+    /// takes the task's last run origin, so the tab's set must leave it unattended.
+    #[test]
+    fn a_web_tab_resume_at_reset_on_a_solo_task_wakes_unattended() {
+        use crate::turn_origin::{record_run, resume_team, send_origin, Origin};
+        let task = format!("web-solo-resume-{}", uuid::Uuid::new_v4());
+        record_run(&task, Origin::Attended);
+        resume_team(&task, None);
+        assert_eq!(send_origin(&task, None, Some(true), None), Origin::Attended, "the window's set keeps the run's origin");
+        let forced = web_args("set_resume_at_reset", serde_json::json!({ "sessionId": task, "enabled": true, "attended": true }));
+        resume_team(&task, forced["attended"].as_bool());
+        assert_eq!(send_origin(&task, None, Some(true), None), Origin::Unattended);
+        crate::turn_origin::forget_session(&task);
+    }
+
     #[test]
     fn a_web_tab_usage_limit_wake_is_unattended() {
         use crate::turn_origin::{resume_team, set_team, team_unattended, Origin};

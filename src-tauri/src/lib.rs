@@ -3692,7 +3692,7 @@ fn prepare_send_from(
         tx,
         stopped,
         RunAdmission {
-            computer_tools: !origin.is_unattended() && !cloud_agents::transport::is_cloud(session_id),
+            computer_tools: computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(session_id)),
             ..RunAdmission::default()
         },
     )?;
@@ -4677,7 +4677,7 @@ async fn launch_operation_admitted(
         }
     }
     let (io, tx) = RunIo::new();
-    let computer_tools = !origin.is_unattended() && !cloud_agents::transport::is_cloud(&session_id);
+    let computer_tools = computer::tools::admission_marks(origin, cloud_agents::transport::is_cloud(&session_id));
     let prepared = blocking_snapshot(|| {
         // Both registry locks and the turn's writes: off the Tokio core, so other tasks keep streaming.
         prepare_task_run_in_project(
@@ -5635,9 +5635,10 @@ mod reply_commands {
     }
 }
 
-/// An approval or decline from the window, Connect or a bot (each checks its own caller).
-async fn respond_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool) -> Result<()> {
-    approval_reply(app, state, session_id, request_id, approved, false).await
+/// An approval or decline from Connect or a bot (each checks its own caller first): approving
+/// re-checks the computer-run refusal under the agents lock, as a web access tab's does.
+pub(crate) async fn unattended_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool) -> Result<()> {
+    approval_reply(app, state, session_id, request_id, approved, true).await
 }
 
 async fn approval_reply(
@@ -5746,9 +5747,10 @@ pub(crate) async fn local_provider_models(
     providers::list_models(provider, local.as_deref().map(Arc::as_ref)).await
 }
 
-/// An answer from the window or Connect (which checks its own caller).
-async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value) -> Result<()> {
-    answer_reply(app, state, session_id, request_id, response, false).await
+/// An answer from Connect (which checks its own caller first): text is re-checked against a
+/// computer run under the agents lock, as a web access tab's is.
+pub(crate) async fn unattended_answer(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value) -> Result<()> {
+    answer_reply(app, state, session_id, request_id, response, true).await
 }
 
 async fn answer_reply(

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { BOOT_TIMEOUT } from './computer-use-helpers';
 
 const menu = (page: Page) => page.locator('.file-mention-menu:not([aria-hidden="true"])');
 const draft = (page: Page) => page.locator('#app-mention-fixture');
@@ -7,7 +8,7 @@ const draft = (page: Page) => page.locator('#app-mention-fixture');
 type Setup = { accessibility?: boolean; files?: number; apps?: boolean; filesFail?: boolean };
 async function setup(page: Page, enabled: boolean, { accessibility = true, files = 1, apps = true, filesFail = false }: Setup = {}): Promise<void> {
   await page.goto('/');
-  await expect(page.locator('#prompt')).toBeEnabled();
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: BOOT_TIMEOUT });
   await page.evaluate(async ({ enabled, accessibility, files, apps, filesFail }) => {
     (window as any).__previewComputerStatus({ enabled, accessibility });
     (window as any).__computerCalls = [];
@@ -72,19 +73,29 @@ test('with computer use off, offers no apps, only the file and one hint to turn 
   await expect(draft(page)).toHaveValue('Open @No');
 });
 
-test('Enter and Tab on a lone Turn on computer use hint do nothing; a click still opens Settings', async ({ page }) => {
+test('Tab on a lone Turn on computer use hint does nothing; Enter and a click open Settings', async ({ page }) => {
   await setup(page, false);
   await draft(page).pressSequentially('Open @Saf');
   const hint = menu(page).locator('.file-mention-hint');
   await expect(hint).toHaveCount(1);
   await expect(menu(page).locator('.file-mention-option')).toHaveCount(1);
-  await draft(page).press('Enter');
-  await expect(page.locator('#computer-permissions-heading')).toHaveCount(0);
-  await expect(draft(page)).toHaveValue('Open @Saf');
-  await expect(hint).toBeVisible();
   await draft(page).press('Tab');
   await expect(page.locator('#computer-permissions-heading')).toHaveCount(0);
+  await expect(draft(page)).toHaveValue('Open @Saf');
+  await draft(page).focus();
   await draft(page).pressSequentially('a');
+  await expect(hint).toBeVisible();
+  // Enter waits out the search like any pick: once it settles, it opens the hint.
+  await expect(menu(page).locator('.file-mention-status')).toHaveText('No matching files in this project.');
+  await draft(page).press('Enter');
+  await expect(page.locator('#computer-permissions-heading')).toBeVisible();
+  await expect(draft(page)).toHaveValue('Open @Safa');
+});
+
+test('a click on a lone Turn on computer use hint opens Settings', async ({ page }) => {
+  await setup(page, false);
+  await draft(page).pressSequentially('Open @Saf');
+  const hint = menu(page).locator('.file-mention-hint');
   await expect(hint).toBeVisible();
   await hint.click();
   await expect(page.locator('#computer-permissions-heading')).toBeVisible();
@@ -106,7 +117,7 @@ test('a refused computer_status is not retried on every composer render', async 
   // Web mode: native refuses computer_status as desktop-only, every time.
   await page.addInitScript(() => Object.defineProperty(window, '__computerFail', { get: () => 'computer_status', set: () => {}, configurable: true }));
   await page.goto('/');
-  await expect(page.locator('#prompt')).toBeEnabled();
+  await expect(page.locator('#prompt')).toBeEnabled({ timeout: BOOT_TIMEOUT });
   // Computer use's lazy UI reads the status once as it installs (the busy chip is its last installer).
   await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
   await page.waitForTimeout(300);
@@ -151,7 +162,7 @@ test('offers no apps without Accessibility or for a task that is not local', asy
 test('the composer hint names apps only while computer use is on', async ({ page }) => {
   await page.goto('/');
   const prompt = page.locator('#prompt');
-  await expect(prompt).toBeEnabled();
+  await expect(prompt).toBeEnabled({ timeout: BOOT_TIMEOUT });
   await expect(prompt).toHaveAttribute('aria-description', /Type @ to mention a project file(, issue, or pull request)?\.$/);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   await expect(prompt).toHaveAttribute('aria-description', /, or a running app\.$/);
@@ -172,7 +183,7 @@ test('the picker is titled Apps when only apps match', async ({ page }) => {
 test('composer renders read the status only; apps load when the @ picker opens', async ({ page }) => {
   await page.goto('/');
   const prompt = page.locator('#prompt');
-  await expect(prompt).toBeEnabled();
+  await expect(prompt).toBeEnabled({ timeout: BOOT_TIMEOUT });
   await page.evaluate(() => { (window as any).__computerCalls = []; (window as any).__previewComputerStatus({ enabled: true }); });
   await expect(prompt).toHaveAttribute('aria-description', /, or a running app\.$/);
   await prompt.pressSequentially('hello there');
@@ -185,9 +196,17 @@ test('apps appear once Accessibility is granted, though native sends no computer
   await draft(page).pressSequentially('Open @No');
   await expect(menu(page).locator('.file-mention-status')).toHaveText('1 file');
   await expect(menu(page).locator('.file-mention-app')).toHaveCount(0);
+  const reads = () => page.evaluate(() => (window as any).__computerCalls.filter((call: { command: string }) => /^computer_(status|apps)$/.test(call.command)).length);
+  const before = await reads();
   await page.evaluate(() => (window as any).__previewComputerStatus({ accessibility: true }, { silent: true }));
-  // Within the 5 s cache: the picker still re-reads the status because the last answer was "unavailable".
-  await draft(page).pressSequentially('t');
+  // Within the 5 s cache, keystrokes reuse the "no Accessibility" answer: no status or app read per key.
+  await draft(page).pressSequentially('t', { delay: 250 });
+  await page.waitForTimeout(300);
+  expect(await reads()).toBe(before);
+  await expect(menu(page).locator('.file-mention-app')).toHaveCount(0);
+  // Past the cache, the next search sees the grant.
+  await page.waitForTimeout(5000);
+  await draft(page).pressSequentially('e');
   await expect(menu(page).locator('.file-mention-app')).toHaveText([/Notes/]);
 });
 
@@ -267,7 +286,7 @@ test('in a web-access tab @ searches never ask native for computer_status', asyn
   });
   await page.goto('/');
   const prompt = page.locator('#prompt');
-  await expect(prompt).toBeEnabled();
+  await expect(prompt).toBeEnabled({ timeout: BOOT_TIMEOUT });
   await page.evaluate(() => { (window as any).__computerCalls = []; });
   for (let i = 0; i < 2; i++) {
     await prompt.fill('');

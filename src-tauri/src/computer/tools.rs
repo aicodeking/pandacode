@@ -173,6 +173,13 @@ pub(crate) fn attach_run(host: Option<ToolHost>, app: tauri::AppHandle, session_
     (host, run)
 }
 
+/// Whether a run's admission marks it as holding computer tools until its host exists: only
+/// when its host could get them (switch on, macOS, attended, not a cloud agent). The host's
+/// own check ([`attach_run`]) then confirms or clears the mark.
+pub(crate) fn admission_marks(origin: crate::turn_origin::Origin, cloud: bool) -> bool {
+    !cloud && offered(super::settings().enabled, origin.is_unattended(), || false)
+}
+
 fn has_computer_tools(host: Option<&ToolHost>) -> bool {
     host.is_some_and(|host| host.tools.iter().any(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with(PREFIX))))
 }
@@ -182,18 +189,24 @@ fn offered(on: bool, unattended_turn: bool, unattended_session: impl FnOnce() ->
     cfg!(target_os = "macos") && on && !unattended_turn && !unattended_session()
 }
 
-/// Sessions nobody watches at this Mac: a `pandacode serve` host, or a bot's chat thread.
+/// Sessions nobody watches at this Mac: a `pandacode serve` host, or a bot's conversation
+/// (its thread, a detached one, or any worker of a team it leads, however the team started).
 /// Asked only when computer use is on ([`offered`]); the store read runs off the Tokio core.
 fn unattended(app: &tauri::AppHandle, session_id: &str) -> bool {
     use tauri::Manager;
     let owner = match app.try_state::<crate::AppState>() {
         Some(state) => crate::blocking_snapshot(|| match state.store.lock() {
-            Ok(store) => crate::bots::owner_of(&store, session_id).map(|owner| owner.map(|_| ())).map_err(|e| e.to_string()),
+            Ok(store) => bot_owner(&store, session_id),
             Err(_) => Err("store lock poisoned".to_string()),
         }),
         None => Err("no app state".to_string()),
     };
     unattended_from(crate::headless::active(), owner)
+}
+
+/// The bot a session's team climbs to; an unreadable owner or team chain is an error.
+fn bot_owner(store: &crate::storage::Store, session_id: &str) -> Result<Option<()>, String> {
+    crate::bots::owner_through_team(store, session_id).map(|owner| owner.map(|_| ()))
 }
 
 /// Fails closed: a lookup that did not answer counts as a bot's thread.
@@ -334,6 +347,31 @@ mod tests {
         assert!(unattended_from::<(), &str>(false, Ok(Some(()))), "a bot's thread");
         assert!(unattended_from::<(), _>(false, Err("store lock poisoned")), "an error counts as unattended");
         assert!(unattended_from::<(), &str>(true, Ok(None)), "a headless host");
+    }
+
+    /// A bot-led team stays a bot's even when someone here made the team attended: its workers
+    /// never get computer tools, so an unattended bot steer the lead relays reaches none.
+    #[test]
+    fn a_bot_led_teams_workers_get_no_computer_tools() {
+        use crate::turn_origin::{set_team, team_launch_origin, Origin};
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let root = std::env::temp_dir().join(format!("pandacode-bot-computer-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), provider: "claude".into(), model: "default".into(), mode: "full".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let (lead, _) = crate::bots::thread_session(&store, &bot, "web", "thread-1", "Team").unwrap();
+        let worker = store.create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+        store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w1',?2)", [&lead, &worker]).unwrap();
+        set_team(&lead, Origin::Attended);
+        assert_eq!(team_launch_origin(&lead, &worker), Origin::Attended, "the composer made the team attended");
+        assert!(unattended_from(false, bot_owner(&store, &worker)), "but the worker is the bot's");
+        assert!(!offered(true, false, || unattended_from(false, bot_owner(&store, &worker))), "no computer tools");
+        let plain = store.create_session(&bot.project_id, "claude", "default", "full").unwrap().id;
+        assert!(!unattended_from(false, bot_owner(&store, &plain)), "a non-bot task is unaffected");
+        store.db.execute_batch("DROP TABLE architect_workers").unwrap();
+        assert!(unattended_from(false, bot_owner(&store, &plain)), "an unreadable team chain fails closed");
+        crate::turn_origin::forget_session(&lead);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `source` without whitespace, so rustfmt's line breaks, indents and spacing don't matter.

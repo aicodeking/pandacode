@@ -1,5 +1,13 @@
 import { expect, test } from '@playwright/test';
-import { prompt, settings, calls, approval, openComputerApp, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
+import { prompt, settings, calls, approval, openComputerApp as openComputerUi, handoff, watchTimedOut, sawTimedOut, PAUSED } from './computer-use-helpers';
+import type { Page } from '@playwright/test';
+
+/** Boot may focus the composer (focusPromptOnBoot), and a prompt opened over a focused composer leaves focus there:
+ *  start with nothing focused so Deny takes focus after the guard. Typing specs click the composer themselves. */
+async function openComputerApp(page: Page): Promise<void> {
+  await openComputerUi(page);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+}
 
 for (const [label, decision] of [['Allow once', 'once'], ['Allow for this task', 'session'], ['Always allow', 'always'], ['Deny', 'deny']] as const) {
   test(`computer approval answers ${decision}`, async ({ page }) => {
@@ -278,9 +286,26 @@ test('a computer approval arriving mid-composition opens only once the compositi
   expect(await calls(page, 'computer_approval_answer')).toEqual([]);
 });
 
+test('a computer approval opening over an idle composer leaves focus there for typing', async ({ page }) => {
+  await openComputerApp(page);
+  const composer = prompt(page);
+  await composer.click();
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
+  const dialog = approval(page);
+  await expect(dialog).toBeVisible();
+  await page.waitForTimeout(600);
+  await expect(dialog.getByRole('button', { name: 'Deny' })).not.toBeFocused();
+  await page.keyboard.type(' and more');
+  await page.keyboard.press('Space');
+  await expect(dialog).toBeVisible();
+  expect(await calls(page, 'computer_approval_answer')).toEqual([]);
+  expect(await composer.inputValue()).toMatch(/and more $/);
+});
+
 test('computer approval opening takes Enter only after the guard', async ({ page }) => {
   await openComputerApp(page);
-  await prompt(page).click();
+  // Nothing editable has focus (openComputerApp blurs), so focus moves to Deny once the guard ends.
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
   await page.keyboard.press('Enter');
   await page.keyboard.press('Escape');
@@ -574,4 +599,22 @@ test('computer approval pending across a reload shows again from computer_status
   await dialog.getByRole('button', { name: 'Allow once', exact: true }).click();
   await expect(dialog).toBeHidden();
   await expect.poll(() => calls(page, 'computer_approval_answer')).toEqual([{ id: 'a1', decision: 'once' }]);
+});
+
+test('a non-modal computer handoff card leaves the native composer shown; a modal dialog still hides it', async ({ page }) => {
+  await openComputerApp(page);
+  const owned = await page.evaluate(async () => {
+    const { pageHost } = await import('/src/native-composer-style.ts' as string);
+    const host = pageHost(() => {}, async () => true, () => {}, { sessionId: '', drafts: new Map() }, { ownsThread: () => false }, new Set(), () => {});
+    const handoff = Object.assign(document.createElement('dialog'), { className: 'computer-handoff' });
+    const modal = document.createElement('dialog');
+    document.body.append(handoff, modal);
+    handoff.show();
+    const withHandoff = host.ownedElsewhere();
+    modal.showModal();
+    const withModal = host.ownedElsewhere();
+    handoff.remove(); modal.remove();
+    return [withHandoff, withModal];
+  });
+  expect(owned).toEqual([false, true]);
 });

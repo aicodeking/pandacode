@@ -725,7 +725,7 @@ async fn answer(app: &tauri::AppHandle, session_id: &str, request_id: &str, appr
         let store = state.store.lock().map_err(|e| e.to_string())?;
         allow_provider_approval(&store, session_id)?;
     }
-    crate::respond_approval(app.clone(), app.state::<AppState>(), session_id.to_owned(), request_id.to_owned(), approved).await?;
+    crate::unattended_approval(app.clone(), app.state::<AppState>(), session_id.to_owned(), request_id.to_owned(), approved).await?;
     let event = crate::providers::AgentEvent { session_id: session_id.into(), kind: "approval_cancelled".into(), text: String::new(), request_id: Some(request_id.into()), data: None, tool: None };
     let _ = app.emit("agent-event", event);
     Ok(())

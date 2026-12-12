@@ -187,8 +187,14 @@ fn observer_loop() -> Option<&'static Loop> {
             let mode = CFString::from_static_str(MODE);
             loop {
                 // With no source in the mode the run returns at once: sleep until `make` adds one.
-                if CFRunLoop::run_in_mode(Some(&mode), 1.0e9, false) == CFRunLoopRunResult::Finished {
+                // Otherwise it returns every `IDLE` to let idle observers go (`Cache::sweep`):
+                // an app the agent left stops notifying within twice `IDLE`.
+                if CFRunLoop::run_in_mode(Some(&mode), cache::IDLE.as_secs_f64(), false) == CFRunLoopRunResult::Finished {
                     std::thread::park();
+                } else {
+                    // Taken out under the lock, dropped (their sources invalidated) outside it.
+                    let idle = cache().sweep(Instant::now());
+                    drop(idle);
                 }
             }
         });
@@ -276,8 +282,8 @@ fn started(pid: i32) -> Option<u64> {
     (filled == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
-// ponytail: kept observers outlive the call; an app the agent left keeps notifying the
-// observer thread (one cheap callback each) until `IDLE` passes and another act lets it go.
+/// Kept observers, reused across a run's actions; idle ones are let go by the observer
+/// thread's sweep, all of them by `release_all`.
 static WATCHES: Mutex<Cache<Watch>> = Mutex::new(Cache::new());
 
 fn cache() -> std::sync::MutexGuard<'static, Cache<Watch>> {
@@ -303,6 +309,13 @@ fn watch(pid: i32, renew: bool, may_make: bool) -> Option<(Arc<Watch>, bool)> {
             cache().keep(Instant::now(), pid, started?, made).map(|watch| (watch, true))
         }
     }
+}
+
+/// Lets go of every kept observer (computer use was stopped or turned off): their apps stop
+/// notifying the observer thread.
+pub fn release_all() {
+    let all = cache().take_all();
+    drop(all);
 }
 
 /// Before a batch: makes (or reuses) the observer on `pid`, so its notifications count from

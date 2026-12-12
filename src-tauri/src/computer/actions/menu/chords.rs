@@ -50,7 +50,12 @@ pub struct Walk {
 /// The walk stops once `deadline` passes or `cancelled()` turns true, checked before every
 /// read, and then reports `cut`, as it does once it has read `MAX_MENU_ELEMENTS` items.
 pub fn system_shortcuts_with<E: MenuElement>(bar: &E, deadline: std::time::Instant, cancelled: &dyn Fn() -> bool) -> Walk {
-    let stop = || std::time::Instant::now() >= deadline || cancelled();
+    system_shortcuts_at(bar, deadline, &std::time::Instant::now, cancelled)
+}
+
+/// `system_shortcuts_with` on the clock `now` (tests drive it with a fake one).
+fn system_shortcuts_at<E: MenuElement>(bar: &E, deadline: std::time::Instant, now: &dyn Fn() -> std::time::Instant, cancelled: &dyn Fn() -> bool) -> Walk {
+    let stop = || now() >= deadline || cancelled();
     let mut walker = Walker { stop: &stop, budget: MAX_MENU_ELEMENTS, walk: Walk::default() };
     if walker.halted() {
         walker.walk.shortcuts.push(Shortcut::unread());
@@ -212,10 +217,12 @@ mod tests {
     #[test]
     fn a_slow_menu_bar_walk_stops_at_its_deadline_or_a_stop() {
         use std::time::{Duration, Instant};
-        let started = Instant::now();
-        let walk = system_shortcuts_with(&Slow(0, 20), started + Duration::from_millis(300), &|| false);
-        // Shared CI runners are slow: the bound only has to be far below the 12 s full walk.
-        assert!(started.elapsed() < Duration::from_secs(1), "600 items at 20 ms a read took {:?}", started.elapsed());
+        // A fake clock that moves 20 ms per check (one read follows each): 600 items would take 12 s.
+        let (started, step) = (Instant::now(), Duration::from_millis(20));
+        let clock = std::cell::Cell::new(started);
+        let tick = || { clock.set(clock.get() + step); clock.get() };
+        let walk = system_shortcuts_at(&Slow(0, 0), started + Duration::from_millis(300), &tick, &|| false);
+        assert_eq!(clock.get(), started + Duration::from_millis(300), "no check runs past the deadline");
         assert!(walk.cut, "the walk says it is incomplete");
         assert!(!walk.shortcuts.is_empty() && walk.shortcuts.len() < 600, "what it read is kept: {}", walk.shortcuts.len());
         // The stop is driven by a check count, not the clock: it ends the walk at the next check.

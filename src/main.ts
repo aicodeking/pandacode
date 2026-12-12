@@ -82,7 +82,7 @@ import { installFlatLookFade } from './flat-look-fade';
 import { installPrewarm } from './prewarm';
 import { afterTypingQuiet, cancelStreamWork, endTypingBurst, scheduleStreamWork, typingQuietWait, typingRecently, typingSessionWait } from './stream-priority';
 import { $, button, escape, fileIcon, fileIconsReady, icon, isImeKey, markdown, markdownCache, markdownHtml, morph, showsHtml, type MarkdownOptions } from './dom';
-import { MORE_TURNS, PREFETCH_TURNS, ROWS_MARGIN, ROW_BUDGET, olderMargin, drawRows, markupCache, parseRow, rowsIntact, shedMarkup, swapRowNodes, turnIds, untouchedFields, viewIndex, windowAnchor, windowShort, windowStart, type DrawnRow } from './transcript-rows';
+import { MORE_TURNS, PREFETCH_TURNS, ROWS_MARGIN, ROW_BUDGET, olderMargin, drawRows, markupCache, parseRow, rowsIntact, swapRowNodes, turnIds, untouchedFields, viewIndex, windowAnchor, windowShort, windowStart, type DrawnRow } from './transcript-rows';
 import { LAZY_REPLY_CHARS, drawnFrom, lazyMarkdown, prepareMarkdown, touchedRows } from './transcript-window';
 import { leftRowsCache, leftViews, mountTileWindows, mountTranscriptView } from './transcript-view';
 import { botAvatarHtml } from './bot-avatars';
@@ -169,6 +169,7 @@ import type { SlashCommand } from './slash-commands';
 const SKILLS_CHANGED_EVENT = 'pandacode:skill-manager-changed';
 import type { MentionEntry } from './file-mentions';
 import { useComputerTrace } from './tool-trace-summary';
+import { computerTraceReady } from './tool-trace-pandacode-catalog';
 import { APPS_AVAILABLE_EVENT, appsAvailable, computerUseHost, startAppsAvailable } from './app-mentions';
 // file-tabs.ts loads lazily via createLazyFileTabs.
 import { createFileExplorer, noteFilePollActivity, noteFilePollChange, setFilePollMounted } from './file-explorer';
@@ -3358,9 +3359,14 @@ function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env
   const messages = turnMessages(turn);
   const head = messages.find(Boolean);
   if (!head || (!thread && sessionId !== state.sessionId) || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
-  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId)];
+  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages)];
   return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
 }
+/** Computer rows drawn before their wording loaded are generic: once it loads, only the turns holding a computer call
+ *  miss the markup cache (one redraw each), not the whole window.
+ *  ponytail: rescans drawn turns' tool messages on each draw after such an early draw; memoize per message if it shows. */
+const computerRedrawn = (messages: readonly (Message | undefined)[]): boolean => computerDrawnEarly() && computerTraceReady()
+  && messages.some(message => message?.role === 'tool' && message.content.includes('pandacode_computer_'));
 /** Which of a saved turn's error rows are expanded (errorRowHtml reads openErrors and openLiveErrors): part of what
  *  its cached markup depends on (savedTurnHtml). */
 const errorsOpenKey = (turn: TranscriptTurn, sessionId: string): string => turn.errors.length ? groupErrors(turn.errors).map(group => openErrors.has(`${turn.key}|${group.key}`) || liveErrorOpen(group, sessionId, false) ? '1' : '0').join('') : '';
@@ -12230,11 +12236,11 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   // Native macOS desktop only: a web-access tab's host never answers computer_status.
   // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer); the prompts stay Mac-host only.
   if (!computerUseHost) whenComputerDrawn(() => void import('./tool-trace-computer').then(trace => {
-    useComputerTrace(trace); shedMarkup(new Set()); renderTranscript(true);
+    useComputerTrace(trace); renderTranscript(true);
   }).catch(error => console.error('Computer tool rows unavailable.', error)));
   if (computerUseHost) afterBootPaint(() => { void import('./computer-ui').then(ui => {
     useComputerTrace(ui.trace);
-    if (computerDrawnEarly()) { shedMarkup(new Set()); renderTranscript(true); }
+    if (computerDrawnEarly()) renderTranscript(true);
     ui.installComputerApproval(taskTitle);
     ui.installComputerHandoff(taskTitle);
     ui.installComputerBusy(notifyError);

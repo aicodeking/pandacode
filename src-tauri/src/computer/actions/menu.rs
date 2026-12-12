@@ -209,10 +209,15 @@ pub const MENU_SLOW: &str = "The menu bar answered too slowly, or the action was
 /// is preceded by a deadline and stop check: a slow app overshoots `deadline` by one read at
 /// most. Returns the item and what the checks saw (its shortcut is read by the caller).
 pub fn resolve_menu_path<E: MenuElement>(bar: &E, path: &[String], deadline: std::time::Instant, cancelled: &dyn Fn() -> bool) -> Result<(E, MenuItem), crate::computer::activity::Failure> {
+    resolve_menu_path_at(bar, path, deadline, &std::time::Instant::now, cancelled)
+}
+
+/// `resolve_menu_path` on the clock `now` (tests drive it with a fake one).
+fn resolve_menu_path_at<E: MenuElement>(bar: &E, path: &[String], deadline: std::time::Instant, now: &dyn Fn() -> std::time::Instant, cancelled: &dyn Fn() -> bool) -> Result<(E, MenuItem), crate::computer::activity::Failure> {
     // Pastes are checked on the item the caller presses, once its shortcut is read.
     let unchecked = PasteChecks { clipboard_concealed: &|| false, focused_secure: &|| false };
     use crate::computer::activity::Failure;
-    let halt = || -> Result<(), Failure> { if std::time::Instant::now() >= deadline || cancelled() { Err(Failure::not_done(MENU_SLOW)) } else { Ok(()) } };
+    let halt = || -> Result<(), Failure> { if now() >= deadline || cancelled() { Err(Failure::not_done(MENU_SLOW)) } else { Ok(()) } };
     halt()?;
     // The Apple menu (first) is out of reach.
     let mut items: Vec<E> = bar.children().into_iter().skip(1).collect();
@@ -460,11 +465,13 @@ mod tests {
     fn a_menu_path_resolves_within_its_deadline_or_a_stop() {
         use std::time::{Duration, Instant};
         let path = |titles: &[&str]| titles.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-        // 600 items at 20 ms a read: the last one is far past the deadline.
-        let started = Instant::now();
-        let error = resolve_menu_path(&Slow(0, 20), &path(&["item 2", "item 699"]), started + Duration::from_millis(300), &|| false).err().unwrap();
-        // Shared CI runners are slow: the bound only has to be far below the wait it cuts short.
-        assert!(started.elapsed() < Duration::from_secs(1), "ends within the deadline plus one read: {:?}", started.elapsed());
+        // 600 items on a fake clock that moves 20 ms per check (one read follows each): the
+        // last one is far past the deadline, and the walk ends at the first check past it.
+        let (started, step) = (Instant::now(), Duration::from_millis(20));
+        let clock = std::cell::Cell::new(started);
+        let tick = || { clock.set(clock.get() + step); clock.get() };
+        let error = resolve_menu_path_at(&Slow(0, 0), &path(&["item 2", "item 699"]), started + Duration::from_millis(300), &tick, &|| false).err().unwrap();
+        assert_eq!(clock.get(), started + Duration::from_millis(300), "no check runs past the deadline");
         assert_eq!((error.message.as_str(), error.outcome), (format!("Not done: {MENU_SLOW}").as_str(), crate::computer::activity::Outcome::NotDone));
         // The stop is driven by a check count, not the clock: it ends the walk at the next check.
         let checks = std::cell::Cell::new(0);

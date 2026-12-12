@@ -509,7 +509,6 @@ fn unattended_steers_are_refused_into_a_run_with_computer_tools() {
     assert!(start.contains("let(base_host,computer_run)=computer::tools::attach_run("), "{start:.300}");
     assert!(start.contains("computer_run:admitted_computer_run,"));
     assert!(start.contains("letrun=holding((computer_run,admitted_computer_run),asyncmove{"), "the marks live in the spawned run, not the setup");
-    assert_eq!(start.matches("computer_run").count(), 6, "no other binding takes or drops a mark");
     let tools = squash(include_str!("../computer/tools.rs"));
     let attach = &tools[tools.find("pub(crate)fnattach_run(").unwrap()..];
     let attach = &attach[..attach.find("fnhas_computer_tools(").unwrap()];

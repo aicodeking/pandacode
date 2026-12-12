@@ -139,12 +139,19 @@ pub(crate) fn retry_origin(session_id: &str, attended: Option<bool>) -> Origin {
     Origin::from_unattended(attended == Some(false) || follow_up_unattended(session_id))
 }
 
-/// A team Resume from a web access tab (`attended: false`) runs unattended, as Connect's
-/// does; the window's Resume keeps the team's origin.
+/// A team Resume, limit clear or resume-at-reset from a web access tab (`attended: false`)
+/// wakes the task unattended, as Connect's does; the window's keeps the task's origin.
 pub(crate) fn resume_team(lead: &str, attended: Option<bool>) {
     if attended == Some(false) {
-        set_team(lead, Origin::Unattended);
+        wake_unattended(lead);
     }
+}
+
+/// Nobody at this Mac woke the task (Connect, a web access tab): its next wake is unattended,
+/// whether a held team goes on or a solo task's follow-up (`followUp: true`) continues it.
+pub(crate) fn wake_unattended(session_id: &str) {
+    set_team(session_id, Origin::Unattended);
+    record_run(session_id, Origin::Unattended);
 }
 
 pub(crate) fn record_run(session_id: &str, origin: Origin) {

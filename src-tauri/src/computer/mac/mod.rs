@@ -413,12 +413,14 @@ pub fn element(session: &str, bundle: &str, reference: &str) -> Result<Element, 
     seen::with(session, bundle, true, |seen| seen.refs.key(reference).cloned()).flatten().ok_or_else(|| format!("Unknown ref {reference}; take a new pandacode_computer_snapshot of this app."))
 }
 
-/// Forgets every session's refs, trees and web-area maps: computer use was stopped or turned
+/// Forgets every session's refs, trees and web-area maps and lets go of every kept app
+/// observer (`settle::release_all`): computer use was stopped or turned
 /// off (there is no hook for a session's end; at most `seen::MAX_SEEN` are kept, least
 /// recently used first out). The next act asks for a new snapshot.
 #[cfg_attr(test, allow(dead_code))]
 pub fn forget_all() {
     seen::forget_all();
+    settle::release_all();
 }
 
 pub fn header(target: &Target) -> String {

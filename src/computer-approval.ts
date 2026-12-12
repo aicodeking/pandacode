@@ -163,7 +163,8 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   document.addEventListener('compositionend', composeEnd, true);
   /** The text field that had focus when the prompt opened; see `forwardTyping`. */
   let typingInto: HTMLTextAreaElement | HTMLInputElement | null = null;
-  /** A key was passed through to `typingInto`: focus then never moves to Deny on a timer (only Tab, click or arrows). */
+  /** A text field (the composer) had focus at open, or a key was passed through to it: focus then never moves to Deny
+   *  on a timer, so a pause in typing can't turn the next Space into a Deny (Tab, click or arrows still reach it). */
   let typed = false;
   let hotkey: ComputerHotkey | undefined, hotkeyLoaded = false, noAccess = false;
   /** Reads the stop hotkey and Accessibility state once (and again on `computer-changed`); the shown prompt updates in place. */
@@ -214,8 +215,8 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
     tick();
     if (!next) {
       const typing = document.activeElement;
-      typed = false;
       typingInto = typing instanceof HTMLTextAreaElement || (typing instanceof HTMLInputElement && typing.type === 'text') ? typing : null;
+      typed = !!typingInto;
       live.textContent = ''; dialog.showModal(); ticker = window.setInterval(tick, 1000); guard(current.id, false); return; }
     live.textContent = `Next request: ${dialog.querySelector('#computer-approval-title')!.textContent}`;
     guard(current.id, true);

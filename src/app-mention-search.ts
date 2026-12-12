@@ -61,10 +61,10 @@ async function load(): Promise<Loaded> {
 /** Read only when the `@` picker asks, at most once per TTL. */
 function runningApps(): Promise<Loaded> {
   listen();
-  // Off is kept until `computer-changed` (which clears `cached`). Missing Accessibility is never reused: granting it in
-  // System Settings sends no `computer-changed`, so each picker search re-reads the (cheap) status until apps can be offered.
+  // Off is kept until `computer-changed` (which clears `cached`). Anything else, missing Accessibility included, is kept
+  // for TTL: granting it in System Settings sends no `computer-changed`, so the picker notices within TTL.
   if (cached && cached.changes === status.changes && status.off) return cached.apps;
-  if (!cached || cached.changes !== status.changes || !status.available || Date.now() - cached.at >= TTL) cached = { at: Date.now(), changes: status.changes, apps: load().catch(() => ({ apps: [], on: false })) };
+  if (!cached || cached.changes !== status.changes || Date.now() - cached.at >= TTL) cached = { at: Date.now(), changes: status.changes, apps: load().catch(() => ({ apps: [], on: false })) };
   return cached.apps;
 }
 

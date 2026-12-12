@@ -12,6 +12,21 @@ test('recent activity that fails to load offers Retry', async ({ page }) => {
   await expect(list.getByRole('alert')).toHaveCount(0);
 });
 
+test('a live entry during a failed load keeps the error and Retry up, then joins the list after Retry', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__computerFail = 'computer_activity'; });
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  const list = panel.locator('.computer-activity-list');
+  await expect(list.getByRole('alert')).toBeVisible();
+  await page.evaluate(() => (window as any).__previewEmit('computer-activity', { at: Date.now(), sessionId: 's', agent: 'Codex', app: 'Notes', summary: 'Live while failed', ok: true }));
+  await expect(list.getByRole('alert')).toBeVisible();
+  await expect(list.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(panel.locator('.computer-activity-row')).toHaveCount(0);
+  await list.getByRole('button', { name: 'Retry' }).click();
+  await expect(panel.locator('.computer-activity-row')).toHaveCount(4);
+  await expect(panel.locator('.computer-activity-row').first()).toContainText('Live while failed');
+});
+
 test('a computer row off a Mac host (web tab, other desktop) still reads as a computer row', async ({ page }) => {
   // Not a Mac host: the computer use UI (settings, prompts) never loads, but the trace rows do.
   await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { get: () => 'Linux x86_64' }));
