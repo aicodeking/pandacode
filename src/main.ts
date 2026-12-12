@@ -5540,7 +5540,7 @@ function renderComposer(): void {
         ]);
         return /^#?\d+$/.test(query.trim()) ? [...references, ...files] : [...files, ...references];
       },
-      apps: () => localTask(s),
+      apps: () => computerUseHost && localTask(s),
       select: () => state.drafts.set(s.id, prompt.value),
     });
   }

@@ -498,4 +498,25 @@ mod tests {
         db.execute("INSERT INTO bot_channels VALUES('web','{not json')", []).unwrap();
         assert!(read_public_urls(&db).is_err());
     }
+
+    /// Deleting a bot through the real delete path moves the generation on, so its channel's
+    /// public URL stops being walled for computer use.
+    #[test]
+    fn deleting_a_bot_drops_its_public_url() {
+        let root = std::env::temp_dir().join(format!("pandacode-bot-urls-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let input = crate::bots::BotInput { name: "Scout".into(), role: "r".into(), instructions: "i".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = crate::bots::create(&store, &input, &root).unwrap();
+        let channel = super::super::add(&store, &bot.id, &super::super::ChannelInput { kind: "web".into(), ..Default::default() }).unwrap();
+        super::super::configure(&store, &channel.id, &serde_json::json!({"publicUrl": "https://bot.example"})).unwrap();
+        // A list of this test's own: parallel tests with other stores never share it.
+        let kept = Mutex::new(None);
+        let read = || kept_or_read(&kept, &GENERATION, || read_public_urls(&store.db));
+        assert_eq!(read().unwrap(), vec!["https://bot.example"]);
+        crate::bots::delete(&store, &bot.id).unwrap();
+        let after = read().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(after.is_empty(), "the deleted bot's URL is still walled: {after:?}");
+    }
 }

@@ -6364,6 +6364,15 @@ mod tests {
             assert!(!helper.contains("Command::new(") && !helper.contains("plain_command("), "workspace/ helpers spawn no Git of their own");
         }
         assert!(workspace.contains("run_process(isolated_command(\"git\".into(), argv, \"Git hooks\")?"));
+        // jj reads signing and fsmonitor programs from the checkout's config: every call
+        // builds through `isolated_command` too.
+        let jj = without_tests(include_str!("jj.rs"));
+        assert!(!jj.contains("Command::new(") && jj.contains("crate::workspace::isolated_command(\"jj\".into(), argv, \"Jujutsu\")?"));
+        // The allowed plain Git spawns outside workspace.rs: `rev-parse` runs no program the
+        // checkout names (no hooks, filters or textconv).
+        let adapter = without_tests(include_str!("skills/adapter.rs"));
+        assert_eq!(adapter.matches("Command::new(").count(), 1);
+        assert!(adapter.contains("let mut command = Command::new(\"git\");\n    command.current_dir(root).args([\"rev-parse\", flag]);"));
         let checks = without_tests(include_str!("checks.rs"));
         assert!(!checks.contains("Command::new(") && checks.contains("isolated_command(program, args, &plan.name)?"));
     }

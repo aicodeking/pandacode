@@ -30,7 +30,7 @@ const detail = (request: ComputerHandoffRequest, task: string, waiting: number) 
 function requestHtml(request: ComputerHandoffRequest, line: string): string {
   const agent = escape(agentName(request));
   return `<div class="computer-approval-glass computer-handoff-glass" aria-hidden="true"></div>
-    <button type="button" class="computer-handoff-chip" data-handoff="expand" aria-expanded="false" aria-label="${agent} needs you. Show" aria-keyshortcuts="${SHORTCUT}"><span class="computer-handoff-chip-dot" aria-hidden="true"></span><span aria-hidden="true">${agent} needs you</span><span class="computer-handoff-chip-clock" aria-hidden="true"></span></button>
+    <button type="button" class="computer-handoff-chip" data-handoff="expand" aria-expanded="false" aria-label="${agent} needs you. Show the request" aria-keyshortcuts="${SHORTCUT}"><span class="computer-handoff-chip-dot" aria-hidden="true"></span><span aria-hidden="true">${agent} needs you</span><span class="computer-handoff-chip-clock" aria-hidden="true"></span></button>
     <div class="computer-handoff-body"><div class="dialog-heading"><h2 id="computer-handoff-title">${agent} needs you</h2><button type="button" class="icon-button computer-handoff-collapse" data-handoff="collapse" aria-expanded="true" aria-label="Collapse" data-tip="Collapse">${icon('minimize')}</button></div>
     <p class="dialog-description" id="computer-handoff-detail">${escape(line)}</p>
     <p class="computer-handoff-reason" id="computer-handoff-reason"><span class="computer-handoff-reason-label">Its stated reason: </span><q>${escape(request.reason)}</q></p>

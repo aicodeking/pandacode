@@ -3,6 +3,7 @@
 //! and pushes the agent events of the tasks they mirror. Remote prompts run under the
 //! same approval policy as local ones.
 use super::{images, remote, socket, start, Subscriber};
+use crate::turn_origin::{allow_unattended_answer, declines_input, refuse_computer_approval};
 use crate::{message_queue, providers::AgentEvent, turn_origin::Origin, AppState, Result};
 use rusqlite::OptionalExtension;
 use base64::Engine;
@@ -741,40 +742,11 @@ async fn allow_remote_approval(state: &AppState, session_id: &str, request_id: &
     {
         let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
         match agents.get(session_id) {
-            Some(agent) => refuse_computer_approval(&*agent.pending_requests.lock().map_err(|e| e.to_string())?, session_id, request_id)?,
-            None => refuse_computer_approval(&HashMap::new(), session_id, request_id)?,
+            Some(agent) => refuse_computer_approval(agent.pending_requests.lock().map_err(|e| e.to_string())?.get(request_id), session_id)?,
+            None => refuse_computer_approval(None, session_id)?,
         }
     }
     allow_remote_lasting(state, session_id, request_id, full_access)
-}
-
-const APPROVE_ON_THE_MAC: &str = "Approve this on the Mac: it lets an agent control an app.";
-
-/// A phone never approves a computer tool: not when the request names one, and not in a run
-/// that has computer tools at all. Declining stays allowed.
-fn refuse_computer_approval(requests: &HashMap<String, AgentEvent>, session_id: &str, request_id: &str) -> Result<()> {
-    // An event that can't be read counts as naming one.
-    let names_computer = requests.get(request_id).is_some_and(|event| serde_json::to_string(event).map_or(true, |text| text.contains("pandacode_computer_")));
-    if names_computer || crate::turn_origin::has_computer_run(session_id) {
-        return Err(APPROVE_ON_THE_MAC.into());
-    }
-    Ok(())
-}
-
-/// An `input.respond` that carries text is unattended text: it never goes into a run that can
-/// use computer tools, like a `task.steer` (declining or cancelling still does).
-fn allow_remote_answer(session_id: &str, response: &Value) -> Result<()> {
-    if declines_input(response) {
-        return Ok(());
-    }
-    message_queue::refuse_unattended_into_computer_run(session_id, crate::turn_origin::Origin::Unattended)
-}
-
-/// Whether an `input.respond` response only cancels or declines the question
-/// (`{action: "cancel" | "decline"}`, or a questions form sent back with no answers).
-fn declines_input(response: &Value) -> bool {
-    matches!(response["action"].as_str(), Some("cancel" | "decline"))
-        || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
 }
 
 async fn allow_named_team_mode(app: &tauri::AppHandle, params: &Value) -> Result<()> {
@@ -1923,7 +1895,7 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
             }
             {
                 let _agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
-                allow_remote_answer(&session_id, &response)?;
+                allow_unattended_answer(&session_id, &response)?;
             }
             crate::respond_user_input(app.clone(), state, session_id.clone(), request_id.clone(), response).await?;
             answered(app, session_id, "input_cancelled", request_id);
@@ -5812,13 +5784,13 @@ mod tests {
     fn a_connect_answer_never_reaches_a_computer_run() {
         let task = uuid::Uuid::new_v4().to_string();
         let answer = json!({"action": "accept", "content": {"x": 1}});
-        assert!(allow_remote_answer(&task, &answer).is_ok(), "no computer run");
+        assert!(allow_unattended_answer(&task, &answer).is_ok(), "no computer run");
         let _run = crate::turn_origin::computer_run(&task, true);
-        assert!(allow_remote_answer(&task, &answer).unwrap_err().starts_with("Not delivered"));
-        assert!(allow_remote_answer(&task, &json!({"action": "decline"})).is_ok());
-        assert!(allow_remote_answer(&task, &json!({"answers": {}})).is_ok());
+        assert!(allow_unattended_answer(&task, &answer).unwrap_err().starts_with("Not delivered"));
+        assert!(allow_unattended_answer(&task, &json!({"action": "decline"})).is_ok());
+        assert!(allow_unattended_answer(&task, &json!({"answers": {}})).is_ok());
         let arm = &include_str!("host.rs")[include_str!("host.rs").find("Call::Answer { session_id, request_id, response } => {").unwrap()..];
-        assert!(arm.find("allow_remote_answer(&session_id, &response)?").unwrap() < arm.find("crate::respond_user_input(").unwrap());
+        assert!(arm.find("allow_unattended_answer(&session_id, &response)?").unwrap() < arm.find("crate::respond_user_input(").unwrap());
     }
 
     /// A phone may decline a computer tool's approval but never approve it.
@@ -5827,12 +5799,12 @@ mod tests {
         let task = uuid::Uuid::new_v4().to_string();
         let request = |name: &str| AgentEvent { session_id: task.clone(), kind: "approval".into(), text: name.into(), request_id: Some("r1".into()), data: Some(json!({"tool": name})), tool: None };
         let mut requests = HashMap::from([("r1".to_owned(), request("Bash"))]);
-        assert!(refuse_computer_approval(&requests, &task, "r1").is_ok());
+        assert!(refuse_computer_approval(requests.get("r1"), &task).is_ok());
         requests.insert("r1".into(), request("mcp__pandacode__pandacode_computer_act"));
-        assert_eq!(refuse_computer_approval(&requests, &task, "r1").unwrap_err(), APPROVE_ON_THE_MAC);
+        assert_eq!(refuse_computer_approval(requests.get("r1"), &task).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
         requests.insert("r1".into(), request("Bash"));
         let _run = crate::turn_origin::computer_run(&task, true);
-        assert_eq!(refuse_computer_approval(&requests, &task, "r1").unwrap_err(), APPROVE_ON_THE_MAC, "any approval in a computer run");
+        assert_eq!(refuse_computer_approval(requests.get("r1"), &task).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC, "any approval in a computer run");
         let gate = &include_str!("host.rs")[include_str!("host.rs").find("async fn allow_remote_approval(").unwrap()..];
         assert!(gate.find("if !approve {").unwrap() < gate.find("refuse_computer_approval(").unwrap(), "declining stays allowed");
     }

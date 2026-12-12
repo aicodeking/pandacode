@@ -5592,13 +5592,55 @@ fn team_stop_failed(state: &AppState, session_id: &str, error: String) -> Result
     let store = state.store.lock().map_err(|e| e.to_string())?;
     architect::settle_unreadable_team(&store, session_id).map(|_| ())
 }
-#[tauri::command]
-async fn respond_approval(
+/// A reply from an unattended surface (a web access tab), checked again by
+/// [`refuse_unattended_reply`].
+enum UnattendedReply<'a> {
+    Approve(&'a str),
+    Answer(&'a serde_json::Value),
+}
+
+/// Repeats `web_server::refuse_into_computer_run` while the caller holds the agents lock: a
+/// computer-run mark is set under that same lock, so none can land between this check and the
+/// delivery. `agent` must come from that held registry.
+fn refuse_unattended_reply(agent: &RunningAgent, session_id: &str, reply: UnattendedReply<'_>) -> Result<()> {
+    match reply {
+        UnattendedReply::Approve(request_id) => {
+            let requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
+            turn_origin::refuse_computer_approval(requests.get(request_id), session_id)
+        }
+        UnattendedReply::Answer(response) => turn_origin::allow_unattended_answer(session_id, response),
+    }
+}
+
+/// The webview's `respond_approval` and `respond_user_input`. `attended: false` (forced by
+/// `web_server::web_args` for a web access tab) adds Connect's computer-run refusals under the
+/// agents lock; the window sends no flag.
+mod reply_commands {
+    use super::*;
+
+    #[tauri::command]
+    pub(crate) async fn respond_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool, attended: Option<bool>) -> Result<()> {
+        approval_reply(app, state, session_id, request_id, approved, attended == Some(false)).await
+    }
+
+    #[tauri::command]
+    pub(crate) async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value, attended: Option<bool>) -> Result<()> {
+        answer_reply(app, state, session_id, request_id, response, attended == Some(false)).await
+    }
+}
+
+/// An approval or decline from the window, Connect or a bot (each checks its own caller).
+async fn respond_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool) -> Result<()> {
+    approval_reply(app, state, session_id, request_id, approved, false).await
+}
+
+async fn approval_reply(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
     approved: bool,
+    unattended: bool,
 ) -> Result<()> {
     if remote::route(&app, &state, &session_id, "approval.respond", serde_json::json!({"requestId": request_id, "approve": approved})).await?.is_some() {
         return Ok(());
@@ -5607,6 +5649,9 @@ async fn respond_approval(
     let tx = agents
         .get(&session_id)
         .ok_or("This agent is no longer running.")?;
+    if unattended && approved {
+        refuse_unattended_reply(tx, &session_id, UnattendedReply::Approve(&request_id))?;
+    }
     tx.respond_approval(&state.store, &session_id, request_id, approved)
 }
 #[tauri::command]
@@ -5695,13 +5740,18 @@ pub(crate) async fn local_provider_models(
     providers::list_models(provider, local.as_deref().map(Arc::as_ref)).await
 }
 
-#[tauri::command]
-async fn respond_user_input(
+/// An answer from the window or Connect (which checks its own caller).
+async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value) -> Result<()> {
+    answer_reply(app, state, session_id, request_id, response, false).await
+}
+
+async fn answer_reply(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
     response: serde_json::Value,
+    unattended: bool,
 ) -> Result<()> {
     if response.to_string().len() > 32 * 1024 {
         return Err("Response is too large.".into());
@@ -5714,6 +5764,9 @@ async fn respond_user_input(
         let agent = agents
             .get(&session_id)
             .ok_or("This agent is no longer running.")?;
+        if unattended {
+            refuse_unattended_reply(agent, &session_id, UnattendedReply::Answer(&response))?;
+        }
         let pending = agent.approvals.lock().map_err(|e| e.to_string())?;
         if agent.stopped.load(Ordering::SeqCst) || !pending.contains(&request_id) {
             return Err("This question is no longer pending.".into());
@@ -10818,8 +10871,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         providers::acp::provider_check_connection,
         resolve_slash_command,
         stop_session,
-        respond_approval,
-        respond_user_input,
+        reply_commands::respond_approval,
+        reply_commands::respond_user_input,
         list_agent_integrations,
         list_app_tools,
         open_external_url,

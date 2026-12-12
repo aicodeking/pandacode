@@ -243,3 +243,26 @@ test('apps and files appear together, so no row moves under the pointer', async 
   expect(renders.length).toBeGreaterThan(0);
   expect(renders.every(rows => rows.some(row => /Notes/.test(row)))).toBe(true);
 });
+
+test('in a web-access tab @ searches never ask native for computer_status', async ({ page }) => {
+  // Web mode, where computer use has no host: the gate main.ts reads is false.
+  await page.route('**/src/app-mentions.ts*', async route => {
+    const response = await route.fetch();
+    const source = await response.text();
+    const gate = /export const computerUseHost = [^;]+;/;
+    expect(source).toMatch(gate);
+    await route.fulfill({ response, body: source.replace(gate, 'export const computerUseHost = false;') });
+  });
+  await page.goto('/');
+  const prompt = page.locator('#prompt');
+  await expect(prompt).toBeEnabled();
+  await page.evaluate(() => { (window as any).__computerCalls = []; });
+  for (let i = 0; i < 2; i++) {
+    await prompt.fill('');
+    await prompt.pressSequentially('@ma');
+    await expect(menu(page)).toBeVisible();
+    await page.keyboard.press('Escape');
+  }
+  const reads = await page.evaluate(() => ((window as any).__computerCalls ?? []).filter((call: { command: string }) => call.command === 'computer_status').length);
+  expect(reads).toBe(0);
+});

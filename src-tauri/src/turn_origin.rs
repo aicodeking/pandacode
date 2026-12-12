@@ -186,6 +186,44 @@ pub(crate) fn has_computer_run(session_id: &str) -> bool {
     lock(&COMPUTER_RUNS).contains_key(session_id)
 }
 
+pub(crate) const APPROVE_ON_THE_MAC: &str = "Approve this on the Mac: it lets an agent control an app.";
+
+/// An unattended caller (a paired device or a web-access tab) never approves a computer tool:
+/// not when the request names one, and not in a run that has computer tools at all. Declining
+/// is not checked here and stays allowed.
+pub(crate) fn refuse_computer_approval(request: Option<&crate::providers::AgentEvent>, session_id: &str) -> Result<(), String> {
+    // An event that can't be read counts as naming one.
+    let names_computer = request.is_some_and(|event| serde_json::to_string(event).map_or(true, |text| text.contains("pandacode_computer_")));
+    if names_computer || has_computer_run(session_id) {
+        return Err(APPROVE_ON_THE_MAC.into());
+    }
+    Ok(())
+}
+
+/// An unattended answer that carries text never goes into a run that can use computer tools,
+/// like a steer (declining or cancelling still does).
+pub(crate) fn allow_unattended_answer(session_id: &str, response: &serde_json::Value) -> Result<(), String> {
+    if declines_input(response) {
+        return Ok(());
+    }
+    crate::message_queue::refuse_unattended_into_computer_run(session_id, Origin::Unattended)
+}
+
+/// Whether a user-input response only cancels or declines the question
+/// (`{action: "cancel" | "decline"}`, or a questions form sent back with no answers).
+pub(crate) fn declines_input(response: &serde_json::Value) -> bool {
+    matches!(response["action"].as_str(), Some("cancel" | "decline"))
+        || (response.get("action").is_none() && response["answers"].as_object().is_some_and(|answers| answers.is_empty()))
+}
+
+/// The pending request `request_id` of a running `session_id`, for [`refuse_computer_approval`].
+pub(crate) fn pending_request(state: &crate::AppState, session_id: &str, request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let Some(agent) = agents.get(session_id) else { return Ok(None) };
+    let requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
+    Ok(requests.get(request_id).cloned())
+}
+
 pub(crate) struct ComputerRun {
     session_id: String,
     key: u64,

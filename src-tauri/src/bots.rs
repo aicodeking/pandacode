@@ -761,6 +761,8 @@ pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
         shared_channels::settle_posts(store, &open)?;
         Ok(channels)
     })?;
+    // Its channels' public URLs stop being walled for computer use.
+    channels::web::channels_changed();
     // Secrets go once the records are: a failed delete leaves the bot whole.
     for channel in channels {
         secrets::remove_all(&channel);

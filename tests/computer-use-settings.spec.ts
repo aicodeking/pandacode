@@ -434,7 +434,7 @@ test('the stop hotkey row names the other stops when it is not registered', asyn
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   await page.evaluate(() => (window as any).__previewComputerStatus({ hotkey: { registered: false, label: '⌃⌥⌘⎋' } }));
-  await expect(panel.locator('.computer-hotkey')).toContainText('Use Stop on the busy chip, or right-click PandaCode’s menu bar icon and choose Stop computer actions.');
+  await expect(panel.locator('.computer-hotkey')).toContainText('Use Stop on the Computer use panel that shows while an agent works, or right-click PandaCode’s menu bar icon and choose Stop computer actions.');
 });
 
 test('an unreadable settings file shows its error and keeps computer use off', async ({ page }) => {

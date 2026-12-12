@@ -121,8 +121,9 @@ Computer use on the host Mac (off by default; see
   (not a fast-user-switched one in the background); otherwise the prompt shows and times
   out to deny. "Input in the last 5 minutes" is the system idle time, which any local
   process can reset (for example `caffeinate -u`), so the presence check is a backstop,
-  not a boundary: shell access stays the stronger permission. A paired device may decline
-  but never approve a computer tool, or answer a question in a run that has computer tools.
+  not a boundary: shell access stays the stronger permission. A paired device or a web
+  access tab may decline but never approve a computer tool, or answer a question in a run
+  that has computer tools.
 - **Teams.** In a team someone at this Mac started, workers' harness approvals are
   approved automatically (`worker_approvals.rs`), so for their computer calls only the
   per-app approval applies.

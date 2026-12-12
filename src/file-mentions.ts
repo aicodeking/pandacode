@@ -148,7 +148,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
       if (!row) {
         row = document.createElement('button'); row.type = 'button'; row.tabIndex = -1;
         row.className = 'file-mention-option'; row.dataset.filePath = file.path;
-        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app ? file.name : file.path;
+        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app || file.settings ? file.name : file.path;
         const copy = document.createElement('span'), name = document.createElement('strong'), directory = document.createElement('small');
         name.textContent = file.isDir ? file.name + '/' : file.name; directory.textContent = file.detail ?? (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Project root');
         copy.append(name, directory); row.innerHTML = file.icon ? icon(file.icon) : fileIcon(file.name, file.isDir); row.append(copy); rows.set(file.path, row);

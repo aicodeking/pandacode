@@ -360,6 +360,8 @@ trait Backend: Send + Sync + 'static {
     fn enforces_allowlist(&self) -> bool {
         true
     }
+    /// The pending request `request_id` of a running session, for [`refuse_into_computer_run`].
+    fn pending_request(&self, session_id: &str, request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String>;
 }
 
 type ListenerId = tauri::EventId;
@@ -1129,6 +1131,10 @@ fn reply_from(command: &str, response: tauri::ipc::InvokeResponse) -> Reply {
 }
 
 impl Backend for TauriBackend {
+    fn pending_request(&self, session_id: &str, request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+        let Some(state) = self.app.try_state::<crate::AppState>() else { return Err("PandaCode session is not ready.".into()) };
+        crate::turn_origin::pending_request(&state, session_id, request_id)
+    }
     fn configure_if_token(&self, expected: String, args: Value) -> BoxFuture<Reply> {
         let app = self.app.clone();
         Box::pin(async move {
@@ -2303,7 +2309,29 @@ fn web_args(command: &str, args: Value) -> Value {
 /// unattended whatever the queue entry or follow-up records say (`turn_origin::send_origin`,
 /// `message_queue::steer_unattended`, `queue_update`, `turn_origin::goal_origin`). A new turn command goes in this list.
 /// `retry_last_turn` reads it in `turn_origin::retry_origin`, `architect_control`'s Resume in `turn_origin::resume_team`.
-const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control"];
+/// `respond_approval` and `respond_user_input` read it in `lib.rs`'s `refuse_unattended_reply`, under the agents lock.
+const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control", "respond_approval", "respond_user_input"];
+
+/// A tab is unattended like a paired device, so its approvals and answers get Connect's
+/// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
+/// Declining or cancelling still goes through. A fast path only: the handlers check again under
+/// the agents lock (`attended: false`, see [`WEB_TURN_COMMANDS`]), so a mark set after this check still refuses.
+fn refuse_into_computer_run(
+    command: &str,
+    args: &Value,
+    pending: impl FnOnce(&str, &str) -> Result<Option<crate::providers::AgentEvent>, String>,
+) -> Result<(), String> {
+    let session_id = args["sessionId"].as_str().unwrap_or_default();
+    match command {
+        // Anything but a plain `false` may approve.
+        "respond_approval" if args["approved"] != Value::Bool(false) => {
+            let request = pending(session_id, args["requestId"].as_str().unwrap_or_default())?;
+            crate::turn_origin::refuse_computer_approval(request.as_ref(), session_id)
+        }
+        "respond_user_input" => crate::turn_origin::allow_unattended_answer(session_id, &args["response"]),
+        _ => Ok(()),
+    }
+}
 
 /// The token checked on the head may have been rotated while the body trickled in or the
 /// command ran: a held-open request on the old token must never run a command or read a
@@ -2363,6 +2391,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
         return Response::error(403, INSECURE_PASSWORD_ERROR);
     }
     let args = web_args(&call.command, args);
+    if let Err(error) = refuse_into_computer_run(&call.command, &args, |session, request| shared.backend.pending_request(session, request)) {
+        return Response::json(400, &serde_json::json!({ "error": error }));
+    }
     // A tab may switch the port, never the listen address or trusted names (both could
     // expose the session to a new host).
     let host_given = args.get("host").is_some_and(|host| !host.is_null() && host.as_str().is_none_or(|host| !host.trim().is_empty()));
@@ -2766,6 +2797,9 @@ mod tests {
     }
 
     impl Backend for Fake {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
         fn enforces_allowlist(&self) -> bool {
             false
@@ -3657,6 +3691,78 @@ mod tests {
         reopened.stop().await;
     }
 
+    /// A web tab gets Connect's refusals while the task holds a computer run: no answer text,
+    /// no approving; declining and cancelling still reach the app. The run is held directly.
+    #[tokio::test]
+    async fn web_tab_answers_and_approvals_are_refused_in_a_computer_run() {
+        let task = "web-tab-computer-run-task";
+        let h = harness().await;
+        let (addr, token) = (h.addr, h.token.clone());
+        let call = |body: String| {
+            let headers = [host(addr), bearer(&token)];
+            async move { request(addr, "POST", "/api/invoke", &headers, &body).await }
+        };
+        let answer = |response: Value| serde_json::json!({"command": "respond_user_input", "args": {"sessionId": task, "requestId": "q1", "response": response}}).to_string();
+        let approve = |approved: bool| serde_json::json!({"command": "respond_approval", "args": {"sessionId": task, "requestId": "r1", "approved": approved}}).to_string();
+        let text = || answer(serde_json::json!({"answers": {"q": "yes"}}));
+        let refused = |reply: &HttpReply| (reply.status, serde_json::from_slice::<Value>(&reply.body).unwrap()["error"].as_str().unwrap_or_default().to_owned());
+
+        let run = crate::turn_origin::computer_run(task, true);
+        let reply = call(text()).await;
+        assert_eq!(reply.status, 400);
+        assert!(refused(&reply).1.starts_with("Not delivered"), "{}", reply.text());
+        assert_eq!(refused(&call(approve(true)).await), (400, crate::turn_origin::APPROVE_ON_THE_MAC.to_owned()));
+        assert!(lock(&h.fake.invoked).iter().all(|command| !command.starts_with("respond_")), "nothing refused reached the app");
+
+        call(approve(false)).await;
+        call(answer(serde_json::json!({"action": "decline"}))).await;
+        call(answer(serde_json::json!({"answers": {}}))).await;
+        assert_eq!(*lock(&h.fake.invoked), ["respond_approval", "respond_user_input", "respond_user_input"], "declines go through");
+
+        drop(run);
+        lock(&h.fake.invoked).clear();
+        call(text()).await;
+        call(approve(true)).await;
+        assert_eq!(*lock(&h.fake.invoked), ["respond_user_input", "respond_approval"], "no computer run, no refusal");
+        h.server.stop().await;
+    }
+
+    /// A computer-run mark set after the pre-dispatch check passed, before the reply reaches its
+    /// handler, is still refused: the handler repeats the check under the agents lock.
+    #[test]
+    fn a_computer_run_marked_after_the_web_precheck_still_refuses_the_reply() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agents = Mutex::new(HashMap::from([(task.clone(), crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false))))]));
+        let answer = serde_json::json!({"answers": {"q": "yes"}});
+        let decline = serde_json::json!({"action": "decline"});
+        let answer_args = web_args("respond_user_input", serde_json::json!({"sessionId": task, "requestId": "q1", "response": answer}));
+        let approve_args = web_args("respond_approval", serde_json::json!({"sessionId": task, "requestId": "r1", "approved": true, "attended": true}));
+        assert_eq!((answer_args["attended"].clone(), approve_args["attended"].clone()), (Value::Bool(false), Value::Bool(false)), "a tab's replies reach the handler unattended");
+        assert!(refuse_into_computer_run("respond_user_input", &answer_args, |_, _| Ok(None)).is_ok(), "no mark yet");
+        assert!(refuse_into_computer_run("respond_approval", &approve_args, |_, _| Ok(None)).is_ok(), "no mark yet");
+
+        let run = crate::turn_origin::computer_run(&task, true);
+        let held = crate::run_requests::lock_agents(&agents).unwrap();
+        let agent = held.get(&task).unwrap();
+        let refused = crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Answer(&answer)).unwrap_err();
+        assert!(refused.starts_with("Not delivered"), "{refused}");
+        assert_eq!(crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Approve("r1")).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
+        assert!(crate::refuse_unattended_reply(agent, &task, crate::UnattendedReply::Answer(&decline)).is_ok(), "a decline still goes through");
+        drop(held);
+        drop(run);
+    }
+
+    #[test]
+    fn web_tab_never_approves_a_request_naming_a_computer_tool() {
+        let event = crate::providers::AgentEvent { session_id: "web-no-run".into(), kind: "approval".into(), text: "pandacode_computer_click".into(), request_id: Some("r1".into()), data: None, tool: None };
+        let args = serde_json::json!({"sessionId": "web-no-run", "requestId": "r1", "approved": true});
+        let named = |_: &str, _: &str| Ok(Some(event.clone()));
+        assert_eq!(refuse_into_computer_run("respond_approval", &args, named).unwrap_err(), crate::turn_origin::APPROVE_ON_THE_MAC);
+        assert!(refuse_into_computer_run("respond_approval", &serde_json::json!({"sessionId": "web-no-run", "approved": false}), named).is_ok());
+        assert!(refuse_into_computer_run("respond_approval", &args, |_, _| Ok(None)).is_ok());
+    }
+
     #[tokio::test]
     async fn invoke_maps_replies() {
         let h = harness().await;
@@ -4065,6 +4171,9 @@ mod tests {
     }
 
     impl Backend for SelfConfig {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         /// Answers synthetic commands (`echo`, `hang`, ...) that no real backend registers.
         fn enforces_allowlist(&self) -> bool {
             false
@@ -4887,6 +4996,9 @@ mod tests {
     struct Strict(Fake);
 
     impl Backend for Strict {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         fn rotate_if_token(&self, expected: String) -> BoxFuture<Reply> {
             self.0.rotate_if_token(expected)
         }
@@ -5113,6 +5225,9 @@ mod tests {
     }
 
     impl Backend for GatedRotate {
+        fn pending_request(&self, _session_id: &str, _request_id: &str) -> Result<Option<crate::providers::AgentEvent>, String> {
+            Ok(None)
+        }
         fn configure_if_token(&self, _expected: String, _args: Value) -> BoxFuture<Reply> {
             Box::pin(async { Reply::Unknown })
         }

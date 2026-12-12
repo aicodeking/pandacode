@@ -150,6 +150,8 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
       if (dialog.contains(document.activeElement) && document.activeElement === body) body.querySelector<HTMLElement>('[data-decision="deny"]')?.focus();
     }, SWAP_GUARD_MS);
   }
+  /** The text field that had focus when the prompt opened; see `forwardTyping`. */
+  let typingInto: HTMLTextAreaElement | HTMLInputElement | null = null;
   let hotkey: ComputerHotkey | undefined, hotkeyLoaded = false, noAccess = false;
   /** Reads the stop hotkey and Accessibility state once (and again on `computer-changed`); the shown prompt updates in place. */
   function loadHotkey(): void {
@@ -192,7 +194,10 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
     describe(noAccess);
     paintError();
     tick();
-    if (!next) { live.textContent = ''; dialog.showModal(); ticker = window.setInterval(tick, 1000); guard(current.id, false); return; }
+    if (!next) {
+      const typing = document.activeElement;
+      typingInto = typing instanceof HTMLTextAreaElement || (typing instanceof HTMLInputElement && typing.type === 'text') ? typing : null;
+      live.textContent = ''; dialog.showModal(); ticker = window.setInterval(tick, 1000); guard(current.id, false); return; }
     live.textContent = `Next request: ${dialog.querySelector('#computer-approval-title')!.textContent}`;
     guard(current.id, true);
   }
@@ -270,10 +275,25 @@ export function installComputerApproval(taskTitle: (sessionId: string) => string
   // Escape is taken on keydown: after one cancelled `cancel`, Chrome's close watcher closes the dialog on the next
   // Escape without asking, which would hide requests still waiting.
   const keydown = (event: KeyboardEvent) => {
+    if (forwardTyping(event)) return;
     if (event.key !== 'Escape' || isImeKey(event)) return;
     event.preventDefault();
     deny();
   };
+  /** Typing that was going on when the prompt opened keeps landing in the field it was meant for, and each key
+   *  restarts the guard, so it never reaches Deny. Only while the body holds focus (no button chosen yet). */
+  function forwardTyping(event: KeyboardEvent): boolean {
+    const field = typingInto;
+    if (!field?.isConnected || document.activeElement !== body || !shown || event.ctrlKey || event.metaKey || event.altKey || isImeKey(event)) return false;
+    if (event.key.length !== 1 && event.key !== 'Backspace') return false;
+    event.preventDefault();
+    const start = field.selectionStart ?? field.value.length, end = field.selectionEnd ?? start;
+    if (event.key !== 'Backspace') field.setRangeText(event.key, start, end, 'end');
+    else if (start !== end || start > 0) field.setRangeText('', start === end ? start - 1 : start, end, 'end');
+    field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    guard(shown, swapGuard);
+    return true;
+  }
   function deny(): void {
     // An Escape as the dialog opens was meant for whatever had focus, not for this request.
     if (guarded && guarded === shown && !swapGuard) return;

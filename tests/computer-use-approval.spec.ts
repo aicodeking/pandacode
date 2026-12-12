@@ -237,6 +237,18 @@ test('computer approval opening while the user types never takes the keystrokes'
   await expect.poll(async () => (await calls(page, 'computer_approval_answer')).map((c: any) => c.decision)).toEqual(['deny']);
 });
 
+test('typing through an opening computer approval lands in the composer and never answers it', async ({ page }) => {
+  await openComputerApp(page);
+  const composer = prompt(page);
+  await composer.click();
+  await page.keyboard.type('please fix the');
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));
+  await page.keyboard.type(' bug and some more words', { delay: 120 });
+  await expect(approval(page)).toBeVisible();
+  expect(await calls(page, 'computer_approval_answer')).toEqual([]);
+  expect(await composer.inputValue()).toMatch(/words$/);
+});
+
 test('computer approval opening takes Enter only after the guard', async ({ page }) => {
   await openComputerApp(page);
   await prompt(page).click();

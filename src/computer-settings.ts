@@ -63,7 +63,7 @@ function appsHtml(apps: ComputerApp[], busy: boolean): string {
 function hotkeyRow(hotkey: ComputerHotkey | undefined, enabled: boolean): string {
   if (!hotkey) return '';
   const label = escape(hotkey.label || '⌃⌥⌘⎋');
-  const line = !enabled ? `Active while computer use is on. Press ${label} to stop every agent’s computer actions.` : hotkey.registered ? `<span class="ds-success">Ready</span> · Press ${label} to stop every agent’s computer actions.` : `<span class="ds-warn">Not available</span> · Another app may own ${label}. Use Stop on the busy chip, or right-click PandaCode’s menu bar icon and choose Stop computer actions.`;
+  const line = !enabled ? `Active while computer use is on. Press ${label} to stop every agent’s computer actions.` : hotkey.registered ? `<span class="ds-success">Ready</span> · Press ${label} to stop every agent’s computer actions.` : `<span class="ds-warn">Not available</span> · Another app may own ${label}. Use Stop on the Computer use panel that shows while an agent works, or right-click PandaCode’s menu bar icon and choose Stop computer actions.`;
   return `<div class="setting-row computer-hotkey" data-registered="${hotkey.registered}"><div><strong>Stop hotkey</strong><small>${line}</small></div></div>`;
 }
 

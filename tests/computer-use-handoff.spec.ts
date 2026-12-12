@@ -102,7 +102,7 @@ for (const width of [1280, 1440]) {
     await settings(page).getByRole('tab', { name: 'Computer use', exact: true }).click();
     const tab = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
     const enable = tab.getByRole('switch', { name: 'Enable computer use' });
-    const chip = panel.getByRole('button', { name: /needs you\. Show$/ });
+    const chip = panel.getByRole('button', { name: /needs you\. Show the request$/ });
     await expect(chip).toBeVisible();
     await expect(chip).toContainText(/\d:\d\d/);
     await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeHidden();
