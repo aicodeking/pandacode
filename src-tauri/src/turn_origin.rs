@@ -127,10 +127,10 @@ pub(crate) fn send_origin(session_id: &str, queue_entry_id: Option<&str>, follow
     Origin::from_unattended(unattended || (follow_up && follow_up_unattended(session_id)))
 }
 
-/// The origin of a `task_goal` turn: the window's goal dialog is the person at this Mac
-/// (attended); a web access tab's (`attended: false`) is unattended.
+/// The origin of a `task_goal` turn: the window's goal dialog passes `attended: true` (the
+/// person at this Mac); a web access tab's (`attended: false`) or a missing flag is unattended.
 pub(crate) fn goal_origin(attended: Option<bool>) -> Origin {
-    Origin::from_unattended(attended == Some(false))
+    Origin::from_unattended(attended != Some(true))
 }
 
 /// The origin of a `task_goal` launch: a Set is [`goal_origin`]; Pause, Resume and Clear
@@ -195,6 +195,12 @@ pub(crate) fn keep_workers_unattended<'a>(lead: &str, workers: impl IntoIterator
 pub(crate) fn team_launch_origin(lead: &str, session_id: &str) -> Origin {
     let pinned = session_id != lead && lock(&UNATTENDED_WORKERS).contains(session_id);
     Origin::from_unattended(pinned || team_unattended(lead))
+}
+
+/// [`team_launch_origin`], or unattended when the launch's prompt folds queued text nobody at
+/// this Mac wrote (`queued`: the lead's wake with computer use off, see `architect::wake_lead`).
+pub(crate) fn queued_launch_origin(lead: &str, session_id: &str, queued: Origin) -> Origin {
+    Origin::from_unattended(queued.is_unattended() || team_launch_origin(lead, session_id).is_unattended())
 }
 
 /// Whether the team run led by `lead` was started by nobody at this Mac.
@@ -310,7 +316,8 @@ mod tests {
         use crate::goal_state::GoalRequest;
         let task = task();
         let set = GoalRequest::Set { objective: "Ship".into(), token_budget: None };
-        assert_eq!(goal_request_origin(&task, &set, None), Origin::Attended, "the window's own Set");
+        assert_eq!(goal_request_origin(&task, &set, Some(true)), Origin::Attended, "the window's own Set");
+        assert_eq!(goal_request_origin(&task, &set, None), Origin::Unattended, "a Set without the flag");
         assert_eq!(goal_request_origin(&task, &set, Some(false)), Origin::Unattended);
         assert_eq!(goal_request_origin(&task, &GoalRequest::Pause, None), Origin::Unattended, "no recorded run");
         record_run(&task, Origin::Unattended);

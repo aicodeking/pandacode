@@ -5777,6 +5777,23 @@ mod tests {
             let mark = body.find("crate::turn_origin::wake_unattended(&self.session_id);").unwrap_or_else(|| panic!("{run}"));
             assert!(mark < body.find(change).unwrap(), "{run}: before the wake");
         }
+        // Council's Accept and setting wake the lead the same way, and the window's command reads it too.
+        let team = include_str!("methods/team.rs");
+        for (run, change) in [("impl Run for CouncilAccept", "architect_council_accept("), ("impl Run for SetCouncil", "architect_set_council(")] {
+            let body = &team[team.find(run).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            let mark = body.find("crate::turn_origin::wake_unattended(&session_id);").unwrap_or_else(|| panic!("{run}"));
+            let call = body.find(change).unwrap();
+            assert!(mark < call, "{run}: before the wake");
+            assert!(body[call..].starts_with(&format!("{change}ctx.app.clone(), ctx.state(), session_id")) && body[call..body[call..].find(".await").unwrap() + call].ends_with("Some(false))"), "{run}: passes attended: false");
+        }
+        let lead = uuid::Uuid::new_v4().to_string();
+        crate::turn_origin::set_team(&lead, Origin::Attended);
+        crate::turn_origin::resume_team(&lead, None);
+        assert_eq!(crate::turn_origin::team_launch_origin(&lead, &lead), Origin::Attended, "the window's Accept keeps the team's origin");
+        crate::turn_origin::wake_unattended(&lead);
+        assert_eq!(crate::turn_origin::team_launch_origin(&lead, &lead), Origin::Unattended, "a phone's Accept lifts the lead unattended");
+        crate::turn_origin::forget_session(&lead);
         // A solo task's later follow-up continue takes the last run's origin: the wake leaves it unattended.
         let task = uuid::Uuid::new_v4().to_string();
         crate::turn_origin::record_run(&task, Origin::Attended);

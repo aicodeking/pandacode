@@ -586,7 +586,7 @@ test('a long purpose is cut with an ellipsis and shown whole in its tooltip', as
 
 test('the prompt names the app a grant goes to by its bundle id, under the title', async ({ page }) => {
   await openComputerApp(page);
-  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Safari', bundleId: 'com.apple.Safari' }));
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Safari', bundleId: 'com.apple.Safari', purpose: 'Read the page' }));
   const dialog = approval(page);
   const bundle = dialog.locator('.computer-approval-bundle');
   await expect(bundle).toHaveText('App ID: com.apple.Safari');
@@ -594,6 +594,9 @@ test('the prompt names the app a grant goes to by its bundle id, under the title
   // The detail line no longer repeats it.
   await expect(dialog.locator('#computer-approval-detail')).not.toContainText('com.apple.Safari');
   await expect(dialog).toHaveAccessibleDescription(/App ID: com\.apple\.Safari$/);
+  // The task line sits straight under the title, before the bundle id and the stated reason.
+  expect(await dialog.evaluate(el => [...el.querySelectorAll('.dialog-heading, #computer-approval-detail, .computer-approval-bundle, .computer-approval-purpose')].map(node => node.id || node.className)))
+    .toEqual(['dialog-heading', 'computer-approval-detail', 'computer-approval-bundle', 'computer-approval-purpose']);
 });
 
 test('Stop all in the approval explains what it costs', async ({ page }) => {

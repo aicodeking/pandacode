@@ -218,6 +218,8 @@ fn screencapture(window_id: u32, frame: [f64; 4], source: [f64; 4], (w, h): (u32
     Ok(jpeg)
 }
 
+pub use sck::forget_content;
+
 /// ScreenCaptureKit through the Objective-C runtime: the framework is loaded on first use
 /// (PandaCode still runs on macOS 12) and `SCScreenshotManager` needs macOS 14.
 mod sck {
@@ -295,6 +297,11 @@ mod sck {
     /// A window is always matched by its CGWindowID, and a miss lists again once.
     const CONTENT_TTL: Duration = Duration::from_secs(5);
     static CONTENT: Mutex<Option<(Instant, Handoff)>> = Mutex::new(None);
+
+    /// Lets go of the cached list (`mac::forget_all`).
+    pub fn forget_content() {
+        CONTENT.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
 
     /// The cached list, or a new one. The lock is not held while listing (up to the
     /// deadline): two callers that race both list, and the last to finish is kept.

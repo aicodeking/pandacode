@@ -104,6 +104,12 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   };
 
   function place(): void {
+    // An open handoff panel owns F6 (see keydown): the chip stops advertising it meanwhile.
+    const handoffOwnsF6 = !!document.querySelector('dialog.computer-handoff[open]');
+    for (const button of chip.querySelectorAll('button')) {
+      if (handoffOwnsF6) button.removeAttribute('aria-keyshortcuts');
+      else button.setAttribute('aria-keyshortcuts', SHORTCUT);
+    }
     if (chip.hidden) return;
     const rect = (element: Element | null) => {
       const box = element?.getBoundingClientRect();

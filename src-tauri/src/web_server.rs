@@ -2317,8 +2317,13 @@ pub(crate) fn web_args(command: &str, args: Value) -> Value {
 /// `retry_last_turn` reads it in `turn_origin::retry_origin`, `architect_control`'s Resume in `turn_origin::resume_team`.
 /// `respond_approval` and `respond_user_input` read it in `lib.rs`'s `refuse_unattended_reply`, under the agents lock.
 /// `queue_restore` puts the entry back unattended (`message_queue::with_native_origin`); `clear_usage_limit`
-/// and `set_resume_at_reset` wake a held team unattended, as Connect's do (`turn_origin::resume_team`).
-const WEB_TURN_COMMANDS: &[&str] = &["send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control", "respond_approval", "respond_user_input", "queue_restore", "clear_usage_limit", "set_resume_at_reset"];
+/// and `set_resume_at_reset` wake a held team unattended, as Connect's do (`turn_origin::resume_team`), and so do
+/// the team settings whose wake may start a lead turn (Council's Accept and setting, Design Mode's Skip and Accept).
+const WEB_TURN_COMMANDS: &[&str] = &[
+    "send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control",
+    "respond_approval", "respond_user_input", "queue_restore", "clear_usage_limit", "set_resume_at_reset", "architect_configure",
+    "architect_set_council", "architect_council_accept", "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
+];
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
 /// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
@@ -3383,6 +3388,47 @@ mod tests {
         }
     }
 
+    /// The commands whose wake can lift a held lead (`architect::wake`, Council's `accept`), as the window and a tab
+    /// call them. Scanned from the handlers so a new one cannot be missed; [`waking_commands_are_turn_commands`] runs them.
+    fn waking_commands() -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for source in [include_str!("architect.rs"), include_str!("lib.rs")] {
+            for chunk in source.split("#[tauri::command]").skip(1) {
+                let Some(start) = chunk.find("fn ") else { continue };
+                let name: String = chunk[start + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                let body = &chunk[..chunk.find("\n}\n").unwrap_or(chunk.len())];
+                // `architect_get` is a read: its wake only resumes work an active team already has due.
+                if ["wake(", "::accept(", "lift_turn("].iter().any(|call| body.contains(call)) && web_allowed_command(&name) && name != "architect_get" {
+                    found.push((name, body.to_owned()));
+                }
+            }
+        }
+        found
+    }
+
+    /// A tab's Council Accept, Council setting, Design Mode Skip or Accept (and every other web command whose wake can
+    /// start a lead turn) wakes the team unattended; the window's keeps the team's origin.
+    #[test]
+    fn waking_commands_are_turn_commands() {
+        use crate::turn_origin::{resume_team, set_team, team_launch_origin, Origin};
+        let commands = waking_commands();
+        for name in ["architect_set_council", "architect_council_accept", "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept", "clear_usage_limit"] {
+            assert!(commands.iter().any(|(found, _)| found == name), "{name} is found as a waking command");
+        }
+        for (name, body) in &commands {
+            assert!(WEB_TURN_COMMANDS.contains(&name.as_str()), "{name} wakes a lead, so a tab's call must be forced unattended");
+            assert!(body.contains("turn_origin::resume_team(&session_id, attended);"), "{name} reads `attended`");
+            let lead = format!("web-wake-{name}-{}", uuid::Uuid::new_v4());
+            set_team(&lead, Origin::Attended);
+            resume_team(&lead, None);
+            assert_eq!(team_launch_origin(&lead, &lead), Origin::Attended, "the window's {name}");
+            let forced = web_args(name, serde_json::json!({ "sessionId": lead, "attended": true }));
+            resume_team(&lead, forced["attended"].as_bool());
+            assert_eq!(team_launch_origin(&lead, &lead), Origin::Unattended, "a tab's {name}");
+            crate::turn_origin::forget_session(&lead);
+        }
+    }
+
     #[test]
     fn web_turn_commands_refuse_args_that_are_not_an_object() {
         for command in WEB_TURN_COMMANDS {
@@ -3440,7 +3486,8 @@ mod tests {
             assert_eq!(forced["request"]["action"], action);
             assert_eq!(crate::turn_origin::goal_origin(forced["attended"].as_bool()), Origin::Unattended, "{action}");
         }
-        assert_eq!(crate::turn_origin::goal_origin(None), Origin::Attended, "the window's goal dialog");
+        assert_eq!(crate::turn_origin::goal_origin(Some(true)), Origin::Attended, "the window's goal dialog");
+        assert_eq!(crate::turn_origin::goal_origin(None), Origin::Unattended, "a missing flag");
     }
 
     #[tokio::test]

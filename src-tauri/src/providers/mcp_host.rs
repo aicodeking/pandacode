@@ -1313,7 +1313,10 @@ mod peer {
             let int = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
             // Ports are stored in network order.
             let port_at = |at: usize| u16::from_be(int(at) as u16);
-            int(KIND) == SOCKINFO_TCP && int(FAMILY) == libc::AF_INET
+            // The listener is IPv4-only, but a dual-stack client reaches it from an AF_INET6
+            // socket through ::ffff:127.0.0.1; `in_sockinfo` keeps its ports at the same offsets.
+            let family = int(FAMILY);
+            int(KIND) == SOCKINFO_TCP && (family == libc::AF_INET || family == libc::AF_INET6)
                 && port_at(LOCAL_PORT) == port && port_at(FOREIGN_PORT) == server_port
         })
     }
@@ -1350,6 +1353,24 @@ mod tests {
         assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
         let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
         assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
+    /// The listener binds only 127.0.0.1 (`Server::start`), so `[::1]` can't reach it, but a
+    /// dual-stack client's AF_INET6 socket can, through the IPv4-mapped address.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn computer_tools_accept_a_dual_stack_client_in_the_tree() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let v6 = std::net::Ipv6Addr::LOCALHOST;
+        assert!(TcpStream::connect((v6, server_port)).await.is_err(), "the IPv4 listener is unreachable over ::1");
+        let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        let client = TcpStream::connect((mapped, server_port)).await.unwrap();
+        assert!(client.local_addr().unwrap().is_ipv6(), "the client socket is AF_INET6");
+        let caller = |root| Caller { port: client.local_addr().unwrap().port(), server_port, root };
+        assert!(caller(std::process::id()).in_run(), "this process holds the client socket");
+        let mut other = Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        assert!(!caller(other.id().unwrap()).in_run(), "another process tree is refused");
+        other.kill().await.unwrap();
     }
     #[tokio::test]
     async fn the_claude_config_is_a_private_file_not_an_argument() {

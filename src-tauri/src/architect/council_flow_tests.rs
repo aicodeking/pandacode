@@ -12,7 +12,7 @@ fn turning_council_on_reviews_only_what_comes_next() {
     std::thread::sleep(std::time::Duration::from_millis(3));
     council::set(&state, &sid, Some(on(9.0, 0, 0))).unwrap();
     let (_, admission) = start_state(&state, &sid, "What does it do?", None, None).unwrap();
-    let (lead, _rx) = claim(&state, Launch { sid: sid.clone(), prompt: "What does it do?".into(), images: None, admission });
+    let (lead, _rx) = claim(&state, Launch { sid: sid.clone(), prompt: "What does it do?".into(), images: None, queued: Origin::Attended, admission });
     finish(&state, &lead, "It does X.", true);
     assert!(next_action_state(&state, &mut |_| {}).unwrap().is_none(), "a plain answer is not woken");
     let team = saved(&state, &sid);

@@ -319,3 +319,34 @@ test('an approval and a handoff asked before computer use UI loads still show on
   await approval(page).getByRole('button', { name: 'Deny' }).click();
   await expect(handoff(page)).toContainText('Sign in');
 });
+
+for (const surface of ['handoff', 'busy'] as const) {
+  test(`composer popovers paint above the ${surface === 'handoff' ? 'handoff panel' : 'busy chip'}`, async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 940 });
+    await openComputerApp(page);
+    if (surface === 'handoff') {
+      await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
+      await expect(handoff(page)).toBeVisible();
+    } else {
+      await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+      await expect(page.getByRole('group', { name: 'Computer use' })).toBeVisible();
+    }
+    // Centre and bottom-left row of a menu: the topmost element there is the menu itself.
+    const owns = (selector: string) => page.evaluate(sel => {
+      const menu = document.querySelector(sel)!, box = menu.getBoundingClientRect();
+      return [[box.left + box.width / 2, box.top + box.height / 2], [box.left + 12, box.bottom - 12]]
+        .map(([x, y]) => menu.contains(document.elementFromPoint(x, y)));
+    }, selector);
+    await prompt(page).focus();
+    await page.keyboard.type('@');
+    await expect(page.locator('.file-mention-menu:not([aria-hidden="true"])')).toBeVisible();
+    expect(await owns('.file-mention-menu:not([aria-hidden="true"])')).toEqual([true, true]);
+    await page.keyboard.press('Escape');
+    await prompt(page).fill('');
+    await page.locator('#model-picker-trigger').click();
+    const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+    await expect(picker).toBeVisible();
+    await picker.evaluate(el => el.setAttribute('data-hit-probe', ''));
+    expect(await owns('[data-hit-probe]')).toEqual([true, true]);
+  });
+}

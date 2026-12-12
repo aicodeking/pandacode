@@ -254,12 +254,7 @@ fn attach(base: Option<ToolHost>, enabled: bool, handler: impl FnOnce(Option<Too
 }
 
 fn handler(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>, generation: u64) -> ToolHandler {
-    // Dropped with the run's host: the session's remembered trees and refs are let go.
-    #[cfg(target_os = "macos")]
-    let hold = super::mac::hold(&session_id);
     Arc::new(move |name, args| {
-        #[cfg(target_os = "macos")]
-        let _ = &hold;
         let (base, app, session_id, stopped) = (base.clone(), app.clone(), session_id.clone(), stopped.clone());
         Box::pin(async move {
             // Read on the first poll, inside the host's `arrived` scope.
@@ -448,7 +443,7 @@ mod tests {
         let args = team[..team.find(".await").unwrap()].trim_end_matches(')').trim_end_matches(',');
         assert!(args.ends_with(",origin"), "{team:.200}");
         let launch = body(lib, "pub(crate) fn launch_team_task<");
-        assert!(launch.contains("turn_origin::team_launch_origin(&admission.parent,&session_id)"), "every team launch (lead follow-ups, workers) reads the run's origin");
+        assert!(launch.contains("turn_origin::queued_launch_origin(&admission.parent,&session_id,queued)"), "every team launch (lead follow-ups, workers) reads the run's origin");
         let maintenance = body(lib, "pub(crate) fn launch_team_maintenance<");
         assert!(regex::Regex::new(r"OperationAdmission\{[^}]*[{,]origin[,}]").unwrap().is_match(&maintenance), "{maintenance}");
         let agent = body(include_str!("../turn_launch.rs"), "pub(crate) async fn launch_agent_started(");
@@ -475,9 +470,9 @@ mod tests {
         assert!(["pandacode_other", "pandacode_computer_act", "pandacode_computer_app"].iter().all(|n| host.approval_tools.contains(*n)));
         let bytes = wire(&crate::design::listed(catalog()));
         println!("computer catalog: {bytes} B");
-        // frames, actions and region (round 17) added about 150 B; hold and mouse_down/up
-        // (round 19) fit by trimming wording; drag paths, scroll/drag modifiers and modifier
-        // holds (round 20) raised the cap to 2600 B, leaving room for a `purpose` param.
+        // frames, actions and region added about 150 B; hold and mouse_down/up fit by trimming
+        // wording; drag paths, scroll/drag modifiers and modifier holds raised the cap to
+        // 2600 B, leaving room for a `purpose` param.
         assert!(bytes <= 2600, "computer catalog is {bytes} B");
     }
 

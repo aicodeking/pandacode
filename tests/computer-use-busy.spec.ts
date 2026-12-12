@@ -483,6 +483,11 @@ test('F6 moves focus to the busy chip and back', async ({ page }) => {
   await expect(chip.getByRole('button', { name: 'Take over: Codex is using Safari' })).toBeFocused();
   await page.keyboard.press('F6');
   await expect(prompt(page)).toBeFocused();
+  // An open handoff panel owns F6: the chip stops advertising it until the panel closes.
+  const id = await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Sign in' }));
+  await expect(chip.locator('button[aria-keyshortcuts]')).toHaveCount(0);
+  await page.evaluate(handoffId => (window as any).__previewComputerHandoffDone(handoffId), id);
+  await expect(chip.locator('button[aria-keyshortcuts="F6"]')).toHaveCount(3);
   // Hidden, the chip leaves F6 alone.
   await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: false }));
   await expect(chip).toBeHidden({ timeout: 4000 });

@@ -96,9 +96,9 @@ function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: Com
   const can = view ? `It can read windows in ${app}, but not click or type in them.` : `It can read windows in ${app} and click, type and scroll in them, without moving your pointer.`;
   return `<div class="computer-approval-glass" aria-hidden="true"></div>
     <div class="dialog-heading"><h2 id="computer-approval-title">${agent} wants to ${view ? 'read' : 'use'} ${app}</h2></div>
+    <p class="dialog-description" id="computer-approval-detail">${escape(line)}</p>
     ${request.bundleId ? `<p class="computer-approval-bundle" id="computer-approval-bundle"><span class="sr-only">App ID: </span>${escape(request.bundleId)}</p>` : ''}
     ${purposeHtml(request.purpose)}
-    <p class="dialog-description" id="computer-approval-detail">${escape(line)}</p>
     ${countdownHtml('computer-approval-countdown')}
     <p class="computer-approval-note"><span id="computer-approval-can">${can}</span><span class="computer-approval-stop">${escape(stopText(hotkey))}</span></p>
     ${request.afterStop ? `<p class="computer-approval-paused" id="computer-approval-paused">${STOP_LATCH_TEXT}</p>` : ''}

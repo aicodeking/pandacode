@@ -249,3 +249,26 @@ for (const [name, ime] of [['keyCode 229', { keyCode: 229 }], ['isComposing', { 
     await expect(find.locator('.thread-find-count')).toHaveText('2 of 2');
   });
 }
+
+test('an unattended queued entry is marked Not from this Mac only while computer use is on', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('From a schedule');
+  await prompt(page).press('Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+  // Pre-upgrade rows read as unattended: with computer use off (the preview default) that means nothing to the user.
+  const markUnattended = () => page.evaluate(() => {
+    const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
+    (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
+  });
+  await markUnattended();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1: From a schedule');
+  await expect(rows(page).first().getByText('Not from this Mac')).toHaveCount(0);
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  // The composer hint follows the same state.
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await markUnattended();
+  await expect(rows(page).first().getByText('Not from this Mac', { exact: true })).toBeVisible();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
+});

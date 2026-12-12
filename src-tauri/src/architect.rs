@@ -465,6 +465,10 @@ pub struct PendingTurn {
     reserved_at: i64,
     #[serde(default)]
     kind: Option<internal_turns::CoordinationKind>,
+    /// The prompt folds queued text nobody at this Mac wrote (`wake_lead`), so every launch of
+    /// it, including the watchdog's relaunch, is unattended. Absent in older snapshots: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unattended: bool,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
@@ -1628,7 +1632,10 @@ pub async fn architect_configure(
     config: Option<TeamConfig>,
     architect: Option<profiles::ModelSelection>,
     profile_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<Option<TeamSnapshot>> {
+    // Its wake may lift a held lead: a tab's or a phone's (`attended: false`) goes on unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     let changed = configure_state(
         &state,
         &session_id,
@@ -1654,7 +1661,10 @@ pub async fn architect_set_council(
     state: State<'_, AppState>,
     session_id: String,
     council: Option<CouncilConfig>,
+    attended: Option<bool>,
 ) -> Result<Option<TeamSnapshot>> {
+    // Ending the asking state starts a lead turn: a tab's or a phone's (`attended: false`) is unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     if council.is_some() {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         refuse_install_team(&store, &session_id)?;
@@ -1666,7 +1676,9 @@ pub async fn architect_set_council(
 }
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
-pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String) -> Result<TeamSnapshot> {
+pub async fn architect_council_accept(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<TeamSnapshot> {
+    // Accepting wakes the lead to finish: a tab's or a phone's (`attended: false`) wake is unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     let team = council::accept(&state, &session_id)?;
     emit(&app, &team);
     wake(app);
@@ -1679,7 +1691,10 @@ pub async fn architect_set_design_mode(
     state: State<'_, AppState>,
     session_id: String,
     design_mode: Option<DesignModeConfig>,
+    attended: Option<bool>,
 ) -> Result<Option<TeamSnapshot>> {
+    // Its wake may start a lead turn: a tab's (`attended: false`) is unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     let team = design_mode::set(&state, &session_id, design_mode)?;
     emit(&app, &team);
     wake(app);
@@ -1691,7 +1706,10 @@ pub async fn architect_design_mode_advance(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<TeamSnapshot> {
+    // It starts a lead turn (and may unpause the team): a tab's (`attended: false`) is unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     let (result, persisted) = design_mode::advance_outcome(&state, &session_id);
     if let Some(team) = result.as_ref().ok().or(persisted.as_ref()) {
         emit(&app, team);
@@ -1705,7 +1723,10 @@ pub async fn architect_design_mode_accept(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<TeamSnapshot> {
+    // It starts a lead turn (and may unpause the team): a tab's (`attended: false`) is unattended.
+    crate::turn_origin::resume_team(&session_id, attended);
     let (result, persisted) = design_mode::accept_outcome(&state, &session_id);
     if let Some(team) = result.as_ref().ok().or(persisted.as_ref()) {
         emit(&app, team);
@@ -2041,6 +2062,7 @@ pub(crate) async fn architect_start_from(
         text,
         image_ids,
         admission.clone(),
+        origin,
     )
     .await
     {
@@ -2163,6 +2185,7 @@ pub(crate) fn start_state(
         reserved: true,
         reserved_at: storage::now(),
         kind: None,
+        unattended: false,
     });
     save_with_design(&store, &mut team, design_summary)?;
     let admission = Admission {
@@ -3638,6 +3661,7 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
                             action.prompt,
                             action.images,
                             action.admission.clone(),
+                            action.queued,
                         )
                         .await
                         {
@@ -3725,7 +3749,22 @@ struct Launch {
     sid: String,
     prompt: String,
     images: Option<Vec<String>>,
+    /// Unattended when the prompt carries queued text nobody at this Mac wrote: the launch is
+    /// then unattended whatever the team's origin. Attended defers to `team_launch_origin`.
+    queued: Origin,
     admission: Admission,
+}
+impl Launch {
+    /// The lead's launch of its saved pending turn.
+    fn pending(lead: &str, generation: u64, pending: &PendingTurn) -> Self {
+        Self {
+            sid: lead.to_owned(),
+            prompt: pending.prompt.clone(),
+            images: pending.images.clone(),
+            queued: Origin::from_unattended(pending.unattended),
+            admission: Admission { parent: lead.to_owned(), generation },
+        }
+    }
 }
 struct ScheduledLaunch {
     launch: Launch,
@@ -3803,6 +3842,9 @@ fn wake_lead(
         Vec::new()
     };
     let queue_changed = !entries.is_empty();
+    // Folded text nobody here wrote (computer use off) keeps this turn unattended even if the
+    // switch is on by the time it launches or the watchdog relaunches it.
+    let unattended = entries.iter().any(|entry| entry.unattended);
     let prompt = if queue_changed {
         for entry in &entries {
             store.message(&team.session_id, "user", &entry.text)?;
@@ -3818,11 +3860,13 @@ fn wake_lead(
         reserved: true,
         reserved_at: storage::now(),
         kind: Some(kind),
+        unattended,
     });
     let launch = Launch {
         sid: team.session_id.clone(),
         prompt,
         images: None,
+        queued: Origin::from_unattended(unattended),
         admission: Admission {
             parent: team.session_id.clone(),
             generation: team.generation,
@@ -4339,6 +4383,7 @@ fn team_action<'a>(
                 sid: worker.session_id.clone(),
                 prompt,
                 images: None,
+                queued: Origin::Attended,
                 admission: Admission {
                     parent: team.session_id.clone(),
                     generation: team.generation,
@@ -4356,15 +4401,7 @@ fn team_action<'a>(
             }
             pending.reserved = true;
             pending.reserved_at = storage::now();
-            let action = Launch {
-                sid: team.session_id.clone(),
-                prompt: pending.prompt.clone(),
-                images: pending.images.clone(),
-                admission: Admission {
-                    parent: team.session_id.clone(),
-                    generation: team.generation,
-                },
-            };
+            let action = Launch::pending(&team.session_id, team.generation, pending);
             save(store, &mut team)?;
             notify(&team);
             return Ok(Some(ScheduledLaunch { launch: action, queue_changed: false }));
@@ -4442,15 +4479,7 @@ fn team_action<'a>(
             if let Some(pending) = &mut team.pending_turn {
                 pending.reserved = true;
                 pending.reserved_at = storage::now();
-                let action = Launch {
-                    sid: team.session_id.clone(),
-                    prompt: pending.prompt.clone(),
-                    images: pending.images.clone(),
-                    admission: Admission {
-                        parent: team.session_id.clone(),
-                        generation: team.generation,
-                    },
-                };
+                let action = Launch::pending(&team.session_id, team.generation, pending);
                 save_with_design(store, &mut team, design_summary)?;
                 notify(&team);
                 return Ok(Some(ScheduledLaunch { launch: action, queue_changed: false }));
@@ -4697,7 +4726,7 @@ fn lift_turn(store: &Store, team: &mut TeamSnapshot, ask: &str) -> Result<()> {
     team.error = None;
     team.design_held = false;
     let prompt = format!("{ask} The objective: {}", objective_quote(team));
-    team.pending_turn = Some(PendingTurn { prompt, images: None, reserved: false, reserved_at: 0, kind: Some(internal_turns::CoordinationKind::Continue) });
+    team.pending_turn = Some(PendingTurn { prompt, images: None, reserved: false, reserved_at: 0, kind: Some(internal_turns::CoordinationKind::Continue), unattended: false });
     Ok(())
 }
 /// Rests a team whose lead ended its turn on a round below the target: it asks the user, who can
@@ -5492,6 +5521,43 @@ mod lead_wake_origin_tests {
         crate::turn_origin::set_team("lead-gate-test", Origin::Attended);
         assert!(!lead_gets_computer_tools("lead-gate-test"), "the real gate: tests run with computer use off");
         crate::turn_origin::forget_session("lead-gate-test");
+    }
+
+    /// Computer use off folds a phone's text into an attended lead's turn; turning it on before that turn
+    /// launches, or the watchdog relaunching the saved turn, must not hand that prompt computer tools.
+    #[test]
+    fn folded_unattended_text_keeps_the_launch_unattended_when_computer_use_turns_on() {
+        COMPUTER_USE.with(|on| on.set(Some(false)));
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        set_team(&lead, Origin::Attended);
+        message_queue::add(&store, &lead, "from a phone", &serde_json::json!([])).unwrap();
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        assert!(scheduled.launch.prompt.contains("from a phone"), "computer use off still folds everything");
+        COMPUTER_USE.with(|on| on.set(Some(true)));
+        assert!(lead_gets_computer_tools(&lead), "the team itself is attended and the switch is on now");
+        let origin = |launch: &Launch| crate::turn_origin::queued_launch_origin(&launch.admission.parent, &launch.sid, launch.queued);
+        assert_eq!(origin(&scheduled.launch), Origin::Unattended, "the first launch");
+        // The watchdog's relaunch reads the saved turn back.
+        let saved = load(&store, &lead).unwrap().unwrap();
+        let pending = saved.pending_turn.as_ref().unwrap();
+        assert!(pending.unattended);
+        assert_eq!(origin(&Launch::pending(&lead, saved.generation, pending)), Origin::Unattended, "the relaunch");
+        crate::turn_origin::forget_session(&lead);
+    }
+
+    #[test]
+    fn an_attended_fold_launches_with_the_teams_origin() {
+        COMPUTER_USE.with(|on| on.set(Some(true)));
+        let (store, mut team) = team();
+        let lead = team.session_id.clone();
+        set_team(&lead, Origin::Attended);
+        message_queue::insert(&store, &lead, "typed here", &serde_json::json!([]), Origin::Attended).unwrap();
+        let scheduled = wake_lead(&store, &mut team, "Review.".into(), internal_turns::CoordinationKind::Continue, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(scheduled.launch.queued, Origin::Attended);
+        assert!(!team.pending_turn.as_ref().unwrap().unattended);
+        assert_eq!(crate::turn_origin::queued_launch_origin(&lead, &lead, scheduled.launch.queued), Origin::Attended);
+        crate::turn_origin::forget_session(&lead);
     }
 
     #[test]

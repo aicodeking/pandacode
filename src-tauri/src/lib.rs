@@ -4528,8 +4528,9 @@ pub(crate) fn launch_team_task<'a>(
     text: String,
     image_ids: Option<Vec<String>>,
     admission: architect::Admission,
+    queued: Origin,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-    let origin = turn_origin::team_launch_origin(&admission.parent, &session_id);
+    let origin = turn_origin::queued_launch_origin(&admission.parent, &session_id, queued);
     Box::pin(launch_operation_admitted(
         app,
         state,

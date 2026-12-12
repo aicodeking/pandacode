@@ -13,7 +13,8 @@
 //! error refuses the start; nothing is ever exec'd unisolated by the trampoline.
 //!
 //! Off by default (`set_isolated`): a disclaimed agent also answers for its own file
-//! permissions, and on macOS 27 it is refused `~/Documents` and `~/Desktop` (no prompt),
+//! permissions, and on macOS 27 it is refused `~/Documents`, `~/Desktop`
+//! and `~/Downloads` (no prompt),
 //! where most projects live. The computer use setting `isolateAgents` drives it, whether or
 //! not computer use itself is on (the grants stay on PandaCode either way).
 

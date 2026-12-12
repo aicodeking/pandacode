@@ -56,6 +56,10 @@ test('a failed steer native could not queue says it was not delivered and not qu
 
 test('Send now on an unattended entry into a computer run keeps it queued with the user copy, no stop and no send', async ({ page }) => {
   await holdRun(page);
+  // The badge shows only while computer use is on.
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
   await prompt(page).fill('From a schedule');
   await prompt(page).press('Enter');
   const queue = page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -106,12 +110,20 @@ test('an unattended queued entry is marked Not from this Mac, with why', async (
   const queue = page.getByRole('region', { name: 'Queued messages', exact: true });
   await expect(queue.locator('.queue-text')).toHaveText(['From a schedule', 'Mine']);
   // Native marks the origin, then queue-changed makes the composer read the queue again.
-  await page.evaluate(() => {
+  const mark = () => page.evaluate(() => {
     const entries = JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]');
     localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: e.text === 'From a schedule' }))));
     (window as any).__previewEmit('queue-changed', { sessionId: entries[0].sessionId });
   });
+  await mark();
   const rows = queue.locator('.queue-row');
+  // Computer use off (the preview default): the mark means nothing to the user, so no badge.
+  await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1: From a schedule');
+  await expect(queue.getByText('Not from this Mac')).toHaveCount(0);
+  await page.locator('.computer-busy-live').waitFor({ state: 'attached' });
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
+  await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
+  await mark();
   const badge = rows.nth(0).getByText('Not from this Mac', { exact: true });
   await expect(badge).toBeVisible();
   await expect(badge).toHaveAccessibleDescription('Sent by a schedule, bot, agent or paired device. It runs without computer tools.');

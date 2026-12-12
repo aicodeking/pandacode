@@ -2231,6 +2231,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         task.goalState = { threadId: task.resumeId, objective: request.objective.trim(), tokenBudget: request.tokenBudget ?? null, status: 'active', tokensUsed: task.goalState?.tokensUsed ?? 0, timeUsedSeconds: task.goalState?.timeUsedSeconds ?? 0, createdAt: task.goalState?.createdAt ?? time, updatedAt: time } satisfies GoalState;
         if (starting) task.lastPromptAt = Date.now();
         if (starting) (messages[task.id] ??= []).push({ id: ++id, sessionId: task.id, role: 'user', content: request.objective.trim(), createdAt: Date.now() });
+        // As turn_origin::goal_origin: only the window's `attended: true` Set is attended.
+        previewRunOrigins.set(task.id, args.attended !== true);
         emitGoal(task); runPreviewGoal(task);
       } else if (request.action === 'resume') {
         task.goalState!.status = 'active'; task.goalState!.updatedAt = time; emitGoal(task); runPreviewGoal(task);

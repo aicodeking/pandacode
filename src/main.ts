@@ -1469,7 +1469,8 @@ const { loadCommandCenter, goalBanner } = createLazyCommandCenter({
 }, () => $('#composer-area'), report);
 function commandDialog(): HTMLDialogElement { disposeSettingsViews(); activeCommandView?.dispose(); activeCommandView = undefined; return dialogEl(); }
 async function updateGoal(task: Session, request: GoalAction): Promise<GoalState | null> {
-  const goal = await call<GoalState | null>('task_goal', { sessionId: task.id, request });
+  // The goal dialog, the banner and /goal are the person at this Mac; native treats a missing flag as unattended.
+  const goal = await call<GoalState | null>('task_goal', { sessionId: task.id, request, attended: true });
   // Native goal events are authoritative and may be newer than this request's acknowledgment.
   if (task.id === state.sessionId) goalBanner.update(task.goalState ?? null);
   // A newly created goal has an initiating user message; keep streamed text intact.

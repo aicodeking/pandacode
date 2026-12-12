@@ -59,7 +59,8 @@ async fn live_goal(
 }
 
 /// The running agent's input for a goal request, checked under the agents lock: a web tab's
-/// (`attended: false`) change never reaches a run with computer tools. Get always passes.
+/// (`attended: false`) or an unflagged change never reaches a run with computer tools; only the
+/// window's (`attended: true`) does. Get always passes.
 fn running_goal_input(
     state: &AppState,
     session_id: &str,
@@ -71,7 +72,7 @@ fn running_goal_input(
     if !matches!(request, GoalRequest::Get) {
         crate::message_queue::refuse_unattended_into_computer_run(
             session_id,
-            crate::turn_origin::Origin::from_unattended(attended == Some(false)),
+            crate::turn_origin::goal_origin(attended),
         )?;
     }
     Ok(Some(agent.input.clone()))
@@ -989,11 +990,10 @@ mod command_tests {
             assert!(refused.starts_with("Not delivered"), "{refused}");
         }
         assert!(rx.try_recv().is_err(), "nothing reached the agent");
-        for attended in [None, Some(true)] {
-            assert!(running_goal_input(&state, &task, &set, attended).unwrap().is_some());
-        }
+        assert!(running_goal_input(&state, &task, &set, None).unwrap_err().starts_with("Not delivered"), "a missing flag is unattended");
+        assert!(running_goal_input(&state, &task, &set, Some(true)).unwrap().is_some());
         assert!(running_goal_input(&state, &task, &GoalRequest::Get, Some(false)).unwrap().is_some());
-        let input = running_goal_input(&state, &task, &set, None).unwrap().unwrap();
+        let input = running_goal_input(&state, &task, &set, Some(true)).unwrap().unwrap();
         let (reply, _) = oneshot::channel();
         input.send(RunInput::Goal { request: set, reply }).unwrap();
         assert!(matches!(rx.try_recv(), Ok(RunInput::Goal { request: GoalRequest::Set { .. }, .. })));

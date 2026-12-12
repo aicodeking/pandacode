@@ -41,9 +41,8 @@ struct Slot {
 const MAX_AREAS: usize = 5_000;
 /// (session, app) pairs remembered; the least recently used goes first. ~3-4 MB each at most.
 pub(super) const MAX_SEEN: usize = 16;
-/// An entry unused this long is let go (a backstop for a run whose host outlives it; a run's
-/// end forgets its session through `Hold`): well past the think time between an agent's
-/// actions. Its refs then answer `Unknown ref`. The observer thread sweeps at least every
+/// An entry unused this long is let go: well past the think time between an agent's actions
+/// and turns (refs and diffs carry across a session's turns until then). Its refs then answer `Unknown ref`. The observer thread sweeps at least every
 /// `IDLE / 2` while any entry is kept (`settle::observer_loop`).
 pub(super) const IDLE: Duration = Duration::from_secs(10 * 60);
 
@@ -145,40 +144,6 @@ fn sweep_kept(map: &mut Option<Map>, now: Instant) -> bool {
     })
 }
 
-/// Forgets every app's state of `session`.
-fn forget_session(session: &str) {
-    if let Some(map) = map().as_mut() {
-        map.retain(|(owner, _), _| owner != session);
-    }
-}
-
-/// Live computer tool hosts per session ([`hold`]).
-static HOLDS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-
-/// Held by a run's computer tool host: when a session's last one drops (its run ended), the
-/// session's refs and trees are forgotten.
-pub struct Hold(String);
-
-pub fn hold(session: &str) -> Hold {
-    *HOLDS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).entry(session.to_string()).or_default() += 1;
-    Hold(session.to_string())
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        let last = {
-            let mut holds = HOLDS.lock().unwrap_or_else(|p| p.into_inner());
-            let holds = holds.get_or_insert_with(HashMap::new);
-            let count = holds.entry(self.0.clone()).or_default();
-            *count = count.saturating_sub(1);
-            *count == 0 && holds.remove(&self.0).is_some()
-        };
-        if last {
-            forget_session(&self.0);
-        }
-    }
-}
-
 /// Forgets every session's state.
 pub(super) fn forget_all() {
     map().take();
@@ -213,18 +178,17 @@ mod tests {
     }
 
     #[test]
-    fn a_run_ending_forgets_only_its_session() {
-        let (ended, other) = ("seen-test-ended", "seen-test-other");
-        let (first, second) = (hold(ended), hold(ended));
-        with_new(ended, "app", |_| ());
-        with_new(ended, "app2", |_| ());
-        with_new(other, "app", |_| ());
-        drop(first);
-        assert!(with(ended, "app", false, |_| ()).is_some(), "another run of the session still holds it");
-        drop(second);
-        assert!(with(ended, "app", false, |_| ()).is_none(), "run over: forgotten");
-        assert!(with(ended, "app2", false, |_| ()).is_none(), "every app of the session");
-        assert!(with(other, "app", false, |_| ()).is_some(), "another session's kept");
+    fn a_sessions_state_outlives_its_run_until_idle() {
+        let (mut map, t0) = (Some(Map::new()), Instant::now());
+        let key = ("seen-test-turns".to_string(), "app".to_string());
+        let slot = slot_in(map.as_mut().unwrap(), key.clone(), MAX_SEEN, t0);
+        slot.seen.lock().unwrap().last_partial = true;
+        drop(slot); // the run's host and its handler are gone
+        assert!(sweep_kept(&mut map, t0 + IDLE / 2), "next turn: still kept");
+        let next = map.as_ref().unwrap().get(&key).cloned().expect("same entry, refs intact");
+        assert!(next.seen.lock().unwrap().last_partial);
+        assert!(!sweep_kept(&mut map, t0 + IDLE), "idle past the window: let go");
+        assert!(!map.unwrap().contains_key(&key));
     }
 
     #[test]

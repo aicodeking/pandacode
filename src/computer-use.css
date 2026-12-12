@@ -12,7 +12,7 @@
 /* Descriptions here are warnings and hints (Screen Recording's relaunch note, the Safety cautions): they wrap instead of truncating. */
 .computer-settings .setting-row small{white-space:normal;overflow:visible;text-overflow:clip}
 .computer-activity{margin-top:12px}
-.computer-app-scope{height:18px;margin-left:6px;vertical-align:1px}
+.computer-app-scope{height:18px;margin-inline-start:6px;vertical-align:1px}
 .computer-activity-row>div{align-items:center}
 .computer-activity-text{display:flex;flex-direction:column;min-width:0}
 .computer-activity-text>strong{white-space:normal;overflow-wrap:anywhere}
@@ -46,23 +46,24 @@ dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(
 .computer-approval-stop-row{margin:12px 0 0}
 .computer-approval-access{display:flex;align-items:flex-start;gap:6px;margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 .computer-approval-access[hidden]{display:none}
-.computer-approval-grant{flex:none;align-self:center;margin-left:auto}
+.computer-approval-grant{flex:none;align-self:center;margin-inline-start:auto}
 .computer-approval-paused,.computer-apps-paused{margin:10px 0 0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
 .computer-apps-paused{margin:0 0 8px}
 .computer-approval-access>.computer-permission-icon{margin-top:3px}
 .computer-approval-actions{flex-wrap:wrap;justify-content:flex-end}
 /* The widest scope sits apart on the left, quiet, so it is never the reflex click. */
-dialog.computer-approval .computer-approval-always{margin-right:auto;background:transparent;border-color:transparent;box-shadow:none;color:var(--muted)}
+dialog.computer-approval .computer-approval-always{margin-inline-end:auto;background:transparent;border-color:transparent;box-shadow:none;color:var(--muted)}
 dialog.computer-approval .computer-approval-always:not(:disabled):hover{background:var(--ds-row-hover);color:var(--text)}
 /* --scrim already carries the light and dark tones; only the blur goes. */
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:none;-webkit-backdrop-filter:none}}
 
-/* Handoff panel and busy chip sit at z-index 89, under .dialog-scrim (90), so a shared modal dims them. */
+/* Handoff panel and busy chip sit at z-index 79: under .dialog-scrim (90), so a shared modal dims them, and under the
+   composer popovers (.floating-menu 80, .file-mention-menu 85) that open over where they dock. */
 /* Handoff panel: non-modal (no backdrop). computer-handoff.ts sets left/bottom and the --handoff-max-* limits so it docks
    at the bottom left of the conversation above the composer (never over the send button), or at the foot of Settings'
    section list, where it is a chip until opened. */
 /* The dialog never scrolls (its glass is an absolute child and would scroll away): the body inside it does. */
-dialog.computer-handoff{position:fixed;inset:auto auto 16px 16px;margin:0;z-index:89;isolation:isolate;box-sizing:border-box;padding:0;
+dialog.computer-handoff{position:fixed;inset:auto auto 16px 16px;margin:0;z-index:79;isolation:isolate;box-sizing:border-box;padding:0;
   width:min(400px,var(--handoff-max-w,calc(100vw - 32px)));max-height:var(--handoff-max-h,60vh);overflow:hidden;flex-direction:column}
 /* Beats motion.css's `html[data-theme] dialog` padding: the body pads itself, inside the scroll. */
 html[data-theme] dialog.computer-handoff{padding:0}
@@ -101,7 +102,7 @@ dialog.computer-handoff[data-chip]>:not(.computer-handoff-chip,.computer-approva
 @media(forced-colors:active){.computer-approval-glass{background:Canvas;border:1px solid CanvasText}}
 /* Busy chip (computer-busy.ts): an agent is driving an app. Docked bottom right of the conversation, above the composer
    (the handoff docks bottom left); in Settings at the foot of the section list. computer-busy.ts sets the position. Same glass and dot as the handoff chip. */
-.computer-busy{position:fixed;right:16px;bottom:16px;z-index:89;isolation:isolate;display:flex;align-items:center;gap:8px;
+.computer-busy{position:fixed;right:16px;bottom:16px;z-index:79;isolation:isolate;display:flex;align-items:center;gap:8px;
   max-width:var(--busy-max-w,min(360px,calc(100vw - 32px)));min-height:var(--control);padding:0 4px 0 12px;border-radius:var(--radius-full);
   font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--weight-regular);color:var(--text);white-space:nowrap}
 .computer-busy[hidden]{display:none}
