@@ -3239,6 +3239,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'get_run_script_preview': result = null; break;
     case 'get_terminal_preferences': result = {}; break;
     case 'start_run_script_terminal':
+    case 'start_muse_login_terminal':
     case 'start_harness_terminal': case 'start_terminal': {
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
       window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;

@@ -100,7 +100,7 @@ export class TerminalPanel {
       terminalId: () => tab.controller?.terminalId ?? null,
     };
   }
-  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string): Promise<{ tab: Tab; started: boolean } | undefined> {
+  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string, signIn = false): Promise<{ tab: Tab; started: boolean } | undefined> {
     if (!this.context) throw new Error('Open a project before starting a terminal.');
     this.cancelClose();
     const key = this.key;
@@ -128,8 +128,8 @@ export class TerminalPanel {
     const id = `terminal-tab-${crypto.randomUUID()}`;
     host.id = id; host.setAttribute('role', 'tabpanel'); host.setAttribute('aria-labelledby', `${id}-label`);
     host.textContent = 'Starting terminal…'; this.host.append(host);
-    const tab: Tab = { id, title: runScript ? 'Run' : harness ? `${harness.provider} console` : `Terminal ${++group.sequence}`, label: this.label,
-      context: { ...this.context, ...(harness ? { harness } : {}), ...(runScript ? { runScript: true, runRequestId: requestId } : {}) }, host, removed: false, ready: Promise.resolve() };
+    const tab: Tab = { id, title: signIn ? 'Sign in' : runScript ? 'Run' : harness ? `${harness.provider} console` : `Terminal ${++group.sequence}`, label: this.label,
+      context: { ...this.context, ...(harness ? { harness } : {}), ...(runScript ? { runScript: true, runRequestId: requestId } : {}), ...(signIn ? { signIn: true } : {}) }, host, removed: false, ready: Promise.resolve() };
     group.tabs.push(tab); group.active = id; group.open = true; this.paint();
     const owner = group;
     ++this.starting;

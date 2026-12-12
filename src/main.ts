@@ -1520,7 +1520,7 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
   const owner = project();
   terminalPanel.select(workspaceContext(task), owner ? projectTitle(owner) : task.title);
-  await terminalPanel.runCommand(command);
+  await terminalPanel.add(undefined, false, undefined, true);
   notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {

@@ -9759,6 +9759,24 @@ async fn start_checked_harness_terminal(
 }
 
 #[tauri::command]
+async fn start_muse_login_terminal(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String> {
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
+        return Err("PandaCode is shutting down.".into());
+    }
+    {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        check_pandaos_install_run(&store, &store.session(&session_id)?)?;
+    }
+    task_controls::start_muse_login_terminal(app, state, session_id, cols, rows).await
+}
+
+#[tauri::command]
 async fn start_terminal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -10674,6 +10692,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         task_controls::export_debug_bundle,
         task_controls::save_debug_bundle,
         start_checked_harness_terminal,
+        start_muse_login_terminal,
         list_projects,
         add_project,
         remove_project,
