@@ -205,7 +205,7 @@ scene. The focused tile is the full thread and the others update live.
 <table>
   <tr>
     <td width="62%" valign="top"><img src="docs/screenshots/streaming.webp" alt="A live turn card with a reply still streaming and a running timer, over an aurora scene beside the action dock" width="100%"><br><sub><b>Live replies.</b> Responses stream in as Markdown, under the step the agent is on.</sub></td>
-    <td width="38%" valign="top"><img src="docs/screenshots/model-picker.webp" alt="The searchable model picker with harnesses on the left, Claude Code's models with context sizes, and an effort control" width="100%"><br><sub><b>Any harness, any model.</b> Switch per task, with context size and reasoning effort.</sub></td>
+    <td width="38%" valign="top"><img src="docs/screenshots/model-picker.webp" alt="Searchable model picker with a horizontal provider strip above Claude Code models and context sizes. Claude Sonnet 5 is checked and effort is set to Default." width="100%"><br><sub><b>Any harness, any model.</b> Switch per task, with context size and reasoning effort.</sub></td>
   </tr>
 </table>
 

@@ -57,7 +57,7 @@ test('launcher offers harness and model selection without opening the workspace'
   await page.goto('/?view=launcher');
   await page.getByRole('button', {name:'Choose harness and model'}).click();
   await expect(page.getByRole('dialog', {name:'Harness and model'})).toBeVisible();
-  await expect(page.getByRole('combobox', { name: 'Search harnesses and models'})).toBeFocused();
+  await expect(page.getByRole('combobox', { name: 'Search models and harnesses' })).toBeFocused();
   await expect(page.locator('html')).not.toHaveAttribute('data-overlay-hidden', 'true');
   expect(page.url()).toContain('view=launcher');
 });
@@ -272,7 +272,7 @@ test('launcher discovers full model names on demand and launches the chosen harn
   const claude = page.getByRole('option',{name:'Claude Code · Claude Sonnet 5',exact:true});
   await expect(claude).toBeVisible();
   await expect(page.getByRole('option',{name:'Antigravity · Default',exact:true})).toHaveCount(0);
-  await page.getByRole('combobox', { name: 'Search harnesses and models'}).fill('Claude Sonnet 5');
+  await page.getByRole('combobox', { name: 'Search models and harnesses' }).fill('Claude Sonnet 5');
   await claude.click();
   await expect(page.getByRole('dialog',{name:'Harness and model'})).toHaveCount(0);
   await expect(page.locator('.launcher-agent')).toContainText('Claude Sonnet 5');
@@ -394,13 +394,16 @@ test('launcher model picker fits the minimum window and Escape only closes the p
   const picker = page.getByRole('dialog',{name:'Harness and model'});
   await page.getByRole('tab',{name:'Claude Code',exact:true}).click();
   await expect(page.getByRole('option',{name:'Claude Code · Claude Sonnet 5',exact:true})).toBeAttached();
+  await expect(picker).toHaveAttribute('data-placement', 'below');
+  await expect(picker).toHaveAttribute('data-popover-state', 'open');
+  const anchor = (await trigger.boundingBox())!;
   const rect = await picker.boundingBox();
   expect(rect).not.toBeNull();
   expect(rect!.x).toBeGreaterThanOrEqual(0);
-  expect(rect!.y).toBeGreaterThanOrEqual(0);
+  expect(rect!.y).toBeGreaterThanOrEqual(anchor.y + anchor.height);
   expect(rect!.x + rect!.width).toBeLessThanOrEqual(490);
   expect(rect!.y + rect!.height).toBeLessThanOrEqual(410);
-  await page.getByRole('combobox', { name: 'Search harnesses and models'}).fill('GLM Coding Plan');
+  await page.getByRole('combobox', { name: 'Search models and harnesses' }).fill('GLM Coding Plan');
   const glm = page.locator('.model-menu-option[data-provider="glm"][data-model="glm-5.3"]');
   await expect(glm).toBeInViewport();
   await expect(glm.locator('.provider-logo')).toHaveCount(1);
@@ -409,7 +412,7 @@ test('launcher model picker fits the minimum window and Escape only closes the p
   await page.screenshot({path:'/private/tmp/pandacode-overlay-check/model-picker.png'});
   // The first Escape clears the search, the second closes the picker.
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('combobox', { name: 'Search harnesses and models'})).toHaveValue('');
+  await expect(page.getByRole('combobox', { name: 'Search models and harnesses' })).toHaveValue('');
   await expect(picker).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(picker).toHaveCount(0);

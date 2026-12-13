@@ -640,7 +640,7 @@ test.describe('Local Models', () => {
     await page.locator('#model-picker-trigger').click();
     const picker = composerPicker(page);
     await picker.getByRole('tab', { name: /^Local Models/ }).click();
-    const search = picker.getByRole('combobox', { name: 'Search harnesses and models' });
+    const search = picker.getByRole('combobox', { name: 'Search models and harnesses' });
     await search.fill('needle');
     const input = (await search.elementHandle())!;
     const list = picker.getByRole('listbox', { name: 'Models' });

@@ -112,10 +112,16 @@ const draftTaskId = async (page: Page, clock = false): Promise<string> => {
 const openTaskProject = (page: Page) => page.locator('#welcome-project').or(page.locator('.task-item.selected .task-project')).first();
 const modelTrigger = (page: Page) => page.getByRole('button', { name: /^Model: / });
 const modelPicker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
-const reasoningGroup = (page: Page) => modelPicker(page).getByRole('radiogroup', { name: 'Effort', exact: true });
-const effortRadio = (page: Page, name: string) => reasoningGroup(page).getByRole('radio', { name, exact: true });
-/** The checked effort segment. */
-const reasoningLabel = (page: Page) => reasoningGroup(page).locator('[aria-checked="true"]');
+const effortButton = (page: Page) => modelPicker(page).locator('.model-menu-setting[data-setting="effort"]');
+const reasoningLabel = (page: Page) => effortButton(page).locator('strong');
+const effortChoices = (page: Page) => modelPicker(page).locator('.model-menu-choices[data-kind="effort"]');
+const effortOption = (page: Page, name: string) => effortChoices(page).getByRole('option', { name, exact: true });
+async function chooseEffortByKey(page: Page, key: 'Home' | 'End' | 'ArrowUp') {
+  await effortButton(page).press('Enter');
+  await expect(effortChoices(page).getByRole('option', { selected: true })).toBeFocused();
+  await page.keyboard.press(key);
+  await page.keyboard.press('Enter');
+}
 const savedEffort = (page: Page, sessionId?: string) => page.evaluate(async sessionId => {
   const { invoke } = await import((window as any).__pandacodePreviewUrl);
   const id = sessionId ?? document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? document.querySelector<HTMLElement>('.task-item.selected')?.dataset.id;
@@ -155,9 +161,9 @@ async function captureEffortPresentation(page: Page): Promise<void> {
   await expect(modelPicker(page)).toHaveAttribute('data-popover-state', 'open');
   // Let the menu's short entrance settle before recording what is on screen.
   await expect.poll(() => modelPicker(page).evaluate(element => element.getAnimations().length)).toBe(0);
-  await reasoningLabel(page).focus();
+  await effortButton(page).focus();
   await page.evaluate(() => {
-    const selectors = ['.model-menu', '.model-menu-list', '.model-menu-option[aria-current="true"]', '.model-menu-settings', '.model-menu-effort', '.model-menu-rail', '#prompt', '#model-picker-trigger', '#breadcrumb button'];
+    const selectors = ['.model-menu', '.model-menu-list', '.model-menu-option[aria-current="true"]', '.model-menu-settings', '.model-menu-setting[data-setting="effort"]', '.model-menu-rail', '#prompt', '#model-picker-trigger', '#breadcrumb button'];
     const nodes = selectors.map(selector => document.querySelector<HTMLElement>(selector)!);
     const list = document.querySelector<HTMLElement>('.model-menu-list')!;
     list.scrollTop = Math.min(40, list.scrollHeight - list.clientHeight);
@@ -545,7 +551,7 @@ test('defaults to dark mode and remembers explicit light and dark preferences af
   await expect(page.locator('.provider-logo[data-provider="codex"]').first()).toHaveCSS('filter', 'invert(1)');
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  await expect(menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true })).toBeFocused();
+  await expect(menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true })).toBeFocused();
   await page.screenshot({ path: '/private/tmp/pandacode-dark-models.png', animations: 'disabled' });
   await page.keyboard.press('Escape');
   await toggle.focus();
@@ -650,7 +656,7 @@ test('loads full model names, searches names or IDs, and saves the harness invoc
   const trigger = page.getByRole('button', { name: /^Model: / });
   await trigger.click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await expect(picker.getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true })).toHaveAttribute('data-model', 'sonnet');
   await expect(trigger).toHaveText('Claude Sonnet 5');
   expect(await page.evaluate(() => (window as any).__catalogPrompt === document.querySelector('#prompt'))).toBe(true);
@@ -675,37 +681,38 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await modelTrigger(page).click();
   const settings = modelPicker(page).locator('.model-menu-settings');
   await expect(settings).toBeVisible();
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'Low', 'High']);
   await expect(reasoningLabel(page)).toHaveText('Default');
-  // A dot marks the model's reported default; the hint line explains the level.
-  await expect(reasoningGroup(page).locator('[data-model-default]')).toHaveText('Low');
-  await expect(settings.locator('.model-menu-effort-hint')).toHaveText("Use the harness's saved setting. Reported model default: Low.");
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'Low', 'High']);
+  await expect(effortChoices(page).locator('[data-model-default]')).toHaveText('Low');
+  await expect(effortOption(page, 'Default')).toHaveAccessibleDescription("Use the harness's saved setting. Reported model default: Low.");
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   await expect(settings).not.toContainText('Claude Sonnet');
   // The context window is shown under the composer and beside each model, not in the footer.
   await expect(settings).not.toContainText(/context/i);
   await expect(modelPicker(page).getByRole('option', { name: 'Claude Code · Claude Opus 5', exact: true })).toContainText(/1M/i);
   await page.setViewportSize({ width: 860, height: 600 });
-  await expect(effortRadio(page, 'High')).toBeInViewport();
+  await expect(effortOption(page, 'High')).toBeInViewport();
   const compactBounds = (await modelPicker(page).boundingBox())!;
   expect(compactBounds.x).toBeGreaterThanOrEqual(12);
   expect(compactBounds.y).toBeGreaterThanOrEqual(12);
   expect(compactBounds.x + compactBounds.width).toBeLessThanOrEqual(848);
   expect(compactBounds.y + compactBounds.height).toBeLessThanOrEqual(588);
   await page.setViewportSize({ width: 1440, height: 940 });
+  await expect(modelPicker(page)).toHaveCSS('width', '336px');
   await expect(modelPicker(page)).toHaveCSS('max-height', '440px');
-  await effortRadio(page, 'High').click();
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await expect(reasoningLabel(page)).toHaveText('High');
   await expect(modelPicker(page)).toBeVisible();
-  await expect(effortRadio(page, 'High')).toBeEnabled();
+  await expect(effortButton(page)).toBeEnabled();
   await expect(modelTrigger(page)).toContainText('High');
   await expect(prompt(page)).toHaveValue('Keep this draft while choosing reasoning effort');
-  await effortRadio(page, 'High').press('ArrowLeft');
+  await chooseEffortByKey(page, 'ArrowUp');
   await expect.poll(() => savedEffort(page)).toBe('low');
-  await expect(effortRadio(page, 'Low')).toBeFocused();
+  await expect(effortButton(page)).toBeFocused();
   await expect(modelPicker(page).locator('.model-menu-option:focus')).toHaveCount(0);
-  await effortRadio(page, 'Low').press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
@@ -719,7 +726,7 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await expect(modelTrigger(page)).toContainText('High');
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('High');
-  await reasoningLabel(page).press('Home');
+  await chooseEffortByKey(page, 'Home');
   await expect.poll(() => savedEffort(page)).toBeNull();
   await expect(reasoningLabel(page)).toHaveText('Default');
   await expect(modelPicker(page)).toBeVisible();
@@ -727,30 +734,30 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await expect(prompt(page)).toHaveValue('Keep this draft while choosing reasoning effort');
 });
 
-test('the effort thumb sits under the chosen segment in the raised thumb fill', async ({ page }) => {
+test('the effort disclosure reflects the choice and only the selected option carries a check', async ({ page }) => {
   await page.evaluate(async () => {
     const { openModelPicker } = await import('/src/model-picker.ts');
-    (window as any).__colorEffortSaves = [];
-    (window as any).__closeColorEffortPicker = openModelPicker({
+    (window as any).__checkedEffortSaves = [];
+    (window as any).__closeCheckedEffortPicker = openModelPicker({
       anchor: document.querySelector<HTMLElement>('#model-picker-trigger')!,
       providers: [{ id: 'claude', name: 'Claude Code', installed: true, path: '/sample/bin/claude', version: 'Sample', models: [{ id: 'sonnet', name: 'Claude Sonnet', description: '', defaultReasoningEffort: 'low', reasoningEfforts: ['Low', 'Medium', 'High', 'Max'].map(name => ({ id: name.toLowerCase(), name, description: '' })) }] }],
       current: { provider: 'claude', model: 'sonnet', reasoningEffort: null }, canSwitchProvider: false,
-      onSelect: async () => {}, onEffortSelect: async effort => { (window as any).__colorEffortSaves.push(effort); },
+      onSelect: async () => {}, onEffortSelect: async effort => { (window as any).__checkedEffortSaves.push(effort); },
     });
   });
-  const thumb = reasoningGroup(page).locator('.segment-thumb');
-  const fill = await thumb.evaluate(element => { const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--ds-thumb)'; element.append(probe); const color = getComputedStyle(probe).backgroundColor; probe.remove(); return color; });
-  await expect(thumb).toHaveCSS('background-color', fill);
+  await effortButton(page).click();
   for (const name of ['Medium', 'Max']) {
-    await effortRadio(page, name).click();
+    await effortOption(page, name).click();
     await expect(reasoningLabel(page)).toHaveText(name);
-    await expect.poll(async () => {
-      const [a, b] = [await thumb.boundingBox(), await effortRadio(page, name).boundingBox()];
-      return Math.round(Math.abs(a!.x - b!.x) + Math.abs(a!.width - b!.width));
-    }).toBeLessThanOrEqual(1);
+    await expect(effortButton(page)).toHaveAttribute('aria-expanded', 'false');
+    await effortButton(page).click();
+    const selected = effortChoices(page).getByRole('option', { selected: true });
+    await expect(selected).toHaveText(name);
+    await expect(selected.locator('svg')).toBeVisible();
+    await expect(effortChoices(page).getByRole('option', { selected: false }).locator('svg')).toHaveCount(0);
   }
-  expect(await page.evaluate(() => (window as any).__colorEffortSaves)).toEqual(['medium', 'max']);
-  await page.evaluate(() => (window as any).__closeColorEffortPicker());
+  expect(await page.evaluate(() => (window as any).__checkedEffortSaves)).toEqual(['medium', 'max']);
+  await page.evaluate(() => (window as any).__closeCheckedEffortPicker());
 });
 
 test('keeps the reasoning menu stationary during delayed effort saves', async ({ page }) => {
@@ -765,17 +772,17 @@ test('keeps the reasoning menu stationary during delayed effort saves', async ({
       (window as any).__pandacodeHoldEffort = true;
       delete (window as any).__pandacodeReleaseEffort;
     });
-    await reasoningLabel(page).press(key);
+    await chooseEffortByKey(page, key);
     await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
-    await expect(reasoningLabel(page)).toBeDisabled();
+    await expect(effortButton(page)).toBeDisabled();
     await expect(reasoningLabel(page)).toHaveText(name);
     await expect(modelPicker(page).locator('.model-menu-option:not(:disabled)')).toHaveCount(0);
     await expectEffortPresentationUnchanged(page);
     await page.evaluate(() => { (window as any).__pandacodeHoldEffort = false; (window as any).__pandacodeReleaseEffort(); });
     await expect.poll(() => savedEffort(page)).toBe(effort);
-    await expect(reasoningLabel(page)).toBeEnabled();
+    await expect(effortButton(page)).toBeEnabled();
     await expect(reasoningLabel(page)).toHaveText(name);
-    await expect(reasoningLabel(page)).toBeFocused();
+    await expect(effortButton(page)).toBeFocused();
     await expectEffortPresentationUnchanged(page);
   }
   await expect(prompt(page)).toHaveValue('Keep this draft while adjusting effort');
@@ -813,7 +820,8 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await modelPicker(page).getByRole('tab', { name: 'Claude Code', exact: true }).click();
   await modelPicker(page).getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true }).click();
   await modelTrigger(page).click();
-  await effortRadio(page, 'High').click();
+  await effortButton(page).click();
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.keyboard.press('Escape');
   await prompt(page).fill('Use this repository with the same reasoning preference');
@@ -827,8 +835,10 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await expect.poll(() => savedEffort(page)).toBeNull();
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('Default');
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'High', 'Max']);
-  await reasoningLabel(page).press('End');
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'High', 'Max']);
+  await page.keyboard.press('Escape');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('max');
   await modelPicker(page).getByRole('tab', { name: 'Codex', exact: true }).click();
   await modelPicker(page).getByRole('option', { name: 'Codex · GPT-6-Astra', exact: true }).click();
@@ -838,13 +848,14 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await expect(prompt(page)).toHaveValue('Use this repository with the same reasoning preference');
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('Default');
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'Low', 'Medium', 'High']);
-  await effortRadio(page, 'High').click();
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'Low', 'Medium', 'High']);
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
-  await effortRadio(page, 'High').press('ArrowLeft');
+  await chooseEffortByKey(page, 'ArrowUp');
   await expect.poll(() => savedEffort(page)).toBe('medium');
   await expect(reasoningLabel(page)).toHaveText('Medium');
-  await expect(effortRadio(page, 'Medium')).toBeFocused();
+  await expect(effortButton(page)).toBeFocused();
 });
 
 test('keeps task selection and drafts intact when a reasoning save finishes after navigation', async ({ page }) => {
@@ -852,9 +863,9 @@ test('keeps task selection and drafts intact when a reasoning save finishes afte
   await prompt(page).fill('Original task draft');
   await page.evaluate(() => { (window as any).__pandacodeHoldEffort = true; });
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
-  await expect(reasoningLabel(page)).toBeDisabled();
+  await expect(effortButton(page)).toBeDisabled();
   await expect(reasoningLabel(page)).toHaveText('High');
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-2');
@@ -873,7 +884,7 @@ test('preserves composer focus and selection when a reasoning save finishes afte
   await installReasoningPreview(page);
   await page.evaluate(() => { (window as any).__pandacodeHoldEffort = true; });
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
   await page.locator('.task-item[data-id="session-2"]').click();
   await page.locator('.task-item[data-id="session-1"]').click();
@@ -890,13 +901,13 @@ test('preserves composer focus and selection when a reasoning save finishes afte
 test('keeps the previous reasoning choice when saving a new effort fails', async ({ page }) => {
   await installReasoningPreview(page);
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.evaluate(() => { (window as any).__pandacodeFailEffort = true; });
-  await reasoningLabel(page).press('Home');
+  await chooseEffortByKey(page, 'Home');
   await expect(modelPicker(page).getByRole('alert')).toContainText('could not save reasoning effort');
   await expect(reasoningLabel(page)).toHaveText('High');
-  await expect(reasoningLabel(page)).toBeEnabled();
+  await expect(effortButton(page)).toBeEnabled();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await expect(modelTrigger(page)).toContainText('High');
   await page.keyboard.press('Escape');
@@ -911,7 +922,7 @@ test('hides unsupported reasoning and context metadata without inventing values'
   await modelPicker(page).getByRole('combobox').fill('K3');
   await modelPicker(page).getByRole('option', { name: 'Kimi Code · K3', exact: true }).click();
   await modelTrigger(page).click();
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).locator('.model-menu-settings')).toBeHidden();
   await page.keyboard.press('Escape');
   await page.locator('.task-item[data-id="session-1"]').click();
@@ -919,7 +930,7 @@ test('hides unsupported reasoning and context metadata without inventing values'
   await modelPicker(page).getByRole('combobox').fill('custom-without-metadata');
   await modelPicker(page).getByRole('option', { name: 'Use "custom-without-metadata" with Claude Code', exact: true }).click();
   await modelTrigger(page).click();
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).locator('.model-menu-settings')).toBeHidden();
   await page.keyboard.press('Escape');
   await page.evaluate(async () => {
@@ -934,9 +945,10 @@ test('hides unsupported reasoning and context metadata without inventing values'
     });
   });
   // A saved level the catalog no longer reports stays visible as chosen; nothing is invented beside it.
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'retired-effort']);
   await expect(reasoningLabel(page)).toHaveText('retired-effort');
-  await reasoningLabel(page).click();
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'retired-effort']);
+  await effortChoices(page).getByRole('option', { selected: true }).click();
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__unsupportedEffortSaves)).toEqual([]);
   await expect(modelPicker(page)).toBeVisible();
@@ -965,7 +977,7 @@ test('disables a harness whose model catalog failed and explains why on hover', 
   await page.evaluate(() => { (window as any).__catalogAvailable = true; });
   await trigger.click();
   await expect(picker.getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true })).toBeEnabled();
-  await expect(picker.locator('[data-tip]')).toHaveCount(0);
+  await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toHaveAttribute('data-tip', 'Claude Code');
 });
 
 test('keeps the active option and search focus when refreshed metadata removes the active model', async ({ page }) => {
@@ -984,11 +996,13 @@ test('keeps the active option and search focus when refreshed metadata removes t
   await expect(search).toBeFocused();
   await page.keyboard.press('ArrowDown');
   const legacy = picker.getByRole('option', { name: 'Claude Code · Legacy model', exact: true });
-  await expect(legacy).toHaveAttribute('aria-selected', 'true');
+  await expect(legacy).toHaveAttribute('aria-selected', 'false');
   await expect(search).toHaveAttribute('aria-activedescendant', (await legacy.getAttribute('id'))!);
   await page.evaluate(() => (window as any).__resolveFocusCatalog([]));
   await expect(legacy).toHaveCount(0);
-  await expect(picker.getByRole('option', { name: 'Claude Code · Default', exact: true })).toHaveAttribute('aria-selected', 'true');
+  const fallback = picker.getByRole('option', { name: 'Claude Code · Default', exact: true });
+  await expect(fallback).toHaveAttribute('aria-selected', 'true');
+  await expect(search).toHaveAttribute('aria-activedescendant', (await fallback.getAttribute('id'))!);
   await expect(search).toBeFocused();
   await page.evaluate(() => (window as any).__closeFocusPicker());
 });
@@ -1004,10 +1018,10 @@ test('restores search focus when refreshed metadata removes the focused reasonin
       loadModels: () => new Promise(resolve => { (window as any).__resolveEffortFocusCatalog = resolve; }),
     });
   });
-  await reasoningLabel(page).focus();
-  await expect(reasoningLabel(page)).toBeFocused();
+  await effortButton(page).focus();
+  await expect(effortButton(page)).toBeFocused();
   await page.evaluate(() => (window as any).__resolveEffortFocusCatalog([{ id: 'sonnet', name: 'Claude Sonnet', description: '' }]));
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).getByRole('combobox')).toBeFocused();
   await page.evaluate(() => (window as any).__closeEffortFocusPicker());
 });
@@ -1059,7 +1073,7 @@ for (const outcome of ['resolve', 'reject'] as const) {
     await expect(trigger).toHaveText('Current harness model');
     await expect(picker.getByRole('option', { name: 'Claude Code · Current harness model', exact: true })).toBeVisible();
     await expect(picker.getByRole('option', { name: 'Claude Code · Stale harness model', exact: true })).toHaveCount(0);
-    await expect(picker.locator('[data-tip]')).toHaveCount(0);
+    await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toHaveAttribute('data-tip', 'Claude Code');
     expect(await requestCount()).toBe(2);
   });
 }
@@ -1221,7 +1235,7 @@ test('finds and selects projects beyond the first hundred filter options', async
 test('menus open with a brief settle, close at once and stay usable', async ({ page }) => {
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await expect(menu).toHaveAttribute('data-popover-state', 'open');
   // Any entrance is short and never blocks input: the search takes focus right away.
   expect(await menu.evaluate(element => Math.max(0, ...element.getAnimations().map(animation => Number(animation.effect?.getComputedTiming().endTime ?? 0))))).toBeLessThan(300);
@@ -1241,7 +1255,7 @@ test('rapidly reopens menus without leaving interactive or retained closing pane
   for (let i = 0; i < 5; i++) {
     await trigger.click();
     await expect(menu).toHaveCount(1);
-    await expect(menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true })).toBeFocused();
+    await expect(menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
     await expect(trigger).toBeFocused();
@@ -1409,7 +1423,7 @@ test('starts new tasks with Full access and preserves deliberate permissions acr
     }
     await modelTrigger(page).click();
     await modelPicker(page).getByRole('tab', { name: selection.provider, exact: true }).click();
-    await modelPicker(page).getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('approval-preserved-model');
+    await modelPicker(page).getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('approval-preserved-model');
     await modelPicker(page).getByRole('option', { name: `Use "approval-preserved-model" with ${selection.provider}`, exact: true }).click();
     await expect.poll(() => savedSelection(page)).toEqual({ provider: selection.id, model: 'approval-preserved-model' });
     await expect(trigger).toHaveText(selection.label);
@@ -1580,7 +1594,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   await prompt(page).fill('Keep my draft as the system appearance changes');
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await search.fill('opus');
   await page.evaluate(async () => {
     const { initializeNativeAppearance } = await import('/src/appearance.ts');
@@ -1631,7 +1645,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: true });
   expect((await calls()).length).toBe(gatedCallCount);
   await page.evaluate(() => (window as any).__pandacodeAppearance.pending.shift().reply({ platform: 'macos', material: 'liquidGlass' }));
-  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true, solidSurfaces: false }]);
+  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true, solidSurfaces: false, translucent: false }]);
   expect((await calls()).length).toBe(gatedCallCount + 1);
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.materials)).not.toContain('liquidGlass');
@@ -1648,7 +1662,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   ] });
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: false });
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'vibrancy');
-  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true, solidSurfaces: false });
+  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true, solidSurfaces: false, translucent: false });
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.maxActive)).toBe(1);
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
   await expect(prompt(page)).toHaveValue('Keep my draft as the system appearance changes');
@@ -2597,7 +2611,7 @@ test('renaming and changing a model do not make an old response active', async (
   await page.getByRole('button', { name: /^Model: / }).click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await picker.getByRole('tab', { name: 'Codex', exact: true }).click();
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('review-old-response');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('review-old-response');
   await picker.getByRole('option', { name: 'Use "review-old-response" with Codex', exact: true }).click();
   await expect(picker).not.toBeVisible();
   await expect(page.getByRole('button', { name: /^Model: / })).toHaveText('review-old-response');
@@ -2802,7 +2816,7 @@ test('changes the empty task project while keeping its draft, harness, model, an
   await page.getByRole('button', { name: /^Model: / }).click();
   const modelPicker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await modelPicker.getByRole('tab', { name: 'Kimi Code', exact: true }).click();
-  await modelPicker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('project-switch-model');
+  await modelPicker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('project-switch-model');
   await modelPicker.getByRole('option', { name: 'Use \"project-switch-model" with Kimi Code', exact: true }).click();
   await expect.poll(() => savedSelection(page)).toEqual({ provider: 'kimi', model: 'project-switch-model' });
   await expect(page.getByRole('complementary', { name: 'Project inspector' })).toBeVisible();
@@ -3073,7 +3087,7 @@ test('chooses a harness and custom model inline without losing the draft, stream
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await expect(picker).toBeVisible();
   await picker.getByRole('tab', { name: 'Kimi Code', exact: true }).click();
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('kimi-test-model');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('kimi-test-model');
   await picker.getByRole('option', { name: 'Use "kimi-test-model" with Kimi Code', exact: true }).click();
   await expect(picker).not.toBeVisible();
   await expect(page.locator('#composer .provider-logo[data-provider="kimi"]')).toBeVisible();
@@ -3117,8 +3131,8 @@ test('retains a completed conversation and model when switching fixture tasks', 
   await prompt(page).fill('Remember this completed preview message');
   await page.getByRole('button', { name: /^Model: / }).click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('review-model');
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).press('Enter');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('review-model');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).press('Enter');
   await expect(picker).not.toBeVisible();
   await expect(prompt(page)).toBeFocused();
   await expect(page.getByRole('button', { name: /^Model: / })).toHaveText('review-model');

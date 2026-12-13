@@ -445,13 +445,14 @@ test('provider connections expose all harnesses and real GLM model names', async
   await page.goto('/');
   await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
   await page.getByRole('button', { name: /^Model: / }).click();
-  await expect(page.getByText('OpenCode', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('GLM Coding Plan', { exact: true }).first()).toBeVisible();
-  await expect(page.getByRole('dialog', { name: 'Harness and model', exact: true })).not.toContainText('Antigravity'); // not installed in the preview
-  await expect(page.getByText('Grok Build', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('MiMo Token Plan', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('GitHub Copilot CLI', { exact: true }).first()).toBeVisible();
-  await page.getByText('GLM Coding Plan', { exact: true }).first().click();
+  const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+  for (const name of ['OpenCode', 'GLM Coding Plan', 'Grok Build', 'MiMo Token Plan', 'GitHub Copilot CLI']) {
+    const tab = picker.getByRole('tab', { name, exact: true });
+    await tab.click();
+    await expect(tab.getByText(name, { exact: true })).toBeVisible();
+  }
+  await expect(picker).not.toContainText('Antigravity'); // not installed in the preview
+  await showHarness(page, 'glm');
   await expect(page.getByText('GLM-5.3', { exact: true }).first()).toBeVisible();
 });
 
@@ -510,9 +511,9 @@ test('GitHub Copilot CLI has CLI sign-in guidance, a path override, Default mode
   await showHarness(page, 'github-copilot');
   const copilot = picker.locator('.model-menu-option[data-provider="github-copilot"][data-model="default"]');
   await expect(copilot).toContainText('Default');
-  await page.getByRole('combobox', { name: 'Search harnesses and models' }).fill('custom-copilot-model');
+  await page.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('custom-copilot-model');
   await expect(picker.locator('.model-menu-option[data-provider="github-copilot"][data-model="custom-copilot-model"]')).toHaveCount(0);
-  await page.getByRole('combobox', { name: 'Search harnesses and models' }).fill('');
+  await page.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('');
   await showHarness(page, 'github-copilot');
   await expect(copilot).toBeVisible();
   await copilot.click();
@@ -548,7 +549,7 @@ test('Devin CLI lists its models with their own thinking levels, Devin modes, an
   await page.keyboard.press('Escape');
 
   const model = page.getByRole('button', { name: /^Model: / });
-  const search = page.getByRole('combobox', { name: 'Search harnesses and models' });
+  const search = page.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   const group = picker;
   await model.click();
@@ -567,13 +568,19 @@ test('Devin CLI lists its models with their own thinking levels, Devin modes, an
 
   // Each model carries its own thinking levels.
   await model.click();
-  const effort = picker.getByRole('radiogroup', { name: 'Effort' }).getByRole('radio');
-  await expect(effort).toHaveCount(6);
+  const checkEffort = async (name: string, count: number) => {
+    const button = picker.getByRole('button', { name: `Effort for ${name}, Default`, exact: true });
+    await button.click();
+    const list = picker.getByRole('listbox', { name: `Effort for ${name}`, exact: true });
+    await expect(list.getByRole('option')).toHaveCount(count);
+    await button.click();
+  };
+  await checkEffort('Claude Opus 5.5', 6);
   await search.fill('glm');
   await expect(group.locator('.model-menu-option[data-model="glm-5-2"]')).toHaveAttribute('title', 'Text only');
   await group.locator('.model-menu-option[data-model="glm-5-2"]').click();
   await model.click();
-  await expect(effort).toHaveCount(4);
+  await checkEffort('GLM-5.2 High', 4);
   await page.keyboard.press('Escape');
 
   await page.getByRole('button', { name: 'Settings', exact: true }).click();

@@ -323,7 +323,7 @@ test.describe('bot conversation', () => {
     await expect(page.locator('#stream-region .bot-working')).toBeVisible();
     await page.getByRole('button', { name: /^Model: / }).click();
     const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-    await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('next-model');
+    await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('next-model');
     await picker.getByRole('option', { name: /^Use "next-model" with / }).click();
     const badge = page.locator('#breadcrumb .bot-next-model');
     await expect(badge).toHaveText('After this turn');

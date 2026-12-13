@@ -30,17 +30,18 @@ test('an open model picker enables speed tiers after a live correction switches 
   await page.addInitScript(() => { localStorage.setItem('pandacode.model.claude', 'opus'); });
   const draft = await heldCorrection(page);
   const menu = page.locator('.model-menu');
-  const speedGroup = menu.locator('.model-menu-effort[data-kind="speed"]');
-  await expect(speedGroup).toHaveCount(0);
+  const speed = menu.locator('.model-menu-setting[data-setting="speed"]');
+  await expect(speed).toHaveCount(0);
 
   await page.evaluate(() => (window as BootWindow).__releaseConfigure!());
   await expect(page.locator('#model-picker-trigger [data-logo]')).toHaveAttribute('data-logo', 'claude');
   await expect(page.locator('#model-picker-trigger [data-model-label]')).toHaveText('Claude Opus 5');
-  await expect(speedGroup).toBeVisible();
+  await expect(speed).toBeVisible();
 
-  const fast = speedGroup.getByRole('radio', { name: 'Fast', exact: true });
-  await fast.click();
-  await expect(fast).toHaveAttribute('aria-checked', 'true');
+  await speed.click();
+  await menu.getByRole('option', { name: 'Fast', exact: true }).click();
+  await expect(speed).toHaveAccessibleName('Speed for Claude Opus 5, Fast');
+  await expect(speed).toBeEnabled();
   const savedTier = await page.evaluate(async id => {
     const preview = await import('/src/preview.ts');
     const task = await preview.invoke('get_task', { sessionId: id }) as { codexSettings?: { serviceTier?: string | null } };
@@ -120,8 +121,8 @@ async function heldSecondCorrection(page: Page, secondProviders: string[]): Prom
     { sessionId: draft, provider: 'claude' }, { sessionId: draft, provider: secondProviders[0] },
   ]);
   await expect(page.locator('#model-picker-trigger [data-logo]')).toHaveAttribute('data-logo', 'claude');
-  await expect(menu.locator('.model-menu-effort[data-kind="effort"]')).toBeVisible();
-  await expect(menu.locator('.model-menu-effort[data-kind="speed"]')).toBeVisible();
+  await expect(menu.locator('.model-menu-setting[data-setting="effort"]')).toBeVisible();
+  await expect(menu.locator('.model-menu-setting[data-setting="speed"]')).toBeVisible();
   return draft;
 }
 
@@ -129,7 +130,8 @@ test('reasoning effort waits for an in-flight provisional correction instead of 
   test.setTimeout(60_000);
   const draft = await heldSecondCorrection(page, ['codex']);
   const menu = page.locator('.model-menu');
-  const high = menu.locator('.model-menu-effort[data-kind="effort"]').getByRole('radio', { name: 'High', exact: true });
+  await menu.locator('.model-menu-setting[data-setting="effort"]').click();
+  const high = menu.getByRole('option', { name: 'High', exact: true });
   await expect(high).toBeEnabled();
   await high.click();
   await expect(menu).toHaveAttribute('aria-busy', 'true');
@@ -138,7 +140,7 @@ test('reasoning effort waits for an in-flight provisional correction instead of 
   await page.evaluate(() => (window as BootWindow).__releaseConfigure!());
   await expect(menu).toHaveAttribute('aria-busy', 'false');
   await expect(page.locator('#model-picker-trigger [data-logo]')).toHaveAttribute('data-logo', 'codex');
-  await expect(high).toHaveAttribute('aria-checked', 'true');
+  await expect(menu.locator('.model-menu-setting[data-setting="effort"]')).toHaveAccessibleName('Effort for GPT-6-Astra, High');
   expect(await page.evaluate(() => (window as BootWindow).__effortCalls ?? [])).toEqual([{ sessionId: draft, reasoningEffort: 'high' }]);
   const saved = await page.evaluate(async id => {
     const task = await (await import('/src/preview.ts')).invoke('get_task', { sessionId: id }) as { provider: string; model: string; reasoningEffort: string | null };
@@ -151,7 +153,8 @@ test('speed tier waits for an in-flight provisional correction and re-checks the
   test.setTimeout(60_000);
   const draft = await heldSecondCorrection(page, ['cursor']);
   const menu = page.locator('.model-menu');
-  const fast = menu.locator('.model-menu-effort[data-kind="speed"]').getByRole('radio', { name: 'Fast', exact: true });
+  await menu.locator('.model-menu-setting[data-setting="speed"]').click();
+  const fast = menu.getByRole('option', { name: 'Fast', exact: true });
   await expect(fast).toBeEnabled();
   await fast.click();
   await expect(menu).toHaveAttribute('aria-busy', 'true');

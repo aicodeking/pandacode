@@ -6,6 +6,9 @@ declare global {
     __agentTeams: {
       providerGates?: Partial<Record<ProviderId, Promise<void>>>;
       providerReleases?: Partial<Record<ProviderId, () => void>>;
+      profileGate?: Promise<void>;
+      profileRequested?: boolean;
+      releaseProfiles?: () => void;
     };
   }
 }
@@ -29,6 +32,10 @@ async function install(page: Page, url = '/', includeRetiredModel = false): Prom
     expect(source).toMatch(marker);
     await route.fulfill({ response, body: source.replace(marker, `async function invoke(command, args) {
       (window.__agentTeams ??= { calls: [] }).calls.push({ command, args: structuredClone(args) });
+      if (command === 'architect_profiles' && window.__agentTeams.profileGate) {
+        window.__agentTeams.profileRequested = true;
+        await window.__agentTeams.profileGate;
+      }
       if (command === 'list_provider_models') await (window.__agentTeams.providerGates?.[args.provider] ?? window.__agentTeams.modelGate);
       if (command === 'architect_configure') {
         await window.__agentTeams.configureGate;
@@ -289,15 +296,95 @@ test('the classic team setup switch brings back Architect & workers', async ({ p
   await expect(page.getByRole('button', { name: 'Team: off', exact: true })).toBeVisible();
 });
 
+async function expectModelsOnly(page: Page): Promise<void> {
+  const menu = picker(page);
+  const search = menu.getByRole('combobox');
+  await expect(search).toBeFocused();
+  await expect(search).not.toHaveAccessibleName(/team/i);
+  await expect(menu.locator('[data-view="teams"], [data-team]')).toHaveCount(0);
+  await expect(menu.getByRole('tab', { selected: true })).toBeVisible();
+  await expect(menu.getByRole('button', { name: /^All models/ })).toBeVisible();
+  // Local offers no arbitrary custom IDs that could also match this query.
+  await menu.locator('[data-view="h:local"]').click();
+  await search.fill('Ship crew');
+  await expect(menu.locator('.model-menu-team')).toHaveCount(0);
+  await expect(menu.locator('.model-menu-option[data-available="true"]')).toHaveCount(0);
+  await search.press('Escape');
+  await search.press('Escape');
+  await expect(menu).toBeHidden();
+}
+
+test('Classic gates saved teams and search without changing the active roster', async ({ page }) => {
+  await install(page, '/?teams');
+  await modelButton(page).click();
+  await expectModelsOnly(page);
+  await teamTrigger(page).click();
+  await expect(teamItem(page, 'Ship crew')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await openAgents(page);
+  const classic = settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true });
+  await classic.check();
+  await closeSettings(page);
+  await modelButton(page).click();
+  const menu = picker(page);
+  const search = menu.getByRole('combobox');
+  await expect(menu.getByRole('button', { name: /^Teams/ })).toBeVisible();
+  await expect(search).toHaveAccessibleName(/teams/i);
+  await menu.locator('[data-view="h:local"]').click();
+  await search.fill('Ship crew');
+  const crew = menu.getByRole('option', { name: 'Agent team · Ship crew' });
+  await expect(crew).toContainText('3 workers');
+  await search.press('Enter');
+  await expect(teamTrigger(page)).toHaveAccessibleName('Ship crew: on');
+  expect((await calls(page, 'architect_configure')).at(-1).args.config.workers).toHaveLength(3);
+
+  await openAgents(page);
+  await classic.uncheck();
+  await closeSettings(page);
+  const before = await calls(page, 'architect_configure');
+  await modelButton(page).click();
+  await expect(menu.getByText('Set per worker')).toBeVisible();
+  await expect(menu.getByRole('option', { selected: true })).toHaveCount(0);
+  await expectModelsOnly(page);
+  await expect(modelButton(page)).toContainText('Ship crew');
+  await expect(teamTrigger(page)).toHaveAccessibleName('Ship crew: on');
+  expect(await calls(page, 'architect_configure')).toEqual(before);
+
+  await modelButton(page).click();
+  await menu.locator('.model-menu-option[data-available="true"]').first().click();
+  await expect(teamTrigger(page)).toHaveAccessibleName('Team: off');
+  expect((await calls(page, 'architect_configure')).at(-1).args.config).toBeNull();
+});
+
+test('late profiles cannot restore Teams after Classic is turned off', async ({ page }) => {
+  await install(page, '/?teams');
+  await openAgents(page);
+  await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
+  await closeSettings(page);
+  await page.evaluate(() => {
+    const state = window.__agentTeams;
+    state.profileGate = new Promise(resolve => { state.releaseProfiles = resolve; });
+  });
+  await modelButton(page).click();
+  await expect.poll(() => page.evaluate(() => window.__agentTeams.profileRequested)).toBe(true);
+  await page.evaluate(() => {
+    localStorage.setItem('pandacode.teamClassic', 'false');
+    window.__agentTeams.releaseProfiles!();
+  });
+  await expectModelsOnly(page);
+});
+
 test('a named agent team is a choice in the model picker and lists only its models', async ({ page }) => {
   await install(page);
   await openAgents(page);
+  await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
   const { lead, other } = await createTeam(page, 'Reviewers');
   await expect(settings(page).getByRole('listitem').filter({ hasText: 'Reviewers' })).toContainText(`2 models · led by ${lead}`);
   await closeSettings(page);
 
   await modelButton(page).click();
-  await picker(page).getByRole('tab', { name: /^Teams/ }).click();
+  await picker(page).getByRole('button', { name: /^Teams/ }).click();
   const team = picker(page).getByRole('option', { name: 'Agent team · Reviewers', exact: true });
   await expect(team).toBeVisible();
   await team.click();
@@ -320,9 +407,10 @@ test('a named agent team is a choice in the model picker and lists only its mode
 
   // The picker marks the team, not the lead's plain model, as current.
   await modelButton(page).click();
-  await expect(picker(page).getByRole('option', { name: 'Agent team · Reviewers', exact: true })).toHaveAttribute('aria-current', 'true');
-  await expect(picker(page).locator('[aria-current="true"]')).toHaveCount(1);
+  await expect(team).toHaveAttribute('aria-selected', 'true');
+  await expect(picker(page).getByRole('option', { selected: true })).toHaveCount(1);
   // A plain model leaves the team for a single agent.
+  await picker(page).locator('.model-menu-back button').click();
   await picker(page).getByRole('tab', { name: 'Claude Code', exact: true }).click();
   await picker(page).locator('.model-menu-option:not(.model-menu-team):not([disabled])').first().click();
   await expect(picker(page)).toBeHidden();
@@ -332,7 +420,7 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(modelButton(page)).not.toContainText('Reviewers');
   // No team in the Team menu removes an agent team too.
   await modelButton(page).click();
-  await picker(page).getByRole('tab', { name: /^Teams/ }).click();
+  await picker(page).getByRole('button', { name: /^Teams/ }).click();
   await picker(page).getByRole('option', { name: 'Agent team · Reviewers', exact: true }).click();
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Reviewers: on');
   await page.locator('#team-trigger').click();
@@ -342,7 +430,7 @@ test('a named agent team is a choice in the model picker and lists only its mode
   await expect(modelButton(page)).not.toContainText('Reviewers');
   // A team kind replaces the named team with an automatic one.
   await modelButton(page).click();
-  await picker(page).getByRole('tab', { name: /^Teams/ }).click();
+  await picker(page).getByRole('button', { name: /^Teams/ }).click();
   await picker(page).getByRole('option', { name: 'Agent team · Reviewers', exact: true }).click();
   await expect(page.locator('#team-trigger')).toHaveAccessibleName('Reviewers: on');
   await page.locator('#team-trigger').click();
@@ -376,12 +464,13 @@ test('agent teams can be renamed, rechosen and deleted, and need a name and a mo
   const row = settings(page).getByRole('listitem').filter({ hasText: 'Shipping crew' });
   await expect(row).toContainText('1 model · led by');
   expect((await calls(page, 'architect_save_profile')).at(-1).args.setup.config.workers).toHaveLength(1);
+  await settings(page).getByRole('checkbox', { name: 'Classic team setup', exact: true }).check();
   await settings(page).getByRole('button', { name: 'Delete Shipping crew', exact: true }).click();
   await expect(row).toBeHidden();
   expect((await calls(page, 'architect_profiles'))).not.toHaveLength(0);
   await closeSettings(page);
   await modelButton(page).click();
-  await expect(picker(page).getByRole('button', { name: /^Agent team/ })).toHaveCount(0);
+  await expectModelsOnly(page);
 });
 
 test('an agent team sets the lead effort apart from its workers', async ({ page }) => {

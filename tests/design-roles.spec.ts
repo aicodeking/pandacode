@@ -45,10 +45,11 @@ test('design role: typography follows the tokens at 160 percent', async ({ page 
   const picker = await openModelPicker(page);
   const harness = picker.getByRole('tab', { name: 'Claude Code', exact: true });
   await expect(harness).toHaveAttribute('aria-selected', 'true');
-  await expectRole(harness.locator('.model-menu-tab-label'), 'body', '--weight-medium');
-  const effort = picker.getByRole('radiogroup', { name: 'Effort', exact: true }).getByRole('radio');
+  await expectRole(harness.locator('.model-menu-tab-label'), 'body');
+  await picker.getByRole('button', { name: /^Effort for / }).click();
+  const effort = picker.locator('.model-menu-choices').getByRole('option');
   await expect(effort.first()).toBeVisible({ timeout: 30_000 });
-  for (const segment of await effort.all()) await expectRole(segment, 'body');
+  for (const option of await effort.all()) await expectRole(option, 'body');
 
   const inspectorLabel = page.locator('#inspector .inspector-tab-button.selected .inspector-tab-label');
   await expectRole(inspectorLabel, 'body', '', false, { leading: '--control' });
@@ -67,6 +68,7 @@ test('design role: typography follows the tokens at 160 percent', async ({ page 
 
 test('design role: weights follow the kind of text at default scale', async ({ page }) => {
   test.setTimeout(120_000);
+  await page.addInitScript(() => localStorage.setItem('pandacode.teamClassic', 'true'));
   await openWorkspace(page, '/?sections&teams');
   await expect(page.locator('html')).toHaveCSS('--ui-scale', '1');
   await expectRole(page.locator('.section-count:visible').first(), 'meta');
@@ -100,13 +102,10 @@ test('design role: weights follow the kind of text at default scale', async ({ p
   await expect(rename).toBeHidden();
   const picker = await openModelPicker(page);
   await expectToken(picker.locator('.model-menu-option:not(.model-menu-current) .model-menu-name').first(), 'fontWeight', '--weight-regular');
-  const teams = picker.getByRole('tab', { name: /^Teams, \d/ });
-  const modelCount = teams.locator('.model-menu-count');
-  for (const selected of ['false', 'true']) {
-    if (selected === 'true') await teams.click();
-    await expect(teams).toHaveAttribute('aria-selected', selected);
-    await expectRole(modelCount, 'caption');
-  }
+  const teams = picker.getByRole('button', { name: /^Teams\b/ });
+  await teams.click();
+  await expectRole(picker.locator('.model-menu-back > span'), 'meta');
+  await expectRole(picker.locator('.model-menu-meta-count').first(), 'meta');
 
   await page.goto('/?ds', { waitUntil: 'domcontentloaded' });
   const gallery = page.locator('.ds-gallery');
