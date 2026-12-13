@@ -362,7 +362,7 @@ export function createGithub(host: GithubHost) {
     const body = form.querySelector<HTMLTextAreaElement>('#pr-body')!.value;
     const base = form.querySelector<HTMLSelectElement>('#pr-base')!.value;
     try {
-      const saved = await host.call<Session>('github_create_pull_request', { sessionId: form.dataset.sessionId, title, body, base });
+      const saved = await host.call<Session>('github_create_pull_request', { sessionId: form.dataset.sessionId, title, body, base, attended: true });
       host.upsert(saved); host.closeModal(); host.changed();
       host.notify(saved.pullRequest ? `Pull request #${saved.pullRequest.number} opened` : 'Pull request opened');
       if (saved.pullRequest) host.showPull(saved);

@@ -211,6 +211,12 @@ pub fn installed_bundle(query: &str) -> Option<(String, String)> {
 pub fn launch_until(bundle: &str, hidden: bool, stopped: &dyn Fn() -> Option<&'static str>) -> Result<App, String> {
     let mut command = Command::new("/usr/bin/open");
     command.args(if hidden { &["-g", "-j", "-b"][..] } else { &["-g", "-b"][..] }).arg(bundle);
+    open_until(command, bundle, stopped)?;
+    wait_running(|| find_exact(bundle), Instant::now() + RUNNING_CAP, stopped, std::thread::sleep).ok_or_else(|| format!("{bundle} did not start within 10 seconds."))?
+}
+
+/// Runs `open` until it exits, its cap, or a stop (which kills it: not done for its reason).
+fn open_until(command: Command, bundle: &str, stopped: &dyn Fn() -> Option<&'static str>) -> Result<(), String> {
     let running = || stopped().map_or(Ok(()), |why| Err(why.to_string()));
     let output = crate::workspace::run_process_with_input_until(command, "open", 64 * 1024, Instant::now() + OPEN_CAP, None, &running);
     if let Some(why) = stopped() {
@@ -220,7 +226,7 @@ pub fn launch_until(bundle: &str, hidden: bool, stopped: &dyn Fn() -> Option<&'s
     if !output.status.success() {
         return Err(format!("Could not launch {bundle}: {}", String::from_utf8_lossy(&output.stderr.bytes).trim()));
     }
-    wait_running(|| find_exact(bundle), Instant::now() + RUNNING_CAP, stopped, std::thread::sleep).ok_or_else(|| format!("{bundle} did not start within 10 seconds."))?
+    Ok(())
 }
 
 /// `launch_until` that only its caps stop (the eval runner).
@@ -410,7 +416,7 @@ fn still_ours(now: isize, ours: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick, targetable_accessory, wait_running, App, NSApplicationActivationPolicy};
+    use super::{open_until, pick, targetable_accessory, wait_running, App, NSApplicationActivationPolicy};
 
     fn named(name: &str, bundle_id: &str) -> App {
         App { name: name.into(), bundle_id: bundle_id.into(), pid: 1, active: false, hidden: false }
@@ -428,6 +434,23 @@ mod tests {
         assert_eq!(found, Some(Ok(7)));
         let past = std::time::Instant::now();
         assert_eq!(wait_running(|| None::<i32>, past, &|| None, |_| panic!("past the deadline: no sleep")), None);
+    }
+
+    #[test]
+    fn a_stop_while_open_runs_kills_it_and_is_not_done() {
+        // The guard is asked once before the spawn, then on each wait poll: it says stop
+        // from its second call on, so only a kill can end a child that would run 30 s.
+        let calls = std::cell::Cell::new(0);
+        let stopped = || {
+            calls.set(calls.get() + 1);
+            (calls.get() >= 2).then_some("stopped by the user.")
+        };
+        let mut child = std::process::Command::new("/bin/sleep");
+        child.arg("30");
+        let started = std::time::Instant::now();
+        assert_eq!(open_until(child, "com.example.app", &stopped), Err("Not done: stopped by the user.".to_string()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(25), "the child was killed, not waited out");
+        assert!(calls.get() >= 3, "a poll during the run and the check after it saw the stop");
     }
 
     #[test]

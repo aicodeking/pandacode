@@ -40,10 +40,17 @@ Computer use on the host Mac (off by default; see
   any spawn step fails or PandaCode can't find its own executable, the process does not
   start, and is never started unisolated. While computer use is on, isolation is forced,
   whatever the setting says, for every agent run nobody at this Mac started (schedules,
-  bots, Connect, web access tabs, agent tools) and for terminals and harness consoles a web
-  tab or paired device opens; such a caller also can't type into a terminal opened at the
-  Mac. Those agents in `~/Documents`, `~/Desktop` or `~/Downloads` are then blocked by
-  macOS. PandaCode's own short agent calls outside a run (commit message drafts,
+  bots, Connect, web access tabs, agent tools), for terminals and harness consoles a web
+  tab or paired device opens, for the checks, run script and Git or Jujutsu changes (stage,
+  commit, push, branch switch, worktree create and merge, pull request) a web tab or paired
+  device starts, and for the automatic checks after an unattended run; such a caller also
+  can't type into a terminal opened at the Mac. Those in `~/Documents`, `~/Desktop` or
+  `~/Downloads` are then blocked by macOS. Known limits: PandaCode's own background Git and
+  Jujutsu reads (status, diff after any run) and the window's own Run, Git and Jujutsu
+  buttons follow only Isolate agents, so hooks or filters an agent wrote into the repository
+  can run with PandaCode's grants unless Isolate agents is on; a terminal opened remotely
+  while computer use was off stays unisolated (remote typing into it is refused once
+  computer use is on). PandaCode's own short agent calls outside a run (commit message drafts,
   catalogs, probes) are not isolated. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
   projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It

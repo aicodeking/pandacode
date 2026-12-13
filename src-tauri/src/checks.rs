@@ -198,6 +198,23 @@ mod tests {
         assert_eq!(plain.get_args().collect::<Vec<_>>(), ["test", "--silent"]);
     }
 
+    /// While computer use is on, an unattended check (a web tab's, Connect's, after an
+    /// unattended run) is isolated whatever Isolate agents says; an attended one is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unattended_check_is_isolated_while_computer_use_is_on() {
+        let temp = Scratch::new("forced");
+        let root = temp.path();
+        fs::write(root.join("package.json"), r#"{"scripts":{"test":"vitest run"}}"#).unwrap();
+        let found = plan(root).unwrap();
+        crate::disclaim::set_computer_use(Some(true));
+        let unattended = crate::disclaim::launching_as(true, || command(root, &found));
+        let attended = crate::disclaim::launching_as(false, || command(root, &found));
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(unattended.unwrap().get_args().next(), Some(std::ffi::OsStr::new(crate::disclaim::FLAG)));
+        assert_eq!(attended.unwrap().get_program(), "npm");
+    }
+
     #[test]
     fn a_failing_check_carries_a_bounded_tail_and_a_passing_one_nothing() {
         let temp = Scratch::new("run");

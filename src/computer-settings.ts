@@ -18,6 +18,8 @@ export type ComputerStatus = {
   isolateAgents?: boolean;
   /** Isolation applies to agents started now (native: the setting is on, independent of computer use). */
   isolationActive?: boolean;
+  /** Computer use is on (macOS): runs not started at this Mac launch isolated (native `disclaim::forced`). */
+  forcedIsolation?: boolean;
   /** The user stopped computer actions since it was last turned on: "Always allow" entries ask again until then. */
   stoppedSince?: boolean;
   /** The organization turned computer use off (native `managed`): `enabled` is false and the switch is locked. */
@@ -96,7 +98,7 @@ function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: re
     ? `<p class="settings-embed-error computer-settings-file-error" role="note">${escape(status.settingsError)} Until then computer use stays off and agents stay isolated.</p>` : '';
   return `<div class="settings-group">
       ${fileError}
-      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small><span class="sr-only">${escape(ABOUT)}</span></div>${sw('computer-enabled', 'Enable computer use', status.enabled)}${infoMark(ABOUT, 'About Computer use')}</div>
+      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small>${status.managed ? '' : '<small class="computer-forced-isolation">While it’s on, runs not started at this Mac run isolated and can’t open Documents, Desktop or Downloads.</small>'}<span class="sr-only">${escape(ABOUT)}</span></div>${sw('computer-enabled', 'Enable computer use', status.enabled)}${infoMark(ABOUT, 'About Computer use')}</div>
       ${hotkeyRow(status.hotkey, status.enabled)}
     </div>
     <h3 class="settings-heading" id="computer-permissions-heading" tabindex="-1">Permissions</h3>

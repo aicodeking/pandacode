@@ -26,7 +26,7 @@
 
 /* Approval prompt: its own modal dialog, transparent like #dialog; the sheet is a child behind the content,
    never a backdrop-filter or transform on the dialog itself. The sheet matches the real modal surface, `.dialog-plate`
-   as styles.css finally paints it: solid --panel, no border, deep soft shadow from the --glass-shadow-* tokens (keep the two in step). */
+   as styles.css finally paints it: solid --panel, no border, and the plate's own deep soft shadow, which styles.css gives both. */
 dialog.computer-approval{isolation:isolate;width:min(540px,calc(100vw - 32px));overflow:hidden;flex-direction:column}
 /* Like the handoff: the dialog never scrolls (the glass, absolute against it, would scroll away), the body inside it does. */
 html[data-theme] dialog.computer-approval{padding:0}
@@ -35,8 +35,7 @@ dialog.computer-approval[open]{display:flex}
 /* A long app name wraps to two lines instead of losing its end to the shared heading's one-line ellipsis. */
 #computer-approval-title{white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden}
 dialog.computer-approval::backdrop{background:var(--scrim);backdrop-filter:blur(5px) saturate(1.05);-webkit-backdrop-filter:blur(5px) saturate(1.05)}
-.computer-approval-glass{position:absolute;inset:0;z-index:-1;pointer-events:none;box-sizing:border-box;border:1px solid transparent;border-radius:inherit;background:var(--panel);
-  box-shadow:0 40px 100px -30px var(--glass-shadow-deep),0 16px 36px -20px var(--glass-shadow-near)}
+.computer-approval-glass{position:absolute;inset:0;z-index:-1;pointer-events:none;box-sizing:border-box;border:1px solid transparent;border-radius:inherit;background:var(--panel)}
 /* Time left to answer: quiet, tabular so the digits do not jitter as they tick. */
 .computer-countdown{margin:0 0 8px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);font-variant-numeric:tabular-nums}
 .computer-approval-note{margin:0;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}

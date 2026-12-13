@@ -965,6 +965,19 @@ mod tests {
         assert!(!isolated(true), "outside a test override computer use reads off");
         assert!(refused("gone".into()).contains("did not start it: gone"));
     }
+    /// A run's agent command and the warm spare it may adopt are both built inside the run's
+    /// `disclaim::launching` scope, so an unattended run is isolated either way.
+    #[test]
+    fn a_run_keys_its_spare_and_builds_its_command_inside_its_launch_scope() {
+        let providers = include_str!("../providers.rs");
+        let start = providers.find("fn run_inner_with").expect("run_inner_with");
+        let body = &providers[start..start + providers[start..].find("\n}\n").unwrap()];
+        for build in ["warm::take_for_run(", "provider_command("] {
+            let at = body.find(build).unwrap_or_else(|| panic!("{build}"));
+            let line = &body[body[..at].rfind('\n').unwrap()..at];
+            assert!(line.contains("crate::disclaim::launching(&config.session_id, ||"), "{build} is built outside the launch scope: {line}");
+        }
+    }
     #[test]
     fn windows_external_paths_remove_only_safe_namespace_prefixes() {
         for (extended, ordinary) in [

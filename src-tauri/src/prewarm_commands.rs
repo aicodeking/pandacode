@@ -42,11 +42,13 @@ pub(crate) async fn prewarm_claude(
         let (app, sid) = (app.clone(), session_id.clone());
         blocking(move || {
             let state = app.state::<AppState>();
+            // The switch is read before the store lock (never the settings lock inside it).
+            let computer_on = computer::switches().enabled;
             let Some((config, design_bot_mode, cloud)) = ({
                 let store = state.store.lock().map_err(|e| e.to_string())?;
                 // Read with the held store (`transport::is_cloud` would lock it again), and only
                 // with computer use on. Off or unreadable counts as cloud: no computer tools.
-                let cloud = !computer::settings().enabled || cloud_agents::load(&store, &sid).map_or(true, |cloud| cloud.is_some());
+                let cloud = !computer_on || cloud_agents::load(&store, &sid).map_or(true, |cloud| cloud.is_some());
                 prewarm_launch_inputs(&store, &sid)?.map(|(config, mode)| (config, mode, cloud))
             }) else {
                 return Ok(None);

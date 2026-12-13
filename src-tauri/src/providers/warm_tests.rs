@@ -734,6 +734,35 @@ async fn take_for_run_retires_the_spare_when_a_skill_is_attached() {
     discard(&config.session_id);
 }
 
+/// A spare keyed outside any launch scope (`isolated: false`) is never adopted by an
+/// unattended run while computer use is on: that run must start isolated. An attended run
+/// adopts the same spare.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_unattended_run_never_adopts_a_spare_keyed_unisolated_while_computer_use_is_on() {
+    let _serial = super::super::concurrent_process_tests::process_test_lock().lock().await;
+    let mut config = crate::providers::tests::config("claude");
+    config.session_id = format!("warm-forced-{}", uuid::Uuid::new_v4());
+    let park = |config: &RunConfig| {
+        let mut command = Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let spare_key = key(config, &[]);
+        pool().spares.insert(config.session_id.clone(), Spare { key: spare_key, child, group: ProcessGroup::register(None), server: None, connection: None, born: std::time::Instant::now(), touched: std::time::Instant::now() });
+    };
+    crate::disclaim::set_computer_use(Some(true));
+    park(&config);
+    let unattended = crate::disclaim::launching_as(true, || take_for_run(&config, None));
+    let refused_left_idle = waiting(&config.session_id);
+    park(&config);
+    let attended = crate::disclaim::launching_as(false, || take_for_run(&config, None));
+    crate::disclaim::set_computer_use(None);
+    discard(&config.session_id);
+    assert!(unattended.is_none(), "an unattended run starts cold and isolated");
+    assert!(!refused_left_idle, "the unisolated spare is retired, never handed to a later run");
+    attended.expect("an attended run adopts the same spare").child.kill().await.unwrap();
+}
+
 #[test]
 fn editing_a_project_config_file_changes_the_warm_launch_key() {
     let root = std::env::temp_dir().join(format!("pandacode-warm-config-{}", uuid::Uuid::new_v4()));

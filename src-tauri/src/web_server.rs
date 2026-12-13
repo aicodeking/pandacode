@@ -2330,8 +2330,17 @@ const WEB_TURN_COMMANDS: &[&str] = &[
 /// terminal that holds PandaCode's grants (`terminal::start_as`, `write_from`, `task_controls::start_harness_terminal_as`).
 const WEB_TERMINAL_COMMANDS: &[&str] = &["start_terminal", "start_harness_terminal", "write_terminal"];
 
+/// Commands that run programs the checkout names (its check, the run script, Git hooks and
+/// filters, Jujutsu's signing and fsmonitor) are unattended from a tab too (`attended: false`):
+/// while computer use is on they run isolated or not at all (`lib.rs`'s `blocking_as`).
+const WEB_CHECKOUT_COMMANDS: &[&str] = &[
+    "run_turn_checks", "start_run_script_terminal", "git_stage", "git_commit", "git_push", "git_switch_branch",
+    "jj_describe", "jj_new", "jj_commit", "create_worktree", "attach_worktree", "recreate_worktree", "merge_worktree",
+    "github_create_pull_request",
+];
+
 fn forced_unattended(command: &str) -> bool {
-    WEB_TURN_COMMANDS.contains(&command) || WEB_TERMINAL_COMMANDS.contains(&command)
+    [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS].iter().any(|list| list.contains(&command))
 }
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
@@ -3447,6 +3456,22 @@ mod tests {
             assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
         }
         assert!(web_args("resize_terminal", serde_json::json!({})).get("attended").is_none(), "other commands keep their args");
+    }
+
+    #[test]
+    fn web_checkout_commands_are_forced_unattended() {
+        let lib = include_str!("lib.rs");
+        for command in WEB_CHECKOUT_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "sessionId": "s", "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
+            // The handler reads the flag and builds its command inside an unattended scope.
+            let start = lib.find(&format!("async fn {command}(")).unwrap_or_else(|| panic!("{command}"));
+            let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
+            assert!(body.contains("attended: Option<bool>"), "{command}");
+            assert!(body.contains("blocking_as(") || body.contains("stage_files(") || body.contains("switch_branch("), "{command}");
+        }
     }
 
     #[test]

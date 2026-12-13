@@ -466,10 +466,12 @@ function refusalOf(tool: Tool): Refusal {
   return isDeniedOutput(tool.status, tool.output) ? 'Denied' : 'Blocked';
 }
 
+/** A handoff's own outcome (tool-trace-computer.ts HANDOFF_OUTCOMES), which reads the same whatever the call's status. */
+const HANDOFF_OUTCOME = /^(?:You couldn’t finish|No answer yet|Stopped)\b/;
 /** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a
  *  refusal. A computer tool's row (computerActRow) may already lead with its own outcome (traceOf passes it `settled`). */
 function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal): string {
-  if (refusal) return settled && verb.startsWith(refusal) ? verb : blockedVerb(failedVerb(verb), refusal);
+  if (refusal) return settled && (verb.startsWith(refusal) || refusal === 'Not done' && HANDOFF_OUTCOME.test(verb)) ? verb : blockedVerb(failedVerb(verb), refusal);
   return failed && !settled ? failedVerb(verb) : verb;
 }
 

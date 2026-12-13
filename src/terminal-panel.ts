@@ -84,7 +84,7 @@ export class TerminalPanel {
     const controller = tab.controller;
     if (!controller || controller.exited) throw new Error('The terminal could not be started.');
     this.focus();
-    await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r` });
+    await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r`, attended: true });
   }
   minimize(): void {
     this.cancelClose(); const group = this.group(); if (group) group.open = false;

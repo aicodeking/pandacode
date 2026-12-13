@@ -75,7 +75,8 @@ export async function afterRun(sessionId: string, context: ChecksContext): Promi
   const stale = () => !enabled() || !idle(context) || (manualSends.get(sessionId) ?? 0) !== sends;
   let report: CheckReport;
   try {
-    report = await context.call<CheckReport>('run_turn_checks', { sessionId });
+    // The window's own call: native code still isolates the checks after an unattended run.
+    report = await context.call<CheckReport>('run_turn_checks', { sessionId, attended: true });
   } catch (error) {
     context.onError(error);
     return;

@@ -70,7 +70,7 @@ test('computer handoff names the agent, counts down and times out', async ({ pag
   await page.evaluate(() => (window as any).__previewComputerHandoffDone('handoff-1'));
   await expect(panel).toBeHidden();
   await page.evaluate(() => (window as any).__previewComputerHandoff({ reason: 'Solve it', expiresAt: Date.now() + 1500 }));
-  await expect(handoff(page).getByRole('alert')).toHaveText('Timed out. The agent was told it can ask again.');
+  await expect(handoff(page).getByRole('alert')).toHaveText('No answer yet. The agent was told it can ask again.');
   await expect(handoff(page)).toBeHidden();
   expect(await calls(page, 'computer_handoff_answer')).toEqual([]);
 });
@@ -230,7 +230,7 @@ test('answering an approval or handoff native already settled closes it quietly'
   const panel = handoff(page);
   await panel.getByRole('button', { name: 'Done — hand back' }).click();
   await expect(panel).toBeHidden();
-  await expect(page.getByRole('alert').filter({ hasText: /pending|Timed out|couldn’t/ })).toHaveCount(0);
+  await expect(page.getByRole('alert').filter({ hasText: /pending|No answer yet|couldn’t/ })).toHaveCount(0);
 });
 
 test('computer handoff guards the next request after Done, so a held Enter cannot answer it', async ({ page }) => {
@@ -277,8 +277,8 @@ test('a collapsed handoff that times out is announced', async ({ page }) => {
   const panel = page.getByRole('dialog', { name: 'Codex needs you' });
   await panel.getByRole('button', { name: 'Collapse' }).click();
   await expect(panel.getByRole('button', { name: 'Codex needs you. Show' })).toBeFocused();
-  await expect(page.locator('.computer-handoff-live')).toHaveText('Codex timed out. The agent was told it can ask again.');
-  await expect(panel.locator('.computer-handoff-chip')).toHaveAttribute('aria-label', 'Codex timed out');
+  await expect(page.locator('.computer-handoff-live')).toHaveText('No answer yet for Codex. The agent was told it can ask again.');
+  await expect(panel.locator('.computer-handoff-chip')).toHaveAttribute('aria-label', 'No answer yet for Codex');
   await expect(panel).toBeHidden();
 });
 

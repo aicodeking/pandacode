@@ -54,6 +54,9 @@ pub struct Status {
     pub isolate_agents: bool,
     /// Agents, harness consoles and the run script start isolated now (`disclaim::active`).
     pub isolation_active: bool,
+    /// Computer use is on (macOS), so runs nobody at this Mac started launch isolated
+    /// (`disclaim::forced`) and can't reach ~/Documents, ~/Desktop or ~/Downloads.
+    pub forced_isolation: bool,
     pub hotkey: Hotkey,
     /// The user stopped computer use since it was last turned on: "always" skips no prompt.
     pub stopped_since: bool,
@@ -180,6 +183,7 @@ pub fn status() -> Status {
         allowed_apps: settings.allowed_apps,
         isolate_agents: settings.isolate_agents,
         isolation_active: crate::disclaim::active(),
+        forced_isolation: crate::disclaim::forced(true),
         hotkey: Hotkey { registered: HOTKEY.load(Ordering::SeqCst), label: HOTKEY_LABEL },
         stopped_since: stopped_since_enabled(),
         #[cfg(target_os = "macos")]

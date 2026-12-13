@@ -770,7 +770,9 @@ pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Dura
             // switch/merge/reset run the checkout's hooks (post-checkout, post-merge).
             let mut argv: Vec<std::ffi::OsString> = vec!["-C".into(), git_path(root).as_os_str().to_owned()];
             argv.extend(args.iter().map(Into::into));
-            run_process(isolated_command("git".into(), argv, "Git hooks")?, "Git", limit, timeout)
+            // A phone's start is unattended: isolated while computer use is on, or refused.
+            let command = crate::disclaim::launching_as(trust != Trust::Desktop, || isolated_command("git".into(), argv, "Git hooks"))?;
+            run_process(command, "Git", limit, timeout)
         }
         Gate::Closed(prefix) => {
             let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
@@ -6363,7 +6365,8 @@ mod tests {
             let helper = without_tests(helper);
             assert!(!helper.contains("Command::new(") && !helper.contains("plain_command("), "workspace/ helpers spawn no Git of their own");
         }
-        assert!(workspace.contains("run_process(isolated_command(\"git\".into(), argv, \"Git hooks\")?"));
+        // A phone's task start (`git_change`) is unattended: isolated while computer use is on.
+        assert!(workspace.contains("crate::disclaim::launching_as(trust != Trust::Desktop, || isolated_command(\"git\".into(), argv, \"Git hooks\"))?;"));
         // jj reads signing and fsmonitor programs from the checkout's config: every call
         // builds through `isolated_command` too.
         let jj = without_tests(include_str!("jj.rs"));

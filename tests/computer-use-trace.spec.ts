@@ -27,7 +27,7 @@ test('Steer on an unattended queued entry into a run with computer tools says No
     (window as any).__previewComputerRuns = [entries[0].sessionId];
   });
   await queue.getByRole('button', { name: 'Steer now: From a schedule' }).click();
-  await expect(page.locator('#toast')).toContainText('This message didn’t come from you at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
+  await expect(page.locator('#toast')).toContainText('PandaCode can’t confirm this message was sent at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
   await expect(queue.locator('.queue-text')).toHaveText(['From a schedule']);
   const steers = await page.evaluate(() => (window as any).__steerCalls.filter((c: any) => c.command === 'steer_task' || c.command === 'queue_take_steered'));
   expect(steers.map((c: any) => [c.command, Boolean(c.args.queueEntryId)])).toEqual([['steer_task', true]]);
@@ -70,7 +70,7 @@ test('Send now on an unattended entry into a computer run keeps it queued with t
     (window as any).__previewComputerRuns = [entries[0].sessionId];
   });
   await queue.getByRole('button', { name: 'Send now: From a schedule' }).click();
-  await expect(page.locator('#toast')).toContainText('This message didn’t come from you at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
+  await expect(page.locator('#toast')).toContainText('PandaCode can’t confirm this message was sent at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.');
   await expect(page.locator('#toast')).not.toContainText('queue_message');
   await expect(queue.locator('.queue-text')).toHaveText(['From a schedule']);
   // Native refused it: Steer is gone, and the row keeps one badge that says why.
@@ -130,7 +130,7 @@ test('an unattended queued entry is marked Not from this Mac, with why', async (
   await expect(rows.nth(1).getByText('Not from this Mac')).toHaveCount(0);
   await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
   await expect(rows.nth(1)).toHaveAccessibleName('Queued message 2: Mine');
-  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', /refused if this run uses computer tools/);
+  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', 'Steer message (refused while the agent is using your apps: PandaCode can’t confirm it was sent at this Mac)');
 });
 
 test('a user-typed steer that fails is queued again attended, even in a run an unattended entry started', async ({ page }) => {
@@ -223,6 +223,17 @@ test('a failed call macOS refused with Operation not permitted hints at Isolate 
   // The hint renders in the card as a note.
   await page.setContent(html.refused);
   await expect(page.locator('.tool-trace-card .tool-trace-isolation-hint')).toHaveText(HINT);
+});
+
+test('with computer use on, an Operation not permitted failure says runs not started at this Mac are isolated', async ({ page }) => {
+  await openApp(page);
+  // Isolate agents off, computer use on: native reports forcedIsolation only.
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, isolateAgents: false }));
+  const hint = () => page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('ls: /Users/you/Documents: Operation not permitted'));
+  await expect.poll(hint).toContain('Computer use is on, so runs not started at this Mac run isolated and macOS blocks them from ~/Documents, ~/Desktop and ~/Downloads.');
+  expect(await page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('No such file or directory'))).toBe('');
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: false }));
+  await expect.poll(hint).toBe('');
 });
 
 test('a computer row drawn before the lazy computer UI loads is drawn again as a computer row', async ({ page }) => {

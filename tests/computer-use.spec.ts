@@ -82,7 +82,7 @@ test('a Not done computer row has a neutral stop look, not the refused shield', 
     const failed = (output: string) => describeTool({ name: 'mcp__pandacode__pandacode_computer_handoff', input: '{"reason":"Sign in"}', status: 'failed', output });
     return [failed('Not done: user stopped.'), failed('Refused: Safari is a terminal app.')].map(trace => ({ icon: traceIcon(trace), blocked: Boolean(trace.blocked), verb: trace.verb }));
   });
-  expect(rows[0]).toEqual({ icon: 'stop', blocked: false, verb: expect.stringMatching(/^Not done:/) });
+  expect(rows[0]).toEqual({ icon: 'stop', blocked: false, verb: 'Stopped:' });
   expect(rows[1]).toMatchObject({ icon: 'shield', blocked: true });
 });
 
@@ -134,4 +134,11 @@ test('Isolate agents names Downloads and warns about a protected project before 
   await expect(panel.getByRole('switch', { name: 'Isolate agents from PandaCode’s permissions' })).not.toBeChecked();
   await expect(panel).toContainText('macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.');
   await expect(panel.locator('.computer-isolate-projects')).toHaveText('Turning this on would stop agents in inbox from reading its folder. Move it out of ~/Documents, ~/Desktop or ~/Downloads first.');
+});
+
+test('the computer use switch says runs not started at this Mac run isolated', async ({ page }) => {
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  await expect(panel.locator('.computer-forced-isolation')).toHaveText('While it’s on, runs not started at this Mac run isolated and can’t open Documents, Desktop or Downloads.');
+  await expect(panel.locator('.computer-forced-isolation')).toBeVisible();
 });

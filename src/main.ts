@@ -8980,7 +8980,7 @@ function showChangesView(target: HTMLElement, key: string): void {
     changesView = mountChangesView(host, {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
       stage: (paths, staged) => stage(paths, staged),
-      commit: async message => { const result = await call<string>('git_commit', { ...context, message }); await refreshInspector(); notify(result || 'Changes committed'); },
+      commit: async message => { const result = await call<string>('git_commit', { ...context, message, attended: true }); await refreshInspector(); notify(result || 'Changes committed'); },
       generate: () => {
         const choice = commitMessageChoice();
         return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
@@ -9161,7 +9161,7 @@ function drawInspector(): void {
   }
   if (state.jj?.isRepo && !state.jj.colocated) {
     showJjPanel(target, state.jj, {
-      call, notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
+      call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
       openDiff: (path, patch) => { selectedFileContext = workspaceContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
     });
     return;
@@ -9213,7 +9213,7 @@ function attachFile(path: string): void {
 async function stage(paths: string[], staged: boolean): Promise<void> {
   if (!project() || !paths.length) return;
   const generation = state.generation;
-  await call('git_stage', { ...workspaceContext(), paths, staged });
+  await call('git_stage', { ...workspaceContext(), paths, staged, attended: true });
   if (generation !== state.generation) return;
   state.selectedKind = ''; await refreshInspector();
 }
@@ -11950,7 +11950,7 @@ document.addEventListener('submit', event => {
       } else if (form.id === 'rename-form') { const title = String(data.get('title') || '').trim(); if (!title) return; await call('update_session', { sessionId: form.dataset.sessionId || state.sessionId, title }); closeModal(); await reloadSessions(); }
       else if (form.id.startsWith('worktree-')) { await worktrees.submit(form, data); }
       else if (form.id.startsWith('github-')) { await github.submit(form, data); }
-      else if (form.id === 'commit-form') { const message = document.querySelector<HTMLTextAreaElement>('#commit-message')!.value.trim(); if (!message) { notify('Enter a commit message.'); return; } const result = await call<string>('git_commit', { ...workspaceContext(), message }); await refreshInspector(); notify(result || 'Changes committed'); }
+      else if (form.id === 'commit-form') { const message = document.querySelector<HTMLTextAreaElement>('#commit-message')!.value.trim(); if (!message) { notify('Enter a commit message.'); return; } const result = await call<string>('git_commit', { ...workspaceContext(), message, attended: true }); await refreshInspector(); notify(result || 'Changes committed'); }
     } finally { if (submitter?.isConnected) submitter.disabled = false; }
   })());
 });

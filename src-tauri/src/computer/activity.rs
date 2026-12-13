@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
-    sync::{mpsc, Mutex, MutexGuard, Once, OnceLock},
+    sync::{mpsc, Mutex, MutexGuard, OnceLock},
 };
 use tauri::Emitter;
 
@@ -130,14 +130,23 @@ fn push(entry: Entry) {
 /// which must not read the user's log). That read is file IO: call this off the async
 /// runtime. The list's lock is not held while reading, so the writer goes on recording.
 pub fn list() -> Vec<Entry> {
-    static LOADED: Once = Once::new();
-    LOADED.call_once(|| {
-        if let Some(path) = log_path().filter(|_| !cfg!(test)) {
-            let loaded = load(&path, LOADED_AT_START);
-            merge_loaded(&mut entries(), loaded);
-        }
-    });
+    static LOADED: Mutex<bool> = Mutex::new(false);
+    load_once(&LOADED, || log_path().filter(|_| !cfg!(test)).map(|path| load(&path, LOADED_AT_START)).unwrap_or_default());
     entries().iter().cloned().collect()
+}
+
+/// Runs `read` and merges what it returns until one run succeeds. A read that panics is
+/// caught and counts as empty for this call, and the next call tries again (a `Once` would
+/// stay poisoned and make every later call panic).
+fn load_once(loaded: &Mutex<bool>, read: impl FnOnce() -> Vec<Entry>) {
+    let mut done = loaded.lock().unwrap_or_else(|p| p.into_inner());
+    if *done {
+        return;
+    }
+    if let Ok(entries_read) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        merge_loaded(&mut entries(), entries_read);
+        *done = true;
+    }
 }
 
 /// An entry as its log line keeps it, to match a recorded entry with one read back.
@@ -440,6 +449,24 @@ mod tests {
         assert_eq!(clip(&"x".repeat(400)).chars().count(), MAX_SUMMARY + 1);
         let outcomes: Vec<_> = [Outcome::Ok, Outcome::Failed, Outcome::Denied, Outcome::NotDone].iter().map(|o| serde_json::to_value(o).unwrap()).collect();
         assert_eq!(outcomes, ["ok", "failed", "denied", "not_done"]);
+    }
+
+    #[test]
+    fn a_failed_first_load_is_retried_and_never_poisons_later_calls() {
+        let loaded = Mutex::new(false);
+        let reads = std::cell::Cell::new(0);
+        load_once(&loaded, || {
+            reads.set(reads.get() + 1);
+            panic!("unreadable log")
+        });
+        assert!(!*loaded.lock().unwrap(), "a panicking read does not count as loaded");
+        load_once(&loaded, || {
+            reads.set(reads.get() + 1);
+            Vec::new()
+        });
+        load_once(&loaded, || panic!("loaded once: never read again"));
+        assert_eq!(reads.get(), 2);
+        assert!(*loaded.lock().unwrap());
     }
 
     #[test]

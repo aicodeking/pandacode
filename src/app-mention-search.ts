@@ -14,7 +14,7 @@ useUnattendedMarks((id, failure) => {
   const help = refused ? `${UNATTENDED_HELP} ${escape(failure)}` : UNATTENDED_HELP;
   return {
     refused,
-    steerTitle: 'Steer message (refused if this run uses computer tools: it is not from this Mac)',
+    steerTitle: 'Steer message (refused while the agent is using your apps: PandaCode can’t confirm it was sent at this Mac)',
     badge: `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not from this Mac</span><span class="sr-only" id="${helpId}">${help}</span>`,
   };
 });

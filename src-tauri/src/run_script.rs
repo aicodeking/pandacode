@@ -803,6 +803,21 @@ mod tests {
         assert_eq!(plain.get_argv()[0], OsString::from("/bin/sh"), "not opted in: unchanged");
     }
 
+    /// While computer use is on, a web tab's or Connect's run script starts isolated whatever
+    /// Isolate agents says; the window's own does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unattended_run_script_is_isolated_while_computer_use_is_on() {
+        let f = Fixture::new();
+        f.script("echo hi\n");
+        crate::disclaim::set_computer_use(Some(true));
+        let unattended = crate::disclaim::launching_as(true, || command(&f.0));
+        let attended = crate::disclaim::launching_as(false, || command(&f.0));
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(unattended.unwrap().get_argv()[1], OsString::from(crate::disclaim::FLAG));
+        assert_eq!(attended.unwrap().get_argv()[0], OsString::from("/bin/sh"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn posix_script_runs_from_its_workspace_without_executable_permissions() {

@@ -125,7 +125,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
       for (const event of live) if (event.offset === undefined || event.offset > replayed.next) handle(event);
       if (replayed.exited && !exited) handle({ terminalId, data: '', exit: true });
     } else {
-      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows });
+      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows, attended: true });
     }
   } catch (error) { unlisten(); terminal.dispose(); frame.remove(); throw error; }
   const pending = early.get(terminalId); early.clear(); if (pending) handle(pending);
@@ -135,7 +135,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
     insertButton!.disabled = true; inserted = true;
     // Paste into the visible TUI composer only. Never send Enter automatically:
     // authentication, workspace trust or onboarding may still be on screen.
-    void call('write_terminal', { terminalId, data: `\x1b[200~${text}\x1b[201~` }).then(() => {
+    void call('write_terminal', { terminalId, data: `\x1b[200~${text}\x1b[201~`, attended: true }).then(() => {
       if (!disposed && revision === commandRevision) { insertButton!.textContent = 'Inserted · press Enter'; focus(); }
     }).catch(error => {
       if (!disposed && revision === commandRevision) { inserted = false; insertButton!.disabled = exited || !hasOutput; }
@@ -146,7 +146,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
   refreshTheme();
   window.addEventListener('pandacode-theme-change', refreshTheme);
   window.addEventListener('pandacode-palette-change', refreshTheme);
-  const input = terminal.onData(data => { if (!exited && !disposed) void call('write_terminal', { terminalId, data }).catch(reportError); });
+  const input = terminal.onData(data => { if (!exited && !disposed) void call('write_terminal', { terminalId, data, attended: true }).catch(reportError); });
   let resizeFrame = 0;
   const resize = () => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => { if (disposed || !surface.clientWidth || !surface.clientHeight) return; fit.fit(); if (!exited) void call('resize_terminal', { terminalId, cols: terminal.cols, rows: terminal.rows }).catch(reportError); }); };
   const refreshSize = () => {

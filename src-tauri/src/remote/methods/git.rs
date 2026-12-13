@@ -368,11 +368,11 @@ impl Run for Stage {
             let Some(paths) = self.paths else {
                 let root = task_root(&ctx.state(), &self.session_id).await?;
                 let (unstage, trust) = (self.unstage, trust_of(&ctx));
-                let (count, skipped) = crate::blocking(move || stage_all_in(&root, unstage, trust)).await?;
+                let (count, skipped) = crate::blocking_as(true, move || stage_all_in(&root, unstage, trust)).await?;
                 return Ok(json!({"count": count, "skipped": skipped}));
             };
             let count = paths.len();
-            crate::stage_files(&ctx.state(), &task.project_id, Some(&self.session_id), paths, !self.unstage, trust_of(&ctx)).await?;
+            crate::stage_files(&ctx.state(), &task.project_id, Some(&self.session_id), paths, !self.unstage, trust_of(&ctx), true).await?;
             Ok(json!({"count": count}))
         })
     }
@@ -450,7 +450,7 @@ impl Run for Discard {
                 paths,
                 skip_folders,
             } = *self;
-            let (count, skipped) = crate::blocking(move || {
+            let (count, skipped) = crate::blocking_as(true, move || {
                 discard_task_files(
                     &store,
                     &session_id,
@@ -613,11 +613,11 @@ async fn commit(ctx: Ctx<'_>, this: Commit) -> Result<Value> {
     let trust = trust_of(&ctx);
     let commit_root = root.clone();
     let message = this.message;
-    let output = crate::blocking(move || crate::workspace::git_commit(&commit_root, message, trust)).await?;
+    let output = crate::blocking_as(true, move || crate::workspace::git_commit(&commit_root, message, trust)).await?;
     let mut reply = json!({"output": super::bounded_text(&output, 4096), "pushed": false});
     if this.push {
         // The commit stands even when the push fails; the phone shows both.
-        match crate::blocking(move || crate::workspace::git_push(&root, trust)).await {
+        match crate::blocking_as(true, move || crate::workspace::git_push(&root, trust)).await {
             Ok(pushed) => {
                 // The pull's "ahead" and checks are stale now: the Pull screen reads it again.
                 super::invalidate_pull_cache(&this.session_id);
@@ -650,7 +650,7 @@ impl Run for Push {
             let _checkout = lock_task_checkout(&ctx, &self.session_id, &task.project_id, false).await?;
             let trust = trust_of(&ctx);
             let root = task_root(&ctx.state(), &self.session_id).await?;
-            let output = crate::blocking(move || crate::workspace::git_push(&root, trust)).await?;
+            let output = crate::blocking_as(true, move || crate::workspace::git_push(&root, trust)).await?;
             super::invalidate_pull_cache(&self.session_id);
             changed(&ctx);
             Ok(json!({"output": super::bounded_text(&output, 4096)}))
@@ -709,7 +709,7 @@ impl Run for SwitchBranch {
             refuse_running_here(&ctx, &root).await?;
             // A checkout runs the repository's smudge filters.
             refuse_config_programs(&ctx, &self.session_id, "switch branches").await?;
-            let list = crate::switch_branch(&ctx.state(), &task.project_id, Some(&self.session_id), self.branch, trust_of(&ctx)).await?;
+            let list = crate::switch_branch(&ctx.state(), &task.project_id, Some(&self.session_id), self.branch, trust_of(&ctx), true).await?;
             checkout_changed(&ctx, &task);
             branches_reply(list, task.worktree_path.is_some(), false)
         })
@@ -774,7 +774,7 @@ impl Run for WorktreeMerge {
                 self.session_id.clone(),
                 trust_of(&ctx),
             );
-            let merged = crate::blocking(move || {
+            let merged = crate::blocking_as(true, move || {
                 let _worktree_op = crate::reserve_worktree_session(
                     &agents,
                     &session_id,
@@ -999,7 +999,7 @@ async fn create_worktree(ctx: Ctx<'_>, this: WorktreeCreate) -> Result<Value> {
     crate::terminal::refuse_live_harness(&session_id)?;
     let agents = ctx.state().agents.clone();
     let created =
-        crate::blocking(move || create_task_worktree(&store, &agents, &session_id, &branch, trust))
+        crate::blocking_as(true, move || create_task_worktree(&store, &agents, &session_id, &branch, trust))
             .await;
     // As on the desktop: a new worktree changes which folders the skill switches resolve to.
     crate::skill_manager::projects_changed();
@@ -1075,7 +1075,7 @@ async fn open_pull(ctx: Ctx<'_>, this: PullCreate) -> Result<Value> {
     let pin_root = root.clone();
     crate::blocking(move || crate::github::pull_create_repo(&pin_root, trust)).await?;
     let (title, body, draft) = (this.title, this.body, this.draft);
-    let link = crate::blocking(move || crate::push_and_open_pull(&root, &title, &body, &base, draft, trust)).await?;
+    let link = crate::blocking_as(true, move || crate::push_and_open_pull(&root, &title, &body, &base, draft, trust)).await?;
     let store = ctx.state().store.clone();
     let session_id = this.session_id;
     let saved = link.clone();

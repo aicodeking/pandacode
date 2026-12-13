@@ -195,6 +195,14 @@ test('a shell failure printing a computer prefix stays failed; a computer one is
   assert.equal(describeTool(act).verb, 'Refused:');
 });
 
+test('a failed handoff keeps its own outcome words, never a Not done lead', async () => {
+  const { describeTool } = await import('../src/tool-trace.ts');
+  const handoff = output => { const t = describeTool({ name: 'mcp__pandacode__pandacode_computer_handoff', input: JSON.stringify({ app: 'Safari', reason: 'Sign in' }), status: 'failed', output }); return `${t.verb} ${t.object}`; };
+  assert.equal(handoff('Not done: User did not finish the step. Ask them what to do next.'), 'You couldn’t finish: Sign in');
+  assert.equal(handoff('Not done: User stopped the task or computer use. Wait for the user\'s next turn.'), 'Stopped: Sign in');
+  assert.equal(handoff('Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'No answer yet: Sign in');
+});
+
 test('a failed act row keeps its computer verb and shows the reason', async () => {
   const { describeTool } = await import('../src/tool-trace.ts');
   const name = 'mcp__pandacode__pandacode_computer_act';

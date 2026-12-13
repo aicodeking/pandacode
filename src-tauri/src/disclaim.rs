@@ -19,8 +19,9 @@
 //! not computer use itself is on (the grants stay on PandaCode either way).
 //!
 //! One exception is forced: while computer use is on, a launch nobody at this Mac asked for
-//! (an unattended run, see `launching`, or a terminal a web tab or Connect opened, see
-//! `forced`) starts isolated whatever `isolateAgents` says, or not at all. Otherwise it
+//! (an unattended run, see `launching`; a terminal a web tab or Connect opened, see
+//! `forced`; a check, run script or Git change they started, see `lib.rs`'s `blocking_as`)
+//! starts isolated whatever `isolateAgents` says, or not at all. Otherwise it
 //! would inherit PandaCode's Accessibility and Screen Recording grants and could drive the
 //! Mac (`osascript`, `screencapture`) past computer use's approvals, app list and Stop.
 

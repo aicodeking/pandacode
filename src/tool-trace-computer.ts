@@ -7,13 +7,19 @@ import type { ComputerOutcome, ComputerRules } from './tool-trace-errors.ts';
    this module and hand `computerTrace` to the catalog (useComputerTrace), which until then reads a call by its catalog
    verbs only. It imports nothing at run time, so loading it never splits the shared trace modules into another chunk:
    the catalog passes in the helpers it needs. Pure and escaped. */
-/** macOS's answer when Isolate agents (computer use settings) keeps an agent out of a protected folder. Native reports
- *  `isolationActive` (macOS only, setting on) in `computer_status`; computer-busy.ts keeps this flag in step with it, so
- *  the hint never shows on Linux, in a VM or with the setting off. */
+/** macOS's answer when an isolated agent reaches a protected folder. Native reports `isolationActive` (macOS only,
+ *  Isolate agents on) and `forcedIsolation` (macOS only, computer use on: runs not started at this Mac launch isolated)
+ *  in `computer_status`; computer-busy.ts keeps these flags in step with it, so the hint never shows on Linux, in a VM
+ *  or with both off. */
 const NOT_PERMITTED = /Operation not permitted/;
 export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.';
-let isolationActive = false;
-export function setIsolationActive(on: boolean): void { isolationActive = on; }
+export const FORCED_ISOLATION_HINT = 'Computer use is on, so runs not started at this Mac run isolated and macOS blocks them from ~/Documents, ~/Desktop and ~/Downloads.';
+let isolationActive = false, forcedIsolation = false;
+export function setIsolationActive(on: boolean, forced = false): void { isolationActive = on; forcedIsolation = forced; }
+function isolationNote(output: string): string {
+  const hint = isolationActive ? ISOLATION_HINT : forcedIsolation ? FORCED_ISOLATION_HINT : '';
+  return hint && NOT_PERMITTED.test(output.slice(0, 4000)) ? `<p class="tool-trace-note tool-trace-isolation-hint">${hint}</p>` : '';
+}
 
 /** The `pandacode_computer_*` tool under any harness's name (`mcp__pandacode__pandacode_computer_act`). */
 const COMPUTER_TOOL = /pandacode_computer_/;
@@ -26,7 +32,7 @@ export const computerRules: ComputerRules = {
   outcome: (status, output, name) => status === 'failed' && name !== undefined && COMPUTER_TOOL.test(name)
     ? OUTCOME_LEAD.exec(output)?.[1] as ComputerOutcome | undefined : undefined,
   strip: (text, name) => name === undefined || COMPUTER_TOOL.test(name) ? text.replace(OUTCOME_PREFIX, '') : text,
-  isolationHint: output => isolationActive && NOT_PERMITTED.test(output.slice(0, 4000)) ? `<p class="tool-trace-note tool-trace-isolation-hint">${ISOLATION_HINT}</p>` : '',
+  isolationHint: isolationNote,
   screenshot: computerScreenshot,
 };
 

@@ -159,7 +159,7 @@ fn ax_names(name: &str, mut args: Value) -> Value {
 /// (`send_prompt`'s origin). The stop generation is taken now: once the stop hotkey
 /// moves it, this turn's host refuses computer tools (the next turn gets a new host).
 pub fn with_computer(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>, unattended_turn: bool) -> Option<ToolHost> {
-    let enabled = offered(super::settings().enabled, unattended_turn, || unattended(&app, &session_id));
+    let enabled = offered(super::switches().enabled, unattended_turn, || unattended(&app, &session_id));
     let generation = super::stop_generation();
     attach(base, enabled, move |base| handler(base, app, session_id, stopped, generation))
 }
@@ -179,7 +179,7 @@ pub(crate) fn attach_run(host: Option<ToolHost>, app: tauri::AppHandle, session_
 /// turn's catalog has no computer tools, so its warm key never matches such a spare. Adoption
 /// rebinds the run's own host; until then the spare's computer calls are refused.
 pub(crate) fn prewarm_catalog(base: Option<ToolHost>, app: &tauri::AppHandle, session_id: &str, cloud: bool) -> Option<ToolHost> {
-    spare_catalog(base, !cloud && offered(super::settings().enabled, false, || unattended(app, session_id)))
+    spare_catalog(base, !cloud && offered(super::switches().enabled, false, || unattended(app, session_id)))
 }
 
 fn spare_catalog(base: Option<ToolHost>, enabled: bool) -> Option<ToolHost> {
@@ -206,7 +206,7 @@ pub(crate) fn admission_marks(origin: crate::turn_origin::Origin, cloud: bool) -
 
 /// [`admission_marks`] asking `cloud` (which may lock the store) only when the switch is on.
 pub(crate) fn admission_marks_with(origin: crate::turn_origin::Origin, cloud: impl FnOnce() -> bool) -> bool {
-    offered(super::settings().enabled, origin.is_unattended(), || false) && !cloud()
+    offered(super::switches().enabled, origin.is_unattended(), || false) && !cloud()
 }
 
 fn has_computer_tools(host: Option<&ToolHost>) -> bool {

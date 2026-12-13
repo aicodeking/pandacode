@@ -141,7 +141,7 @@ export function createWorktrees(host: WorktreeHost) {
     try {
       const target = branch || (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id })).defaultBranch;
       if (!target) { host.notify('This repository has no main branch.'); return; }
-      const list = await host.call<BranchList>('git_switch_branch', { projectId: session.projectId, sessionId: session.id, branch: target });
+      const list = await host.call<BranchList>('git_switch_branch', { projectId: session.projectId, sessionId: session.id, branch: target, attended: true });
       host.beforeBranchSwitch?.(session.projectId);
       host.notify(`Switched to ${list.current}`);
       // Refresh once the menu has closed: an open menu keeps the context bar from redrawing its chip.
@@ -200,7 +200,7 @@ export function createWorktrees(host: WorktreeHost) {
     const error = form.querySelector<HTMLElement>('.worktree-error')!, existingRow = form.querySelector<HTMLElement>('.worktree-existing')!;
     if (!BRANCH_PATTERN.test(branch)) { error.textContent = 'Use letters, numbers, hyphens, underscores, and slashes.'; error.hidden = false; return true; }
     try {
-      const saved = await host.call<Session>(mode === 'attach' ? 'attach_worktree' : 'create_worktree', { sessionId: session.id, branch, ...(base ? { base } : {}), existing });
+      const saved = await host.call<Session>(mode === 'attach' ? 'attach_worktree' : 'create_worktree', { sessionId: session.id, branch, ...(base ? { base } : {}), existing, attended: true });
       // A dialog dismissed meanwhile must not steal navigation or close whatever replaced it.
       const live = form.isConnected && Boolean(form.closest('dialog[open]'));
       if (mode === 'attach') await host.afterAttach(saved, live); else await host.afterCreate(saved, live, host.session()?.id === session.id);
@@ -256,7 +256,7 @@ export function createWorktrees(host: WorktreeHost) {
   async function merge(session: Session): Promise<void> {
     let merged: WorktreeMerge;
     try {
-      merged = await host.call<WorktreeMerge>('merge_worktree', { sessionId: session.id });
+      merged = await host.call<WorktreeMerge>('merge_worktree', { sessionId: session.id, attended: true });
     } catch (cause) {
       (host.notifyError ?? host.notify)(`Couldn’t merge: ${errorText(cause)}`);
       return;
@@ -269,7 +269,7 @@ export function createWorktrees(host: WorktreeHost) {
   }
 
   async function recreate(session: Session): Promise<void> {
-    const restored = await host.call<Session>('recreate_worktree', { sessionId: session.id });
+    const restored = await host.call<Session>('recreate_worktree', { sessionId: session.id, attended: true });
     await host.afterAttach(restored, false);
     host.notify(`Worktree restored on ${restored.worktreeBranch ?? 'its branch'}`);
   }

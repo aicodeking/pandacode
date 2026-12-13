@@ -1885,6 +1885,48 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| e.to_string())?
 }
 
+/// `blocking` as a launch nobody at this Mac asked for when `unattended` (a web tab, Connect):
+/// the Git hooks and filters, Jujutsu, check or run script it starts run isolated while
+/// computer use is on, or not at all (`disclaim::launching_as`).
+pub(crate) async fn blocking_as<T: Send + 'static>(unattended: bool, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    blocking(move || disclaim::launching_as(unattended, f)).await
+}
+
+/// Only the window's own calls send `attended: true`; a web tab's (forced `false`), Connect's
+/// and a caller that sent nothing are unattended (fail closed).
+fn unattended(attended: Option<bool>) -> bool {
+    attended != Some(true)
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_attended_flag_starts_terminals_and_checks_unattended() {
+    assert!(unattended(None), "a caller that sent nothing fails closed");
+    assert!(unattended(Some(false)));
+    assert!(!unattended(Some(true)), "only the window's own call is attended");
+    let lib = include_str!("lib.rs");
+    for (command, read) in [
+        ("start_terminal(", "Origin::from_unattended(unattended(attended))"),
+        ("start_checked_harness_terminal(", "Origin::from_unattended(unattended(attended))"),
+        ("write_terminal(", "Origin::from_unattended(unattended(attended))"),
+        ("start_run_script_terminal(", "blocking_as(unattended(attended), move ||"),
+        ("run_turn_checks(", "let unattended = unattended(attended) || turn_origin::follow_up_unattended(&session_id);"),
+    ] {
+        let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
+        let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
+        assert!(body.contains(read), "{command}");
+    }
+    // The checkout commands a web tab is forced unattended on fail closed too.
+    for command in [
+        "git_stage(", "git_commit(", "git_push(", "git_switch_branch(", "jj_describe(", "jj_new(", "jj_commit(", "create_worktree(",
+        "attach_worktree(", "recreate_worktree(", "merge_worktree(", "github_create_pull_request(",
+    ] {
+        let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
+        let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("unattended(attended)") && !body.contains("attended == Some(false)"), "{command}");
+    }
+}
+
 /// The app's task database path, kept at startup beside its one shared store (`remember_db_path`)
 /// so a read-only scan never waits on the store lock (held by a long write) just to learn it.
 /// Keyed by that store's `Arc` address: the app store lives for the whole process, so the
@@ -6008,19 +6050,21 @@ async fn jj_diff(state: State<'_, AppState>, project_id: String, session_id: Opt
     blocking(move || jj::diff(&root, path.as_deref())).await
 }
 #[tauri::command]
-async fn jj_describe(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String) -> Result<jj::JjStatus> {
+async fn jj_describe(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, attended: Option<bool>) -> Result<jj::JjStatus> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::describe(&root, &message)).await
+    blocking_as(unattended(attended), move || jj::describe(&root, &message)).await
 }
 #[tauri::command]
-async fn jj_new(state: State<'_, AppState>, project_id: String, session_id: Option<String>) -> Result<jj::JjStatus> {
+async fn jj_new(state: State<'_, AppState>, project_id: String, session_id: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::new_change(&root)).await
+    blocking_as(unattended(attended), move || jj::new_change(&root)).await
 }
 #[tauri::command]
-async fn jj_commit(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String) -> Result<jj::JjStatus> {
+/// Like every `web_server::WEB_CHECKOUT_COMMANDS` handler: only the window's `attended: true` is
+/// attended; anything else runs isolated while computer use is on.
+async fn jj_commit(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, attended: Option<bool>) -> Result<jj::JjStatus> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::commit(&root, &message)).await
+    blocking_as(unattended(attended), move || jj::commit(&root, &message)).await
 }
 #[tauri::command]
 async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Option<String>, limit: Option<usize>) -> Result<Vec<jj::Change>> {
@@ -6078,13 +6122,14 @@ async fn git_stage(
     session_id: Option<String>,
     paths: Vec<String>,
     staged: bool,
+    attended: Option<bool>,
 ) -> Result<()> {
-    stage_files(&state, &project_id, session_id.as_deref(), paths, staged, workspace::Trust::Desktop).await
+    stage_files(&state, &project_id, session_id.as_deref(), paths, staged, workspace::Trust::Desktop, unattended(attended)).await
 }
-/// `git_stage`, and the phone's `git.stage` with its [`workspace::Trust`].
-pub(crate) async fn stage_files(state: &AppState, project_id: &str, session_id: Option<&str>, paths: Vec<String>, staged: bool, trust: workspace::Trust) -> Result<()> {
+/// `git_stage`, and the phone's `git.stage` with its [`workspace::Trust`] (always `unattended`).
+pub(crate) async fn stage_files(state: &AppState, project_id: &str, session_id: Option<&str>, paths: Vec<String>, staged: bool, trust: workspace::Trust, unattended: bool) -> Result<()> {
     let root = state.root(project_id, session_id)?;
-    blocking(move || workspace::git_stage(&root, paths, staged, trust)).await
+    blocking_as(unattended, move || workspace::git_stage(&root, paths, staged, trust)).await
 }
 #[tauri::command]
 async fn git_commit(
@@ -6092,9 +6137,10 @@ async fn git_commit(
     project_id: String,
     session_id: Option<String>,
     message: String,
+    attended: Option<bool>,
 ) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_commit(&root, message, workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_commit(&root, message, workspace::Trust::Desktop)).await
 }
 /// A commit message written by the chosen agent: one read-only run of its CLI,
 /// which never commits anything itself (see `commit_message`).
@@ -6233,9 +6279,10 @@ async fn create_worktree(
     branch: String,
     base: Option<String>,
     existing: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<Session> {
     let store = state.store.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         create_worktree_task_with_defaults(&store, &session_id, branch, base, existing.unwrap_or(false), true)
     })
     .await
@@ -6366,10 +6413,11 @@ async fn attach_worktree(
     branch: String,
     base: Option<String>,
     existing: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<Session> {
     let agents = state.agents.clone();
     let store = state.store.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         attach_worktree_task(
             &store,
             &agents,
@@ -6540,10 +6588,10 @@ pub(crate) async fn task_worktree_status(state: &AppState, session_id: String, t
 }
 
 #[tauri::command]
-async fn merge_worktree(state: State<'_, AppState>, session_id: String) -> Result<workspace::WorktreeMerge> {
+async fn merge_worktree(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<workspace::WorktreeMerge> {
     let store = state.store.clone();
     let agents = state.agents.clone();
-    blocking(move || merge_worktree_task(&store, &agents, &session_id, workspace::Trust::Desktop))
+    blocking_as(unattended(attended), move || merge_worktree_task(&store, &agents, &session_id, workspace::Trust::Desktop))
         .await
 }
 
@@ -6638,10 +6686,10 @@ pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, d
 }
 
 #[tauri::command]
-async fn recreate_worktree(state: State<'_, AppState>, session_id: String) -> Result<Session> {
+async fn recreate_worktree(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<Session> {
     let store = state.store.clone();
     let agents = state.agents.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         let (
             _worktree_guard,
             StoredWorktreePaths {
@@ -7391,16 +7439,17 @@ async fn git_switch_branch(
     project_id: String,
     session_id: Option<String>,
     branch: String,
+    attended: Option<bool>,
 ) -> Result<workspace::BranchList> {
-    switch_branch(&state, &project_id, session_id.as_deref(), branch, workspace::Trust::Desktop).await
+    switch_branch(&state, &project_id, session_id.as_deref(), branch, workspace::Trust::Desktop, unattended(attended)).await
 }
 
-/// `git_switch_branch`, and the phone's `git.switchBranch` with its [`workspace::Trust`].
-pub(crate) async fn switch_branch(state: &AppState, project_id: &str, session_id: Option<&str>, branch: String, trust: workspace::Trust) -> Result<workspace::BranchList> {
+/// `git_switch_branch`, and the phone's `git.switchBranch` with its [`workspace::Trust`] (always `unattended`).
+pub(crate) async fn switch_branch(state: &AppState, project_id: &str, session_id: Option<&str>, branch: String, trust: workspace::Trust, unattended: bool) -> Result<workspace::BranchList> {
     let store = state.store.clone();
     let project_id = project_id.to_owned();
     let session_id = session_id.map(str::to_owned);
-    blocking(move || {
+    blocking_as(unattended, move || {
         let session_id = session_id.as_deref();
         let stored = {
             let store = store.lock().map_err(|error| error.to_string())?;
@@ -7457,9 +7506,10 @@ async fn git_push(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_push(&root, workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_push(&root, workspace::Trust::Desktop)).await
 }
 
 /// Images from the picker, a drop or a paste join the same PNG registry as browser
@@ -7671,6 +7721,7 @@ async fn github_create_pull_request(
     body: String,
     base: String,
     draft: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<Session> {
     let root = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -7678,7 +7729,7 @@ async fn github_create_pull_request(
         store.workspace_root(&task.project_id, Some(&session_id))?
     };
     let store = state.store.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         let link = push_and_open_pull(&root, &title, &body, &base, draft.unwrap_or(false), workspace::Trust::Desktop)?;
         store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
     })
@@ -9805,6 +9856,7 @@ async fn get_run_script(
 async fn run_turn_checks(
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<serde_json::Value> {
     let project_id = state
         .store
@@ -9813,7 +9865,9 @@ async fn run_turn_checks(
         .session(&session_id)?
         .project_id;
     let root = state.root(&project_id, Some(&session_id))?;
-    blocking(move || Ok(checks::turn_report(&root))).await
+    // The checks after an unattended run (a schedule, Connect, a web tab) are unattended too.
+    let unattended = unattended(attended) || turn_origin::follow_up_unattended(&session_id);
+    blocking_as(unattended, move || Ok(checks::turn_report(&root))).await
 }
 #[tauri::command]
 async fn get_run_script_preview(
@@ -9851,6 +9905,7 @@ async fn get_run_script_preview(
     Ok(ready)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_run_script_terminal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -9859,13 +9914,14 @@ async fn start_run_script_terminal(
     request_id: Option<String>,
     cols: u16,
     rows: u16,
+    attended: Option<bool>,
 ) -> Result<String> {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         let state = app.state::<AppState>();
         let _admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
@@ -9931,7 +9987,7 @@ async fn start_checked_harness_terminal(
         let store = state.store.lock().map_err(|e| e.to_string())?;
         check_pandaos_install_run(&store, &store.session(&session_id)?)?;
     }
-    task_controls::start_harness_terminal_as(app, state, session_id, cols, rows, Origin::from_unattended(attended == Some(false))).await
+    task_controls::start_harness_terminal_as(app, state, session_id, cols, rows, Origin::from_unattended(unattended(attended))).await
 }
 
 #[tauri::command]
@@ -9958,8 +10014,8 @@ async fn start_terminal(
             .lock()
             .map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        // Only an explicit `false` (a web tab, Connect) is unattended: the window's own shells send nothing.
-        terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(attended == Some(false)))
+        // Only the window's own shells send `attended: true`; anything else is unattended.
+        terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(unattended(attended)))
     })
     .await?;
     // terminal.list on a phone groups shells by task; the webview adopts the ones it did not
@@ -10003,7 +10059,7 @@ async fn write_terminal(
             let store = store.lock().map_err(|e| e.to_string())?;
             check_pandaos_install_run(&store, &store.session(&session_id)?)?;
         }
-        terminal::write_from(&terms, &terminal_id, &data, Origin::from_unattended(attended == Some(false)))
+        terminal::write_from(&terms, &terminal_id, &data, Origin::from_unattended(unattended(attended)))
     }).await
 }
 #[tauri::command]
