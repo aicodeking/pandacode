@@ -63,6 +63,10 @@ function outcomeStatus(status: ToolActivity['status'], failed: boolean, blocked:
   return status === 'running' ? status : failed || blocked ? 'failed' : 'completed';
 }
 
+/** The open thread's project or worktree path (main.ts), which decides the forced isolation hint on a failed card. */
+let tracePath: () => string | undefined = () => undefined;
+export function setTracePath(fn: () => string | undefined): void { tracePath = fn; }
+
 /** Caller owns the stable key and restores native details.open when replacing activity rows. `lazyBody` (the tool's
  *  message id) leaves a disclosure's body empty, marked `data-tool-body`, for the caller to fill when it opens. */
 export function renderToolActivity(content: string | ToolActivity, key: string, lazyBody?: string): string {
@@ -74,7 +78,7 @@ export function renderToolActivity(content: string | ToolActivity, key: string, 
   const blocked = toolBlocked(named);
   const failed = toolFailed(named) && !blocked;
   const lead = icon(failed ? 'alert' : traceIcon(trace), 'tool-trace-icon');
-  const preview = toolPreview(named);
+  const preview = toolPreview(named, tracePath());
   const visible = preview.replace(/<!--trace-[a-z]+-->/g, '');
   // The card and its raw `</>` toggle share a frame so the toggle can sit in the card's corner.
   const body = visible ? `<div class="tool-trace-frame">${visible}${rawRecord(tool, preview)}</div>${toolNote(tool)}` : toolNote(tool) + rawRecord(tool, preview);

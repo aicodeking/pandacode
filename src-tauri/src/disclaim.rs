@@ -20,8 +20,8 @@
 //!
 //! One exception is forced: while computer use is on, a launch nobody at this Mac asked for
 //! (an unattended run, see `launching`; a terminal a web tab or Connect opened, see
-//! `forced`; a check, run script or Git change they started, see `lib.rs`'s `blocking_as`)
-//! starts isolated whatever `isolateAgents` says, or not at all. Otherwise it
+//! `forced`; a check, run script or Git change they started, see `lib.rs`'s `blocking_as`;
+//! anything a Connect request reaches, see `unattended`) starts isolated whatever `isolateAgents` says, or not at all. Otherwise it
 //! would inherit PandaCode's Accessibility and Screen Recording grants and could drive the
 //! Mac (`osascript`, `screencapture`) past computer use's approvals, app list and Stop.
 
@@ -82,11 +82,73 @@ pub(crate) fn launching_as<T>(unattended: bool, launch: impl FnOnce() -> T) -> T
     launch()
 }
 
+tokio::task_local! {
+    /// Set for the whole of a call nobody at this Mac made (`unattended`): Connect's dispatch.
+    static TASK_UNATTENDED: bool;
+}
+
+/// Runs `call` (an async dispatch: every Connect request, see `remote::host::handle`) as
+/// unattended. `crate::blocking` carries the scope onto its pool thread and `carry` onto any
+/// thread or task spawned inside, so every Git, Jujutsu, `gh`, check or run script it reaches
+/// starts isolated while computer use is on, or not at all. A handler can't opt out: a
+/// `launching_as(false, ..)` or `blocking_as(false, ..)` inside stays unattended.
+pub(crate) async fn unattended<F: std::future::Future>(call: F) -> F::Output {
+    TASK_UNATTENDED.scope(true, call).await
+}
+
+/// `call` keeping the caller's unattended scope, for a future handed to `spawn` (tasks don't
+/// inherit task-locals).
+pub(crate) fn carried<F: std::future::Future>(call: F) -> impl std::future::Future<Output = F::Output> {
+    let unattended = scoped_unattended();
+    async move { if unattended { TASK_UNATTENDED.scope(true, call).await } else { call.await } }
+}
+
+thread_local! {
+    /// Whether this thread runs work `carry` brought from an unattended dispatch. Unlike
+    /// `UNATTENDED`, a `launching_as(false, ..)` inside does not clear it.
+    static CARRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `work` keeping the caller's unattended scope, for a closure run on another thread
+/// (`spawn_blocking`, `std::thread::spawn`). The thread is restored afterwards, even after a panic.
+pub(crate) fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let unattended = scoped_unattended();
+    move || {
+        if !unattended {
+            return work();
+        }
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CARRIED.with(|cell| cell.set(self.0));
+            }
+        }
+        let _restore = Restore(CARRIED.with(|cell| cell.replace(true)));
+        work()
+    }
+}
+
+/// Whether this thread is inside an unattended `launching` scope, runs carried unattended work,
+/// or this task runs inside an `unattended` dispatch, for a nested scope that must keep it.
+pub(crate) fn scoped_unattended() -> bool {
+    UNATTENDED.with(|cell| cell.get()) || CARRIED.with(|cell| cell.get()) || TASK_UNATTENDED.try_with(|on| *on).unwrap_or(false)
+}
+
+/// Why a launch here is isolated, for its refusal message: the opt-in, or else computer use
+/// forcing an unattended launch.
+pub(crate) fn reason() -> &'static str {
+    if opted_in() {
+        "Isolate agents is on"
+    } else {
+        "Computer use is on and nobody at this Mac started this"
+    }
+}
+
 /// Whether agent processes started here are disclaimed: on macOS whenever opted in
 /// (independent of the computer use switch and the organization's lock), and inside an
 /// unattended `launching` scope while computer use is on.
 pub(crate) fn active() -> bool {
-    active_for(UNATTENDED.with(|cell| cell.get()))
+    active_for(scoped_unattended())
 }
 
 /// `active` for a launch whose origin the caller knows.
@@ -309,6 +371,63 @@ mod tests {
         set_computer_use(None);
         assert_eq!(unattended, cfg!(target_os = "macos"), "forced while computer use is on");
         assert!(!attended, "attended follows Isolate agents (off)");
+    }
+
+    /// `blocking_as` scopes the pool thread it runs on and restores it, even after a panic, so a
+    /// later plain `blocking` on that thread is never unattended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn blocking_as_scopes_the_worker_thread_and_restores_it() {
+        assert!(crate::blocking_as(true, || Ok(scoped_unattended())).await.unwrap());
+        assert!(crate::blocking_as(true, || -> crate::Result<()> { panic!("launch failed") }).await.is_err());
+        for _ in 0..8 {
+            assert!(!crate::blocking(|| Ok(scoped_unattended())).await.unwrap());
+        }
+    }
+
+    /// Computer use on for this one check, on whatever thread it runs.
+    fn isolated_here() -> bool {
+        set_computer_use(Some(true));
+        let on = active();
+        set_computer_use(None);
+        on
+    }
+
+    /// A Connect request runs inside `unattended` (`remote::host::handle`), a web tab's checkout
+    /// read inside it too (`lib.rs`'s `tab_scoped`): the scope reaches `crate::blocking`'s pool
+    /// thread, a thread spawned there and a spawned task, and a handler's `launching_as(false)`
+    /// or `blocking_as(false)` can't leave it. Nothing leaks past the dispatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unattended_dispatch_reaches_blocking_and_the_threads_it_spawns() {
+        let mac = cfg!(target_os = "macos");
+        let (pool, attended_pool, task) = unattended(async {
+            let pool = crate::blocking(|| {
+                let nested = std::thread::spawn(carry(|| (scoped_unattended(), isolated_here()))).join().unwrap();
+                Ok((scoped_unattended(), isolated_here(), nested, launching_as(false, scoped_unattended)))
+            })
+            .await
+            .unwrap();
+            let attended_pool = crate::blocking_as(false, || Ok(scoped_unattended())).await.unwrap();
+            let task = tokio::spawn(carried(async { scoped_unattended() })).await.unwrap();
+            (pool, attended_pool, task)
+        })
+        .await;
+        assert_eq!(pool, (true, mac, (true, mac), true), "pool thread, its isolation, a nested thread, a handler's attended scope");
+        assert!(attended_pool && task, "blocking_as(false) and a spawned task stay unattended");
+        // Outside the dispatch nothing is unattended, on the pool or a spawned task.
+        for _ in 0..4 {
+            assert!(!crate::blocking(|| Ok(scoped_unattended())).await.unwrap());
+        }
+        assert!(!tokio::spawn(carried(async { scoped_unattended() })).await.unwrap());
+        assert!(!crate::blocking(|| Ok(std::thread::spawn(carry(scoped_unattended)).join().unwrap())).await.unwrap());
+    }
+
+    #[test]
+    fn a_refusal_names_why_the_launch_is_isolated() {
+        assert!(reason().starts_with("Computer use is on"), "forced, not opted in");
+        set_isolated(true);
+        let opted = reason();
+        set_isolated(false);
+        assert_eq!(opted, "Isolate agents is on");
     }
 
     #[test]

@@ -805,7 +805,7 @@ impl Run for WorktreeRemove {
             let task = workspace_task(&ctx.state(), &self.session_id).await?;
             let _checkout = lock_task_checkout(&ctx, &self.session_id, &task.project_id, true).await?;
             // `worktree remove` runs a status in the checkout and `branch -d` reads commits.
-            let removed = crate::remove_task_worktree(&ctx.state(), self.session_id, self.delete_branch, trust_of(&ctx)).await?;
+            let removed = crate::remove_task_worktree(&ctx.state(), self.session_id, self.delete_branch, trust_of(&ctx), true).await?;
             checkout_changed(&ctx, &task);
             serde_json::to_value(removed).map_err(|e| e.to_string())
         })

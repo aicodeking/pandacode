@@ -191,24 +191,24 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
     if (expired === id) { expired = ''; clearTimeout(expiredTimer); }
     show();
   }
-  /** Updates the countdown; at zero the request shows "No answer yet" with its buttons off, then goes. */
+  /** Updates the countdown; at zero the request shows "Timed out" with its buttons off, then goes. */
   function tick(): void {
     const current = queue[0];
     // An answer in flight is settled by native, not timed out here.
     if (current && shown === current.id && expired !== current.id && paintCountdown(dialog, current.expiresAt) === 0 && answering !== current.id) expire(current.id);
     const clock = dialog.querySelector('.computer-handoff-chip-clock'), source = dialog.querySelector('.computer-countdown-clock');
-    if (clock && source) clock.textContent = expired === shown ? 'No answer yet' : (source.textContent ?? '').replace(/ left$/, '');
+    if (clock && source) clock.textContent = expired === shown ? 'Timed out' : (source.textContent ?? '').replace(/ left$/, '');
     place();
   }
   function expire(id: string): void {
     expired = id;
-    errors.set(id, 'No answer yet. The agent was told it can ask again.'); paintError();
+    errors.set(id, 'Timed out. The agent was told it can ask again.'); paintError();
     // The alert sits in the body, which a chip hides: the chip's name and the live region say it instead (its clock
-    // already shows "No answer yet").
+    // already shows "Timed out").
     const request = queue.find(item => item.id === id);
     const chip = dialog.querySelector('.computer-handoff-chip');
     if (request && chip) {
-      const text = `No answer yet for ${agentName(request)}`;
+      const text = `${agentName(request)}’s request timed out`;
       chip.setAttribute('aria-label', text);
       if (dialog.hasAttribute('data-chip')) live.textContent = `${text}. The agent was told it can ask again.`;
     }

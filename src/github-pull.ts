@@ -136,7 +136,7 @@ export function createPullView(host: PullHost) {
     if (hit) { await render(view, hit.detail); view.root.setAttribute('aria-busy', 'true'); }
     else { unobserveCodeScrollIn(view.root); view.root.innerHTML = `<div class="inspector-empty" role="status">${icon('pull')}<p>Loading pull request #${view.session.pullRequest?.number ?? ''}…</p></div>`; }
     try {
-      const detail = await host.call<PullDetail>('github_pull_request', { sessionId: view.session.id });
+      const detail = await host.call<PullDetail>('github_pull_request', { sessionId: view.session.id, attended: true });
       rememberRecent(details, view.key, { at: Date.now(), detail });
       if (force) diffs.delete(view.key);
       trimPullCaches(details, diffs, mounted?.key);
@@ -168,7 +168,7 @@ export function createPullView(host: PullHost) {
     view.method = (view.root.querySelector<HTMLSelectElement>('[data-pull-merge-method]')?.value as MergeMethod | undefined) ?? view.method;
     view.merge = 'merging'; await render(view, detail);
     try {
-      const saved = await host.call<Session>('github_merge_pull_request', { sessionId: view.session.id, method: view.method });
+      const saved = await host.call<Session>('github_merge_pull_request', { sessionId: view.session.id, method: view.method, attended: true });
       if (mounted === view) { view.session = saved; view.merge = 'idle'; }
       host.notify(`Merged pull request #${detail.number}`);
       host.merged(saved);
@@ -292,7 +292,7 @@ export function createPullView(host: PullHost) {
       const key = view.key;
       let cached = recall(diffs, key);
       if (!cached) {
-        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { sessionId: view.session.id }), bytes: 0 };
+        const entry = { pending: host.call<PullDiff>('github_pull_request_diff', { sessionId: view.session.id, attended: true }), bytes: 0 };
         cached = entry;
         void entry.pending.then(diff => {
           if (diffs.get(key) !== entry) return;

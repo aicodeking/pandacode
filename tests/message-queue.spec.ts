@@ -251,7 +251,7 @@ for (const [name, ime] of [['keyCode 229', { keyCode: 229 }], ['isComposing', { 
   });
 }
 
-test('an unattended queued entry is marked Not from this Mac only while computer use is on', async ({ page }) => {
+test('an unattended queued entry is marked Not started here only while computer use is on', async ({ page }) => {
   await startRun(page);
   await prompt(page).fill('From a schedule');
   await prompt(page).press('Enter');
@@ -264,17 +264,17 @@ test('an unattended queued entry is marked Not from this Mac only while computer
   });
   await markUnattended();
   await expect(rows(page).first()).toHaveAccessibleName('Queued message 1: From a schedule');
-  await expect(rows(page).first().getByText('Not from this Mac')).toHaveCount(0);
+  await expect(rows(page).first().getByText('Not started here')).toHaveCount(0);
   await computerUiArmed(page);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   // The composer hint follows the same state.
   await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
   await markUnattended();
-  await expect(rows(page).first().getByText('Not from this Mac', { exact: true })).toBeVisible();
-  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
+  await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible();
+  await expect(rows(page).first()).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
 });
 
-test('an unattended queued entry is marked Not from this Mac with computer use on but Accessibility missing', async ({ page }) => {
+test('an unattended queued entry is marked Not started here with computer use on but Accessibility missing', async ({ page }) => {
   await startRun(page);
   await prompt(page).fill('From a schedule');
   await prompt(page).press('Enter');
@@ -288,7 +288,7 @@ test('an unattended queued entry is marked Not from this Mac with computer use o
       localStorage.setItem('pandacode.preview.queue', JSON.stringify(entries.map((e: any) => ({ ...e, unattended: true }))));
       (window as any).__queueEmit('queue-changed', { sessionId: entries[0].sessionId });
     });
-    await expect(rows(page).first().getByText('Not from this Mac', { exact: true })).toBeVisible({ timeout: 1000 });
+    await expect(rows(page).first().getByText('Not started here', { exact: true })).toBeVisible({ timeout: 1000 });
   }).toPass();
   await expect(prompt(page)).not.toHaveAttribute('aria-description', /running app/);
 });

@@ -25,11 +25,11 @@ export function busyText(busy: readonly Busy[]): string {
 export const STOP_LATCH_TEXT = 'You stopped computer actions earlier, so Always allow is paused until you turn computer use off and on, or restart PandaCode.';
 /** What Stop does (native `stop_all`: stops every batch and latches `STOPPED_SINCE`, which clears the task grants). */
 export const STOP_HELP = 'Stops every agent’s computer actions now. Apps you set to Always allow will ask again until you turn computer use off and on, or restart PandaCode.';
-/** What Take over does (native `takeover::take_over`: ends the running batches and holds their apps until Hand back). */
+/** What Take over does (native `takeover::take_over`: ends the running batches and holds their apps until Let agents back in). */
 export const TAKE_OVER_HELP = 'Ends the agents’ current actions and keeps them out of the app until you let agents back in. Agents keep running and Always allow stays on.';
-/** What Hand back does (native `takeover::hand_back`). */
+/** What Let agents back in does (native `takeover::hand_back`). */
 export const HAND_BACK_HELP = 'Lets agents use the app again.';
-/** Hand back's tip naming the held apps: `Lets agents use Safari again.` */
+/** Let agents back in's tip naming the held apps: `Lets agents use Safari again.` */
 export const handBackHelp = (apps: readonly string[]) => `Lets agents use ${appList(apps)} again.`;
 /** `Safari`, `Safari and Notes`, `Safari, Notes and Mail`. */
 export const appList = (apps: readonly string[]) => names(apps.map(app => app.trim() || 'an app'));

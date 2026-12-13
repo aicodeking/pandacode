@@ -111,7 +111,7 @@ test('settling a clean worktree task offers removal and reports a kept unmerged 
   await remove.check();
   await dialog.getByRole('button', { name: 'Settle task', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('pandacode/cleanup-me was kept');
-  expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true });
+  expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true, attended: true });
   expect((await calls(page, 'set_task_stage')).at(-1).args).toMatchObject({ stage: 'completed' });
   await expect(page.locator('.composer-area')).toContainText('This task is settled.');
 });
@@ -252,7 +252,7 @@ test('merges a worktree into main locally, then offers to remove it', async ({ p
   await expect(dialog.getByRole('checkbox')).toBeChecked();
   await dialog.getByRole('button', { name: 'Remove and settle', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('deleted pandacode/ship-it');
-  expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true });
+  expect((await calls(page, 'remove_worktree')).at(-1).args).toMatchObject({ deleteBranch: true, attended: true });
   // The settled draft is never reopened: New task, from here or elsewhere, starts a fresh one.
   for (const from of [null, 'session-1']) {
     if (from) await page.locator(`.task-item[data-id="${from}"]`).click();

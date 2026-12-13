@@ -364,7 +364,7 @@ test('Take over ends the batches without pausing Always allow and holds the app 
   await expect.poll(() => calls(page, 'computer_hand_back')).toEqual([{}]);
   await expect(chip).toBeHidden();
   await expect(prompt(page)).toBeFocused();
-  await expect(page.locator('.computer-busy-live')).toHaveText('Handed Safari back to the agents.');
+  await expect(page.locator('.computer-busy-live')).toHaveText('Agents can use Safari again.');
   expect(await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }))).toEqual(expect.any(Number));
   await expect(chip.locator('.computer-busy-text')).toHaveText('Codex is using Safari');
   await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'Notes' }));

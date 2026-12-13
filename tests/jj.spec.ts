@@ -60,7 +60,7 @@ test('describe, commit and new update the change and the log', async ({ page }) 
   await expect(message).toHaveValue('');
   await expect(panel(page).locator('.jj-log-row').nth(1)).toContainText('-r root() Ship it');
   const commit = (await events(page)).find(e => e.command === 'jj_commit');
-  expect(commit.args).toEqual({ projectId: 'p', sessionId: 's', message: '-r root() Ship it' });
+  expect(commit.args).toEqual({ projectId: 'p', sessionId: 's', message: '-r root() Ship it', attended: true });
 
   await panel(page).getByRole('button', { name: 'New' }).click();
   await expect(panel(page).locator('.jj-log-row')).toHaveCount(5);

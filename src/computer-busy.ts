@@ -35,8 +35,8 @@ const same = (a: Busy, b: Busy) => a.id !== undefined && b.id !== undefined ? a.
 
 /** A small glass chip docked at the bottom right of the conversation, above the composer, while any computer batch
  *  runs: `<agent> is using <app> · Take over · Stop`. Take over calls `computer_take_over`: the running batches end
- *  (the agents get "the user took over") but nothing latches, and native keeps the agents out of those apps until Hand
- *  back (`computer_hand_back`); meanwhile the chip reads `You have control of <app> · Hand back`. A stop or turning
+ *  (the agents get "the user took over") but nothing latches, and native keeps the agents out of those apps until Let
+ *  agents back in (`computer_hand_back`); meanwhile the chip reads `You have control of <app> · Let agents back in`. A stop or turning
  *  computer use off ends that hold too (native, in memory). Stop is the emergency action:
  *  it calls `computer_stop` (the tray's Stop); native then sends `computer-stopped`, whose toast says it worked. Each batch edge is one event, so overlapping batches are counted. */
 export function installComputerBusy(onError: (message: string) => void): () => void {
@@ -73,7 +73,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   let hiddenAt = -Infinity;
   /** What the chip last named: it keeps saying so through the grace period. */
   let named: readonly Busy[] = [];
-  /** The apps the user holds after Take over (native's names), until Hand back, a stop or turning computer use off. */
+  /** The apps the user holds after Take over (native's names), until Let agents back in, a stop or turning computer use off. */
   let heldApps: readonly string[] = [];
   /** A one-off line (`NOTHING_HELD`) shown until the chip hides or a batch starts. */
   let notice = '';
@@ -83,7 +83,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
    *  (stacked above the handoff panel in a narrow pane), the full line in the tip. */
   const label = (short = false) => {
     const narrow = Boolean(settingsPage());
-    // Nothing runs while the user holds the apps: the chip says so, with Hand back alone.
+    // Nothing runs while the user holds the apps: the chip says so, with Let agents back in alone.
     const holding = heldApps.length > 0 && !busyText(named);
     // Held apps while another app's batch runs: both lines show, the buttons wrap below (`computer-busy-mixed`).
     const mixed = heldApps.length > 0 && !holding && !notice;
@@ -172,7 +172,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     release();
     chip.hidden = true; hiddenAt = performance.now(); live.textContent = ''; notice = '';
   }
-  /** The held state: `You have control of <app> · Hand back`, shown until the user hands the apps back. */
+  /** The held state: `You have control of <app> · Let agents back in`, shown until the user lets agents back in. */
   function showHeld(): void {
     clearTimeout(hideTimer); hideTimer = undefined;
     named = [];
@@ -286,9 +286,9 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const apps = heldApps;
     heldApps = [];
     if (busyText(busy)) label(); else hide();
-    // A batch right after the hand back is new work: it is announced, not folded into the grace period.
+    // A batch right after letting agents back in is new work: it is announced, not folded into the grace period.
     hiddenAt = -Infinity;
-    live.textContent = `Handed ${appList(apps)} back to the agents.`;
+    live.textContent = `Agents can use ${appList(apps)} again.`;
   }
   /** F6 into the chip's first usable button and back out, only while it shows; the toast (capture phase) and an open
    *  handoff panel own F6 first. A modal dialog makes the chip inert: F6 is then left alone. */

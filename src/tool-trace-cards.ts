@@ -413,8 +413,9 @@ function neverStarted(raw: Tool, normal: Tool): boolean {
 /** A Devin edit cut at 4 KB before its new text (tool-trace-legacy.ts): what is left is only the old lines. */
 const UNRECORDED = '<p class="tool-trace-note">Before (after was not recorded)</p>';
 
-/** Structured, escaped result card for an expanded row; empty when there is nothing better than the raw record. */
-export function toolPreview(raw: Tool): string {
+/** Structured, escaped result card for an expanded row; empty when there is nothing better than the raw record.
+ *  `projectPath`, the run's project or worktree path when the caller knows it, decides the forced isolation hint. */
+export function toolPreview(raw: Tool, projectPath?: string): string {
   const normal = withReportedFailure(normalizeTool(raw));
   const kind = traceKind(normal);
   if (toolBlocked(normal)) return blockedCard(kind, normal, fieldsOf(normal.input));
@@ -432,11 +433,11 @@ export function toolPreview(raw: Tool): string {
   // A failed edit or write says why it wrote nothing in its row (`· string to replace not found`); its card leads with
   // the error only when the row could not name a reason.
   const failedFile = tool.status === 'failed' && (kind === 'edit' || kind === 'write');
-  const failure = failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output) : '';
+  const failure = failedFile && !editFailureReason(withoutInterrupt(tool.output)) ? editFailureHtml(tool.output, projectPath) : '';
   // macOS's `Operation not permitted` gets the Isolate agents hint once (editFailureHtml may already carry it).
   // A VM command ran in another machine: the Mac's isolation never applies to it.
   const inVm = kind === 'shell' && pandacodeTool(tool.name) === 'vm_exec';
-  const hint = tool.status === 'failed' && !inVm && !failure.includes('tool-trace-isolation-hint') ? isolationHintHtml(tool.output) : '';
+  const hint = tool.status === 'failed' && !inVm && !failure.includes('tool-trace-isolation-hint') ? isolationHintHtml(tool.output, projectPath) : '';
   const why = failure + hint + (kind === 'edit' && fields._unrecorded === true ? UNRECORDED : '');
   // A progress snapshot's row already carries its image as a thumbnail; the card holds its note and marks only.
   const cardShot = kind === 'mcp' && pandacodeTool(tool.name) === 'progress_snapshot' ? '' : shot;

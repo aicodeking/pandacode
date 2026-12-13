@@ -41,21 +41,30 @@ Computer use on the host Mac (off by default; see
   start, and is never started unisolated. While computer use is on, isolation is forced,
   whatever the setting says, for every agent run nobody at this Mac started (schedules,
   bots, Connect, web access tabs, agent tools), for terminals and harness consoles a web
-  tab or paired device opens, for the checks, run script and Git or Jujutsu changes (stage,
-  commit, push, branch switch, worktree create and merge, pull request) a web tab or paired
-  device starts, and for the automatic checks after an unattended run; such a caller also
+  tab or paired device opens, for the checks, run script, commit message drafts and Git or
+  Jujutsu changes (stage, commit, push, branch switch, worktree create, merge and removal,
+  pull request create and merge) a web tab or paired device starts, for the run script and
+  worktree an agent tool asks for from such a run, and for the automatic checks after an
+  unattended run (such a run never adopts a prewarmed agent, so it starts cold); such a caller also
   can't type into a terminal opened at the Mac. Those in `~/Documents`, `~/Desktop` or
   `~/Downloads` are then blocked by macOS. Known limits: PandaCode's own background Git and
-  Jujutsu reads (status, diff after any run) and the window's own Run, Git and Jujutsu
-  buttons follow only Isolate agents, so hooks or filters an agent wrote into the repository
+  Jujutsu reads (status, diff after any run), the window's own Run, Git and Jujutsu
+  buttons, and the automatic worktree removal after a merge (auto-settle) follow only
+  Isolate agents, so hooks or filters an agent wrote into the repository
   can run with PandaCode's grants unless Isolate agents is on; a terminal opened remotely
   while computer use was off stays unisolated (remote typing into it is refused once
-  computer use is on). PandaCode's own short agent calls outside a run (commit message drafts,
-  catalogs, probes) are not isolated. An isolated process also loses PandaCode's file
+  computer use is on). PandaCode's own short agent calls outside a run (catalogs, probes) are
+  not isolated. Every request from a paired device runs inside one unattended scope
+  (`remote::host::handle`), which reaches its Git, Jujutsu and `gh` reads too. A web tab's
+  Git, Jujutsu and GitHub reads are isolated per command (the web server forces
+  `attended: false`, `WEB_CHECKOUT_COMMANDS`/`WEB_READ_COMMANDS`), as is its Jev browser test.
+  Other commands a tab may call that start programs PandaCode ships or downloads (the Jev
+  runtime install, Skills imports, cloud agents and sandboxes, simulator and VM control,
+  agent updates) are not isolated. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
   projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It
-  does not restart processes already running, and leaves your own terminals and `gh` calls
-  as they are. Commands that run programs the checkout names are isolated too, and refused
+  does not restart processes already running, and leaves your own terminals as they are;
+  `gh`, whose `git` runs in the checkout, is isolated like Git whenever its caller is. Commands that run programs the checkout names are isolated too, and refused
   rather than run unisolated: turn-end checks such as `npm test`, and every desktop Git call
   PandaCode makes through its workspace runner (status, diff, add, checkout, commit, merge,
   switch), since besides hooks Git runs the repository's `filter.*.clean`/`smudge` and

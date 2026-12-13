@@ -111,18 +111,20 @@ pub struct IssueFilter {
 
 /// `gh` as the user's shell finds it. Apps opened from Finder or the Dock inherit a
 /// minimal PATH without Homebrew, so look where coding CLIs are found too, and pass that
-/// PATH on for the `git` that `gh` runs.
-fn gh_base(root: &Path) -> Command {
+/// PATH on for the `git` that `gh` runs. That `git` runs the checkout's hooks and filters, so
+/// `gh` builds through `isolated_command` like every Git call (a web tab's or Connect's merge
+/// runs isolated while computer use is on).
+fn gh_base(root: &Path) -> Result<Command, String> {
     let program = crate::providers::tool_path("gh").unwrap_or_else(|| "gh".into());
-    let mut command = Command::new(program);
+    let mut command = crate::workspace::isolated_command(program.into(), Vec::new(), "the GitHub CLI")?;
     command.current_dir(root);
     if let Ok(path) = crate::providers::executable_path() {
         command.env("PATH", path);
     }
-    command
+    Ok(command)
 }
-fn gh_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = gh_base(root);
+fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
+    let mut command = gh_base(root)?;
     command
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -130,20 +132,20 @@ fn gh_command(root: &Path, args: &[&str]) -> Command {
         .env("GH_PAGER", "cat")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0");
-    command
+    Ok(command)
 }
 pub(crate) fn run_gh(root: &Path, args: &[&str], timeout: Duration) -> Result<Capture, String> {
     run_gh_as(root, args, timeout, Trust::Desktop)
 }
 /// `gh` with the call's `trust`: for an untrusted phone the `git` that `gh` runs in the
 /// checkout gets the closed gate's overrides ([`tool_git_env`]); Desktop adds nothing.
-fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Command {
-    let mut command = gh_command(root, args);
+fn gh_trusted_command(root: &Path, args: &[&str], trust: Trust) -> Result<Command, String> {
+    let mut command = gh_command(root, args)?;
     command.envs(tool_git_env(trust));
-    command
+    Ok(command)
 }
 pub(crate) fn run_gh_as(root: &Path, args: &[&str], timeout: Duration, trust: Trust) -> Result<Capture, String> {
-    checked(run_process(gh_trusted_command(root, args, trust), "GitHub CLI", OUTPUT_LIMIT, timeout)?)
+    checked(run_process(gh_trusted_command(root, args, trust)?, "GitHub CLI", OUTPUT_LIMIT, timeout)?)
 }
 pub(crate) fn json(capture: &Capture) -> Result<serde_json::Value, String> {
     if capture.truncated {
@@ -276,7 +278,13 @@ pub fn status(root: &Path) -> GithubStatus {
         .next()
         .unwrap_or_default()
         .to_string();
-    let mut command = gh_base(root);
+    let mut command = match gh_base(root) {
+        Ok(command) => command,
+        Err(error) => {
+            status.error = Some(error);
+            return status;
+        }
+    };
     command
         .args(["auth", "status"])
         .env("GH_PROMPT_DISABLED", "1")
@@ -473,12 +481,14 @@ pub fn resolve(root: &Path, numbers: &[i64]) -> Result<Vec<Reference>, String> {
             break;
         }
     }
+    // Each thread keeps the caller's unattended scope, so `gh` (and the Git it runs) stays isolated.
+    let unattended = crate::disclaim::scoped_unattended();
     let results: Vec<Option<Reference>> = std::thread::scope(|scope| {
         let handles: Vec<_> = wanted
             .iter()
             .map(|number| {
                 let number = *number;
-                scope.spawn(move || {
+                scope.spawn(move || crate::disclaim::launching_as(unattended, || {
                     for kind in ["issue", "pull"] {
                         if let Ok(value) = view(root, kind, number, "number,title,state,url,author,body,labels,isDraft") {
                             let (body, truncated) = excerpt(&text(&value, "body"), BODY_LIMIT);
@@ -496,7 +506,7 @@ pub fn resolve(root: &Path, numbers: &[i64]) -> Result<Vec<Reference>, String> {
                         }
                     }
                     None
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|handle| handle.join().unwrap_or(None)).collect()
@@ -528,7 +538,7 @@ pub fn link_states(root: &Path, repo: &Repository, links: &[(String, i64)]) -> R
     let query_flag = flag("raw-field", &format!("query={query}"));
     // One deleted or transferred number makes gh exit 1 while still returning every
     // other node, so the data is read before the exit status is judged.
-    let output = run_process(gh_command(root, &["api", "graphql", &owner_flag, &name_flag, &query_flag]), "GitHub CLI", OUTPUT_LIMIT, TIMEOUT)?;
+    let output = run_process(gh_command(root, &["api", "graphql", &owner_flag, &name_flag, &query_flag])?, "GitHub CLI", OUTPUT_LIMIT, TIMEOUT)?;
     let value = match json(&output.stdout) {
         Ok(value) if value.pointer("/data/repository").is_some() => value,
         _ => return checked(output).and_then(|capture| json(&capture)).map(|_| vec![]),
@@ -702,11 +712,11 @@ mod tests {
     fn phone_gh_calls_carry_the_hardened_git_env_and_desktop_calls_do_not() {
         use crate::workspace::Trust;
         let root = std::path::Path::new("/tmp");
-        let desktop = super::gh_trusted_command(root, &["issue", "list"], Trust::Desktop);
+        let desktop = super::gh_trusted_command(root, &["issue", "list"], Trust::Desktop).unwrap();
         assert_eq!(env_of(&desktop, "GIT_CONFIG_COUNT"), None);
-        let trusted_phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(true));
+        let trusted_phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(true)).unwrap();
         assert_eq!(env_of(&trusted_phone, "GIT_CONFIG_COUNT"), None, "Full access on keeps Desktop trust");
-        let phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(false));
+        let phone = super::gh_trusted_command(root, &["issue", "list"], Trust::phone(false)).unwrap();
         let count: usize = env_of(&phone, "GIT_CONFIG_COUNT").expect("hardened env").parse().unwrap();
         assert!(count > 0);
         for (key, value) in crate::workspace::tool_git_env(Trust::phone(false)) {
@@ -831,7 +841,7 @@ mod tests {
     #[test]
     fn gh_runs_with_the_tool_search_path_even_from_a_minimal_gui_path() {
         // Finder and the Dock start apps with PATH=/usr/bin:/bin; gh must still find Homebrew.
-        let command = super::gh_command(std::path::Path::new("/"), &["--version"]);
+        let command = super::gh_command(std::path::Path::new("/"), &["--version"]).unwrap();
         let path = command.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value).expect("gh gets a PATH");
         let dirs: Vec<_> = std::env::split_paths(path).collect();
         for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {

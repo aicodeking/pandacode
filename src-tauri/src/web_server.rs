@@ -1176,8 +1176,10 @@ impl Backend for TauriBackend {
             let responder: Box<tauri::ipc::OwnedInvokeResponder<tauri::Wry>> = Box::new(move |_, _, response, _, _| {
                 let _ = tx.send(response);
             });
-            // Sync commands run where the window's own calls do: on the main thread.
-            if app.run_on_main_thread(move || webview.on_message(request, responder)).is_err() {
+            // Sync commands run where the window's own calls do: on the main thread, unattended
+            // (an async command runs on a task of its own, which no scope here reaches: its
+            // handler takes the forced `attended: false`, see `web_args`).
+            if app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder))).is_err() {
                 return Reply::NotReady;
             }
             // A dropped responder (never resolved) means nothing handled the command.
@@ -2332,15 +2334,29 @@ const WEB_TERMINAL_COMMANDS: &[&str] = &["start_terminal", "start_harness_termin
 
 /// Commands that run programs the checkout names (its check, the run script, Git hooks and
 /// filters, Jujutsu's signing and fsmonitor) are unattended from a tab too (`attended: false`):
-/// while computer use is on they run isolated or not at all (`lib.rs`'s `blocking_as`).
+/// while computer use is on they run isolated or not at all (`lib.rs`'s `blocking_as`). Reads
+/// count: a status or diff runs the checkout's `filter.*.clean`, textconv and fsmonitor.
 const WEB_CHECKOUT_COMMANDS: &[&str] = &[
+    "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status", "jj_diff", "remote_repo_check",
     "run_turn_checks", "start_run_script_terminal", "git_stage", "git_commit", "git_push", "git_switch_branch",
     "jj_describe", "jj_new", "jj_commit", "create_worktree", "attach_worktree", "recreate_worktree", "merge_worktree",
-    "github_create_pull_request",
+    "github_create_pull_request", "commit_message_generate", "remove_worktree", "github_merge_pull_request",
+];
+
+/// Reads that run Git, Jujutsu or `gh` in a checkout (its fsmonitor, clean filters, signing,
+/// `core.sshCommand`) are unattended from a tab too: `attended: false` is forced and the handler
+/// runs its body in `lib.rs`'s `tab_scoped`, so everything it reaches runs isolated while computer
+/// use is on. `jev_start`'s browser-test runner likewise. A web-allowed handler that reaches Git,
+/// Jujutsu, `gh` or another program it must not start with PandaCode's grants goes in a list here.
+const WEB_READ_COMMANDS: &[&str] = &[
+    "jj_log", "worktree_status", "git_branches", "github_status", "github_repos", "github_repo_pulls",
+    "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
+    "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_pull_request",
+    "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request", "jev_start",
 ];
 
 fn forced_unattended(command: &str) -> bool {
-    [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS].iter().any(|list| list.contains(&command))
+    [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS].iter().any(|list| list.contains(&command))
 }
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
@@ -2864,6 +2880,19 @@ mod tests {
                         let _ = test_app_state().claim_sequenced_prewarm(session, seq);
                     }
                     Reply::Json("0".into())
+                });
+            }
+            // A checkout read as its handler runs it: the body under `tab_scoped`, its Git on
+            // `crate::blocking`, which may spawn a thread. Replies what each of them observed.
+            if WEB_READ_COMMANDS.contains(&command.as_str()) {
+                return Box::pin(async move {
+                    let seen = crate::tab_scoped(args["attended"].as_bool(), crate::blocking(|| {
+                        let nested = std::thread::spawn(crate::disclaim::carry(crate::disclaim::scoped_unattended)).join().unwrap();
+                        Ok(serde_json::json!([crate::disclaim::scoped_unattended(), nested]))
+                    }))
+                    .await
+                    .unwrap();
+                    Reply::Json(seen.to_string())
                 });
             }
             if command == "cancel_prewarm" {
@@ -3458,19 +3487,74 @@ mod tests {
         assert!(web_args("resize_terminal", serde_json::json!({})).get("attended").is_none(), "other commands keep their args");
     }
 
+    /// Through `/api/invoke`, a tab's checkout read reaches its handler unattended whatever it
+    /// sent, and the handler's Git (on `crate::blocking`, and a thread spawned there) runs in
+    /// the unattended scope. Only the window's call (`attended: true`) stays attended; a caller
+    /// that sent nothing fails closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_web_tab_checkout_read_runs_unattended_down_to_its_threads() {
+        let h = harness().await;
+        for command in WEB_READ_COMMANDS {
+            for args in [serde_json::json!({ "sessionId": "s", "attended": true }), serde_json::json!({ "sessionId": "s" })] {
+                let body = serde_json::json!({ "command": command, "args": args }).to_string();
+                let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
+                assert_eq!((reply.status, reply.text().as_str()), (200, "[true,true]"), "{command} {args}");
+            }
+        }
+        let window = crate::tab_scoped(Some(true), crate::blocking(|| Ok(crate::disclaim::scoped_unattended()))).await.unwrap();
+        assert!(!window, "the window's own read is attended");
+        let unknown = crate::tab_scoped(None, crate::blocking(|| Ok(crate::disclaim::scoped_unattended()))).await.unwrap();
+        assert!(unknown, "a caller that sent no flag is unattended");
+    }
+
+    /// Fails when a web dispatch could bypass the unattended scope: every forced list is forced,
+    /// every checkout read runs its body under `tab_scoped`, a `lib.rs` handler a tab may call
+    /// that reaches Git, Jujutsu or `gh` is in a forced list, and the main-thread hop (sync
+    /// commands) is unattended.
+    #[test]
+    fn no_web_dispatch_reaches_a_checkout_outside_the_unattended_scope() {
+        let (lib, jev) = (include_str!("lib.rs"), include_str!("jev.rs"));
+        let body_of = |source: &'static str, command: &str| -> Option<&'static str> {
+            let start = source.find(&format!("async fn {command}("))?;
+            Some(&source[start..start + source[start..].find("\n}\n").unwrap()])
+        };
+        for command in WEB_READ_COMMANDS {
+            assert!(web_allowed_command(command), "{command}");
+            let forced = web_args(command, serde_json::json!({ "attended": true }));
+            assert_eq!(forced["attended"], false, "{command}");
+            let body = body_of(lib, command).or_else(|| body_of(jev, command)).unwrap_or_else(|| panic!("{command}"));
+            assert!(body.contains("attended: Option<bool>") && body.contains("tab_scoped(attended, "), "{command}");
+        }
+        let reaches = ["github::", "github_hub::", "github_pull::", "jj::", "workspace::git_", "workspace::worktree", "task_branches(", "task_worktree_status("];
+        for command in WEB_ALLOWED_COMMANDS {
+            let Some(body) = body_of(lib, command) else { continue };
+            if reaches.iter().any(|reach| body.contains(reach)) {
+                assert!(forced_unattended(command), "{command} reaches Git, Jujutsu or gh from a tab: add it to a forced list");
+            }
+        }
+        let source = include_str!("web_server.rs");
+        assert!(source.contains("app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder)))"));
+        assert!(source.contains("let args = web_args(&call.command, args);"));
+    }
+
     #[test]
     fn web_checkout_commands_are_forced_unattended() {
         let lib = include_str!("lib.rs");
+        let mirror = include_str!("remote/mirror.rs");
         for command in WEB_CHECKOUT_COMMANDS {
             assert!(web_allowed_command(command), "{command}");
             let forced = web_args(command, serde_json::json!({ "sessionId": "s", "attended": true }));
             assert_eq!(forced["attended"], false, "{command}");
             assert!(refuse_non_object_turn_args(command, &Value::Null).is_err(), "{command}");
             // The handler reads the flag and builds its command inside an unattended scope.
+            let lib = if *command == "remote_repo_check" { mirror } else { lib };
             let start = lib.find(&format!("async fn {command}(")).unwrap_or_else(|| panic!("{command}"));
             let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
             assert!(body.contains("attended: Option<bool>"), "{command}");
-            assert!(body.contains("blocking_as(") || body.contains("stage_files(") || body.contains("switch_branch("), "{command}");
+            assert!(
+                body.contains("blocking_as(") || body.contains("stage_files(") || body.contains("switch_branch(") || body.contains("remove_task_worktree("),
+                "{command}"
+            );
         }
     }
 

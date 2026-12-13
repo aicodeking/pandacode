@@ -1054,7 +1054,8 @@ async fn dispatch(
             let sid = sid.to_owned();
             let branch = string(&args, "branch");
             value(
-                crate::blocking(move || crate::create_worktree_task(&store, &sid, branch)).await?,
+                // `git worktree add` runs the checkout's filters: isolated for an unattended run.
+                crate::blocking(move || crate::disclaim::launching(&sid, || crate::create_worktree_task(&store, &sid, branch))).await?,
             )?
         }
         "pandacode_list_local_servers" => value(crate::local_servers::list().await?)?,

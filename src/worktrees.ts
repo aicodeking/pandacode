@@ -100,14 +100,14 @@ export function createWorktrees(host: WorktreeHost) {
       items.push({ id: 'worktree-recreate', label: 'Recreate worktree', description: 'Check the branch out again at the same path.', icon: 'refresh' });
       items.push({ id: 'settle-task', label: 'Settle task', description: 'Keep the history; forget the checkout.', icon: 'check' });
     } else if (session.worktreePath) {
-      const target = (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id }).catch(() => null))?.defaultBranch || 'main';
+      const target = (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).catch(() => null))?.defaultBranch || 'main';
       items.push({ id: 'worktree-merge', label: `Merge into ${target}`, description: host.running() ? 'Wait for the agent to finish.' : 'Locally, in the project checkout. Commit first.', icon: 'merge', disabled: host.running() });
       items.push(...host.extraItems(session));
       items.push({ id: 'worktree-remove', label: 'Remove worktree…', description: 'Settles the task; refuses when work would be lost.', icon: 'close', disabled: host.running() });
       items.push({ id: 'copy-path', label: 'Copy worktree path', icon: 'copy' });
     } else {
       // The project's own checkout can move between branches; worktree tasks keep theirs.
-      const list = await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id }).catch(() => null);
+      const list = await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).catch(() => null);
       if (list) {
         const busy = host.running(), others = list.branches.filter(name => name !== list.current);
         if (list.defaultBranch && list.defaultBranch !== list.current) items.push({ id: 'switch-default', label: `Switch to ${list.defaultBranch}`, description: busy ? 'Wait for the agent to finish.' : 'Uncommitted changes come along when they don’t conflict.', icon: 'branch', disabled: busy });
@@ -139,7 +139,7 @@ export function createWorktrees(host: WorktreeHost) {
   /** Check out `branch` (or the default branch when empty) in the task's own checkout. */
   async function switchTo(session: Session, branch: string): Promise<void> {
     try {
-      const target = branch || (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id })).defaultBranch;
+      const target = branch || (await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true })).defaultBranch;
       if (!target) { host.notify('This repository has no main branch.'); return; }
       const list = await host.call<BranchList>('git_switch_branch', { projectId: session.projectId, sessionId: session.id, branch: target, attended: true });
       host.beforeBranchSwitch?.(session.projectId);
@@ -152,7 +152,7 @@ export function createWorktrees(host: WorktreeHost) {
   }
 
   async function pickBranch(session: Session, anchor: HTMLElement): Promise<void> {
-    const list = await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id }).catch(() => null);
+    const list = await host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).catch(() => null);
     const others = list?.branches.filter(name => name !== list.current) ?? [];
     if (!others.length) { host.notify('There are no other local branches.'); return; }
     // The context bar may have redrawn its chip meanwhile; anchor to the one on screen.
@@ -180,7 +180,7 @@ export function createWorktrees(host: WorktreeHost) {
     input.addEventListener('input', update); update();
     input.focus(); input.select();
     const select = dialog.querySelector<HTMLSelectElement>('#branch-base')!;
-    void host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id }).then(list => {
+    void host.call<BranchList>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).then(list => {
       if (!select.isConnected) return;
       for (const name of list.branches) if (name !== list.current) { const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option); }
     }).catch(() => { /* The current branch remains the start point. */ });
@@ -217,7 +217,7 @@ export function createWorktrees(host: WorktreeHost) {
   /** Ask before settling a worktree task or removing its checkout; nothing is removed here. */
   function cleanupOffer(session: Session, intent: CleanupIntent): Promise<CleanupDecision> {
     if (!session.worktreePath) return Promise.resolve({ proceed: true, remove: false });
-    return host.call<WorktreeStatus>('worktree_status', { sessionId: session.id }).catch(() => undefined).then(status => new Promise<CleanupDecision>(resolve => {
+    return host.call<WorktreeStatus>('worktree_status', { sessionId: session.id, attended: true }).catch(() => undefined).then(status => new Promise<CleanupDecision>(resolve => {
       if (!status) { resolve({ proceed: true, remove: false }); return; }
       if (!status.exists && intent !== 'remove') { resolve({ proceed: true, remove: false }); return; }
       const verb = intent === 'complete' ? 'Settle task' : 'Remove worktree';
@@ -239,7 +239,7 @@ export function createWorktrees(host: WorktreeHost) {
   }
 
   async function remove(session: Session): Promise<WorktreeRemoval> {
-    const removal = await host.call<WorktreeRemoval>('remove_worktree', { sessionId: session.id, deleteBranch: true });
+    const removal = await host.call<WorktreeRemoval>('remove_worktree', { sessionId: session.id, deleteBranch: true, attended: true });
     host.notify(removal.note || (removal.branchDeleted ? `Removed the worktree and deleted ${removal.branch}` : removal.removed ? `Removed the worktree; ${removal.branch} is kept` : 'Worktree registration pruned'));
     await host.afterRemove?.(session);
     return removal;
@@ -248,7 +248,7 @@ export function createWorktrees(host: WorktreeHost) {
   async function removeInteractive(session: Session): Promise<void> {
     const decision = await cleanupOffer(session, 'remove');
     if (!decision.proceed) return;
-    if (decision.remove || !(await host.call<WorktreeStatus>('worktree_status', { sessionId: session.id })).exists) await remove(session);
+    if (decision.remove || !(await host.call<WorktreeStatus>('worktree_status', { sessionId: session.id, attended: true })).exists) await remove(session);
     await host.settle(session);
   }
 

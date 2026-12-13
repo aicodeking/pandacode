@@ -121,7 +121,7 @@ test('a completed handoff the user did not finish reads in the person\'s words; 
   assert.match(card, /class="tool-trace-note is-blocked">User did not finish the step\./);
   assert.doesNotMatch(card, /Not done:|is-error/);
   assert.equal(row('computer_handoff', {}, 'Not done: User stopped the task or computer use. Wait for the user\'s next turn.'), 'Stopped');
-  assert.equal(row('computer_handoff', fields, 'Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'No answer yet: Sign in to your bank');
+  assert.equal(row('computer_handoff', fields, 'Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'Timed out: Sign in to your bank');
   // Any other not-done result (cancelled, taken over) keeps its first sentence, with what was asked as its note.
   const other = pandacodeTrace('computer_handoff', fields, 'Not done: The tool call was cancelled before it finished.', false);
   assert.deepEqual([`${other.verb} ${other.object}`, other.note], ['Not done: The tool call was cancelled before it finished.', 'Sign in to your bank']);
@@ -200,7 +200,7 @@ test('a failed handoff keeps its own outcome words, never a Not done lead', asyn
   const handoff = output => { const t = describeTool({ name: 'mcp__pandacode__pandacode_computer_handoff', input: JSON.stringify({ app: 'Safari', reason: 'Sign in' }), status: 'failed', output }); return `${t.verb} ${t.object}`; };
   assert.equal(handoff('Not done: User did not finish the step. Ask them what to do next.'), 'You couldn’t finish: Sign in');
   assert.equal(handoff('Not done: User stopped the task or computer use. Wait for the user\'s next turn.'), 'Stopped: Sign in');
-  assert.equal(handoff('Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'No answer yet: Sign in');
+  assert.equal(handoff('Not done: User has not finished yet (no answer in 280 s). Call pandacode_computer_handoff again to keep waiting.'), 'Timed out: Sign in');
 });
 
 test('a failed act row keeps its computer verb and shows the reason', async () => {

@@ -10,7 +10,7 @@ export const APPS_AVAILABLE_EVENT = 'pandacode-computer-apps';
 export const computerUseHost = !webMode && isMac;
 let available = false, on = false;
 
-/** An unattended queued entry's "Not from this Mac" badge and Steer title (message-queue.ts), registered by computer
+/** An unattended queued entry's "Not started here" badge and Steer title (message-queue.ts), registered by computer
  *  use's lazy launch chunk (app-mention-search.ts) before anything there can turn the switch on. */
 export type UnattendedMarks = (id: string, failure: string | undefined) => { refused: boolean; steerTitle: string; badge: string };
 let marks: UnattendedMarks | undefined;

@@ -94,7 +94,7 @@ import { starPanda } from './star-panda';
 import { PROJECT_LINKS } from './about-settings';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
-import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, toolStackHtml } from './tool-activity';
+import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, setTracePath, toolStackHtml } from './tool-activity';
 import { mergeSavedActivity, savedHasTool } from './live-restore';
 import { readLatest } from './queued-backstop';
 import { recordTool } from './tool-failure-stats';
@@ -1217,7 +1217,7 @@ async function detectPullRequest(sessionId: string): Promise<void> {
   const task = taskOf(sessionId);
   if (!task || !githubEnabled() || !github.connected(task.projectId)) return;
   try {
-    const saved = await call<Session | null>('github_detect_pull_request', { sessionId });
+    const saved = await call<Session | null>('github_detect_pull_request', { sessionId, attended: true });
     if (!saved?.pullRequest) return;
     upsertSession(saved); pullView.forget(sessionId);
     renderNavigation(); renderHeader(); renderInspector();
@@ -2143,6 +2143,7 @@ function workspacePath(task = session()): string {
   const parent = task ? state.projects.find(item => item.id === task.projectId) : project();
   return task?.worktreePath ?? (unreadableFields(parent).includes('path') ? '' : parent?.path ?? '');
 }
+setTracePath(() => workspacePath() || undefined);
 configureFileLinks({
   context: () => state.projectId ? workspaceContext() : undefined,
   resolve: (context, paths) => call<ResolvedFile[]>('resolve_workspace_files', { ...context, paths }),
@@ -2179,7 +2180,7 @@ async function restoreSelectedFile(): Promise<void> {
   const request = ++fileRequest, owner = state.sessionId;
   const path = state.selectedFile, kind = state.selectedKind, context = selectedFileContext ?? workspaceContext();
   try {
-    const content = await call<string>('git_diff', { ...context, path, staged: state.selectedStaged });
+    const content = await call<string>('git_diff', { ...context, path, staged: state.selectedStaged, attended: true });
     if (request !== fileRequest || owner !== state.sessionId) return;
     state.selectedContent = content; selectedFileContext = { ...context };
   } catch (error) {
@@ -3351,7 +3352,8 @@ function markupEnv(sessionId: string, chatRows: boolean, thread = shownThread())
   // A later handoff names the harness of every reply before it (historicalProvider).
   // Whether the thread is the open one: only its changes cards act (changesRow, changesFoot); a tile of it does not.
   // Which error row (if any) offers Retry (errorRowHtml): a new prompt or a started run redraws the rows that carried it.
-  return JSON.stringify([sessionId, sessionId === state.sessionId, chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), retryTargetId(sessionId) ?? '', ...turnInputs.inputs()]);
+  // The project or worktree path a failed card's forced isolation hint reads (tool-activity.ts tracePath).
+  return JSON.stringify([sessionId, sessionId === state.sessionId, workspacePath(), chatRows, thread.provider, task?.remoteDevice?.id ?? '', chatRows && Boolean(teams.get(sessionId)), activityExpanded(), state.view === 'board', projectRunner.available(), lastHandoff(thread.messages), state.providers.length, schedulesVersion(), retryTargetId(sessionId) ?? '', ...turnInputs.inputs()]);
 }
 /** A saved turn's markup, from turnMarkup when it still holds: the open thread's, or a tile's with its `thread`. */
 function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env: string, thread?: Thread): string {
@@ -6034,8 +6036,8 @@ function readBoardDescription(id: string): Promise<string | undefined> {
   return promise;
 }
 /** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
- *  when auto-settle asks for it. Everything here is reactive and silent — no dialog, no error toast,
- *  no retry; a refusal (running agent, active architect team) just leaves the task as it was. */
+ *  when auto-settle asks for it. No dialog and no retry; a refusal (running agent, active architect team)
+ *  leaves the task as it was, and a failed worktree removal is named in the settle toast. */
 async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
   try {
     const task = taskOf(id);
@@ -6049,19 +6051,19 @@ async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | n
     const settled = taskOf(id);
     if (!settled || before === 'completed' || taskStage(settled) !== 'completed') return;
     // Second opt-in: remove the worktree only once settled, and only when it is clean, merged and published.
-    let removed = false;
+    let removed = '', removeFailed = false;
     if (autoSettleRemoveEnabled() && settled.worktreePath) {
-      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id }).catch(() => null);
+      const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id, attended: true }).catch(() => null);
       const current = taskOf(id);
       if (status && current && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
-        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true }); removed = removal.removed; } catch { /* The checkout stays; the task is still settled. */ }
+        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true, attended: true }); if (removal.removed) removed = ' · worktree removed'; } catch (error) { removeFailed = true; removed = `. Couldn’t remove the worktree: ${errorText(error).replace(/^Refused:\s*/, '').split('\n')[0].slice(0, 160)}`; }
       }
     }
-    notify(`#${link.number} merged — task settled${removed ? ' · worktree removed' : ''}`, () => {
+    notify(`#${link.number} merged — task settled${removed}`, () => {
       // Undo restores the stage only.
       const again = taskOf(id); if (!again) return;
       run(changeTaskStage(again, before).catch(() => undefined));
-    });
+    }, removeFailed ? { tone: 'warn' } : {});
   } catch { /* An automatic settle never nags. */ }
 }
 let sessionsReload = 0;
@@ -8659,7 +8661,7 @@ async function refreshInspector(): Promise<void> {
   state.inspectorLoading = true; renderInspector();
   const id = p.id, folders = [...state.openFolders], context = workspaceContext(), key = workspaceKey();
   const [results, children] = await Promise.all([
-    Promise.allSettled([call<GitStatus>('git_status', context), call<FileEntry[]>('list_files', { ...context, path: '' }), call<JjStatus>('jj_status', context)]),
+    Promise.allSettled([call<GitStatus>('git_status', { ...context, attended: true }), call<FileEntry[]>('list_files', { ...context, path: '' }), call<JjStatus>('jj_status', { ...context, attended: true })]),
     Promise.allSettled(folders.map(path => call<FileEntry[]>('list_files', { ...context, path }))),
   ]);
   if (request !== inspectorRequest || id !== state.projectId || key !== workspaceKey()) return;
@@ -8978,21 +8980,21 @@ function showChangesView(target: HTMLElement, key: string): void {
     target.replaceChildren(host);
     const context = workspaceContext();
     changesView = mountChangesView(host, {
-      loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged }),
+      loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged, attended: true }),
       stage: (paths, staged) => stage(paths, staged),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message, attended: true }); await refreshInspector(); notify(result || 'Changes committed'); },
       generate: () => {
         const choice = commitMessageChoice();
-        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged() });
+        return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged(), attended: true });
       },
       openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
       refresh: () => run(refreshInspector()),
       notify, notifyError,
       choose: (anchor, title, items, onSelect, live) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, keepOpen: live?.keepOpen, onOpen: live?.onOpen, afterClose: live?.onClose, onSelect: id => { if (!live?.keepOpen?.(id)) closeChoiceMenu(); onSelect(id); } }),
       compare: {
-        branches: () => call<BranchList>('git_branches', context),
-        files: (base, commit) => call<GitCompare>('git_compare', { ...context, base, commit }),
-        diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path }),
+        branches: () => call<BranchList>('git_branches', { ...context, attended: true }),
+        files: (base, commit) => call<GitCompare>('git_compare', { ...context, base, commit, attended: true }),
+        diff: (base, commit, path) => call<string>('git_compare_diff', { ...context, base, commit, path, attended: true }),
       },
       worktree: () => { if (!isPendingDraft(state.sessionId)) worktrees.openDialog(newTaskView() ? 'attach' : 'new'); },
     });
@@ -9200,7 +9202,7 @@ async function openFile(path: string, kind: 'file' | 'diff', staged = false, con
     await fileTabs.open(path, context, source);
     ++fileRequest; state.selectedKind = ''; renderInspector(); return;
   }
-  const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
+  const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged, attended: true }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
   selectedFileContext = { ...context };
   state.selectedFile = path; state.selectedContent = content; state.selectedKind = kind; state.selectedStaged = staged; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; renderInspector();
 }
@@ -11127,7 +11129,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   let accepted = false;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {
-    const check = await call<RemoteRepoCheck>('remote_repo_check', { projectId: s.projectId });
+    const check = await call<RemoteRepoCheck>('remote_repo_check', { projectId: s.projectId, attended: true });
     if (!check.repo) throw new Error(`${project() ? projectTitle(project()!) : 'This project'} has no GitHub remote, so it can’t run on another computer.`);
     if (behindText(check) && !await confirmBehind(target.name, check)) return;
     const contexts = await Promise.all(filePaths.map(path => fileContext(s, path)));

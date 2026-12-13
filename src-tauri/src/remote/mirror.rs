@@ -1865,14 +1865,12 @@ pub(super) fn start_target(root: &Path) -> (Option<String>, String) {
     (super::start::origin_repo(root), git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"], Duration::from_secs(10)).unwrap_or_default())
 }
 
-async fn project_status(state: &AppState, project_id: &str) -> Result<Value> {
-    let root = lock(state)?.workspace_root(project_id, None)?;
-    tauri::async_runtime::spawn_blocking(move || repo_status(&root)).await.map_err(|e| e.to_string())?
-}
-
+/// Unattended (a web tab, a caller that sent nothing) runs the checkout's Git filters and
+/// fsmonitor isolated while computer use is on (`crate::blocking_as`).
 #[tauri::command]
-pub async fn remote_repo_check(state: tauri::State<'_, AppState>, project_id: String) -> Result<Value> {
-    project_status(&state, &project_id).await
+pub async fn remote_repo_check(state: tauri::State<'_, AppState>, project_id: String, attended: Option<bool>) -> Result<Value> {
+    let root = lock(&state)?.workspace_root(&project_id, None)?;
+    crate::blocking_as(attended != Some(true), move || repo_status(&root)).await
 }
 
 /// Starts a task on another computer and returns its local mirror, like `create_session`

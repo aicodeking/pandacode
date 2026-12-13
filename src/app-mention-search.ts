@@ -4,18 +4,18 @@ import type { MentionEntry } from './file-mentions';
 import { escape } from './dom';
 
 /** Why an unattended queued entry is marked: native keeps it out of runs that use computer tools. */
-export const UNATTENDED_HELP = 'PandaCode can’t confirm this was sent at this Mac, so it won’t get computer tools.';
+export const UNATTENDED_HELP = 'Not started at this Mac, so it won’t get computer tools.';
 // Registered before anything here can turn the switch on (app-mentions.ts `unattendedMarks`). QueueView does not know whether the
 // run uses computer tools, so Steer stays and its title says it may be refused, until native has refused this entry once.
 useUnattendedMarks((id, failure) => {
   const refused = failure !== undefined;
   const helpId = `queue-unattended-${escape(id)}`;
-  // One badge: "Not from this Mac" already says why a steer is refused, so the refusal joins its help text.
+  // One badge: "Not started here" already says why a steer is refused, so the refusal joins its help text.
   const help = refused ? `${UNATTENDED_HELP} ${escape(failure)}` : UNATTENDED_HELP;
   return {
     refused,
-    steerTitle: 'Steer message (refused while the agent is using your apps: PandaCode can’t confirm it was sent at this Mac)',
-    badge: `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not from this Mac</span><span class="sr-only" id="${helpId}">${help}</span>`,
+    steerTitle: 'Steer message (refused while the agent is using your apps: it was not started at this Mac)',
+    badge: `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not started here</span><span class="sr-only" id="${helpId}">${help}</span>`,
   };
 });
 

@@ -66,3 +66,14 @@ test('the lock coming on ends open prompts and answers like native', async ({ pa
   expect((await invoke(page, 'computer_stop')).error).toBeUndefined();
   expect((await invoke(page, 'computer_activity')).error).toBeUndefined();
 });
+
+test('under the managed lock, Settings → Computer use does not promise forced isolation', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => { (window as any).__previewComputerManaged(true); window.dispatchEvent(new Event('focus')); });
+  await page.keyboard.press('Meta+,');
+  await settings(page).getByRole('tab', { name: 'Tools', exact: true }).click();
+  await settings(page).getByRole('tab', { name: 'Computer use', exact: true }).click();
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  await expect(panel.getByRole('switch', { name: 'Enable computer use' })).toBeDisabled();
+  await expect(panel.locator('.computer-forced-isolation')).toHaveCount(0);
+});

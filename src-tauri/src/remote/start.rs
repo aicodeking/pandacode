@@ -207,7 +207,7 @@ fn config_repo(config: &str) -> Option<Option<String>> {
 pub(crate) fn origins(projects: Vec<Project>) -> Vec<(Project, Option<String>)> {
     let direct: Vec<_> = projects.iter().map(|project| config_path(Path::new(&project.path)).and_then(|path| std::fs::read_to_string(path).ok()).and_then(|config| config_repo(&config))).collect();
     let found: Vec<Option<String>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = projects.iter().zip(&direct).map(|(project, direct)| direct.is_none().then(|| scope.spawn(|| github_hub::project_repo(Path::new(&project.path))))).collect();
+        let asked: Vec<_> = projects.iter().zip(&direct).map(|(project, direct)| direct.is_none().then(|| scope.spawn(crate::disclaim::carry(|| github_hub::project_repo(Path::new(&project.path)))))).collect();
         direct.iter().zip(asked).map(|(direct, asked)| direct.clone().unwrap_or_else(|| asked.and_then(|handle| handle.join().ok()).flatten())).collect()
     });
     projects.into_iter().zip(found).collect()
@@ -618,7 +618,7 @@ pub(crate) fn worktree_while_restoring(root: &Path, branch: &str) -> Result<work
 
 fn worktree_while_restoring_as(root: &Path, branch: &str, trust: workspace::Trust) -> Result<workspace::Worktree> {
     std::thread::scope(|scope| {
-        let main = scope.spawn(|| restore_checkout(root, trust));
+        let main = scope.spawn(crate::disclaim::carry(|| restore_checkout(root, trust)));
         let made = remote_worktree(root, branch, trust);
         let restored = main.join().unwrap_or_else(|_| Err("Could not check out the repository.".into()));
         match (made, restored) {
@@ -653,7 +653,7 @@ fn not_installed(provider: &str, host: &str, installed: bool) -> Result<()> {
 pub(crate) async fn require_installed(app: &tauri::AppHandle, provider: &str) -> Result<()> {
     let id = provider.to_owned();
     let app = app.clone();
-    let installed = tauri::async_runtime::spawn_blocking(move || {
+    let installed = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || {
         if id == "local" {
             return app.try_state::<Arc<crate::local_models::LocalModelsState>>().is_some_and(|local| {
                 (!crate::headless::active() && local.available())
@@ -662,7 +662,7 @@ pub(crate) async fn require_installed(app: &tauri::AppHandle, provider: &str) ->
         }
         crate::providers::PROVIDERS.iter().any(|(known, _)| *known == id)
             && crate::providers::executable(&id).is_some()
-    }).await.map_err(|e| e.to_string())?;
+    })).await.map_err(|e| e.to_string())?;
     not_installed(provider, &super::config::device_name(), installed)
 }
 
@@ -826,7 +826,7 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
     let trust = workspace::Trust::phone(start.full_access.unwrap_or_else(|| super::remote(app).lock().settings.remote_full_access));
     let handle = app.clone();
     let (target, wanted, worktree, reporter, flag) = (start.target.clone(), start.branch.clone(), start.worktree, progress.clone(), cancel.clone());
-    let (project, (branch, made, mut note, reserved)) = tauri::async_runtime::spawn_blocking(move || -> Result<(Project, Prepared)> {
+    let (project, (branch, made, mut note, reserved)) = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || -> Result<(Project, Prepared)> {
         let state = handle.state::<AppState>();
         // A worktree start never uses the clone's own checkout, so a fresh clone defers it.
         let (project, cloned) = project_for(&state, &target, &reporter, worktree, &flag, trust)?;
@@ -835,7 +835,7 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
             let _ = restore_checkout(Path::new(&project.path), trust);
         }
         prepared.map(|prepared| (project, prepared))
-    })
+    }))
     .await
     .map_err(|e| e.to_string())??;
     let root = PathBuf::from(&project.path);
@@ -856,7 +856,7 @@ async fn start_claimed(app: &tauri::AppHandle, from: &str, start: Start, progres
         let store = state.store.clone();
         let id = task.id.clone();
         let made = made.keep();
-        let attached = tauri::async_runtime::spawn_blocking(move || attach(&store, &root, &branch, made, &id, trust)).await.map_err(|e| e.to_string()).and_then(|attached| attached);
+        let attached = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || attach(&store, &root, &branch, made, &id, trust))).await.map_err(|e| e.to_string()).and_then(|attached| attached);
         if let Err(error) = attached {
             let _ = crate::task_deletion::delete_state(&state, &task.id);
             return Err(error);

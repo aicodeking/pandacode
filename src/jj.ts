@@ -66,13 +66,13 @@ export function showJjPanel(container: HTMLElement, initial: JjStatus, callbacks
   };
   const loadLog = async () => {
     const key = keyOf(status);
-    try { log = await callbacks.call<JjChange[]>('jj_log', { ...context, limit: LOG_LIMIT }); cachedLog = { key, log }; } catch (error) { log = []; (callbacks.notifyError ?? callbacks.notify)(errorText(error)); }
+    try { log = await callbacks.call<JjChange[]>('jj_log', { ...context, limit: LOG_LIMIT, attended: true }); cachedLog = { key, log }; } catch (error) { log = []; (callbacks.notifyError ?? callbacks.notify)(errorText(error)); }
     if (target.isConnected) draw();
   };
   const act = async (command: 'jj_describe' | 'jj_new' | 'jj_commit', message?: string) => {
     busy = true; draw();
     try {
-      status = await callbacks.call<JjStatus>(command, message === undefined ? context : { ...context, message });
+      status = await callbacks.call<JjStatus>(command, { ...context, message, attended: true });
       busy = false; log = null;
       // A new change starts with an empty description.
       target.innerHTML = jjPanelHtml(status, log); callbacks.changed?.(status); void loadLog();
@@ -91,7 +91,7 @@ export function showJjPanel(container: HTMLElement, initial: JjStatus, callbacks
         void act('jj_commit', message); break;
       case 'diff': {
         const path = button.dataset.path ?? '';
-        callbacks.call<string>('jj_diff', { ...context, path }).then(patch => callbacks.openDiff(path, patch), error => (callbacks.notifyError ?? callbacks.notify)(errorText(error)));
+        callbacks.call<string>('jj_diff', { ...context, path, attended: true }).then(patch => callbacks.openDiff(path, patch), error => (callbacks.notifyError ?? callbacks.notify)(errorText(error)));
         break;
       }
     }

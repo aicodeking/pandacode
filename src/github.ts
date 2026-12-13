@@ -69,7 +69,7 @@ export function createGithub(host: GithubHost) {
     const entry = statuses.get(projectId);
     if (entry?.pending) return entry.pending;
     if (entry && !force && Date.now() - entry.at < STATUS_TTL) return Promise.resolve(entry.value);
-    const pending = host.call<GithubStatus>('github_status', { projectId }).then(value => {
+    const pending = host.call<GithubStatus>('github_status', { projectId, attended: true }).then(value => {
       if (!githubEnabled() || statuses.get(projectId)?.pending !== pending) return null;
       statuses.set(projectId, { at: Date.now(), value });
       host.changed();
@@ -90,7 +90,7 @@ export function createGithub(host: GithubHost) {
     if (!connected(projectId)) return [];
     const key = `${projectId}:${query}`;
     const hit = searchCache.get(key);
-    const items = hit && Date.now() - hit.at < 30_000 ? hit.items : await host.call<GithubItem[]>('github_search', { projectId, ...(sessionId ? { sessionId } : {}), query });
+    const items = hit && Date.now() - hit.at < 30_000 ? hit.items : await host.call<GithubItem[]>('github_search', { projectId, ...(sessionId ? { sessionId } : {}), query, attended: true });
     searchCache.set(key, { at: Date.now(), items });
     if (searchCache.size > 24) searchCache.delete(searchCache.keys().next().value!);
     return items.slice(0, 10).map(item => ({
@@ -110,7 +110,7 @@ export function createGithub(host: GithubHost) {
     try {
       // A slow or offline gh must not hold the message; the plain #123 still goes through.
       const references = await Promise.race([
-        host.call<GithubReference[]>('github_resolve', { projectId, sessionId, numbers }),
+        host.call<GithubReference[]>('github_resolve', { projectId, sessionId, numbers, attended: true }),
         new Promise<GithubReference[]>(resolve => window.setTimeout(() => resolve([]), 8000)),
       ]);
       return referenceContext(references);
@@ -169,7 +169,7 @@ export function createGithub(host: GithubHost) {
       const request = ++importRequest, data = new FormData(form);
       const list = form.querySelector<HTMLElement>('.github-issue-list')!;
       list.setAttribute('aria-busy', 'true');
-      host.call<GithubIssue[]>('github_issues', { projectId, filter: { assignedToMe: data.get('mine') === 'on', label: String(data.get('label') ?? '').trim() || null, query: String(data.get('query') ?? '').trim() || null } })
+      host.call<GithubIssue[]>('github_issues', { projectId, filter: { assignedToMe: data.get('mine') === 'on', label: String(data.get('label') ?? '').trim() || null, query: String(data.get('query') ?? '').trim() || null } , attended: true })
         .then(issues => { if (request !== importRequest || !form.isConnected) return; importIssues = issues; renderIssues(form, projectId, request); })
         .catch(error => { if (request !== importRequest || !form.isConnected) return; list.setAttribute('aria-busy', 'false'); list.innerHTML = `<p class="github-import-status" role="alert">${escape(error instanceof Error ? error.message : String(error))}</p>`; });
     };
@@ -332,7 +332,7 @@ export function createGithub(host: GithubHost) {
       hydration.retry();
     }
     const select = dialog.querySelector<HTMLSelectElement>('#pr-base')!;
-    void host.call<{ current: string; branches: string[] }>('git_branches', { projectId: session.projectId, sessionId: session.id }).then(list => {
+    void host.call<{ current: string; branches: string[] }>('git_branches', { projectId: session.projectId, sessionId: session.id, attended: true }).then(list => {
       if (!select.isConnected) return;
       for (const name of list.branches) if (name !== value.repo!.defaultBranch && name !== list.current) { const option = document.createElement('option'); option.value = name; option.textContent = name; select.append(option); }
     }).catch(() => { /* The default branch stays selected. */ });
@@ -380,7 +380,7 @@ export function createGithub(host: GithubHost) {
       const pick = (event.target as Element).closest<HTMLButtonElement>('[data-pull-number]');
       if (pick) { event.preventDefault(); input.value = `#${pick.dataset.pullNumber}`; form.requestSubmit(); }
     });
-    void host.call<GithubItem[]>('github_search', { projectId: session.projectId, sessionId: session.id, query: '' }).then(items => {
+    void host.call<GithubItem[]>('github_search', { projectId: session.projectId, sessionId: session.id, query: '', attended: true }).then(items => {
       if (!list.isConnected) return;
       const pulls = items.filter(item => item.kind === 'pull');
       list.setAttribute('aria-busy', 'false');
@@ -391,7 +391,7 @@ export function createGithub(host: GithubHost) {
   async function submitLinkPull(form: HTMLFormElement, data: FormData): Promise<void> {
     const error = form.querySelector<HTMLElement>('.github-pr-error')!;
     try {
-      const saved = await host.call<Session>('github_link_pull_request', { sessionId: form.dataset.sessionId, reference: String(data.get('reference') ?? '').trim() });
+      const saved = await host.call<Session>('github_link_pull_request', { sessionId: form.dataset.sessionId, reference: String(data.get('reference') ?? '').trim(), attended: true });
       host.upsert(saved); host.closeModal(); host.changed();
       host.notify(`Linked pull request #${saved.pullRequest?.number ?? ''}`);
       if (saved.pullRequest) host.showPull(saved);
@@ -413,7 +413,7 @@ export function createGithub(host: GithubHost) {
     if (!force && Date.now() - last < REFRESH_INTERVAL) return;
     refreshed.set(projectId, Date.now());
     try {
-      const updates = await host.call<{ sessionId: string; link: TaskLink }[]>('github_refresh_links', { projectId });
+      const updates = await host.call<{ sessionId: string; link: TaskLink }[]>('github_refresh_links', { projectId, attended: true });
       let changed = false;
       const merged: { session: Session; link: TaskLink; prevState: string | null }[] = [];
       for (const { sessionId, link } of updates) {

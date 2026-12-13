@@ -770,8 +770,12 @@ pub(crate) fn git_change(root: &Path, args: &[&str], limit: usize, timeout: Dura
             // switch/merge/reset run the checkout's hooks (post-checkout, post-merge).
             let mut argv: Vec<std::ffi::OsString> = vec!["-C".into(), git_path(root).as_os_str().to_owned()];
             argv.extend(args.iter().map(Into::into));
-            // A phone's start is unattended: isolated while computer use is on, or refused.
-            let command = crate::disclaim::launching_as(trust != Trust::Desktop, || isolated_command("git".into(), argv, "Git hooks"))?;
+            // A phone's start is unattended: isolated while computer use is on, or refused. A
+            // desktop call keeps an outer unattended scope (a web tab's `remote_repo_check`).
+            let unattended = trust != Trust::Desktop || crate::disclaim::scoped_unattended();
+            let command = crate::disclaim::launching_as(unattended, || isolated_command("git".into(), argv, "Git hooks"))?;
+            #[cfg(test)]
+            let command = tests::recorded(command);
             run_process(command, "Git", limit, timeout)
         }
         Gate::Closed(prefix) => {
@@ -1069,10 +1073,12 @@ fn plain_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>) -> 
 }
 
 /// `program args` for a command that runs programs the checkout names (every Git call, whose
-/// hooks, filters and textconv come from the checkout's config, and a turn-end check), through the disclaim trampoline while Isolate agents is on (`disclaim::wrap`).
-/// Refuses, naming `what`, rather than run it unisolated.
+/// hooks, filters and textconv come from the checkout's config, and a turn-end check), through the disclaim trampoline while
+/// Isolate agents is on, or for an unattended launch while computer use is on (`disclaim::wrap`).
+/// Refuses, naming `what` and why it is isolated, rather than run it unisolated.
 pub(crate) fn isolated_command(program: std::ffi::OsString, args: Vec<std::ffi::OsString>, what: &str) -> Result<Command, String> {
-    let (program, args) = crate::disclaim::wrap(program, args).map_err(|cause| format!("Isolate agents is on but PandaCode couldn't run {what} isolated: {cause}."))?;
+    let (program, args) = crate::disclaim::wrap(program, args)
+        .map_err(|cause| format!("{}, but PandaCode couldn't run {what} isolated: {cause}.", crate::disclaim::reason()))?;
     Ok(plain_command(program, args))
 }
 
@@ -1579,6 +1585,48 @@ fn forget_repository(root: &Path) {
     }
 }
 
+/// Roots whose Git call was refused because it had to run isolated (the trampoline refused,
+/// or the isolated Git was denied the folder), with the refusal. Without it every refresh
+/// would spawn two refused trampolines again (`rev-parse`, then `status`).
+fn refused_repositories() -> &'static Mutex<HashMap<PathBuf, (Instant, String)>> {
+    static REFUSED: OnceLock<Mutex<HashMap<PathBuf, (Instant, String)>>> = OnceLock::new();
+    REFUSED.get_or_init(Default::default)
+}
+
+/// A refusal of `root`'s isolated Git from the last `REPOSITORY_TTL`, while Git still runs
+/// isolated here (turning computer use off, or an attended call, asks Git again).
+fn refused_lately(root: &Path) -> Option<String> {
+    if !crate::disclaim::active() {
+        return None;
+    }
+    let refused = refused_repositories().lock().ok()?;
+    refused.get(root).filter(|(at, _)| at.elapsed() < REPOSITORY_TTL).map(|(_, error)| error.clone())
+}
+
+/// Whether `error` is isolation refusing Git rather than the repository: the trampoline's or
+/// `isolated_command`'s refusal, or the disclaimed Git denied the folder by macOS.
+fn isolation_refusal(error: &str) -> bool {
+    crate::disclaim::active() && (error.contains("isolated") || error.contains("Operation not permitted"))
+}
+
+/// After a Git read of `root`: a refusal is remembered (the repository is not forgotten, as
+/// nothing about it changed); any other failure may mean it is gone, so it is verified again.
+fn settle_read<T>(root: &Path, result: &Result<T, String>) {
+    match result {
+        Ok(_) => {
+            if let Ok(mut refused) = refused_repositories().lock() {
+                refused.remove(root);
+            }
+        }
+        Err(error) if isolation_refusal(error) => {
+            if let Ok(mut refused) = refused_repositories().lock() {
+                refused.insert(root.to_path_buf(), (Instant::now(), error.clone()));
+            }
+        }
+        Err(_) => forget_repository(root),
+    }
+}
+
 const NOT_REPOSITORY_ROOT: &str = "Open the Git repository's root folder to use Git actions";
 
 fn require_repository(root: &Path) -> Result<(), String> {
@@ -1614,18 +1662,17 @@ fn is_repository(root: &Path) -> Result<bool, String> {
 /// (filters off, a config that could run a program refused), since a status refresh may run
 /// clean filters and recurse into submodules with their own config.
 pub fn git_status(root: &Path, trust: Trust) -> Result<GitStatus, String> {
-    if !is_repository(root)? {
-        return Ok(GitStatus {
-            branch: String::new(),
-            files: vec![],
-            is_repo: false,
-        });
+    if let Some(refusal) = refused_lately(root) {
+        return Err(refusal);
     }
-    let status = Gate::read(root, trust).and_then(|gate| status_with(root, gate.prefix()));
-    if status.is_err() {
-        // As in `git_diff`: a failure may mean the repository is gone.
-        forget_repository(root);
-    }
+    let status = is_repository(root).and_then(|repository| {
+        if !repository {
+            return Ok(GitStatus { branch: String::new(), files: vec![], is_repo: false });
+        }
+        Gate::read(root, trust).and_then(|gate| status_with(root, gate.prefix()))
+    });
+    // As in `git_diff`: a failure may mean the repository is gone, unless isolation refused it.
+    settle_read(root, &status);
     status
 }
 
@@ -1736,11 +1783,12 @@ pub fn git_diff(root: &Path, path: Option<String>, staged: bool, trust: Trust) -
 /// untracked, as `files.read` refuses one (docs/remote-access.md, Round 12); the desktop's is
 /// unchanged and leaves nothing out.
 pub fn git_diff_counted(root: &Path, path: Option<String>, staged: bool, trust: Trust) -> Result<(String, usize), String> {
-    let diff = diff_repository(root, path, staged, trust);
-    if diff.is_err() {
-        // A failure may mean the repository is gone; verify it again next time.
-        forget_repository(root);
+    if let Some(refusal) = refused_lately(root) {
+        return Err(refusal);
     }
+    let diff = diff_repository(root, path, staged, trust);
+    // A failure may mean the repository is gone; verify it again next time (not a refusal).
+    settle_read(root, &diff);
     diff
 }
 
@@ -3643,6 +3691,33 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused isolated read is answered from memory while Git still runs isolated, without
+    /// forgetting the repository; an attended call or any other failure asks Git again.
+    #[test]
+    fn a_refused_isolated_read_is_remembered_not_forgotten() {
+        let root = std::env::temp_dir().join(format!("refused-{}", uuid::Uuid::new_v4()));
+        let refusal = "pandacode: refused to start git isolated: denied".to_owned();
+        verified_repositories().lock().unwrap().insert(root.clone(), Instant::now());
+        crate::disclaim::set_computer_use(Some(true));
+        let isolated = crate::disclaim::launching_as(true, || {
+            settle_read::<()>(&root, &Err(refusal.clone()));
+            (refused_lately(&root), git_status(&root, Trust::Desktop).err())
+        });
+        let attended = crate::disclaim::launching_as(false, || refused_lately(&root));
+        if cfg!(target_os = "macos") {
+            assert_eq!(isolated, (Some(refusal.clone()), Some(refusal.clone())), "answered without spawning Git");
+            assert!(verified_repositories().lock().unwrap().contains_key(&root), "nothing about the repository changed");
+        } else {
+            assert_eq!(isolated.0, None, "nothing runs isolated off macOS");
+        }
+        assert_eq!(attended, None, "an attended call asks Git again");
+        // Any other failure may mean the repository is gone.
+        crate::disclaim::launching_as(true, || settle_read::<()>(&root, &Err("fatal: bad object".into())));
+        crate::disclaim::set_computer_use(None);
+        assert!(!verified_repositories().lock().unwrap().contains_key(&root));
+        refused_repositories().lock().unwrap().remove(&root);
+    }
     use std::{fs, process::Command};
 
     #[cfg(windows)]
@@ -6081,6 +6156,12 @@ mod tests {
         static LAST_GIT: std::cell::RefCell<Vec<std::ffi::OsString>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    /// `command`, recorded as [`LAST_GIT`] (`git_change`).
+    pub(super) fn recorded(mut command: Command) -> Command {
+        apply_test_env(&mut command);
+        command
+    }
+
     /// Applies [`TEST_ENV`] to a Git command built on this thread (`run_git_with` strips
     /// inherited `GIT_*` variables, so a test cannot set them process-wide).
     pub(super) fn apply_test_env(command: &mut Command) {
@@ -6366,7 +6447,7 @@ mod tests {
             assert!(!helper.contains("Command::new(") && !helper.contains("plain_command("), "workspace/ helpers spawn no Git of their own");
         }
         // A phone's task start (`git_change`) is unattended: isolated while computer use is on.
-        assert!(workspace.contains("crate::disclaim::launching_as(trust != Trust::Desktop, || isolated_command(\"git\".into(), argv, \"Git hooks\"))?;"));
+        assert!(workspace.contains("let unattended = trust != Trust::Desktop || crate::disclaim::scoped_unattended();\n            let command = crate::disclaim::launching_as(unattended, || isolated_command(\"git\".into(), argv, \"Git hooks\"))?;"));
         // jj reads signing and fsmonitor programs from the checkout's config: every call
         // builds through `isolated_command` too.
         let jj = without_tests(include_str!("jj.rs"));
@@ -6402,6 +6483,39 @@ mod tests {
                 assert_eq!(command[1], crate::disclaim::FLAG, "{args:?}");
             }
         }
+    }
+
+    /// A web tab's read (`attended` forced false by `web_server::web_args`) builds every Git
+    /// call isolated while computer use is on, as `lib.rs`'s `blocking_as` scopes it; a Desktop
+    /// `git_change` (`remote_repo_check`) inside that scope stays isolated too.
+    #[test]
+    fn unattended_reads_and_desktop_changes_are_isolated() {
+        let f = Fixture::new(true);
+        std::fs::write(f.root.join("a.txt"), "a").unwrap();
+        let last = || LAST_GIT.with(|last| last.borrow().clone());
+        type Read = fn(&Path);
+        let reads: [(&str, Read); 5] = [
+            ("git_status", |root| drop(git_status(root, Trust::Desktop))),
+            ("git_diff", |root| drop(git_diff(root, None, false, Trust::Desktop))),
+            ("git_compare", |root| drop(git_compare(root, "main", None, Trust::Desktop))),
+            ("git_compare_diff", |root| drop(git_compare_diff(root, "main", None, "a.txt", Trust::Desktop))),
+            ("remote_repo_check", |root| drop(git_change(root, &["status"], 1 << 16, Duration::from_secs(30), false, Trust::Desktop))),
+        ];
+        crate::disclaim::set_computer_use(Some(true));
+        for (command, read) in &reads {
+            let args = crate::web_server::web_args(command, serde_json::json!({ "projectId": "p", "attended": true }));
+            let unattended = args["attended"].as_bool() != Some(true);
+            assert!(unattended, "{command}");
+            LAST_GIT.with(|last| last.borrow_mut().clear());
+            crate::disclaim::launching_as(unattended, || read(&f.root));
+            if cfg!(target_os = "macos") {
+                assert_eq!(last().get(1).map(|a| a.as_os_str()), Some(std::ffi::OsStr::new(crate::disclaim::FLAG)), "{command}");
+            }
+            // The window's own call (`attended: true`) stays plain Git.
+            crate::disclaim::launching_as(false, || read(&f.root));
+            assert_eq!(last()[0], "git", "{command}");
+        }
+        crate::disclaim::set_computer_use(None);
     }
 
     /// Every plain `git`/`jj` spawn in the non-test code of `src-tauri/src`. Git and jj run

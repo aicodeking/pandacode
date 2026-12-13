@@ -262,7 +262,7 @@ test('link pull request picks an open PR or takes a URL, and refuses other repos
   await expect(dialog.locator('.github-pr-error')).toContainText('#999 was not found');
   await dialog.locator('[data-pull-number="130"]').click();
   await expect(dialog).toBeHidden();
-  expect((await calls(page, 'github_link_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', reference: '#130' });
+  expect((await calls(page, 'github_link_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', reference: '#130', attended: true });
   await expect(page.locator('#toast')).toContainText('Linked pull request #130');
   await expect(page.locator('#inspector .pull-view .pull-title')).toHaveText('Debounce library search');
   await page.locator('#branch-chip').click();
@@ -298,7 +298,7 @@ test('a linked open pull request merges from its inspector tab after choosing a 
   await confirm.getByRole('combobox', { name: 'Merge method' }).selectOption('rebase');
   await confirm.getByRole('button', { name: 'Confirm merge', exact: true }).click();
   await expect(page.locator('#toast')).toContainText('Merged pull request #130');
-  expect((await calls(page, 'github_merge_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', method: 'rebase' });
+  expect((await calls(page, 'github_merge_pull_request')).at(-1).args).toEqual({ sessionId: 'session-1', method: 'rebase', attended: true });
   await expect(view.locator('.pull-state')).toHaveText('Merged');
   await expect(view.getByRole('button', { name: 'Merge: Squash and merge', exact: true })).toHaveCount(0);
 });

@@ -54,7 +54,7 @@ const MANAGED_REFUSAL = 'Refused: Computer use is turned off by your organizatio
 const MANAGED_COMMANDS = ['computer_set_settings', 'computer_request_permission'];
 /** Like native `settings()`: the lock reads as off. */
 /** Like native: isolation applies whenever the setting is on (`isolationActive`), computer use on or off; computer use
- *  on forces it for runs not started at this Mac (`forcedIsolation`). */
+ *  on forces it for work not started at this Mac (`forcedIsolation`). */
 const shown = (): ComputerStatus => ({ ...(managedSeen ? { ...status, enabled: false, managed: true, hotkey: status.hotkey && { ...status.hotkey, registered: false } } : { ...status, managed: false }), isolationActive: status.isolateAgents === true, forcedIsolation: !managedSeen && status.enabled === true });
 /** Like native `computer_status`: reads the lock; newly on, it runs `turned_off` (done events), then `computer-changed`. */
 function readManaged(): void {

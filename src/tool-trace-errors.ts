@@ -26,7 +26,8 @@ export type ComputerRules = {
   outcome(status: string, output: string, name?: string): ComputerOutcome | undefined;
   /** A refusal's text without a computer lead: for a computer tool, or with no name (a blocked call's card) a leading one. */
   strip(text: string, name?: string): string;
-  isolationHint(output: string): string;
+  /** `projectPath`: the run's project or worktree path, when the caller knows it. */
+  isolationHint(output: string, projectPath?: string): string;
   /** Whether a computer call's result is an image (tool-trace-summary.ts counts it with the images viewed). */
   screenshot(own: string, input: Fields): boolean;
 };
@@ -149,12 +150,12 @@ export function editFailureReason(output: string): string {
 }
 
 /** The Isolate agents hint under a failed call's error (tool-trace-computer.ts); '' until computer use's rows load. */
-export function isolationHintHtml(output: string): string { return computer.isolationHint?.(output) ?? ''; }
+export function isolationHintHtml(output: string, projectPath?: string): string { return computer.isolationHint?.(output, projectPath) ?? ''; }
 
 /** The error's first line for a failed edit's card, above the diff it meant to make. */
-export function editFailureHtml(output: string): string {
+export function editFailureHtml(output: string, projectPath?: string): string {
   const line = stripToolError(output).split('\n', 1)[0].trim();
-  return line ? `<p class="tool-trace-note is-error tool-trace-why">${escape(clip(line, REASON_LIMIT))}</p>${isolationHintHtml(line)}` : '';
+  return line ? `<p class="tool-trace-note is-error tool-trace-why">${escape(clip(line, REASON_LIMIT))}</p>${isolationHintHtml(line, projectPath)}` : '';
 }
 
 /** Claude Code's answer to a call of a tool the session does not have (`No such tool available: bash. …`): the tool's

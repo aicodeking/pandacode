@@ -1879,23 +1879,44 @@ mod instruction_tests {
     }
 }
 
+/// `f` on the blocking pool, keeping the caller's unattended scope (`disclaim::carry`): a
+/// Connect request's work stays unattended on the pool thread.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(f)
+    tauri::async_runtime::spawn_blocking(disclaim::carry(f))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// `blocking` as a launch nobody at this Mac asked for when `unattended` (a web tab, Connect):
 /// the Git hooks and filters, Jujutsu, check or run script it starts run isolated while
-/// computer use is on, or not at all (`disclaim::launching_as`).
+/// computer use is on, or not at all (`disclaim::launching_as`). An outer unattended scope wins.
 pub(crate) async fn blocking_as<T: Send + 'static>(unattended: bool, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    blocking(move || disclaim::launching_as(unattended, f)).await
+    blocking(move || disclaim::launching_as(unattended || disclaim::scoped_unattended(), f)).await
+}
+
+/// A `web_server::WEB_READ_COMMANDS` handler's body: unattended (`disclaim::unattended`, so every
+/// `blocking` inside runs its Git, Jujutsu and `gh` isolated while computer use is on) unless the
+/// caller sent `attended: true`, which only the window does (`tests/web-attended.test.mjs`). A web
+/// tab's forced `false` and a caller that sent nothing fail closed, like [`unattended`]; Connect
+/// reaches the shared functions inside its own unattended dispatch.
+async fn tab_scoped<F: std::future::Future>(attended: Option<bool>, call: F) -> F::Output {
+    if unattended(attended) {
+        disclaim::unattended(call).await
+    } else {
+        call.await
+    }
 }
 
 /// Only the window's own calls send `attended: true`; a web tab's (forced `false`), Connect's
 /// and a caller that sent nothing are unattended (fail closed).
 fn unattended(attended: Option<bool>) -> bool {
     attended != Some(true)
+}
+
+/// A run script start is unattended when its caller is, or when an agent asked for it
+/// (`request_id`) from a run that is unattended or not recorded.
+fn run_script_unattended(attended: Option<bool>, request_id: Option<&str>, session_id: Option<&str>) -> bool {
+    unattended(attended) || (request_id.is_some() && session_id.is_none_or(turn_origin::follow_up_unattended))
 }
 
 #[cfg(test)]
@@ -1909,7 +1930,11 @@ fn a_missing_attended_flag_starts_terminals_and_checks_unattended() {
         ("start_terminal(", "Origin::from_unattended(unattended(attended))"),
         ("start_checked_harness_terminal(", "Origin::from_unattended(unattended(attended))"),
         ("write_terminal(", "Origin::from_unattended(unattended(attended))"),
-        ("start_run_script_terminal(", "blocking_as(unattended(attended), move ||"),
+        ("start_run_script_terminal(", "run_script_unattended(attended, request_id.as_deref(), session_id.as_deref());"),
+        ("commit_message_generate(", "blocking_as(unattended(attended), move ||"),
+        ("github_merge_pull_request(", "blocking_as(unattended(attended), move ||"),
+        ("remove_worktree(", "remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended))"),
+        ("remove_task_worktree(", "blocking_as(unattended, move ||"),
         ("run_turn_checks(", "let unattended = unattended(attended) || turn_origin::follow_up_unattended(&session_id);"),
     ] {
         let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
@@ -1919,12 +1944,58 @@ fn a_missing_attended_flag_starts_terminals_and_checks_unattended() {
     // The checkout commands a web tab is forced unattended on fail closed too.
     for command in [
         "git_stage(", "git_commit(", "git_push(", "git_switch_branch(", "jj_describe(", "jj_new(", "jj_commit(", "create_worktree(",
-        "attach_worktree(", "recreate_worktree(", "merge_worktree(", "github_create_pull_request(",
+        "attach_worktree(", "recreate_worktree(", "merge_worktree(", "github_create_pull_request(", "commit_message_generate(",
+        "remove_worktree(", "github_merge_pull_request(",
     ] {
         let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
         let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
         assert!(body.contains("unattended(attended)") && !body.contains("attended == Some(false)"), "{command}");
     }
+}
+
+/// An agent's `pandacode_run_project` request carries the requesting run's origin: the window's
+/// `attended: true` does not make an unattended run's script attended.
+#[cfg(test)]
+#[test]
+fn an_agent_requested_run_script_follows_the_requesting_run() {
+    let task = uuid::Uuid::new_v4().to_string();
+    assert!(!run_script_unattended(Some(true), None, Some(&task)), "the window's own Run stays attended");
+    assert!(run_script_unattended(Some(true), Some("r1"), Some(&task)), "no recorded run reads unattended");
+    assert!(run_script_unattended(Some(true), Some("r1"), None), "a request with no task fails closed");
+    turn_origin::record_run(&task, turn_origin::Origin::Attended);
+    assert!(!run_script_unattended(Some(true), Some("r1"), Some(&task)));
+    assert!(run_script_unattended(None, Some("r1"), Some(&task)), "a missing flag still fails closed");
+    turn_origin::record_run(&task, turn_origin::Origin::Unattended);
+    let unattended = run_script_unattended(Some(true), Some("r1"), Some(&task));
+    assert!(unattended);
+    let root = std::env::temp_dir().join(format!("pandacode-agent-run-{task}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(run_script::FILE_NAME), "echo hi\n").unwrap();
+    disclaim::set_computer_use(Some(true));
+    let command = disclaim::launching_as(unattended, || run_script::command(&root));
+    disclaim::set_computer_use(None);
+    turn_origin::forget_session(&task);
+    let _ = std::fs::remove_dir_all(&root);
+    let argv = command.unwrap().get_argv().clone();
+    if cfg!(target_os = "macos") {
+        assert_eq!(argv[1], std::ffi::OsString::from(disclaim::FLAG), "{argv:?}");
+    }
+}
+
+/// The agent tool builds its worktree's `git worktree add` (checkout smudge filters) inside the
+/// requesting run's scope; Connect's pull request merge and worktree removal are unattended.
+#[cfg(test)]
+#[test]
+fn agent_tool_and_connect_spawns_run_in_an_unattended_scope() {
+    let tools = include_str!("agent_tools.rs");
+    let start = tools.find("\"pandacode_create_worktree\" => {").unwrap();
+    let arm = &tools[start..start + tools[start..].find("\n        }\n").unwrap()];
+    assert!(arm.contains("disclaim::launching(&sid, || crate::create_worktree_task(&store, &sid, branch))"), "{arm}");
+    let host = include_str!("remote/host.rs");
+    let start = host.find("Call::PullMerge { session_id, method } => {").unwrap();
+    let arm = &host[start..start + host[start..].find("\n        }\n").unwrap()];
+    assert!(arm.contains("crate::blocking_as(true, move ||") && !arm.contains("crate::blocking(move"), "{arm}");
+    assert!(include_str!("remote/methods/git.rs").contains("self.delete_branch, trust_of(&ctx), true).await?"));
 }
 
 /// The app's task database path, kept at startup beside its one shared store (`remember_db_path`)
@@ -5528,13 +5599,14 @@ async fn start_prepared_run(
             bots::run_finished(&app, &session_id, successful);
             schedules::run_finished(&app, &session_id, successful);
         }
-        // Serve has no window: link pull requests and send the next queued message natively.
+        // Serve has no window: link pull requests and send the next queued message natively
+        // (unattended: nobody at this Mac runs serve's turns).
         if headless::active() {
             let (pr_app, pr_session) = (app.clone(), session_id.clone());
             tauri::async_runtime::spawn(async move {
                 if successful {
                     if let Err(error) =
-                        github_detect_pull_request(pr_app.state::<AppState>(), pr_session).await
+                        github_detect_pull_request(pr_app.state::<AppState>(), pr_session, Some(false)).await
                     {
                         eprintln!("serve: pull request detection failed: {error}");
                     }
@@ -6040,14 +6112,14 @@ async fn prompt_image(app: tauri::AppHandle, id: String) -> Result<Option<String
 }
 
 #[tauri::command]
-async fn jj_status(state: State<'_, AppState>, project_id: String, session_id: Option<String>) -> Result<jj::JjStatus> {
+async fn jj_status(state: State<'_, AppState>, project_id: String, session_id: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::status(&root)).await
+    blocking_as(unattended(attended), move || jj::status(&root)).await
 }
 #[tauri::command]
-async fn jj_diff(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: Option<String>) -> Result<String> {
+async fn jj_diff(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: Option<String>, attended: Option<bool>) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::diff(&root, path.as_deref())).await
+    blocking_as(unattended(attended), move || jj::diff(&root, path.as_deref())).await
 }
 #[tauri::command]
 async fn jj_describe(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, attended: Option<bool>) -> Result<jj::JjStatus> {
@@ -6067,9 +6139,12 @@ async fn jj_commit(state: State<'_, AppState>, project_id: String, session_id: O
     blocking_as(unattended(attended), move || jj::commit(&root, &message)).await
 }
 #[tauri::command]
-async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Option<String>, limit: Option<usize>) -> Result<Vec<jj::Change>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || jj::log(&root, limit.unwrap_or(20))).await
+async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Option<String>, limit: Option<usize>, attended: Option<bool>) -> Result<Vec<jj::Change>> {
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, session_id.as_deref())?;
+        blocking(move || jj::log(&root, limit.unwrap_or(20))).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -6077,9 +6152,10 @@ async fn git_status(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<workspace::GitStatus> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_status(&root, workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_status(&root, workspace::Trust::Desktop)).await
 }
 #[tauri::command]
 async fn git_diff(
@@ -6088,9 +6164,10 @@ async fn git_diff(
     session_id: Option<String>,
     path: Option<String>,
     staged: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_diff(&root, path, staged.unwrap_or(false), workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_diff(&root, path, staged.unwrap_or(false), workspace::Trust::Desktop)).await
 }
 #[tauri::command]
 async fn git_compare(
@@ -6099,9 +6176,10 @@ async fn git_compare(
     session_id: Option<String>,
     base: String,
     commit: Option<String>,
+    attended: Option<bool>,
 ) -> Result<workspace::GitCompare> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_compare(&root, &base, commit.as_deref(), workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_compare(&root, &base, commit.as_deref(), workspace::Trust::Desktop)).await
 }
 #[tauri::command]
 async fn git_compare_diff(
@@ -6111,9 +6189,10 @@ async fn git_compare_diff(
     base: String,
     commit: Option<String>,
     path: String,
+    attended: Option<bool>,
 ) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::git_compare_diff(&root, &base, commit.as_deref(), &path, workspace::Trust::Desktop)).await
+    blocking_as(unattended(attended), move || workspace::git_compare_diff(&root, &base, commit.as_deref(), &path, workspace::Trust::Desktop)).await
 }
 #[tauri::command]
 async fn git_stage(
@@ -6152,9 +6231,12 @@ async fn commit_message_generate(
     provider: String,
     model: String,
     staged: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<String> {
     let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
+    // The agent CLI runs in the checkout, so its project hooks (`.claude/settings.json`) and
+    // the diff's Git filters run isolated for a web tab while computer use is on.
+    blocking_as(unattended(attended), move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
 }
 fn create_worktree_task(
     store: &Arc<Mutex<Store>>,
@@ -6573,8 +6655,11 @@ fn worktree_paths(
 }
 
 #[tauri::command]
-async fn worktree_status(state: State<'_, AppState>, session_id: String) -> Result<workspace::WorktreeStatus> {
-    task_worktree_status(&state, session_id, workspace::Trust::Desktop).await
+async fn worktree_status(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<workspace::WorktreeStatus> {
+    tab_scoped(attended, async move {
+        task_worktree_status(&state, session_id, workspace::Trust::Desktop).await
+    })
+    .await
 }
 
 /// `worktree_status`, and the phone's `worktree.status` with its [`workspace::Trust`].
@@ -6638,12 +6723,20 @@ async fn remove_worktree(
     state: State<'_, AppState>,
     session_id: String,
     delete_branch: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<workspace::WorktreeRemoval> {
-    remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop).await
+    remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended)).await
 }
 
-/// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`].
-pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, delete_branch: bool, trust: workspace::Trust) -> Result<workspace::WorktreeRemoval> {
+/// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`]; an
+/// `unattended` removal (a web tab, Connect) runs its Git isolated while computer use is on.
+pub(crate) async fn remove_task_worktree(
+    state: &AppState,
+    session_id: String,
+    delete_branch: bool,
+    trust: workspace::Trust,
+    unattended: bool,
+) -> Result<workspace::WorktreeRemoval> {
     if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before removing its worktree.".into());
     }
@@ -6654,7 +6747,7 @@ pub(crate) async fn remove_task_worktree(state: &AppState, session_id: String, d
     let agents = state.agents.clone();
     let store = state.store.clone();
     let session_id = session_id.to_owned();
-    let removed = blocking(move || {
+    let removed = blocking_as(unattended, move || {
         let (
             _worktree_guard,
             StoredWorktreePaths {
@@ -7422,8 +7515,12 @@ async fn git_branches(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<workspace::BranchList> {
-    task_branches(&state, &project_id, session_id.as_deref(), workspace::Trust::Desktop).await
+    tab_scoped(attended, async move {
+        task_branches(&state, &project_id, session_id.as_deref(), workspace::Trust::Desktop).await
+    })
+    .await
 }
 
 /// `git_branches`, and the phone's `git.branches` (and `pull.create`'s base) with its [`workspace::Trust`].
@@ -7588,38 +7685,59 @@ async fn project_icon(state: State<'_, AppState>, project_id: String) -> Result<
     blocking(move || Ok(project_icon::find(std::path::Path::new(&path)))).await
 }
 #[tauri::command]
-async fn github_repos() -> Result<Vec<github_hub::HubRepo>> {
-    blocking(github_hub::repos).await
+async fn github_repos(attended: Option<bool>) -> Result<Vec<github_hub::HubRepo>> {
+    tab_scoped(attended, async move {
+        blocking(github_hub::repos).await
+    })
+    .await
 }
 #[tauri::command]
-async fn github_repo_pulls(repo: String) -> Result<Vec<github_hub::HubPull>> {
-    blocking(move || github_hub::pulls(&repo)).await
+async fn github_repo_pulls(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubPull>> {
+    tab_scoped(attended, async move {
+        blocking(move || github_hub::pulls(&repo)).await
+    })
+    .await
 }
 #[tauri::command]
-async fn github_repo_issues(repo: String) -> Result<Vec<github_hub::HubIssue>> {
-    blocking(move || github_hub::issues(&repo)).await
+async fn github_repo_issues(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubIssue>> {
+    tab_scoped(attended, async move {
+        blocking(move || github_hub::issues(&repo)).await
+    })
+    .await
 }
 #[tauri::command]
-async fn github_repo_runs(repo: String) -> Result<Vec<github_hub::HubRun>> {
-    blocking(move || github_hub::runs(&repo)).await
+async fn github_repo_runs(repo: String, attended: Option<bool>) -> Result<Vec<github_hub::HubRun>> {
+    tab_scoped(attended, async move {
+        blocking(move || github_hub::runs(&repo)).await
+    })
+    .await
 }
 #[tauri::command]
-async fn github_run_details(repo: String, id: i64) -> Result<github_hub::RunDetails> {
-    blocking(move || github_hub::run_details(&repo, id)).await
+async fn github_run_details(repo: String, id: i64, attended: Option<bool>) -> Result<github_hub::RunDetails> {
+    tab_scoped(attended, async move {
+        blocking(move || github_hub::run_details(&repo, id)).await
+    })
+    .await
 }
 /// Which local projects check out which GitHub repositories, by their `origin` remote.
 #[tauri::command]
-async fn github_project_repos(state: State<'_, AppState>) -> Result<Vec<github_hub::ProjectRepo>> {
-    let projects = state.store.lock().map_err(|e| e.to_string())?.projects()?;
-    blocking(move || Ok(projects.into_iter().filter_map(|project| github_hub::project_repo(std::path::Path::new(&project.path)).map(|repo| github_hub::ProjectRepo { project_id: project.id, repo })).collect())).await
+async fn github_project_repos(state: State<'_, AppState>, attended: Option<bool>) -> Result<Vec<github_hub::ProjectRepo>> {
+    tab_scoped(attended, async move {
+        let projects = state.store.lock().map_err(|e| e.to_string())?.projects()?;
+        blocking(move || Ok(projects.into_iter().filter_map(|project| github_hub::project_repo(std::path::Path::new(&project.path)).map(|repo| github_hub::ProjectRepo { project_id: project.id, repo })).collect())).await
+    })
+    .await
 }
 /// Clones a repository into a folder the user chose and opens it as a project.
 #[tauri::command]
-async fn github_clone_repo(state: State<'_, AppState>, repo: String, parent: String) -> Result<Project> {
-    let destination = blocking(move || github_hub::clone(&repo, std::path::Path::new(&parent))).await?;
-    let project = state.store.lock().map_err(|e| e.to_string())?.add_project(&destination);
-    skill_manager::projects_changed();
-    project
+async fn github_clone_repo(state: State<'_, AppState>, repo: String, parent: String, attended: Option<bool>) -> Result<Project> {
+    tab_scoped(attended, async move {
+        let destination = blocking(move || github_hub::clone(&repo, std::path::Path::new(&parent))).await?;
+        let project = state.store.lock().map_err(|e| e.to_string())?.add_project(&destination);
+        skill_manager::projects_changed();
+        project
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7627,9 +7745,13 @@ async fn github_status(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<github::GithubStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || Ok(github::status(&root))).await
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, session_id.as_deref())?;
+        blocking(move || Ok(github::status(&root))).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7638,9 +7760,13 @@ async fn github_search(
     project_id: String,
     session_id: Option<String>,
     query: String,
+    attended: Option<bool>,
 ) -> Result<Vec<github::Item>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || github::search(&root, &query, 10)).await
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, session_id.as_deref())?;
+        blocking(move || github::search(&root, &query, 10)).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7648,9 +7774,13 @@ async fn github_issues(
     state: State<'_, AppState>,
     project_id: String,
     filter: Option<github::IssueFilter>,
+    attended: Option<bool>,
 ) -> Result<Vec<github::Issue>> {
-    let root = state.root(&project_id, None)?;
-    blocking(move || github::issues(&root, &filter.unwrap_or_default())).await
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, None)?;
+        blocking(move || github::issues(&root, &filter.unwrap_or_default())).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -7659,9 +7789,13 @@ async fn github_resolve(
     project_id: String,
     session_id: Option<String>,
     numbers: Vec<i64>,
+    attended: Option<bool>,
 ) -> Result<Vec<github::Reference>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || github::resolve(&root, &numbers)).await
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, session_id.as_deref())?;
+        blocking(move || github::resolve(&root, &numbers)).await
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -7673,27 +7807,30 @@ struct LinkedTask {
 
 /// Refresh every linked issue and pull request of a project in one batch.
 #[tauri::command]
-async fn github_refresh_links(state: State<'_, AppState>, project_id: String) -> Result<Vec<LinkedTask>> {
-    let root = state.root(&project_id, None)?;
-    let store = state.store.clone();
-    blocking(move || {
-        let links = store.lock().map_err(|e| e.to_string())?.project_links(&project_id)?;
-        if !links.is_empty() {
-            let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
-            let wanted: Vec<(String, i64)> = links.iter().map(|(_, link)| (link.kind.clone(), link.number)).collect();
-            let states: Vec<(String, i64, String, String)> = github::link_states(&root, &repo, &wanted)?
+async fn github_refresh_links(state: State<'_, AppState>, project_id: String, attended: Option<bool>) -> Result<Vec<LinkedTask>> {
+    tab_scoped(attended, async move {
+        let root = state.root(&project_id, None)?;
+        let store = state.store.clone();
+        blocking(move || {
+            let links = store.lock().map_err(|e| e.to_string())?.project_links(&project_id)?;
+            if !links.is_empty() {
+                let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
+                let wanted: Vec<(String, i64)> = links.iter().map(|(_, link)| (link.kind.clone(), link.number)).collect();
+                let states: Vec<(String, i64, String, String)> = github::link_states(&root, &repo, &wanted)?
+                    .into_iter()
+                    .map(|state| (state.kind, state.number, state.state, state.title))
+                    .collect();
+                store.lock().map_err(|e| e.to_string())?.update_link_states(&project_id, &states)?;
+            }
+            Ok(store
+                .lock()
+                .map_err(|e| e.to_string())?
+                .project_links(&project_id)?
                 .into_iter()
-                .map(|state| (state.kind, state.number, state.state, state.title))
-                .collect();
-            store.lock().map_err(|e| e.to_string())?.update_link_states(&project_id, &states)?;
-        }
-        Ok(store
-            .lock()
-            .map_err(|e| e.to_string())?
-            .project_links(&project_id)?
-            .into_iter()
-            .map(|(session_id, link)| LinkedTask { session_id, link })
-            .collect())
+                .map(|(session_id, link)| LinkedTask { session_id, link })
+                .collect())
+        })
+        .await
     })
     .await
 }
@@ -7765,24 +7902,31 @@ fn linked_pull(state: &AppState, session_id: &str) -> Result<(PathBuf, i64)> {
 }
 
 #[tauri::command]
-async fn github_pull_request(state: State<'_, AppState>, session_id: String) -> Result<github_pull::PullDetail> {
-    let (root, number) = linked_pull(&state, &session_id)?;
-    blocking(move || github_pull::detail(&root, number)).await
+async fn github_pull_request(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<github_pull::PullDetail> {
+    tab_scoped(attended, async move {
+        let (root, number) = linked_pull(&state, &session_id)?;
+        blocking(move || github_pull::detail(&root, number)).await
+    })
+    .await
 }
 
 #[tauri::command]
-async fn github_pull_request_diff(state: State<'_, AppState>, session_id: String) -> Result<github_pull::PullDiff> {
-    let (root, number) = linked_pull(&state, &session_id)?;
-    blocking(move || github_pull::diff(&root, number)).await
+async fn github_pull_request_diff(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<github_pull::PullDiff> {
+    tab_scoped(attended, async move {
+        let (root, number) = linked_pull(&state, &session_id)?;
+        blocking(move || github_pull::diff(&root, number)).await
+    })
+    .await
 }
 
 /// Merge the task's linked pull request with the chosen method; returns the task with its link updated.
 #[tauri::command]
-async fn github_merge_pull_request(state: State<'_, AppState>, session_id: String, method: String) -> Result<Session> {
+/// `gh pr merge` may run Git in the checkout, so a web tab's merge runs isolated while computer use is on.
+async fn github_merge_pull_request(state: State<'_, AppState>, session_id: String, method: String, attended: Option<bool>) -> Result<Session> {
     let (root, number) = linked_pull(&state, &session_id)?;
     github_pull::merge_flag(&method)?;
     let store = state.store.clone();
-    blocking(move || {
+    blocking_as(unattended(attended), move || {
         let link = github_pull::merge(&root, number, &method)?;
         store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
     })
@@ -7791,62 +7935,68 @@ async fn github_merge_pull_request(state: State<'_, AppState>, session_id: Strin
 
 /// After a turn, link the pull request the agent opened, if any. Returns the task only when it changed.
 #[tauri::command]
-async fn github_detect_pull_request(state: State<'_, AppState>, session_id: String) -> Result<Option<Session>> {
-    let (root, turn, started) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        let task = store.session(&session_id)?;
-        // An open link stays: the user or an earlier turn chose it.
-        if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
-            return Ok(None);
-        }
-        let mut turn = Vec::new();
-        let mut started = 0;
-        for message in store.messages(&session_id, None)? {
-            if message.role == "user" {
-                started = message.created_at;
-                break;
+async fn github_detect_pull_request(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<Option<Session>> {
+    tab_scoped(attended, async move {
+        let (root, turn, started) = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let task = store.session(&session_id)?;
+            // An open link stays: the user or an earlier turn chose it.
+            if task.pull_request.as_ref().is_some_and(|link| ["open", "draft"].contains(&link.state.as_str())) {
+                return Ok(None);
             }
-            turn.push(message.content);
-        }
-        if !turn.iter().any(|text| text.contains("/pull/")) {
-            return Ok(None);
-        }
-        (store.workspace_root(&task.project_id, Some(&session_id))?, turn, started)
-    };
-    let store = state.store.clone();
-    blocking(move || {
-        let repo = match github::repository(&root) {
-            Ok(repo) => repo,
-            Err(error) if error.is_empty() => return Ok(None),
-            Err(error) => return Err(error),
+            let mut turn = Vec::new();
+            let mut started = 0;
+            for message in store.messages(&session_id, None)? {
+                if message.role == "user" {
+                    started = message.created_at;
+                    break;
+                }
+                turn.push(message.content);
+            }
+            if !turn.iter().any(|text| text.contains("/pull/")) {
+                return Ok(None);
+            }
+            (store.workspace_root(&task.project_id, Some(&session_id))?, turn, started)
         };
-        let branch = workspace::git_status(&root, workspace::Trust::Desktop).map(|status| status.branch).unwrap_or_default();
-        let Some(link) = github_pull::detect(&root, &repo, &turn, &branch, started)? else { return Ok(None) };
-        let store = store.lock().map_err(|e| e.to_string())?;
-        if store.session(&session_id)?.pull_request.is_some_and(|current| current.number == link.number) {
-            return Ok(None);
-        }
-        store.set_task_link(&session_id, "pull", Some(&link)).map(Some)
+        let store = state.store.clone();
+        blocking(move || {
+            let repo = match github::repository(&root) {
+                Ok(repo) => repo,
+                Err(error) if error.is_empty() => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let branch = workspace::git_status(&root, workspace::Trust::Desktop).map(|status| status.branch).unwrap_or_default();
+            let Some(link) = github_pull::detect(&root, &repo, &turn, &branch, started)? else { return Ok(None) };
+            let store = store.lock().map_err(|e| e.to_string())?;
+            if store.session(&session_id)?.pull_request.is_some_and(|current| current.number == link.number) {
+                return Ok(None);
+            }
+            store.set_task_link(&session_id, "pull", Some(&link)).map(Some)
+        })
+        .await
     })
     .await
 }
 
 /// Link an existing pull request, given as a number or URL, to the task.
 #[tauri::command]
-async fn github_link_pull_request(state: State<'_, AppState>, session_id: String, reference: String) -> Result<Session> {
-    if reference.len() > 512 {
-        return Err("Enter a pull request number or its GitHub URL.".into());
-    }
-    let root = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        let task = store.session(&session_id)?;
-        store.workspace_root(&task.project_id, Some(&session_id))?
-    };
-    let store = state.store.clone();
-    blocking(move || {
-        let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
-        let link = github_pull::lookup(&root, github_pull::parse_reference(&reference, &repo.name_with_owner)?)?;
-        store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
+async fn github_link_pull_request(state: State<'_, AppState>, session_id: String, reference: String, attended: Option<bool>) -> Result<Session> {
+    tab_scoped(attended, async move {
+        if reference.len() > 512 {
+            return Err("Enter a pull request number or its GitHub URL.".into());
+        }
+        let root = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let task = store.session(&session_id)?;
+            store.workspace_root(&task.project_id, Some(&session_id))?
+        };
+        let store = state.store.clone();
+        blocking(move || {
+            let repo = github::repository(&root).map_err(|error| if error.is_empty() { "This project has no GitHub remote.".to_string() } else { error })?;
+            let link = github_pull::lookup(&root, github_pull::parse_reference(&reference, &repo.name_with_owner)?)?;
+            store.lock().map_err(|e| e.to_string())?.set_task_link(&session_id, "pull", Some(&link))
+        })
+        .await
     })
     .await
 }
@@ -9921,7 +10071,10 @@ async fn start_run_script_terminal(
     }
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
-    blocking_as(unattended(attended), move || {
+    // The window starts an agent's `pandacode_run_project` request as `attended: true`; the
+    // requesting run's origin still decides (none recorded, or no task, reads unattended).
+    let unattended = run_script_unattended(attended, request_id.as_deref(), session_id.as_deref());
+    blocking_as(unattended, move || {
         let state = app.state::<AppState>();
         let _admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;

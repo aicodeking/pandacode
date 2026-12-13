@@ -134,11 +134,17 @@ test('Isolate agents names Downloads and warns about a protected project before 
   await expect(panel.getByRole('switch', { name: 'Isolate agents from PandaCode’s permissions' })).not.toBeChecked();
   await expect(panel).toContainText('macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.');
   await expect(panel.locator('.computer-isolate-projects')).toHaveText('Turning this on would stop agents in inbox from reading its folder. Move it out of ~/Documents, ~/Desktop or ~/Downloads first.');
+  // Computer use alone isolates unattended work too, so its row warns about the same project.
+  await expect(panel.locator('.computer-forced-projects')).toHaveText('Turning this on would stop isolated work from opening inbox. Move it out of ~/Documents, ~/Desktop or ~/Downloads first.');
+  // Isolate agents on already covers every agent: one warning, not two.
+  await panel.getByRole('switch', { name: 'Isolate agents from PandaCode’s permissions' }).click();
+  await expect(panel.locator('.computer-isolate-projects')).toBeVisible();
+  await expect(panel.locator('.computer-forced-projects')).toHaveCount(0);
 });
 
 test('the computer use switch says runs not started at this Mac run isolated', async ({ page }) => {
   await openComputerSettings(page);
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
-  await expect(panel.locator('.computer-forced-isolation')).toHaveText('While it’s on, runs not started at this Mac run isolated and can’t open Documents, Desktop or Downloads.');
+  await expect(panel.locator('.computer-forced-isolation')).toHaveText('While it’s on, work from schedules, bots, Connect, web tabs and agents, and board Start (a task’s text may not be yours), runs isolated and can’t open ~/Documents, ~/Desktop or ~/Downloads.');
   await expect(panel.locator('.computer-forced-isolation')).toBeVisible();
 });

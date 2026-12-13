@@ -18,7 +18,7 @@ export type ComputerStatus = {
   isolateAgents?: boolean;
   /** Isolation applies to agents started now (native: the setting is on, independent of computer use). */
   isolationActive?: boolean;
-  /** Computer use is on (macOS): runs not started at this Mac launch isolated (native `disclaim::forced`). */
+  /** Computer use is on (macOS): work not started at this Mac (schedule, bot, Connect, web tab, board Start, agent) launches isolated (native `disclaim::forced`). */
   forcedIsolation?: boolean;
   /** The user stopped computer actions since it was last turned on: "Always allow" entries ask again until then. */
   stoppedSince?: boolean;
@@ -70,6 +70,8 @@ function hotkeyRow(hotkey: ComputerHotkey | undefined, enabled: boolean): string
   return `<div class="setting-row computer-hotkey" data-registered="${hotkey.registered}"><div><strong>Stop hotkey</strong><small>${line}</small></div></div>`;
 }
 
+/** Who runs isolated while computer use is on, in the words the native refusal uses (“not started at this Mac”). */
+export const FORCED_TEXT = 'While it’s on, work from schedules, bots, Connect, web tabs and agents, and board Start (a task’s text may not be yours), runs isolated and can’t open ~/Documents, ~/Desktop or ~/Downloads.';
 type Project = { name?: unknown; path?: unknown };
 /** macOS's protected user folders: an isolated agent can't read a project inside them. */
 const PROTECTED = /^(?:~|\/Users\/[^/]+)\/(?:Documents|Desktop|Downloads)(?:\/|$)/;
@@ -78,13 +80,15 @@ export function protectedProjectNames(projects: unknown): string[] {
   return Array.isArray(projects) ? (projects as Project[]).filter(p => typeof p?.path === 'string' && PROTECTED.test(p.path))
     .map(p => typeof p.name === 'string' && p.name.trim() ? p.name : String(p.path)) : [];
 }
-/** Shown before turning Isolate on too, so the user learns which projects it would cut off before it does. */
-const protectedNote = (names: readonly string[], on: boolean) => {
+/** Shown before turning Isolate (or computer use) on too, so the user learns which projects it would cut off before it
+ *  does. `who` names the agents it cuts off: every agent for Isolate, unattended work for computer use (`forced`), shown only while Isolate is off. */
+const protectedNote = (names: readonly string[], on: boolean, forced = false) => {
   if (!names.length) return '';
-  const many = names.length > 1;
+  const many = names.length > 1, list = escape(names.join(', ')), cls = forced ? 'computer-forced-projects' : 'computer-isolate-projects';
   const read = `${many ? 'their folders' : 'its folder'}`;
-  const lead = on ? `Agents in ${escape(names.join(', '))} can’t read ${read} while this is on.` : `Turning this on would stop agents in ${escape(names.join(', '))} from reading ${read}.`;
-  return `<small class="ds-warn computer-isolate-projects" role="note">${lead} Move ${many ? 'them' : 'it'} out of ~/Documents, ~/Desktop or ~/Downloads${on ? ', or turn this off' : ' first'}.</small>`;
+  const lead = forced ? (on ? `Isolated work can’t open ${list} while this is on.` : `Turning this on would stop isolated work from opening ${list}.`)
+    : on ? `Agents in ${list} can’t read ${read} while this is on.` : `Turning this on would stop agents in ${list} from reading ${read}.`;
+  return `<small class="ds-warn ${cls}" role="note">${lead} Move ${many ? 'them' : 'it'} out of ~/Documents, ~/Desktop or ~/Downloads${on ? ', or turn this off' : ' first'}.</small>`;
 };
 
 function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: readonly string[], pending: ReadonlySet<string> = new Set()): string {
@@ -98,7 +102,7 @@ function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: re
     ? `<p class="settings-embed-error computer-settings-file-error" role="note">${escape(status.settingsError)} Until then computer use stays off and agents stay isolated.</p>` : '';
   return `<div class="settings-group">
       ${fileError}
-      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small>${status.managed ? '' : '<small class="computer-forced-isolation">While it’s on, runs not started at this Mac run isolated and can’t open Documents, Desktop or Downloads.</small>'}<span class="sr-only">${escape(ABOUT)}</span></div>${sw('computer-enabled', 'Enable computer use', status.enabled)}${infoMark(ABOUT, 'About Computer use')}</div>
+      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small>${status.managed ? '' : `<small class="computer-forced-isolation">${FORCED_TEXT}</small>${status.isolateAgents === true ? '' : protectedNote(protectedProjects, status.enabled === true, true)}`}<span class="sr-only">${escape(ABOUT)}</span></div>${sw('computer-enabled', 'Enable computer use', status.enabled)}${infoMark(ABOUT, 'About Computer use')}</div>
       ${hotkeyRow(status.hotkey, status.enabled)}
     </div>
     <h3 class="settings-heading" id="computer-permissions-heading" tabindex="-1">Permissions</h3>

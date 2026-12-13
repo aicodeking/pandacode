@@ -260,16 +260,16 @@ impl Run for CloneRepo {
             }
             let app = ctx.app.clone();
             let (job_repo, job_app) = (repo.clone(), app.clone());
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(crate::disclaim::carried(async move {
                 let worker_repo = job_repo.clone();
-                let outcome = tauri::async_runtime::spawn_blocking(move || clone_now(&job_app, &worker_repo, name.as_deref())).await.map_err(|e| e.to_string()).and_then(|r| r);
+                let outcome = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || clone_now(&job_app, &worker_repo, name.as_deref()))).await.map_err(|e| e.to_string()).and_then(|r| r);
                 let home = crate::agent_usage_providers::home();
                 let state = outcome.unwrap_or_else(|error| CloneState::Failed(phone_clone_error(&error, home.as_deref())));
                 if matches!(state, CloneState::Done { existing: false, .. }) {
                     let _ = app.emit("sessions-changed", ());
                 }
                 let _ = with_clones(|clones| clones.finish(&job_repo, state, Instant::now()));
-            });
+            }));
             Ok(CloneState::Cloning.reply(&repo))
         })
     }

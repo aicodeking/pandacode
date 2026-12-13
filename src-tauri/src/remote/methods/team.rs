@@ -167,9 +167,9 @@ async fn installed_harnesses(app: &tauri::AppHandle, discover: bool) -> Vec<Harn
         .collect();
     // One blocking read of every candidate's login; a probe that cannot tell answers `None` and
     // keeps that harness (an API-key harness may have no login file).
-    let logins: HashMap<String, Option<bool>> = tauri::async_runtime::spawn_blocking(move || {
+    let logins: HashMap<String, Option<bool>> = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || {
         ids.into_iter().map(|id| { let state = crate::account_pool::default_signed_in(&id); (id, state) }).collect()
-    })
+    }))
     .await
     .unwrap_or_default();
     let mut harnesses = Vec::new();

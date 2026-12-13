@@ -6,7 +6,7 @@ import { expect, test, type Page } from '@playwright/test';
 const calls = (page: Page): Promise<{ command: string; args: Record<string, unknown> }[]> =>
   page.evaluate(() => (window as any).__autoSettleCalls ?? []);
 
-async function open(page: Page, refuseSettle: boolean): Promise<void> {
+async function open(page: Page, refuseSettle: boolean, failRemoval: string | false = false): Promise<void> {
   await page.addInitScript(() => {
     localStorage.setItem('pandacode.github', 'on');
     localStorage.setItem('pandacode.autoSettleMerged', 'true');
@@ -27,6 +27,7 @@ async function open(page: Page, refuseSettle: boolean): Promise<void> {
       if (command === 'github_refresh_links') return [{ sessionId: 'session-1', link: { kind: 'pull', number: 7, title: 'Cache the search index', state: 'merged', url: 'https://github.com/orbit-labs/orbit/pull/7', checkedAt: Date.now() } }];
       if (command === 'set_task_stage' && ${refuseSettle}) throw new Error('An agent team is still working on this task.');
       if (command === 'worktree_status') return { exists: true, branch: 'pandacode/merged', changes: 0, clean: true, hasUpstream: true, ahead: 0, merged: true };
+      if (command === 'remove_worktree' && ${JSON.stringify(failRemoval)}) throw new Error(${JSON.stringify(failRemoval)});
       if (command === 'remove_worktree') return { removed: true, branch: 'pandacode/merged', branchDeleted: true, note: '' };
     `;
     await route.fulfill({ response, body: `${source.replace(marker, `${hook}\nswitch (command) {`)}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
@@ -57,6 +58,24 @@ test('an accepted auto-settle removes the clean, merged worktree only after sett
   await expect.poll(async () => (await calls(page)).some(call => call.command === 'remove_worktree')).toBe(true);
   const commands = (await calls(page)).map(call => call.command).filter(command => command !== 'github_refresh_links');
   expect(commands).toEqual(['set_task_stage', 'worktree_status', 'remove_worktree']);
-  expect((await calls(page)).find(call => call.command === 'remove_worktree')!.args).toMatchObject({ sessionId: 'session-1', deleteBranch: true });
+  expect((await calls(page)).find(call => call.command === 'remove_worktree')!.args).toMatchObject({ sessionId: 'session-1', deleteBranch: true, attended: true });
   await expect(page.locator('#toast')).toContainText('#7 merged — task settled · worktree removed');
+});
+
+test('a failed worktree removal after an auto-settle is named in the settle toast', async ({ page }) => {
+  await open(page, false, 'The worktree is locked.');
+  await expect.poll(async () => (await calls(page)).some(call => call.command === 'remove_worktree')).toBe(true);
+  const toast = page.locator('#toast');
+  await expect(toast).toContainText('#7 merged — task settled. Couldn’t remove the worktree: The worktree is locked.');
+  await expect(toast).not.toContainText('worktree removed');
+});
+
+test('a long multi-line removal error is trimmed to its first line without the Refused prefix', async ({ page }) => {
+  await open(page, false, `Refused: ${'x'.repeat(300)}\nsecond line of stderr`);
+  await expect.poll(async () => (await calls(page)).some(call => call.command === 'remove_worktree')).toBe(true);
+  const text = page.locator('#toast .toast-text');
+  await expect(text).toHaveText(`#7 merged — task settled. Couldn’t remove the worktree: ${'x'.repeat(160)}`);
+  await expect(text).not.toContainText('Refused');
+  await expect(text).not.toContainText('second line');
+  await expect(page.locator('#toast')).toHaveAttribute('data-warn', '');
 });

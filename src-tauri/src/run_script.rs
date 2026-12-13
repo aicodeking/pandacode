@@ -221,7 +221,7 @@ fn isolated(command: CommandBuilder) -> Result<CommandBuilder, String> {
     let mut argv = command.get_argv().clone();
     let program = argv.remove(0);
     let (program, args) = crate::disclaim::wrap(program, argv)
-        .map_err(|cause| format!("Isolate agents is on but PandaCode couldn't start the run script isolated: {cause}."))?;
+        .map_err(|cause| format!("{}, but PandaCode couldn't start the run script isolated: {cause}.", crate::disclaim::reason()))?;
     let mut wrapped = CommandBuilder::new(program);
     wrapped.args(args);
     Ok(wrapped)

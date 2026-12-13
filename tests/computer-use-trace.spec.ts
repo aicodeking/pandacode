@@ -77,8 +77,8 @@ test('Send now on an unattended entry into a computer run keeps it queued with t
   await page.evaluate(() => (window as any).__previewEmit('queue-changed', { sessionId: JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]')[0].sessionId }));
   const row = queue.locator('.queue-row').first();
   await expect(row.getByRole('button', { name: 'Steer now: From a schedule' })).toHaveCount(0);
-  await expect(row.locator('.queue-badge')).toHaveText(['Not from this Mac']);
-  await expect(row).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
+  await expect(row.locator('.queue-badge')).toHaveText(['Not started here']);
+  await expect(row).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
   expect((await held(page, 'steer_task')).length).toBe(1);
   expect(await held(page, 'stop_task')).toEqual([]);
   expect(await held(page, 'stop_session')).toEqual([]);
@@ -101,7 +101,7 @@ test('the mock gives a follow-up its run origin and fails closed without one', a
   expect(origins).toEqual([true, true, true, false]);
 });
 
-test('an unattended queued entry is marked Not from this Mac, with why', async ({ page }) => {
+test('an unattended queued entry is marked Not started here, with why', async ({ page }) => {
   await holdRun(page);
   await prompt(page).fill('From a schedule');
   await prompt(page).press('Enter');
@@ -119,18 +119,18 @@ test('an unattended queued entry is marked Not from this Mac, with why', async (
   const rows = queue.locator('.queue-row');
   // Computer use off (the preview default): the mark means nothing to the user, so no badge.
   await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1: From a schedule');
-  await expect(queue.getByText('Not from this Mac')).toHaveCount(0);
+  await expect(queue.getByText('Not started here')).toHaveCount(0);
   await computerUiArmed(page);
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true }));
   await expect(prompt(page)).toHaveAttribute('aria-description', /running app/);
   await mark();
-  const badge = rows.nth(0).getByText('Not from this Mac', { exact: true });
+  const badge = rows.nth(0).getByText('Not started here', { exact: true });
   await expect(badge).toBeVisible();
-  await expect(badge).toHaveAccessibleDescription('PandaCode can’t confirm this was sent at this Mac, so it won’t get computer tools.');
-  await expect(rows.nth(1).getByText('Not from this Mac')).toHaveCount(0);
-  await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1, not from this Mac: From a schedule');
+  await expect(badge).toHaveAccessibleDescription('Not started at this Mac, so it won’t get computer tools.');
+  await expect(rows.nth(1).getByText('Not started here')).toHaveCount(0);
+  await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
   await expect(rows.nth(1)).toHaveAccessibleName('Queued message 2: Mine');
-  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', 'Steer message (refused while the agent is using your apps: PandaCode can’t confirm it was sent at this Mac)');
+  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', 'Steer message (refused while the agent is using your apps: it was not started at this Mac)');
 });
 
 test('a user-typed steer that fails is queued again attended, even in a run an unattended entry started', async ({ page }) => {
@@ -225,15 +225,70 @@ test('a failed call macOS refused with Operation not permitted hints at Isolate 
   await expect(page.locator('.tool-trace-card .tool-trace-isolation-hint')).toHaveText(HINT);
 });
 
-test('with computer use on, an Operation not permitted failure says runs not started at this Mac are isolated', async ({ page }) => {
+test('with computer use on, an Operation not permitted failure on a protected folder says work from schedules and bots is isolated', async ({ page }) => {
   await openApp(page);
   // Isolate agents off, computer use on: native reports forcedIsolation only.
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, isolateAgents: false }));
   const hint = () => page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('ls: /Users/you/Documents: Operation not permitted'));
-  await expect.poll(hint).toContain('Computer use is on, so runs not started at this Mac run isolated and macOS blocks them from ~/Documents, ~/Desktop and ~/Downloads.');
+  await expect.poll(hint).toContain('If this run came from a schedule, bot, Connect, web tab, agent or board Start, computer use runs it isolated, and macOS blocks it from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them.');
   expect(await page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('No such file or directory'))).toBe('');
+  // A run whose project lives in a protected folder often names no path: its working directory is unreadable.
+  const forced = (out: string) => page.evaluate(async o => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml(o), out);
+  for (const out of ['shell-init: error retrieving current directory: getcwd: cannot access parent directories: Operation not permitted',
+    'fatal: Unable to read current working directory: Operation not permitted', 'cat: $HOME/Desktop/a: Operation not permitted',
+    "open '/Users/you/Downloads': Operation not permitted"]) expect(await forced(out), out).toContain('tool-trace-isolation-hint');
+  // A folder name must end its path segment; a protected path without EPERM stays quiet.
+  for (const out of ['/Users/you/Documents-old/a: Operation not permitted', '/Users/you/DocumentsX: Operation not permitted', 'getcwd: No such file or directory'])
+    expect(await forced(out), out).toBe('');
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: false }));
   await expect.poll(hint).toBe('');
+});
+
+test('with computer use on, the forced hint shows only on a failed card that names a protected folder', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, isolateAgents: false }));
+  const card = (output: string) => page.evaluate(async out => (await import('/src/tool-trace-cards.ts' as string)).toolPreview({ name: 'Bash', status: 'failed', input: JSON.stringify({ command: 'x' }), output: out }), output);
+  await expect.poll(() => card('~/Documents/a.txt: Operation not permitted')).toContain('tool-trace-isolation-hint');
+  const system = await card('/usr/bin/x: Operation not permitted');
+  const documents = await card('~/Documents/a.txt: Operation not permitted');
+  // Rendered and expanded: a SIP/TCC refusal outside the protected folders gets no hint.
+  await page.setContent(`<details open>${system}</details>`);
+  await expect(page.locator('.tool-trace-card')).toHaveCount(1);
+  await expect(page.locator('.tool-trace-isolation-hint')).toHaveCount(0);
+  await page.setContent(`<details open>${documents}</details>`);
+  await expect(page.locator('.tool-trace-isolation-hint')).toHaveText('If this run came from a schedule, bot, Connect, web tab, agent or board Start, computer use runs it isolated, and macOS blocks it from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them.');
+});
+
+test('with computer use on, a bare Operation not permitted gets the forced hint only when the run’s project is in a protected folder', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, isolateAgents: false }));
+  const card = (path: string) => page.evaluate(async ([out, p]) => (await import('/src/tool-trace-cards.ts' as string)).toolPreview({ name: 'Bash', status: 'failed', input: JSON.stringify({ command: 'ls' }), output: out }, p), ['ls: .: Operation not permitted', path]);
+  await expect.poll(() => card('/Users/you/Documents/app')).toContain('tool-trace-isolation-hint');
+  expect(await card('/tmp/app')).not.toContain('tool-trace-isolation-hint');
+  // A folder name must end its path segment.
+  expect(await card('/Users/you/Documents-old/app')).not.toContain('tool-trace-isolation-hint');  // A known path outside them only adds cases: a worker's row from another worktree that can't read its cwd still gets it.
+  const cwd = await page.evaluate(async p => (await import('/src/tool-trace-cards.ts' as string)).toolPreview({ name: 'Bash', status: 'failed', input: JSON.stringify({ command: 'ls' }), output: 'shell-init: error retrieving current directory: getcwd: cannot access parent directories: Operation not permitted' }, p), '/tmp/app');
+  expect(cwd).toContain('tool-trace-isolation-hint');
+});
+
+test('a transcript row with a bare Operation not permitted gets the forced hint when the thread’s project is in ~/Documents', async ({ page }) => {
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    await route.fulfill({ response, body: `${source}
+projects[0].path = '/Users/you/Documents/orbit';
+messages['session-1'].push({ id: 99002, sessionId: 'session-1', role: 'tool', createdAt: Date.now(), content: encodeTool({ id: 'eperm-ls', name: 'Bash', status: 'failed', input: JSON.stringify({ command: 'ls' }), output: 'ls: .: Operation not permitted' }) });
+` });
+  });
+  await openApp(page);
+  await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: true, isolateAgents: false }));
+  // Computer use's trace rules load lazily: wait for them before the row's body is drawn.
+  await expect.poll(() => page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('ls: /Users/you/Documents: Operation not permitted'))).not.toBe('');
+  // The failed command closes the turn in its own group: open it, then the row (its body is drawn on open).
+  await page.getByText(/^Couldn.t run 1 command$/).first().click();
+  const card = page.locator('details[data-tool-name="Bash"][data-tool-status="failed"]');
+  await expect(card).toHaveCount(1);
+  if (!await card.evaluate(el => (el as HTMLDetailsElement).open)) await card.locator('> summary').click();
+  await expect(card.locator('.tool-trace-isolation-hint')).toHaveText('If this run came from a schedule, bot, Connect, web tab, agent or board Start, computer use runs it isolated, and macOS blocks it from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them.');
 });
 
 test('a computer row drawn before the lazy computer UI loads is drawn again as a computer row', async ({ page }) => {

@@ -615,6 +615,17 @@ fn write_runner(dir: &Path) -> Result<PathBuf> {
     private_write(&path, include_bytes!("../scripts/jev_runner.py"))?;
     Ok(path)
 }
+/// The test runner (`python -I -u runner.py --run`). An unattended test (a web tab's, an
+/// unattended run's) drives a browser nobody at this Mac watches, so while computer use is on
+/// it starts through the trampoline (`disclaim::wrap`) without PandaCode's grants, or not at all.
+fn runner_command(python: &Path, runner: &Path) -> Result<Command> {
+    let args = vec!["-I".into(), "-u".into(), runner.as_os_str().to_owned(), "--run".into()];
+    let (program, args) = crate::disclaim::wrap(python.as_os_str().to_owned(), args)
+        .map_err(|cause| format!("{}, but PandaCode couldn't run the browser test isolated: {cause}.", crate::disclaim::reason()))?;
+    let mut command = sanitized_command(Path::new(&program));
+    command.args(args);
+    Ok(command)
+}
 fn sanitized_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
@@ -1296,21 +1307,26 @@ fn active_watch(state: &Runtime, report: &Report, now: Instant) -> Option<(Insta
         .filter(|(until, _)| *until > now)
 }
 
+/// A web tab's test (`attended: false`, forced by `web_server::WEB_READ_COMMANDS`) runs its
+/// runner isolated while computer use is on (`crate::tab_scoped`, `execute`).
 #[tauri::command]
 pub async fn jev_start(
     app: tauri::AppHandle,
     session_id: String,
     request: Request,
+    attended: Option<bool>,
 ) -> Result<Report> {
-    start(app, &session_id, request, None).await
+    crate::tab_scoped(attended, start(app, &session_id, request, None)).await
 }
+/// An agent's test (`pandacode_jev_test`) takes the origin of the run that asked for it.
 pub async fn start_for_task(
     app: tauri::AppHandle,
     session_id: &str,
     request: Request,
     stopped: Arc<AtomicBool>,
 ) -> Result<Report> {
-    start(app, session_id, request, Some(stopped)).await
+    let started = start(app, session_id, request, Some(stopped));
+    if crate::turn_origin::follow_up_unattended(session_id) { crate::disclaim::unattended(started).await } else { started.await }
 }
 
 async fn start(
@@ -1341,9 +1357,10 @@ async fn start(
     };
     let response = report.clone();
     let _ = app.emit("jev-run", &report);
-    tauri::async_runtime::spawn(async move {
+    // The run keeps the caller's unattended scope, which `runner_command` reads.
+    tauri::async_runtime::spawn(crate::disclaim::carried(async move {
         execute(app, dir, saved, request, report, stopped, parent_stopped).await;
-    });
+    }));
     Ok(response)
 }
 
@@ -1679,7 +1696,7 @@ async fn execute(
         let mut last_sequence = 0;
         sync_watch_marker(&profile.path, &report, &mut last_watch);
         let runner = write_runner(&dir)?;
-        let mut command = sanitized_command(&venv_python(&dir)); command.args(["-I", "-u"]).arg(runner).arg("--run").current_dir(&output_dir);
+        let mut command = runner_command(&venv_python(&dir), &runner)?; command.current_dir(&output_dir);
         let mut process = OwnedProcess::spawn(&mut command)?;
         let mut payload = serde_json::to_value(&request).map_err(|_| "Could not prepare Jev request.")?;
         let object = payload.as_object_mut().ok_or("Invalid Jev request.")?;

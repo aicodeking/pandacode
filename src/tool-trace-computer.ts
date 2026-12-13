@@ -8,17 +8,29 @@ import type { ComputerOutcome, ComputerRules } from './tool-trace-errors.ts';
    verbs only. It imports nothing at run time, so loading it never splits the shared trace modules into another chunk:
    the catalog passes in the helpers it needs. Pure and escaped. */
 /** macOS's answer when an isolated agent reaches a protected folder. Native reports `isolationActive` (macOS only,
- *  Isolate agents on) and `forcedIsolation` (macOS only, computer use on: runs not started at this Mac launch isolated)
+ *  Isolate agents on) and `forcedIsolation` (macOS only, computer use on: work not started at this Mac launches isolated)
  *  in `computer_status`; computer-busy.ts keeps these flags in step with it, so the hint never shows on Linux, in a VM
  *  or with both off. */
 const NOT_PERMITTED = /Operation not permitted/;
+/** A protected folder named in the output; a folder name must end its path segment (`Documents-old` misses). */
+const PROTECTED_PATH = /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s]+)\/(?:Documents|Desktop|Downloads)(?=[/\s'"`:]|$)/;
+/** A process that can't read its own working directory (`getcwd: …`, git's `Unable to read current working directory`):
+ *  how a run whose project lives in a protected folder fails when the render doesn't know the run's project path. */
+const CWD_FAILURE = /getcwd|current working directory/i;
+/** The run's project or worktree path inside a protected folder. */
+const PROTECTED_ROOT = /^(?:~|\/Users\/[^/]+)\/(?:Documents|Desktop|Downloads)(?:\/|$)/;
 export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.';
-export const FORCED_ISOLATION_HINT = 'Computer use is on, so runs not started at this Mac run isolated and macOS blocks them from ~/Documents, ~/Desktop and ~/Downloads.';
+export const FORCED_ISOLATION_HINT = 'If this run came from a schedule, bot, Connect, web tab, agent or board Start, computer use runs it isolated, and macOS blocks it from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them.';
 let isolationActive = false, forcedIsolation = false;
 export function setIsolationActive(on: boolean, forced = false): void { isolationActive = on; forcedIsolation = forced; }
-function isolationNote(output: string): string {
-  const hint = isolationActive ? ISOLATION_HINT : forcedIsolation ? FORCED_ISOLATION_HINT : '';
-  return hint && NOT_PERMITTED.test(output.slice(0, 4000)) ? `<p class="tool-trace-note tool-trace-isolation-hint">${hint}</p>` : '';
+/** The forced hint shows only when the failure is about a protected folder, so a SIP or TCC refusal elsewhere at this
+ *  Mac stays quiet: the output names one or can't read its working directory, or the run's project (`projectPath`)
+ *  lives in one. A known path only adds cases: a worker's or subagent's row may come from another worktree. */
+function isolationNote(output: string, projectPath?: string): string {
+  const head = output.slice(0, 4000);
+  const protectedRun = PROTECTED_PATH.test(head) || CWD_FAILURE.test(head) || (!!projectPath && PROTECTED_ROOT.test(projectPath));
+  const hint = isolationActive ? ISOLATION_HINT : forcedIsolation && protectedRun ? FORCED_ISOLATION_HINT : '';
+  return hint && NOT_PERMITTED.test(head) ? `<p class="tool-trace-note tool-trace-isolation-hint">${hint}</p>` : '';
 }
 
 /** The `pandacode_computer_*` tool under any harness's name (`mcp__pandacode__pandacode_computer_act`). */
@@ -114,7 +126,7 @@ export function computerTrace(helpers: ComputerTraceHelpers): Record<string, Spe
   const HANDOFF_OUTCOMES: [RegExp, string][] = [
     [/^\s*User finished\b/i, 'You handed back'],
     [/^\s*Not done:\s*User did not finish\b/i, 'You couldn’t finish'],
-    [/^\s*Not done:\s*User has not finished yet\b/i, 'No answer yet'],
+    [/^\s*Not done:\s*User has not finished yet\b/i, 'Timed out'],
     [/^\s*Not done:\s*User stopped\b/i, 'Stopped'],
   ];
   /** `You couldn’t finish: Sign in` (what was asked after the outcome); any other not-done result (cancelled, taken

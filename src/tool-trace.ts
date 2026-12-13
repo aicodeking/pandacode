@@ -467,7 +467,7 @@ function refusalOf(tool: Tool): Refusal {
 }
 
 /** A handoff's own outcome (tool-trace-computer.ts HANDOFF_OUTCOMES), which reads the same whatever the call's status. */
-const HANDOFF_OUTCOME = /^(?:You couldn’t finish|No answer yet|Stopped)\b/;
+const HANDOFF_OUTCOME = /^(?:You couldn’t finish|Timed out|Stopped)\b/;
 /** The finished verb: `Couldn't …` for a failure (unless the verb is already its outcome), `Blocked: …`/`Denied: …` for a
  *  refusal. A computer tool's row (computerActRow) may already lead with its own outcome (traceOf passes it `settled`). */
 function rowVerb(verb: string, failed: boolean, settled: boolean | undefined, refusal: Refusal): string {

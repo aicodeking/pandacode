@@ -201,10 +201,10 @@ pub(crate) async fn put(app: &tauri::AppHandle, from: &str, chunk: Chunk) -> Res
     let whole = super::remote(app).lock().uploads.add(from, chunk, Instant::now())?;
     let Some(bytes) = whole else { return Ok(json!({})) };
     let dir = capture_dir(app)?;
-    let id = tauri::async_runtime::spawn_blocking({
+    let id = tauri::async_runtime::spawn_blocking(crate::disclaim::carry({
         let dir = dir.clone();
         move || store(&dir, &bytes)
-    })
+    }))
     .await
     .map_err(|e| e.to_string())??;
     if let Err(error) = super::remote(app).lock().uploads.stored(from, &id, Instant::now()) {

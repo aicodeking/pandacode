@@ -512,7 +512,7 @@ async function mountTests(view: JevView, context: TestContext, compact = false):
       const value = query<HTMLInputElement>(`#jev-expected-${id}`).value.trim(); if (value) request[name] = value;
     }
     starting = true; runButton.disabled = true; tell('Starting an isolated browser test…');
-    void call<JevReport>('jev_start', { sessionId: context.sessionId, request }).then(report => {
+    void call<JevReport>('jev_start', { sessionId: context.sessionId, request, attended: true }).then(report => {
       if (!view.alive()) return; selected = report.id; updateReport(report); tell('');
       if (compact && context.watch) { view.close(); context.watch(report.id); }
     }).catch(error => tell(errorText(error), true)).finally(() => { starting = false; if (view.alive()) runButton.disabled = !enabled; });

@@ -70,11 +70,38 @@ pub fn find_exact(query: &str) -> Option<App> {
 /// or a status item, both of which are on-screen windows of the app (`capture::on_screen`,
 /// asked only when no Dock app matched). Background agents with nothing on screen stay out.
 fn menu_bar_apps() -> Vec<App> {
+    #[cfg(test)]
+    MENU_BAR_CALLS.with(|calls| calls.set(calls.get() + 1));
     let shown: std::collections::HashSet<i32> = super::capture::on_screen().iter().map(|window| window.owner).collect();
     pooled_or(Vec::new(), || {
         let running = NSWorkspace::sharedWorkspace().runningApplications();
         running.iter().filter(|r| !r.isTerminated() && targetable_accessory(r.activationPolicy(), shown.contains(&r.processIdentifier()))).map(|r| app(&r)).collect()
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread took the on-screen window list for `menu_bar_apps`.
+    static MENU_BAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A just-launched app by bundle id: one AppKit lookup (the running list only when it finds
+/// nothing, `launched_with`), never the window list, for the launch poll. Dock and menu-bar apps (a menu-bar app need not show anything yet);
+/// background-only agents stay out, as for `find_exact`.
+fn launched(bundle: &str) -> Option<App> {
+    let launchable = |r: &NSRunningApplication| !r.isTerminated() && matches!(r.activationPolicy(), NSApplicationActivationPolicy::Regular | NSApplicationActivationPolicy::Accessory);
+    launched_with(
+        bundle,
+        |bundle| pooled_or(None, || NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle)).iter().find(|r| launchable(r)).map(|r| app(&r))),
+        || pooled_or(Vec::new(), || NSWorkspace::sharedWorkspace().runningApplications().iter().filter(|r| launchable(r)).map(|r| app(&r)).collect()),
+    )
+}
+
+/// The exact-case lookup (`exact`) first; only when it finds nothing, a case-insensitive
+/// match in the running list (`running`): the bundle id may be the agent's spelling when
+/// `installed_bundle` could not read the bundle's own, and the AppKit lookup minds case.
+fn launched_with(bundle: &str, exact: impl FnOnce(&str) -> Option<App>, running: impl FnOnce() -> Vec<App>) -> Option<App> {
+    exact(bundle).or_else(|| running().into_iter().find(|app| app.bundle_id.eq_ignore_ascii_case(bundle)))
 }
 
 /// Whether an app of activation `policy` is a menu-bar app `find` may pick: an accessory app
@@ -191,8 +218,12 @@ pub fn installed_bundle(query: &str) -> Option<(String, String)> {
         let stem = |path: &std::path::Path| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         if query.contains('.') && !query.contains(' ') {
             if let Some(url) = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(query)) {
-                let name = url.path().map(|p| stem(std::path::Path::new(&p.to_string()))).filter(|n| !n.is_empty()).unwrap_or_else(|| query.to_string());
-                return Some((query.to_string(), name));
+                let path = url.path().map(|p| p.to_string());
+                let name = path.as_deref().map(|p| stem(std::path::Path::new(p))).filter(|n| !n.is_empty()).unwrap_or_else(|| query.to_string());
+                // The bundle's own spelling: the lookup ignores case, but the launch poll
+                // (`runningApplicationsWithBundleIdentifier`) does not.
+                let actual = path.and_then(|p| NSBundle::bundleWithPath(&NSString::from_str(&p))).and_then(|b| b.bundleIdentifier()).map(|id| id.to_string());
+                return Some((canonical_bundle(actual, query), name));
             }
         }
         let name = query.trim_end_matches(".app");
@@ -205,6 +236,11 @@ pub fn installed_bundle(query: &str) -> Option<(String, String)> {
     })
 }
 
+/// The installed bundle's own id when it read and matches `query` (ignoring case), else `query`.
+fn canonical_bundle(actual: Option<String>, query: &str) -> String {
+    actual.filter(|id| id.eq_ignore_ascii_case(query)).unwrap_or_else(|| query.to_string())
+}
+
 /// Start an app in the background (`open -g`: no activation; with `hidden`, `-j` also hides
 /// it) and wait until it runs. `stopped` (why the call must stop, once it must) is asked
 /// while `open` runs and on every poll after: a stop ends the launch as not done.
@@ -212,7 +248,7 @@ pub fn launch_until(bundle: &str, hidden: bool, stopped: &dyn Fn() -> Option<&'s
     let mut command = Command::new("/usr/bin/open");
     command.args(if hidden { &["-g", "-j", "-b"][..] } else { &["-g", "-b"][..] }).arg(bundle);
     open_until(command, bundle, stopped)?;
-    wait_running(|| find_exact(bundle), Instant::now() + RUNNING_CAP, stopped, std::thread::sleep).ok_or_else(|| format!("{bundle} did not start within 10 seconds."))?
+    wait_running(|| launched(bundle), Instant::now() + RUNNING_CAP, stopped, std::thread::sleep).ok_or_else(|| format!("{bundle} did not start within 10 seconds."))?
 }
 
 /// Runs `open` until it exits, its cap, or a stop (which kills it: not done for its reason).
@@ -416,7 +452,14 @@ fn still_ours(now: isize, ours: isize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_until, pick, targetable_accessory, wait_running, App, NSApplicationActivationPolicy};
+    use super::{canonical_bundle, launched, launched_with, open_until, pick, targetable_accessory, wait_running, App, NSApplicationActivationPolicy, MENU_BAR_CALLS};
+
+    #[test]
+    fn canonical_bundle_takes_the_bundles_own_case() {
+        assert_eq!(canonical_bundle(Some("com.apple.TextEdit".into()), "com.apple.textedit"), "com.apple.TextEdit");
+        assert_eq!(canonical_bundle(Some("com.other.App".into()), "com.apple.textedit"), "com.apple.textedit");
+        assert_eq!(canonical_bundle(None, "com.apple.textedit"), "com.apple.textedit");
+    }
 
     fn named(name: &str, bundle_id: &str) -> App {
         App { name: name.into(), bundle_id: bundle_id.into(), pid: 1, active: false, hidden: false }
@@ -434,6 +477,47 @@ mod tests {
         assert_eq!(found, Some(Ok(7)));
         let past = std::time::Instant::now();
         assert_eq!(wait_running(|| None::<i32>, past, &|| None, |_| panic!("past the deadline: no sleep")), None);
+    }
+
+    #[test]
+    fn the_launch_poll_never_takes_the_window_list_and_a_stop_ends_it() {
+        let (lookups, polls) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let lookup = || {
+            lookups.set(lookups.get() + 1);
+            launched("com.example.pandacode.never-installed")
+        };
+        let stopped = || (polls.get() >= 50).then_some("stopped by the user.");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let before = MENU_BAR_CALLS.with(|c| c.get());
+        let waited = wait_running(lookup, deadline, &stopped, |_| polls.set(polls.get() + 1));
+        assert_eq!(waited.map(|r| r.map(|a| a.pid)), Some(Err("Not done: stopped by the user.".to_string())));
+        assert_eq!((lookups.get(), polls.get()), (50, 50), "one cheap lookup per poll until the stop");
+        assert_eq!(MENU_BAR_CALLS.with(|c| c.get()), before, "no on-screen window list in the loop");
+    }
+
+    #[test]
+    fn the_launch_poll_finds_an_app_whose_bundle_id_differs_only_in_case() {
+        let (lookups, scans) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let find = || {
+            launched_with(
+                "com.apple.textedit",
+                |bundle| {
+                    lookups.set(lookups.get() + 1);
+                    (bundle == "com.apple.TextEdit").then(|| named("TextEdit", bundle))
+                },
+                || {
+                    scans.set(scans.get() + 1);
+                    vec![named("Finder", "com.apple.finder"), named("TextEdit", "com.apple.TextEdit")]
+                },
+            )
+        };
+        let deadline = std::time::Instant::now() + super::RUNNING_CAP;
+        let found = wait_running(find, deadline, &|| None, |_| panic!("found on the first poll: no sleep"));
+        assert_eq!(found.map(|r| r.map(|a| a.bundle_id)), Some(Ok("com.apple.TextEdit".to_string())));
+        assert_eq!((lookups.get(), scans.get()), (1, 1), "one exact lookup, then the scan");
+        let exact = launched_with("com.apple.TextEdit", |b| Some(named("TextEdit", b)), || panic!("an exact hit never scans"));
+        assert_eq!(exact.map(|a| a.bundle_id), Some("com.apple.TextEdit".to_string()));
+        assert!(launched_with("com.apple.textedit", |_| None, || vec![named("Finder", "com.apple.finder")]).is_none());
     }
 
     #[test]
