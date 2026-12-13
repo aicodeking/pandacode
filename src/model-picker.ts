@@ -1,14 +1,15 @@
 import type { ContextUsage, Provider, ProviderId, ProviderModel } from './types';
-import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, modelLimits, showsInModelPicker, tokenCount } from './model-catalog';
+import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, showsInModelPicker, tokenCount } from './model-catalog';
 import { escape, icon, isImeKey } from './dom';
 import { providerLogo } from './provider-logos';
 import { showPopover, hidePopover } from './popover-motion';
-import { trackSegment } from './motion';
 import { TEAM_MODELS_EVENT } from './team-catalog';
 
 /** A named agent team from Settings, offered beside the models. `detail` is one line ("lead · N workers"); `roster` its harnesses. */
 export type PickerTeam = { id: string; name: string; detail: string; provider: ProviderId; roster?: ProviderId[]; selected: boolean };
 type ModelPickerOptions = {
+  /** A roster can remain active even when its profile isn't offered in this picker. */
+  teamSelected?: boolean;
   teams?: PickerTeam[];
   onTeamSelect?: (id: string) => Promise<void>;
   anchor: HTMLElement;
@@ -30,8 +31,8 @@ type ModelPickerOptions = {
 };
 
 const RECENT_LIMIT = 5;
-const WIDTH = 520;
-const HEIGHT = 440;
+const WIDTH = 336;
+const MAX_HEIGHT = 440;
 /** The harness list row while `loadProviders` is out; the search field then says "Loading models…". */
 const PROVIDERS_LOADING = 'Loading…';
 const recentKey = (provider: ProviderId) => `pandacode.recent-models.${provider}`;
@@ -58,7 +59,7 @@ let pickerCount = 0;
 /** A harness's catalog and availability. */
 type Group = { key: string; provider: Provider; name: string; locked: boolean; unavailable: boolean; failure: string; models: ProviderModel[]; endpoints: Map<string, string> };
 type Row = { group: Group; model: ProviderModel; custom?: boolean };
-/** The settings segments: reasoning effort and speed tier. */
+/** The settings disclosures: reasoning effort and speed tier. */
 type Kind = 'effort' | 'speed';
 type Choice = { id: string; name: string; description: string };
 type ModelPickerHandle = (() => void) & { refresh(): void; refreshLocal(): void };
@@ -71,7 +72,8 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     .map(provider => ({ ...provider, models: [...provider.models] }));
   let providers = availableProviders(options.providers);
   const teams = (options.teams ?? []).filter(team => options.allowLocal !== false || (team.provider !== 'local' && !team.roster?.includes('local')));
-  const teamSelected = teams.some(team => team.selected);
+  const selectedTeam = teams.find(team => team.selected);
+  const teamSelected = options.teamSelected || Boolean(selectedTeam);
   const catalogErrors = new Map<ProviderId, string>();
   const catalogLoading = new Map<ProviderId, symbol>();
   const uid = `model-menu-${++pickerCount}`;
@@ -79,7 +81,23 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   panel.className = 'model-menu floating-menu';
   panel.setAttribute('role', 'dialog');
   panel.setAttribute('aria-label', 'Harness and model');
-  panel.innerHTML = `<div class="model-menu-search">${icon('search')}<input type="search" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${uid}-list" aria-label="Search harnesses and models" autocomplete="off" spellcheck="false" maxlength="200"></div><div class="model-menu-body"><div class="model-menu-rail" role="tablist" aria-orientation="vertical" aria-label="Harnesses"></div><div class="model-menu-list" id="${uid}-list" role="listbox" aria-label="Models"></div></div><p class="model-menu-error" role="alert" hidden></p><div class="model-menu-settings" hidden></div><p class="model-menu-pending" role="status" hidden>Applying…</p>`;
+  const searchLabel = teams.length ? 'Search models, harnesses and teams' : 'Search models and harnesses';
+  panel.innerHTML = `
+    <div class="model-menu-search">${icon('search')}<input type="search" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${uid}-list" aria-label="${searchLabel}" autocomplete="off" spellcheck="false" maxlength="200"><kbd aria-hidden="true">Esc</kbd></div>
+    <div class="model-menu-body">
+      <div class="model-menu-rail" role="tablist" aria-orientation="horizontal" aria-label="Harnesses"></div>
+      <div class="model-menu-back" hidden></div>
+      <div class="model-menu-list" id="${uid}-list" role="listbox" aria-label="Models"></div>
+    </div>
+    <div class="model-menu-actions">
+      <button type="button" data-view="all"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 2h4.5v4.5H2zM9.5 2H14v4.5H9.5zM2 9.5h4.5V14H2zM9.5 9.5H14V14H9.5z"/></svg>All models${icon('chevron')}</button>
+      ${teams.length ? `<button type="button" data-view="teams">${icon('team')}Teams${icon('chevron')}</button>` : ''}
+    </div>
+    <p class="model-menu-error" role="alert" hidden></p>
+    <div class="model-menu-settings" hidden></div>
+    <p class="model-menu-pending" role="status" hidden>Applying…</p>`;
+  const actions = panel.querySelector<HTMLElement>('.model-menu-actions')!;
+  const back = panel.querySelector<HTMLElement>('.model-menu-back')!;
   const search = panel.querySelector<HTMLInputElement>('input')!;
   const rail = panel.querySelector<HTMLElement>('.model-menu-rail')!;
   const list = panel.querySelector<HTMLElement>('.model-menu-list')!;
@@ -96,10 +114,30 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   let positionFrame = 0;
   let listMarkup = '';
   let railMarkup = '';
+  let backMarkup = '';
   let settingsKey = '';
   let pendingChoice: { kind: Kind; id: string | null } | undefined;
-  let hoveredChoice: { kind: Kind; id: string | null } | undefined;
-  let view = teamSelected ? 'teams' : `h:${current.provider}`;
+  let expanded: Kind | undefined;
+  let deferCollapse = false;
+  let releaseTimer = 0;
+  let lastPointerX = Number.NaN;
+  let lastPointerY = Number.NaN;
+  let providerView = `h:${current.provider}`;
+  let view = selectedTeam ? 'teams' : providerView;
+
+  function finishPointer(): void {
+    clearTimeout(releaseTimer);
+    releaseTimer = 0;
+    if (!deferCollapse) return;
+    deferCollapse = false;
+    if (!closed && expanded && !settings.contains(document.activeElement)) { expanded = undefined; renderSettings(); }
+  }
+
+  function onPointerRelease(): void {
+    if (!deferCollapse) return;
+    clearTimeout(releaseTimer);
+    releaseTimer = window.setTimeout(finishPointer, 0);
+  }
 
   function restoreFocus(): void {
     let target: HTMLElement | null = anchor.isConnected ? anchor : null;
@@ -112,8 +150,12 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     if (closed) return;
     closed = true;
     cancelAnimationFrame(positionFrame);
+    clearTimeout(releaseTimer);
+    deferCollapse = false;
     document.removeEventListener('pointerdown', onOutside, true);
     document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('pointerup', onPointerRelease, true);
+    window.removeEventListener('pointercancel', onPointerRelease, true);
     window.removeEventListener('resize', schedulePosition);
     window.removeEventListener('scroll', schedulePosition, true);
     window.visualViewport?.removeEventListener('resize', schedulePosition);
@@ -138,18 +180,18 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const gap = 8;
     const padding = 12;
     const below = options.placement === 'below';
-    const room = below ? viewportTop + height - rect.bottom - gap - padding : height - padding * 2;
-    // A fixed height keeps the panel still while the rail switches harnesses.
-    const panelHeight = Math.max(120, Math.min(HEIGHT, room));
+    const edge = below ? rect.bottom + gap : rect.top - gap;
+    const room = below ? viewportTop + height - edge - padding : edge - viewportTop - padding;
+    const maxHeight = Math.min(MAX_HEIGHT, height - padding * 2, Math.max(160, room));
     panel.style.width = `${Math.max(0, Math.min(WIDTH, width - padding * 2))}px`;
-    panel.style.height = panel.style.maxHeight = `${panelHeight}px`;
-    // Prefer the space above the composer; clamp when the window is short.
-    const left = Math.max(viewportLeft + padding, Math.min(rect.left, viewportLeft + width - panel.offsetWidth - padding));
-    const top = Math.max(viewportTop + padding, Math.min(below ? rect.bottom + gap : rect.top - panelHeight - gap, viewportTop + height - panelHeight - padding));
-    panel.style.left = `${left}px`;
-    panel.style.top = `${top}px`;
+    panel.style.maxHeight = `${Math.max(0, maxHeight)}px`;
+    panel.style.left = `${Math.max(viewportLeft + padding, Math.min(rect.left, viewportLeft + width - panel.offsetWidth - padding))}px`;
+    // Anchor the near edge directly so list and disclosure changes never shift it.
+    const top = Math.min(edge, viewportTop + height - maxHeight - padding);
+    const bottom = Math.max(edge, viewportTop + maxHeight + padding);
+    panel.style.top = below ? `${top}px` : 'auto';
+    panel.style.bottom = below ? 'auto' : `${window.innerHeight - bottom}px`;
     panel.dataset.placement = below ? 'below' : 'above';
-    syncRailFade();
   }
 
   function schedulePosition(): void {
@@ -178,7 +220,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   /** A harness's whole catalog, with the current pick and the caller's recent models first; only the Recent tab is capped. */
   function orderedModels(provider: ProviderId, all: ProviderModel[]): ProviderModel[] {
     const recent = options.recent?.(provider);
-    if (!recent) return all;
+    if (!recent || provider === 'local') return all;
     const byId = new Map(all.map(model => [model.id, model]));
     const first = [...(provider === current.provider ? [current.model] : []), ...recent, ...storedRecent(provider)].filter(id => id !== 'default' && byId.has(id));
     const ids = [...new Set([...first, ...all.map(model => model.id).filter(id => id !== 'default')])];
@@ -217,7 +259,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   }
 
   function teamRow(team: PickerTeam): string {
-    return `<button type="button" role="option" tabindex="-1" class="model-menu-option model-menu-team${team.selected ? ' model-menu-current' : ''}" data-team="${escape(team.id)}" data-provider="team" data-model="${escape(team.id)}" data-available="true" aria-label="${escape(`Agent team · ${team.name}`)}" title="${escape(`${team.name} · ${team.detail}`)}" ${team.selected ? 'aria-current="true"' : ''}>${teamLogos(team)}<span class="model-menu-name">${escape(team.name)}</span><span class="model-menu-meta">${teamDetail(team.detail)}</span>${team.selected ? icon('check', 'model-menu-check') : ''}</button>`;
+    return `<button type="button" role="option" tabindex="-1" class="model-menu-option model-menu-team${team.selected ? ' model-menu-current' : ''}" data-team="${escape(team.id)}" data-provider="team" data-model="${escape(team.id)}" data-available="true" aria-label="${escape(`Agent team · ${team.name}`)}" aria-description="${escape(team.detail)}" title="${escape(`${team.name} · ${team.detail}`)}" ${team.selected ? 'aria-current="true"' : ''}>${teamLogos(team)}<span class="model-menu-name">${escape(team.name)}</span><span class="model-menu-meta">${teamDetail(team.detail)}</span>${team.selected ? icon('check', 'model-menu-check') : ''}</button>`;
   }
 
   /** The name and endpoint share a column, with context and the current-model check to the right. */
@@ -227,7 +269,6 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const selected = isCurrent(row);
     const endpoint = custom ? '' : group.endpoints.get(model.id) ?? '';
     const context = model.contextWindow ? tokenCount(model.contextWindow) : '';
-    const limits = modelLimits(model);
     const title = [endpoint, model.contextWindow ? `${context} context` : '', model.maxOutputTokens ? `${tokenCount(model.maxOutputTokens)} max output` : '', model.description || (model.name !== model.id && model.id !== 'default' ? model.id : '')].filter(Boolean).join(' · ');
     const local = group.provider.id === 'local';
     const builtin = model.localHostBuiltin ?? /^local-(?:mlx|ollama)\//.test(model.id);
@@ -239,37 +280,54 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const scopeBadge = scope === 'Local' ? undefined : scope;
     const hostName = local && !builtin ? model.localHostName || legacy?.[3] : undefined;
     const accessible = custom ? `Use "${model.id}" with ${group.name}` : [endpoint || group.name, model.name, runtime, scopeBadge, hostName].filter(Boolean).join(' · ');
-    const meta = endpoint || (mixed && !runtime ? group.name : limits);
+    const source = endpoint || (mixed && !runtime ? group.name : '');
+    const meta = (source ? `<span class="model-menu-source">${escape(source)}</span>` : '')
+      + (context && (!mixed || (view === 'all' && !query)) ? `<span class="model-menu-context">${escape(context)}</span>` : '');
     const badges = [runtime, hostName ? undefined : scopeBadge].filter(Boolean)
       .map(label => `<span class="model-menu-runtime">${escape(label === 'OpenAI-compatible' ? 'OpenAI' : label)}</span>`).join('');
     const name = custom ? `Use “${escape(query)}”` : escape(model.name);
     const nameHtml = `<span class="model-menu-name" title="${custom ? escape(query) : escape(model.name)}">${name}</span>`;
     const label = hostName ? `<span class="model-menu-label">${nameHtml}<span class="model-menu-endpoint">${escape(hostName)}</span></span>` : nameHtml;
-    return `<button type="button" role="option" tabindex="-1" class="model-menu-option${hostName ? ' has-endpoint' : ''}${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : group.failure || title)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id) : ''}${label}${meta || badges ? `<span class="model-menu-meta">${badges}${escape(meta)}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
+    const detail = group.failure || (group.locked ? 'New task required' : group.unavailable && !custom ? 'Unavailable' : title);
+    return `<button type="button" role="option" tabindex="-1" class="model-menu-option${hostName ? ' has-endpoint' : ''}${selected ? ' model-menu-current' : ''}${custom ? ' model-menu-custom' : ''}" data-provider="${group.provider.id}" data-model="${escape(model.id)}" data-available="${!disabled}" aria-label="${escape(accessible)}" title="${escape(custom ? accessible : detail || model.name)}" ${selected ? 'aria-current="true"' : ''} ${disabled ? 'aria-disabled="true" disabled' : ''}>${mixed ? providerLogo(group.provider.id) : ''}${label}${meta || badges ? `<span class="model-menu-meta">${badges}${meta}</span>` : ''}${selected ? icon('check', 'model-menu-check') : custom ? icon('plus', 'model-menu-check') : ''}</button>`;
   }
 
-  function heading(logo: string, name: string, status = ''): string {
-    return `<div class="model-menu-group-heading" role="presentation">${logo}<span class="model-menu-group-name">${escape(name)}</span>${status}</div>`;
+  function railItem(key: string, logo: string, name: string, classes = '', tip = name): string {
+    return `<button type="button" role="tab" class="model-menu-tab${classes}" data-view="${escape(key)}" aria-selected="${key === view}" aria-controls="${uid}-list" aria-label="${escape(name)}" data-tip="${escape(tip)}" title="${escape(tip)}" tabindex="${key === view ? 0 : -1}">${logo}<span class="model-menu-tab-label">${escape(name)}</span></button>`;
   }
 
-  function railItem(key: string, logo: string, name: string, count: string, classes: string, selected: boolean, label = name, tip = ''): string {
-    return `<button type="button" role="tab" class="model-menu-tab${classes}" data-view="${escape(key)}" aria-selected="${selected}" aria-controls="${uid}-list" aria-label="${escape(label)}" ${tip ? `data-tip="${escape(tip)}"` : `title="${escape(name)}"`} tabindex="${key === view ? 0 : -1}">${logo}<span class="model-menu-tab-label">${escape(name)}</span><span class="model-menu-count">${escape(count)}</span></button>`;
+  function revealTab(): void {
+    if (!rail.hidden) rail.querySelector('[tabindex="0"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   function renderChoices(preserveScroll = false): void {
     if (closed) return;
     const scrollTop = preserveScroll ? list.scrollTop : 0;
+    const prevActiveKey = activeKey;
+    let activeOffset: number | null = null;
+    if (preserveScroll && prevActiveKey) {
+      const previousActive = list.querySelector<HTMLElement>('.model-menu-option.model-menu-active');
+      if (previousActive && optionKey(previousActive) === prevActiveKey) {
+        const listRect = list.getBoundingClientRect();
+        const rowRect = previousActive.getBoundingClientRect();
+        if (listRect.height > 0 && rowRect.height > 0 && rowRect.bottom > listRect.top + 0.5 && rowRect.top < listRect.bottom - 0.5) {
+          activeOffset = rowRect.top - listRect.top;
+        }
+      }
+    }
     const focused = document.activeElement instanceof HTMLElement && panel.contains(document.activeElement) ? document.activeElement : null;
-    const focusedView = focused?.dataset.view;
+    const focusedView = focused && rail.contains(focused) ? focused.dataset.view : undefined;
     const focusedOption = focused?.matches('.model-menu-option') ? optionKey(focused) : undefined;
     const query = search.value.trim();
     const normalized = query.toLowerCase();
     const all = groups();
     const recent = recentRows(all);
     const hidden = providers.some(provider => !showsInModelPicker(provider.id));
-    const railKeys = [...(recent.length ? ['recent'] : []), ...(teams.length ? ['teams'] : []), ...all.map(group => group.key)];
-    // Keep the initial harness view while harnesses are loading or unavailable so saved teams cannot hijack it.
-    if (!providersStatus && !railKeys.includes(view)) view = railKeys.find(key => key === `h:${current.provider}`) ?? railKeys.find(key => key.startsWith('h:')) ?? railKeys[0] ?? '';
+    const destination = view === 'all' || view === 'teams';
+    if (!providersStatus && !all.some(group => group.key === providerView)) {
+      providerView = all.find(group => group.provider.id === current.provider)?.key ?? all[0]?.key ?? '';
+    }
+    if (!destination && !(view === 'recent' && recent.length)) view = providerView;
     const matchedTeams = query ? teams.filter(team => includes([team.name, team.detail, 'team'], normalized)) : teams;
     const namedHarness = all.some(group => [group.provider.id, group.provider.name, group.name].some(name => name.toLowerCase() === normalized));
     const hits = new Map<string, Row[]>();
@@ -277,35 +335,41 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       const groupMatches = includes([group.provider.id, group.provider.name, group.name], normalized);
       hits.set(group.key, group.models.filter(model => groupMatches || includes([model.id, model.name, group.endpoints.get(model.id) ?? '', ...(group.provider.id === 'local' ? [model.description] : [])], normalized)).map(model => ({ group, model })));
     }
-    const viewed = all.find(group => group.key === view);
-    const manual = viewed ?? (view === 'recent' ? all.find(group => group.provider.id === current.provider) : undefined);
+    const manual = all.find(group => group.key === providerView);
     const custom = allowsCustom(manual) ? manual : undefined;
-    // While the harness list loads there is nothing to count yet ("Search 0 models, 0 harnesses…").
-    search.placeholder = providersStatus === PROVIDERS_LOADING ? 'Loading models…' : custom ? 'Search models or enter a model ID…' : `Search ${all.reduce((count, group) => count + group.models.length, 0)} models, ${all.length} harnesses…`;
+    search.placeholder = providersStatus === PROVIDERS_LOADING ? 'Loading models…'
+      : custom?.failure ? 'Search models or enter a model ID…' : 'Search all models…';
+    search.title = custom ? `Search models or enter a model ID for ${custom.name}` : searchLabel;
 
-    // Rail: a tab per view; while searching it is a hit map.
-    const inUse = (key: string) => !teamSelected && key === `h:${current.provider}`;
-    let railHtml = '';
-    if (recent.length) railHtml += railItem('recent', icon('undo'), 'Recent', '', query ? ' is-dim' : '', !query && view === 'recent');
-    if (teams.length) railHtml += railItem('teams', icon('team'), 'Teams', String(query ? matchedTeams.length || '' : teams.length), `${teamSelected ? ' has-current' : ''}${query && !matchedTeams.length ? ' is-dim' : ''}`, !query && view === 'teams', `Teams, ${teams.length}`);
-    if (all.length) railHtml += '<div class="model-menu-rail-heading" role="presentation">Harnesses</div>';
-    railHtml += all.map(group => {
-      const count = query ? hits.get(group.key)!.length : 0;
-      const classes = `${inUse(group.key) ? ' has-current' : ''}${group.locked || group.unavailable || (query && !count) ? ' is-dim' : ''}`;
-      return railItem(group.key, providerLogo(group.provider.id), group.name, count ? String(count) : '', classes, !query && view === group.key, group.name, group.failure);
+    rail.hidden = destination || !all.length;
+    back.hidden = !destination;
+    actions.hidden = destination || (!teams.length && !all.length);
+    actions.querySelector<HTMLButtonElement>('[data-view="all"]')!.hidden = !all.length;
+    if (destination) {
+      const name = manual?.name ?? 'Models';
+      const count = view === 'teams' ? teams.length : all.length;
+      const unit = view === 'teams' ? 'team' : 'provider';
+      const label = view === 'teams' ? 'Teams' : 'All models';
+      const markup = `<button type="button" data-view="${escape(providerView)}" aria-label="Back to ${escape(name)}">${icon('back')}${escape(name)}</button><strong>${label}</strong><span>${count} ${unit}${count === 1 ? '' : 's'}</span>`;
+      if (backMarkup !== markup) {
+        backMarkup = markup;
+        const restore = back.contains(document.activeElement);
+        back.innerHTML = markup;
+        if (restore) back.querySelector('button')!.focus({ preventScroll: true });
+      }
+    }
+    const railHtml = (recent.length ? railItem('recent', icon('clock'), 'Recent') : '') + all.map(group => {
+      const dim = group.locked || group.unavailable || (query && !hits.get(group.key)?.length);
+      const reason = group.locked ? 'New task required' : group.unavailable ? 'Unavailable' : '';
+      return railItem(group.key, providerLogo(group.provider.id), group.name, dim ? ' is-dim' : '', group.failure || (reason ? `${group.name} · ${reason}` : group.name));
     }).join('');
-    rail.hidden = !railKeys.length && hidden;
-    list.style.gridColumn = rail.hidden ? '1 / -1' : '';
-    list.setAttribute('role', rail.hidden ? 'group' : 'listbox');
     if (railHtml !== railMarkup) {
-      const focused = rail.contains(document.activeElement);
       rail.innerHTML = railHtml;
       railMarkup = railHtml;
-      if (focused) (rail.querySelector<HTMLElement>('[tabindex="0"]') ?? search).focus({ preventScroll: true });
-      if (query) rail.querySelector('.model-menu-count:not(:empty)')?.parentElement?.scrollIntoView({ block: 'nearest' });
+      revealTab();
     }
 
-    // List: the viewed harness, Recent, Teams, or flat search results.
+    // A query temporarily replaces any destination without changing its return path.
     let markup = '';
     let total = 0;
     if (query) {
@@ -320,17 +384,24 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       }
     } else if (view === 'recent') {
       total = recent.length;
-      markup = heading(icon('undo'), 'Recent') + recent.map(row => modelRow(row, true, '')).join('');
+      markup = recent.map(row => modelRow(row, true, '')).join('');
     } else if (view === 'teams') {
       total = teams.length;
-      markup = heading(icon('team'), 'Agent teams', '<span>Lead and workers</span>') + teams.map(teamRow).join('');
+      markup = teams.map(teamRow).join('');
+    } else if (view === 'all') {
+      for (const group of all) {
+        const models = orderedModels(group.provider.id, group.models);
+        total += models.length;
+        markup += models.map(model => modelRow({ group, model }, true, '')).join('');
+        if (!models.length) markup += `<div class="model-menu-empty">${providerLogo(group.provider.id)}${escape(group.name)} · ${escape(group.failure || (catalogLoading.has(group.provider.id) ? 'Loading…' : 'No models'))}</div>`;
+      }
     } else {
-      const group = all.find(group => group.key === view);
+      const group = manual;
       if (group) {
         const visible = orderedModels(group.provider.id, group.models);
         total = visible.length;
         const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>Loading…</span>`;
-        markup = heading(providerLogo(group.provider.id), group.name, status);
+        markup = group.locked || group.unavailable ? `<div class="model-menu-group-heading" role="status">${status}</div>` : status;
         if (group.provider.id === 'local' && !group.failure && !catalogLoading.has('local')) {
           if (!teamSelected && current.provider === 'local' && current.model && current.model !== 'default' && !currentModel().model) {
             const fallback = fallbackModel('local', current.model);
@@ -347,7 +418,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
         ? 'Open PandaCode Settings → Agents → Providers to show harnesses.'
         : '<button type="button" class="secondary-button" data-action="settings-page" data-id="providers">Open Provider Settings</button>';
       markup += `<div class="model-menu-empty">No harnesses are shown. ${settingsLink}</div>`;
-    } else if (!total && !markup.includes('class="model-menu-empty"')) markup = '<p class="model-menu-empty">No matching models.</p>';
+    } else if (!total && !markup) markup = '<p class="model-menu-empty">No matching models.</p>';
     // Loading and saving are in-place updates: retain rows and scroll position.
     const changed = markup !== listMarkup;
     if (changed) { list.innerHTML = markup; listMarkup = markup; }
@@ -365,12 +436,20 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       (replacement ?? search).focus({ preventScroll: true });
     }
     position();
-    if (preserveScroll && list.scrollTop !== scrollTop) list.scrollTop = scrollTop;
-  }
-
-  /** A fade at the rail's bottom edge while more harnesses sit below the fold. */
-  function syncRailFade(): void {
-    rail.classList.toggle('has-more', rail.scrollTop + rail.clientHeight < rail.scrollHeight - 1);
+    if (preserveScroll) {
+      if (list.scrollTop !== scrollTop) list.scrollTop = scrollTop;
+      if (changed && activeOffset !== null && activeKey === prevActiveKey) {
+        const currentActive = list.querySelector<HTMLElement>('.model-menu-option.model-menu-active');
+        if (currentActive) {
+          const nextListRect = list.getBoundingClientRect();
+          const nextRowRect = currentActive.getBoundingClientRect();
+          const delta = (nextRowRect.top - nextListRect.top) - activeOffset;
+          if (Math.abs(delta) > 0.5) list.scrollTop += delta;
+          const settled = currentActive.getBoundingClientRect();
+          if (settled.bottom <= nextListRect.top + 0.5 || settled.top >= nextListRect.bottom - 0.5) currentActive.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
   }
 
   function enabledButtons(): HTMLButtonElement[] {
@@ -380,7 +459,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   function setActive(button?: HTMLButtonElement, reveal = true): void {
     list.querySelectorAll('.model-menu-option').forEach((row, index) => {
       row.id ||= `${uid}-option-${index}`;
-      row.setAttribute('aria-selected', String(row === button));
+      row.setAttribute('aria-selected', String(row.hasAttribute('aria-current')));
       row.classList.toggle('model-menu-active', row === button);
     });
     if (!button) { activeKey = ''; search.removeAttribute('aria-activedescendant'); return; }
@@ -398,23 +477,30 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   }
 
   function showView(key: string, focusTab = false): void {
+    if (key.startsWith('h:')) providerView = key;
     view = key;
     activeKey = '';
     if (search.value) search.value = '';
     renderChoices();
     if (focusTab) rail.querySelector<HTMLElement>(`[data-view="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
-    rail.querySelector(`[data-view="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' });
+    revealTab();
   }
 
   function stepView(step: number | 'first' | 'last', focusTab: boolean): void {
-    const keys = [...rail.querySelectorAll<HTMLElement>('[role="tab"]')].map(tab => tab.dataset.view!);
+    if (rail.hidden) return;
+    const locked = new Set(groups().filter(group => group.locked).map(group => group.key));
+    const keys = [...rail.querySelectorAll<HTMLElement>('[role="tab"]')].map(tab => tab.dataset.view!).filter(key => !locked.has(key));
     if (!keys.length) return;
     const index = keys.indexOf(view);
     const next = step === 'first' ? 0 : step === 'last' ? keys.length - 1 : index < 0 ? (step > 0 ? 0 : keys.length - 1) : (index + step + keys.length) % keys.length;
+    if (keys[next] === view) {
+      if (focusTab) rail.querySelector<HTMLElement>(`[data-view="${CSS.escape(view)}"]`)?.focus({ preventScroll: true });
+      return;
+    }
     showView(keys[next], focusTab);
   }
 
-  // ----- Effort -----
+  // ----- Committed model settings -----
 
   function currentModel(): { provider?: Provider; model?: ProviderModel } {
     const provider = providers.find(provider => provider.id === current.provider);
@@ -428,58 +514,87 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   const saved = (kind: Kind) => (kind === 'effort' ? current.reasoningEffort : current.serviceTier) ?? null;
   const chosenOf = (kind: Kind) => pendingChoice?.kind === kind ? pendingChoice.id : saved(kind);
 
-  function segmentRow(kind: Kind, label: string, choices: Choice[], modelDefault?: string | null): string {
-    return `<div class="model-menu-effort-row"><span class="model-menu-effort-label" id="${uid}-${kind}">${label}</span><div class="model-menu-effort" data-kind="${kind}" role="radiogroup" aria-labelledby="${uid}-${kind}">${choices.map(choice => `<button type="button" role="radio" data-${kind}="${escape(choice.id)}" title="${escape(choice.description || choice.name)}"${choice.id && choice.id === modelDefault ? ' data-model-default=""' : ''}>${escape(choice.name)}</button>`).join('')}</div></div>`;
+  function settingButton(kind: Kind): HTMLButtonElement | null {
+    return settings.querySelector(`[data-setting="${kind}"]`);
   }
 
   function renderSettings(): void {
     const { provider, model } = currentModel();
     const efforts = withSaved(model?.reasoningEfforts ?? [], chosenOf('effort'));
     const tiers = model?.speedTiers ?? [];
+    const kinds: Kind[] = [];
+    if (!teamSelected && model && onEffortSelect && efforts.length) kinds.push('effort');
+    if (!teamSelected && model && onSpeedSelect && tiers.length) kinds.push('speed');
+    if (expanded && !kinds.includes(expanded)) expanded = undefined;
     const modelDefault = model?.defaultReasoningEffort;
-    const canSetEffort = Boolean(onEffortSelect && model && efforts.length);
-    const canSetSpeed = Boolean(onSpeedSelect && tiers.length) && !teamSelected;
-    settings.hidden = !canSetEffort && !canSetSpeed && !teamSelected;
-    const disabled = pending || !provider?.installed;
     const defaultEffort = efforts.find(effort => effort.id === modelDefault);
     const choices: Record<Kind, Choice[]> = {
       effort: [{ id: '', name: 'Default', description: `Use the harness's saved setting.${defaultEffort ? ` Reported model default: ${defaultEffort.name}.` : ''}` }, ...efforts],
       speed: [{ id: '', name: 'Standard', description: "The model's standard speed." }, ...withSaved(tiers, chosenOf('speed'))],
     };
-    const markup = teamSelected
-      ? '<div class="model-menu-effort-row"><span class="model-menu-effort-label">Effort</span><span class="model-menu-effort-note">Set per worker</span></div>'
-      : canSetEffort || canSetSpeed ? `${canSetEffort ? segmentRow('effort', 'Effort', choices.effort, modelDefault) : ''}${canSetSpeed ? segmentRow('speed', 'Speed', choices.speed) : ''}<p class="model-menu-effort-hint"></p>` : '';
-    const focusedRadio = markup !== settingsKey && settings.contains(document.activeElement)
-      ? radioChoice(document.activeElement as HTMLElement) : undefined;
+    const label = (kind: Kind) => kind === 'effort' ? 'Effort' : 'Speed';
+    let markup = teamSelected ? '<span class="model-menu-effort-note">Set per worker</span>' : '';
+    for (const kind of kinds) {
+      markup += `<button type="button" class="model-menu-setting" data-setting="${kind}" aria-haspopup="listbox" aria-controls="${uid}-${kind}"><span>${label(kind)}</span><strong></strong>${icon('down')}</button>`;
+    }
+    for (const kind of kinds) {
+      const options = choices[kind].map(choice => {
+        const isDefault = kind === 'effort' && choice.id && choice.id === modelDefault;
+        return `<button type="button" role="option" tabindex="-1" data-${kind}="${escape(choice.id)}" aria-description="${escape(choice.description)}" title="${escape(choice.description || choice.name)}"${isDefault ? ' data-model-default=""' : ''}>${escape(choice.name)}</button>`;
+      }).join('');
+      markup += `<div class="model-menu-choices" id="${uid}-${kind}" data-kind="${kind}" role="listbox" aria-label="${label(kind)} for ${escape(model!.name)}">${options}</div>`;
+    }
+    settings.hidden = !markup;
     if (markup !== settingsKey) {
+      const focused = settings.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+      const kind = (focused?.dataset.setting ?? focused?.parentElement?.dataset.kind) as Kind | undefined;
       settings.innerHTML = markup;
       settingsKey = markup;
+      if (focused && kind && !pending) {
+        const option = expanded === kind && focused.dataset[kind] !== undefined
+          ? settings.querySelector<HTMLElement>(`[data-${kind}="${CSS.escape(focused.dataset[kind]!)}"]`) : null;
+        (option ?? settingButton(kind) ?? search).focus({ preventScroll: true });
+      }
     }
-    settings.querySelectorAll<HTMLElement>('.model-menu-effort').forEach(group => {
-      const kind = group.dataset.kind as Kind;
-      let selected: HTMLElement | null = null;
-      group.querySelectorAll<HTMLButtonElement>('[role="radio"]').forEach(button => {
-        const on = button.dataset[kind] === (chosenOf(kind) ?? '');
-        if (on) selected = button;
-        button.setAttribute('aria-checked', String(on));
-        button.classList.toggle('selected', on);
-        button.tabIndex = on ? 0 : -1;
-        button.disabled = disabled;
+    // Keep the disclosure and options mounted while navigating or saving.
+    for (const kind of kinds) {
+      const button = settingButton(kind)!;
+      const id = chosenOf(kind) ?? '';
+      const value = choices[kind].find(choice => choice.id === id)!;
+      button.title = `${label(kind)} for ${model!.name}, ${value.name}`;
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-expanded', String(expanded === kind));
+      button.querySelector('strong')!.textContent = value.name;
+      const listbox = settings.querySelector<HTMLElement>(`[data-kind="${kind}"]`)!;
+      listbox.hidden = expanded !== kind;
+      listbox.querySelectorAll('button').forEach(option => {
+        const selected = option.dataset[kind] === id;
+        if (option.getAttribute('aria-selected') === String(selected)) return;
+        option.setAttribute('aria-selected', String(selected));
+        if (selected) option.insertAdjacentHTML('beforeend', icon('check'));
+        else option.querySelector('svg')?.remove();
       });
-      group.setAttribute('aria-disabled', String(disabled));
-      trackSegment(group, selected);
-    });
-    if (focusedRadio) {
-      const group = settings.querySelector<HTMLElement>(`[data-kind="${focusedRadio.kind}"]`);
-      const radio = group?.querySelector<HTMLElement>(`[data-${focusedRadio.kind}="${CSS.escape(focusedRadio.id ?? '')}"]:not(:disabled)`);
-      (radio ?? group?.querySelector<HTMLElement>('.selected:not(:disabled)') ?? search).focus({ preventScroll: true });
     }
-    const hint = settings.querySelector<HTMLElement>('.model-menu-effort-hint');
-    if (!hint) return;
-    const kind: Kind = hoveredChoice?.kind ?? (canSetEffort ? 'effort' : 'speed');
-    const shown = hoveredChoice ? hoveredChoice.id : chosenOf(kind);
-    const text = choices[kind].find(choice => choice.id === (shown ?? ''))?.description ?? '';
-    if (hint.textContent !== text) hint.textContent = text;
+    const unavailable = !provider?.installed;
+    settings.querySelectorAll<HTMLButtonElement>('button').forEach(button => {
+      if (button.classList.contains('model-menu-setting')) {
+        const busy = pending && !unavailable;
+        button.disabled = unavailable;
+        if (busy) { button.setAttribute('aria-disabled', 'true'); button.setAttribute('aria-busy', 'true'); }
+        else { button.removeAttribute('aria-disabled'); button.removeAttribute('aria-busy'); }
+      } else {
+        button.disabled = pending || unavailable;
+      }
+    });
+  }
+
+  function disclose(kind?: Kind): void {
+    if (kind && pending) return;
+    const previous = expanded;
+    expanded = kind;
+    renderSettings();
+    if (kind) settings.querySelector<HTMLElement>('[role="listbox"]:not([hidden]) [aria-selected="true"]')?.focus();
+    else if (previous) settingButton(previous)?.focus({ preventScroll: true });
   }
 
   function updateControls(): void {
@@ -493,7 +608,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     const provider = providers.find(provider => provider.id === current.provider);
     const callback = kind === 'effort' ? onEffortSelect : onSpeedSelect;
     if (pending || closed || !callback || !provider?.installed) return;
-    const model = provider.models.find(model => model.id === current.model);
+    const model = provider.models.find(model => model.id === (current.model || 'default'));
     const supported = (kind === 'effort' ? model?.reasoningEfforts : model?.speedTiers) ?? [];
     if (id !== null && !supported.some(choice => choice.id === id)) {
       if (id === saved(kind)) return;
@@ -521,15 +636,9 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
         pendingChoice = undefined;
         updateControls();
         // A disabled control loses focus during the save; leave deliberate navigation alone.
-        if (focused && (document.activeElement === document.body || settings.contains(document.activeElement))) (settings.querySelector<HTMLElement>(`[data-kind="${kind}"] .selected`) ?? search).focus({ preventScroll: true });
+        if (focused && (document.activeElement === document.body || settings.contains(document.activeElement))) (settingButton(kind) ?? search).focus({ preventScroll: true });
       }
     }
-  }
-
-  /** The segment a radio belongs to and the choice it stands for. */
-  function radioChoice(radio: HTMLElement): { kind: Kind; id: string | null } {
-    const kind = radio.closest<HTMLElement>('[role="radiogroup"]')!.dataset.kind as Kind;
-    return { kind, id: radio.dataset[kind] || null };
   }
 
   // ----- Selection and events -----
@@ -566,39 +675,70 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     if (event.key !== 'Escape' || isImeKey(event)) return;
     event.preventDefault();
     event.stopPropagation();
+    if (expanded) { disclose(); return; }
     // The first Esc clears the query; the next closes.
     if (search.value) { search.value = ''; activeKey = ''; renderChoices(); search.focus({ preventScroll: true }); return; }
     close();
   }
 
-  /** Tab cycles search → rail → effort → speed inside the picker and never leaves it. */
-  function cycleFocus(back: boolean): void {
-    const stops = [search, rail.querySelector<HTMLElement>('[tabindex="0"]'), list.querySelector<HTMLElement>('[data-action="settings-page"]'), ...(settings.hidden ? [] : settings.querySelectorAll<HTMLElement>('.selected:not(:disabled)'))].filter((stop): stop is HTMLElement => Boolean(stop));
+  function cycleFocus(backwards: boolean): void {
+    if (expanded) disclose();
+    const stops = [search, ...panel.querySelectorAll<HTMLElement>('[role="tab"][tabindex="0"], .model-menu-back button, [data-action="settings-page"], .model-menu-actions button, .model-menu-setting')]
+      .filter(stop => !stop.closest('[hidden]') && !stop.matches(':disabled,[aria-disabled="true"]'));
     const index = stops.findIndex(stop => stop.contains(document.activeElement));
-    stops[(index + (back ? -1 : 1) + stops.length) % stops.length].focus({ preventScroll: true });
+    const next = index < 0 ? (backwards ? stops.length - 1 : 0) : (index + (backwards ? -1 : 1) + stops.length) % stops.length;
+    stops[next].focus();
   }
 
   search.addEventListener('input', () => { activeKey = ''; renderChoices(); });
-  rail.addEventListener('scroll', syncRailFade, { passive: true });
-  rail.addEventListener('click', event => {
-    const tab = (event.target as Element).closest<HTMLElement>('[role="tab"]');
-    if (tab) { showView(tab.dataset.view!); search.focus({ preventScroll: true }); }
+  panel.addEventListener('pointerdown', event => {
+    lastPointerX = event.clientX;
+    lastPointerY = event.clientY;
+    const setting = (event.target as Element).closest<HTMLButtonElement>('.model-menu-setting');
+    if (setting && (pending || setting.getAttribute('aria-disabled') === 'true')) { event.preventDefault(); return; }
+    if (expanded && !settings.contains(event.target as Node)) {
+      clearTimeout(releaseTimer);
+      releaseTimer = 0;
+      deferCollapse = true;
+    }
+  }, true);
+  settings.addEventListener('mousedown', event => {
+    const setting = (event.target as Element).closest<HTMLButtonElement>('.model-menu-setting');
+    if (setting && (pending || setting.getAttribute('aria-disabled') === 'true')) event.preventDefault();
+  });
+  panel.addEventListener('focusin', event => {
+    if (expanded && !deferCollapse && !settings.contains(event.target as Node)) { expanded = undefined; renderSettings(); }
+  });
+  panel.addEventListener('click', event => {
+    if (deferCollapse) {
+      clearTimeout(releaseTimer);
+      releaseTimer = 0;
+      deferCollapse = false;
+    }
+    const destination = (event.target as Element).closest<HTMLElement>('[data-view]');
+    if (destination) { showView(destination.dataset.view!); search.focus({ preventScroll: true }); }
+    if (!closed && expanded && !settings.contains(event.target as Node)) { expanded = undefined; renderSettings(); }
   });
   settings.addEventListener('click', event => {
-    const radio = (event.target as Element).closest<HTMLButtonElement>('[role="radio"]');
-    if (radio && !radio.disabled) { const { kind, id } = radioChoice(radio); void saveChoice(kind, id); }
+    const button = (event.target as Element).closest<HTMLButtonElement>('button');
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' || pending) return;
+    const kind = button.dataset.setting as Kind | undefined;
+    if (kind) disclose(expanded === kind ? undefined : kind);
+    else if (expanded) {
+      const selected = expanded;
+      const id = button.dataset[selected] || null;
+      disclose();
+      void saveChoice(selected, id);
+    }
   });
-  settings.addEventListener('pointerover', event => {
-    const radio = (event.target as Element).closest<HTMLElement>('[role="radio"]');
-    hoveredChoice = radio ? radioChoice(radio) : undefined;
-    renderSettings();
-  });
-  settings.addEventListener('pointerleave', () => { hoveredChoice = undefined; renderSettings(); });
   list.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('.model-menu-option');
     if (button) void select(button);
   });
   list.addEventListener('pointermove', event => {
+    if (event.clientX === lastPointerX && event.clientY === lastPointerY) return;
+    lastPointerX = event.clientX;
+    lastPointerY = event.clientY;
     const button = (event.target as Element).closest<HTMLButtonElement>('.model-menu-option');
     if (button && !pending && !button.disabled && !button.classList.contains('model-menu-active')) setActive(button);
   });
@@ -613,23 +753,24 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     if (key === 'Tab') { event.preventDefault(); cycleFocus(event.shiftKey); return; }
     // Typing always goes to search.
     if (target !== search && key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) { search.focus({ preventScroll: true }); return; }
-    const radio = target.closest<HTMLButtonElement>('[role="radio"]');
-    if (radio) {
-      const radios = [...radio.closest('[role="radiogroup"]')!.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
-      const index = radios.indexOf(radio);
-      const next = key === 'ArrowRight' || key === 'ArrowDown' ? Math.min(radios.length - 1, index + 1) : key === 'ArrowLeft' || key === 'ArrowUp' ? Math.max(0, index - 1) : key === 'Home' ? 0 : key === 'End' ? radios.length - 1 : -1;
-      if (next < 0) return;
+    if (target.dataset.setting && (key === 'ArrowDown' || key === 'ArrowUp')) {
       event.preventDefault();
-      if (pending || radio.disabled) return;
-      radios[next].focus({ preventScroll: true });
-      const { kind, id } = radioChoice(radios[next]);
-      void saveChoice(kind, id);
+      if (!pending && target.getAttribute('aria-disabled') !== 'true') disclose(target.dataset.setting as Kind);
+      return;
+    }
+    if (target.closest('.model-menu-choices')) {
+      const choices = [...target.parentElement!.querySelectorAll('button')];
+      const index = choices.indexOf(target as HTMLButtonElement);
+      const next = key === 'ArrowDown' || key === 'ArrowRight' ? (index + 1) % choices.length
+        : key === 'ArrowUp' || key === 'ArrowLeft' ? (index + choices.length - 1) % choices.length
+        : key === 'Home' ? 0 : key === 'End' ? choices.length - 1 : -1;
+      if (next >= 0) { event.preventDefault(); choices[next].focus(); }
       return;
     }
     if (target.closest('[role="tab"]')) {
-      const step = key === 'ArrowDown' ? 1 : key === 'ArrowUp' ? -1 : key === 'Home' ? 'first' : key === 'End' ? 'last' : null;
+      const step = key === 'ArrowRight' ? 1 : key === 'ArrowLeft' ? -1 : key === 'Home' ? 'first' : key === 'End' ? 'last' : null;
       if (step !== null) { event.preventDefault(); stepView(step, true); }
-      else if (key === 'Enter' || key === 'ArrowRight') { event.preventDefault(); search.focus({ preventScroll: true }); }
+      else if (key === 'Enter' || key === 'ArrowDown') { event.preventDefault(); search.focus({ preventScroll: true }); }
       return;
     }
     if (target !== search) return;
@@ -649,14 +790,16 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   renderChoices();
   showPopover(panel, anchor);
   search.focus({ preventScroll: true });
-  rail.querySelector('[tabindex="0"]')?.scrollIntoView({ block: 'nearest' });
+  revealTab();
   document.addEventListener('pointerdown', onOutside, true);
   document.addEventListener('keydown', onEscape, true);
+  window.addEventListener('pointerup', onPointerRelease, true);
+  window.addEventListener('pointercancel', onPointerRelease, true);
   window.addEventListener('resize', schedulePosition);
   window.addEventListener('scroll', schedulePosition, true);
   window.visualViewport?.addEventListener('resize', schedulePosition);
   window.visualViewport?.addEventListener('scroll', schedulePosition);
-  function loadCatalog(provider: Provider, preserveScroll = false): void {
+  function loadCatalog(provider: Provider): void {
     if (!loadModels) return;
     const id = provider.id;
     const request = Symbol();
@@ -672,7 +815,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     }).finally(() => {
       if (!isCurrent()) return;
       catalogLoading.delete(id);
-      renderChoices(preserveScroll);
+      renderChoices(true);
     });
   }
   function loadCatalogs(): void {
@@ -688,7 +831,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       providers = availableProviders(found);
       providersStatus = providers.length ? '' : 'No harnesses on this computer';
       loadCatalogs();
-      rail.querySelector('[tabindex="0"]')?.scrollIntoView({ block: 'nearest' });
+      revealTab();
     }).catch(failure => {
       if (closed) return;
       providersStatus = failure instanceof Error ? failure.message : String(failure);
@@ -701,7 +844,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       if (closed || options.loadProviders || (!canSwitchProvider && current.provider !== 'local')) return;
       const local = providers.find(provider => provider.id === 'local');
       if (!local) return;
-      loadCatalog(local, true);
+      loadCatalog(local);
       renderChoices(true);
     },
   });

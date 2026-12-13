@@ -344,7 +344,7 @@ test.describe('bots', () => {
     await page.getByRole('button', { name: /^Model: / }).click();
     const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
     await picker.getByRole('tab', { name: 'Kimi Code' }).click();
-    await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('bot-thread-model');
+    await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('bot-thread-model');
     await picker.getByRole('option', { name: 'Use "bot-thread-model" with Kimi Code', exact: true }).click();
     await expect(page.locator('#composer')).toContainText('bot-thread-model');
     // Saved on the conversation itself: it is still chosen after leaving and coming back.

@@ -378,7 +378,8 @@ test('model, effort and permissions change the side thread only and survive reop
   await picker(page).getByRole('option', { name: 'Claude Code · Claude Opus 5', exact: true }).click();
   await expect(sideModel(page)).toContainText('Claude Opus 5');
   await sideModel(page).click();
-  await picker(page).getByRole('radiogroup', { name: 'Effort', exact: true }).getByRole('radio', { name: 'High', exact: true }).click();
+  await picker(page).getByRole('button', { name: /^Effort for Claude Opus 5,/ }).click();
+  await picker(page).getByRole('option', { name: 'High', exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(sideModel(page)).toContainText('High');
   await sideMode(page).click();

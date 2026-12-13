@@ -108,7 +108,7 @@ fn endpoint_origin(value: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-fn describe(mode: Mode, env: impl Fn(&str) -> Option<String>, saved_login: &'static str) -> Status {
+pub(crate) fn describe(mode: Mode, env: impl Fn(&str) -> Option<String>, saved_login: &'static str) -> Status {
     let present = |name: &str| env(name).is_some_and(|value| !value.trim().is_empty());
     let enabled = |name: &str| env(name).is_some_and(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "" | "0" | "false"));
     let environment_variables = OVERRIDES.iter().copied().filter(|name| present(name)).collect();

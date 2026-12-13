@@ -80,10 +80,12 @@ function envDetails(provider: string): string {
   </details>`;
 }
 
+const remoteSignIn = '<p class="connection-remote-sign-in">Signing Claude Code or Codex in on another of your computers? <button type="button" class="connection-link-button" data-section="remote" data-reveal="#agent-sign-in" data-reveal-missing="Couldn’t find the agent sign-in section. Open Settings → Remote access.">Remote access › Agent sign-in</button></p>';
+
 /** A plain card for a harness without setup copy of its own: executable location and environment variables. */
 function generatedCard(id: string, name: string): string {
   if (id === 'local') return `<details class="connection-card"><summary><h3>${providerLogo('local')}Local Models</h3><span class="connection-state">Built in</span>${icon('chevron')}</summary><button type="button" class="secondary-button" data-action="local-models-settings">Open Local Models Settings</button></details>`;
-  return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
+  return `<details class="connection-card"><summary><h3>${providerLogo(id as ProviderId)}${escape(name)}</h3><span class="connection-state"></span>${icon('chevron')}</summary>${id === 'codex' ? remoteSignIn : ''}${pathForm(id, `${name} executable`, `/path/to/${id}`)}${envDetails(id)}</details>`;
 }
 
 function keyForm(provider: KeyedProvider, label: string): string {
@@ -108,6 +110,7 @@ export function mountProviderSettings(host: HTMLElement, saved: () => Promise<un
       <div class="connection-key-status"><span class="claude-auth-source" role="status">Checking Claude login…</span><button type="button" class="secondary-button" data-check-claude>Check login</button><span class="claude-auth-details"></span></div>
       <p class="claude-auth-endpoint" hidden></p><p class="claude-auth-conflict" hidden>Environment credentials can override your saved Claude login.</p><p class="claude-auth-login" hidden></p>
       <a href="https://code.claude.com/docs/en/authentication" target="_blank" rel="noopener noreferrer">Claude sign-in help ${icon('forward')}</a>
+      ${remoteSignIn}
       ${pathForm('claude', 'Claude Code executable', '/path/to/claude')}
       ${envDetails('claude')}
     </details>

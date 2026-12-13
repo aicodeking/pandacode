@@ -10496,6 +10496,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         app.state::<vm::Vms>().shutdown();
         // A PandaOS relay's SSH tunnel would outlive the app otherwise.
         remote::tunnel::kill_all();
+        // An agent sign-in's CLI and what it started run in their own process group.
+        remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);
         providers::shutdown_all();
         if matches!(shutdown_stage, Some(0 | 1)) {
@@ -10752,6 +10754,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         remote::grants::remote_pair_code,
         remote::grants::remote_pair_code_cancel,
         remote::grants::remote_pair_redeem,
+        remote::agent_login::remote_agent_sign_in,
         remote::diagnostics::remote_diagnostics,
         remote::diagnostics::remote_diagnostics_export,
         remote_resubscribe,

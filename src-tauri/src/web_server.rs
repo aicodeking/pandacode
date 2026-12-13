@@ -2168,7 +2168,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "orchestration_set_enabled", "orchestration_set_link", "orchestration_pending",
     "orchestration_link_respond", "orchestration_children", "orchestration_threads", "remote_team",
     "remote_worker_messages", "remote_cancel_start", "remote_reconnect", "remote_device_grants",
-    "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem",
+    "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_agent_sign_in",
     "remote_diagnostics", "remote_diagnostics_export", "remote_resubscribe", "remote_workspace_image",
     "cloud_agent_targets", "cloud_agent_start", "cloud_agent_action", "cloud_agent_set_claude_token",
     "remote_repo_check", "provider_configuration", "connections_list", "connection_save", "connection_delete",

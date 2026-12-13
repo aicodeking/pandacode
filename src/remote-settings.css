@@ -32,3 +32,19 @@ html[data-theme] .settings-page-root .settings-group .remote-code :is(button,.pr
 .remote-relay-confirm{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
 .remote-relay-question{flex:1 1 16rem;min-width:0;margin:0;color:var(--text);font-size:var(--type-meta);overflow-wrap:anywhere}
 .remote-relay-confirm>.remote-device-actions{flex:0 1 auto;flex-wrap:wrap}
+.remote-agent-login-section:empty{display:none}
+.remote-agent-panel p{margin:0}
+.remote-agent-panel .remote-code-row{flex-wrap:wrap}
+.remote-agent-panel a{display:inline-flex;align-items:center;gap:4px}
+.remote-agent-panel input.remote-agent-code{flex:1 1 16rem;min-width:0;height:32px;padding:0 10px;border:0;border-radius:var(--ds-control-radius);background:var(--ds-fill);font:var(--type-body)/var(--type-body-leading) var(--mono)}
+.remote-agent-panel :is(a,button,input):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.remote-agent-status{display:block;margin-top:2px;color:var(--muted);font-size:var(--type-meta)}
+.remote-agent-status:empty,.remote-agent-alert:empty,.remote-agent-warning:empty,[data-agent-error]:empty{display:none}
+.remote-agent-status:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.remote-agent-alert{color:var(--text);font-size:var(--type-body)}
+.remote-agent-warning{margin-block:8px 0}
+.remote-agent-error{display:block;margin-block:4px 8px;color:var(--text)}
+.remote-agent-panel a.remote-agent-open{font-weight:var(--weight-medium)}
+/* Agent sign-in: one labelled group per computer, a hairline between computers. */
+.remote-agent-computer+.remote-agent-computer{margin-top:8px;padding-top:8px;border-top:1px solid var(--ds-border)}
+.remote-agent-computer-name{margin:0;padding:4px 0 2px;font-size:var(--type-meta);font-weight:var(--weight-medium);color:var(--muted)}

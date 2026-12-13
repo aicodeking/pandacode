@@ -426,6 +426,14 @@ reach; see [Remote access → Windows](remote-access.md#windows-the-tunnels-loca
    its token stops working, and pairing the same computer again starts as pending (a blocked
    device stays blocked). How grants work under the wrapper: [Headless → Device
    grants](headless.md#granting-from-the-command-line).
+7. **Sign the server's agents in.** Once this computer has Full access on the server (step 6:
+   `sudo panda-connect grant <device-id> full`, or the desktop menu **PandaCode Connect › Change
+   device access › Full**), Settings → Connections → Remote access → **Agent sign-in** lists Claude Code and Codex on the server with their login state. **Sign in on**
+   (next to the server's name) runs the sign-in on the server for the setup its agents use, and opens the sign-in
+   page in this computer's browser: Codex shows a one-time code to enter there (its device-code
+   sign-in; turn on device code sign-in in ChatGPT's security settings if it says it is off),
+   Claude Code's page shows a code to paste back into the field. No SSH or terminal on the server.
+   See [Remote access → Agent sign-in](remote-access.md#agent-sign-in).
 
 A computer the relay already lists can connect again only from the same PandaCode (it proves it
 holds the same device key). Anything else gets "This computer is already registered on the

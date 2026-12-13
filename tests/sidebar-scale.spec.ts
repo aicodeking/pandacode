@@ -150,15 +150,20 @@ test('scaled sidebar, model picker, settings and inspector controls do not verti
     if (!await picker.isVisible()) await page.locator('#model-picker-trigger').click();
     await expect(picker).toBeVisible({ timeout: 2_000 });
   }).toPass();
-  await noVerticalClip(picker.locator('.model-menu-tab').first(), '.model-menu-tab');
-  await noVerticalClip(picker.locator('.model-menu-group-heading').first(), '.model-menu-group-heading');
+  await noVerticalClip(picker.getByRole('tab', { selected: true }), '.model-menu-tab');
   await noVerticalClip(picker.locator('.model-menu-option').first(), '.model-menu-option');
-  const effortButtons = picker.locator('.model-menu-effort > button');
+  const effort = picker.getByRole('button', { name: /^Effort for / });
+  await noVerticalClip(effort, '.model-menu-setting');
+  await effort.click();
+  const effortButtons = picker.locator('.model-menu-choices').getByRole('option');
   const effortCount = await effortButtons.count();
   expect(effortCount).toBeGreaterThan(0);
   for (let i = 0; i < effortCount; i++) {
-    await noVerticalClip(effortButtons.nth(i), `.model-menu-effort > button[${i}]`);
+    await noVerticalClip(effortButtons.nth(i), `.model-menu-choices option[${i}]`);
   }
+  await page.keyboard.press('Escape');
+  await picker.getByRole('button', { name: 'All models' }).click();
+  await noVerticalClip(picker.locator('.model-menu-back > strong'), '.model-menu-back heading');
   await page.keyboard.press('Escape');
   await expect(picker).toBeHidden();
 
@@ -388,10 +393,10 @@ test('scaled avatars, provider tiles, and queue/retry buttons do not overflow at
         <button type="button" class="remote-start-retry">Retry</button>
         <span class="routing-logo provider-logo-tile">P</span>
         <span class="tier-logos"><span class="tier-logo provider-logo-tile">W</span></span>
-        <span class="model-menu-tab"><span class="provider-logo provider-logo-tile">W</span></span>
-        <span class="model-menu-group-heading"><span class="provider-logo provider-logo-tile">W</span></span>
-        <span class="model-menu-option"><span class="provider-logo provider-logo-tile">W</span></span>
-        <span class="model-menu-stack"><span class="provider-logo provider-logo-tile">W</span></span>
+        <span class="model-menu"><span class="model-menu-tab"><span class="provider-logo provider-logo-tile">W</span></span></span>
+        <span class="model-menu"><span class="model-menu-group-heading"><span class="provider-logo provider-logo-tile">W</span></span></span>
+        <span class="model-menu"><span class="model-menu-option"><span class="provider-logo provider-logo-tile">W</span></span></span>
+        <span class="model-menu"><span class="model-menu-stack"><span class="provider-logo provider-logo-tile">W</span></span></span>
         <span class="architect-worker-logo"><span class="provider-logo-tile">W</span></span>
         <span class="skill-chip"><span class="provider-logo-tile">C</span></span>
         <span class="pull-comment-meta"><span class="pull-avatar">K</span></span>
@@ -479,7 +484,9 @@ test('design role provider letter tiles match image logos at default scale', asy
     host.innerHTML = `
       <span class="tier-logos" data-context="tier"><span class="tier-logo provider-logo-tile">W</span><img class="tier-logo" alt=""></span>
       ${['tab', 'group-heading', 'option', 'stack'].map(context => `
-        <span class="model-menu-${context}" data-context="picker-${context}"><span class="provider-logo provider-logo-tile">W</span><img class="provider-logo" alt=""></span>
+        <span class="model-menu">
+          <span class="model-menu-${context}" data-context="picker-${context}"><span class="provider-logo provider-logo-tile">W</span><img class="provider-logo" alt=""></span>
+        </span>
       `).join('')}
       <span data-context="architect"><span class="architect-worker-logo"><span class="provider-logo-tile">W</span></span><span class="architect-worker-logo"><img class="provider-logo" alt=""></span></span>
       <span class="skill-chip" data-context="skill"><span class="provider-logo provider-logo-tile">C</span><img class="provider-logo" alt=""></span>

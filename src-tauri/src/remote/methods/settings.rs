@@ -33,7 +33,7 @@ fn executable_name(path: Option<&str>) -> Option<String> {
 /// `signedOut` (Claude without a login) or `installed` (installed, sign-in not checkable here).
 /// `keys` is the serialized provider configuration (only its `*KeySaved` booleans are read);
 /// `claude` the serialized Claude status.
-fn readiness(id: &str, installed: bool, keys: &Value, claude: &Value) -> &'static str {
+pub(super) fn readiness(id: &str, installed: bool, keys: &Value, claude: &Value) -> &'static str {
     if !installed {
         return "missing";
     }

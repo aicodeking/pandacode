@@ -2,7 +2,7 @@ import type { Locator, Page } from '@playwright/test';
 
 export const pickerTrigger = (page: Page) => page.getByRole('button', { name: /^Model: / });
 export const pickerOf = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
-export const pickerSearch = (page: Page) => pickerOf(page).getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+export const pickerSearch = (page: Page) => pickerOf(page).getByRole('combobox', { name: /^Search models(?: and harnesses|, harnesses and teams)$/ });
 
 /** Open the picker from the composer's model button. */
 export async function openPicker(page: Page): Promise<Locator> {

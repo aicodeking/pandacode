@@ -95,3 +95,6 @@ details.connection-card:not([open])::before{display:none}
 .connection-card>summary+:is(label,div,p,form,.connection-auth-label){margin-top:0}
 @media(prefers-reduced-motion:reduce){.connection-card>summary,.connection-card>summary>.icon{transition:none}}
 .connection-renew-row{margin:.75rem 0 .45rem;padding:0}.connection-renew-row .ds-row-trail{display:flex;align-items:center;gap:.5rem}
+.connection-remote-sign-in{margin:.5rem 0;color:var(--muted);font-size:var(--type-meta)}
+.connection-link-button{padding:0;border:0;background:none;color:var(--accent-ink,var(--text));font:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.connection-link-button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}

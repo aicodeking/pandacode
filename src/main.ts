@@ -9487,27 +9487,35 @@ async function showModel(anchor: HTMLElement, target = session()): Promise<void>
   const selected = target; if (!selected || taskBusyConfiguring(selected.id)) return;
   // A side thread's picker acts on the side thread only, and only while the panel still shows it.
   const inPanel = selected.id !== state.sessionId, current = () => inPanel ? (btwSideTask() ?? btwDraftTask())?.id === selected.id : selected.id === state.sessionId;
-  if (teams.get(selected.id) && !selected.remoteDevice && !teams.get(selected.id)?.config.auto) { await showArchitectSetup(anchor); return; }
+  const setup = teams.get(selected.id)?.config;
+  if (setup && !selected.remoteDevice && !setup.auto && !setup.rosterOnly) { await showArchitectSetup(anchor); return; }
   const botNext = !inPanel && Boolean(botForThread());
   if (isRunning(selected.id) && !botNext) return;
   closeProjectPicker();
   closeChoiceMenu();
   const { epoch, release } = beginMenuOpen(anchor);
   const generation = state.generation;
-  const [{ openModelPicker }, library] = await Promise.all([import('./model-picker'), call<TeamLibrary>('architect_profiles').then(lib => { noteTeamLibrary(lib); return lib; }, () => null), call<import('./connections').ConnectionSnapshot>('connections_list').then(snapshot => { namedConnections = snapshot; }).catch(() => undefined)]).finally(release);
+  const [{ openModelPicker }, library] = await Promise.all([
+    import('./model-picker'),
+    classicTeamSetup() ? call<TeamLibrary>('architect_profiles').then(lib => { noteTeamLibrary(lib); return lib; }, () => null) : null,
+    call<import('./connections').ConnectionSnapshot>('connections_list').then(snapshot => { namedConnections = snapshot; }).catch(() => undefined),
+  ]).finally(release);
   const live = liveAnchor(anchor);
   if (epoch !== menuEpoch || modelPickerCleanup || !live || !current() || generation !== state.generation || taskBusyConfiguring(selected.id) || (isRunning(selected.id) && !botNext)) return;
   anchor = live;
   const device = inPanel ? undefined : composerDevice();
-  // A side thread not created yet has no team to configure.
-  const named = library && !device && !isBtwDraft(selected) && !pandaOsInstallLocked(selected.id) ? namedTeams(library) : [];
+  // Classic can change while profiles load. Hiding destinations never deselects the task's roster.
+  const canPickTeam = () => classicTeamSetup() && !device && !isBtwDraft(selected) && !pandaOsInstallLocked(selected.id);
+  const named = library && canPickTeam() ? namedTeams(library) : [];
+  const activeTeam = teams.get(selected.id)?.config;
   const savedSelection = () => taskOf(selected.id) ?? selected;
   modelPickerCleanup = openModelPicker({
-    teams: named.map(profile => ({ id: profile.id, name: profile.name, detail: pickerTeamDetail(profile), provider: profile.setup.architect.provider, roster: [profile.setup.architect.provider, ...profile.setup.config.workers.map(worker => worker.provider)], selected: isTeam(teams.get(selected.id)?.config, profile) })),
+    teamSelected: Boolean(activeTeam?.rosterOnly),
+    teams: named.map(profile => ({ id: profile.id, name: profile.name, detail: pickerTeamDetail(profile), provider: profile.setup.architect.provider, roster: [profile.setup.architect.provider, ...profile.setup.config.workers.map(worker => worker.provider)], selected: isTeam(activeTeam, profile) })),
     onTeamSelect: async id => {
       const profile = named.find(team => team.id === id);
       if (!profile) throw new Error('This agent team no longer exists.');
-      await saveTeamProfile(selected, profile, () => current() && generation === state.generation && !isRunning(selected.id));
+      await saveTeamProfile(selected, profile, () => canPickTeam() && current() && generation === state.generation && !isRunning(selected.id));
       if (inPanel) btwPanel.refresh(); else if (selected.id === state.sessionId) { renderComposer(); renderHeader(); }
     },
     // Before the harness list is known the picker shows its Loading state and fills in when the list lands, rather than
@@ -12298,7 +12306,10 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   })())));
   afterBootPaint(() => call<import('./connections').ConnectionSnapshot>('connections_list').then(onNamedConnections));
   afterBootPaint(ensureDefaultTeam);
-  window.addEventListener(TEAM_MODE_EVENT, () => { if (session()) renderComposer(); });
+  window.addEventListener(TEAM_MODE_EVENT, () => {
+    if (modelPickerCleanup?.taskId) closeModelPicker();
+    if (session()) renderComposer();
+  });
   // Computer use's UI loads off the startup bundle. Computer tool rows drawn before they register (generic rows) are drawn again.
   const taskTitle = (id: string) => state.sessions.find(task => task.id === id)?.title;
   // Computer tool rows load their wording on first sight in any mode (web tab, non-Mac viewer, Mac with computer use off).
