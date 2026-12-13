@@ -1703,9 +1703,10 @@ async fn opencode_catalog(path: &Path) -> Result<Vec<ModelInfo>, String> {
     let owned = path.to_owned();
     // Longer than `version()`'s 2 s: Windows `@opencode/cli` runs a 3 s PowerShell
     // AVX2 probe on cold start, and a missed answer here costs a v2 install its efforts.
-    let major = tokio::task::spawn_blocking(move || {
+    // `carry`: a web tab's or Connect's unattended scope reaches the thread that builds the probe.
+    let major = tokio::task::spawn_blocking(crate::disclaim::carry(move || {
         capture(launch::std_command(&owned).ok()?, &["--version"], Duration::from_secs(8))
-    })
+    }))
     .await
     .ok()
     .flatten()

@@ -14,7 +14,7 @@ export function mountProviderReadiness(host: HTMLElement): () => void {
     pending = true; button.disabled = true; button.textContent = 'Checking…';
     status.textContent = 'Starting ACP…'; detail.hidden = true;
     try {
-      const result = await call<Readiness>('provider_check_connection', {provider:'antigravity'});
+      const result = await call<Readiness>('provider_check_connection', {attended:true,provider:'antigravity'});
       if (disposed) return;
       status.textContent = result.sessionReady ? 'Connection ready' : result.state === 'authenticationRequired' ? 'Sign-in required' : !result.installed ? 'ACP executable missing' : result.acpReady ? 'Session unavailable' : 'ACP startup failed';
       detail.textContent = result.message; detail.hidden = false;

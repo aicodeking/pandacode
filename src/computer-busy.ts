@@ -77,6 +77,8 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   let heldApps: readonly string[] = [];
   /** A one-off line (`NOTHING_HELD`) shown until the chip hides or a batch starts. */
   let notice = '';
+  /** The line the chip would say in full: the text's tip whenever the shown line is shorter or clipped. */
+  let fullLine = '';
   const settingsPage = () => document.querySelector('#settings-page:not([hidden])');
   /** Settings gives the chip only the section list's width: the short form on its own line, the buttons wrapping below
    *  (`computer-busy-narrow`), and the full line in the text's tip. `short`: the short form on the chip's one line
@@ -88,6 +90,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     // Held apps while another app's batch runs: both lines show, the buttons wrap below (`computer-busy-mixed`).
     const mixed = heldApps.length > 0 && !holding && !notice;
     const full = holding ? heldText(heldApps) : notice || (mixed ? `${busyText(named)}. ${heldText(heldApps)}.` : busyText(named));
+    fullLine = full;
     text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldApps) : mixed ? `${busyShortText(named)} · ${heldShortText(heldApps)}` : busyShortText(named)) : full;
     if ((narrow || short) && text.textContent !== full) text.dataset.tip = full; else delete text.dataset.tip;
     chip.classList.toggle('computer-busy-narrow', narrow);
@@ -104,7 +107,13 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     chip.querySelector('#computer-busy-handback-help')!.textContent = backHelp;
   };
 
+  /** The text ellipsizes when the chip is capped (a long app name next to the buttons): its tip carries the full line. */
+  const tipIfClipped = () => { if (text.scrollWidth > text.clientWidth) text.dataset.tip = fullLine; };
   function place(): void {
+    placeChip();
+    tipIfClipped();
+  }
+  function placeChip(): void {
     // An open handoff panel owns F6 (see keydown): the chip stops advertising it meanwhile.
     if (chip.hidden) return;
     const handoffOwnsF6 = !!document.querySelector('dialog.computer-handoff[open]');

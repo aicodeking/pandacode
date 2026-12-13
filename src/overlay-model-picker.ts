@@ -50,7 +50,7 @@ export async function openOverlayModelPicker(options: {
     loadModels: async provider => {
       let cached = catalogs.get(provider);
       if (!cached || Date.now() - cached.time > 60_000) {
-        const promise = overlayCall<ProviderModel[]>('list_provider_models', {provider}).catch(error => { catalogs.delete(provider); throw error; });
+        const promise = overlayCall<ProviderModel[]>('list_provider_models', {attended:true,provider}).catch(error => { catalogs.delete(provider); throw error; });
         cached = {time:Date.now(),promise}; catalogs.set(provider,cached);
       }
       const models = await cached.promise;

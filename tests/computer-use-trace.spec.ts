@@ -205,21 +205,24 @@ test('a failed call macOS refused with Operation not permitted hints at Isolate 
   await openApp(page);
   // The hint shows only while native reports isolation active (macOS, setting on).
   await page.evaluate(() => (window as any).__previewComputerStatus({ isolateAgents: true }));
-  await expect.poll(() => page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('Operation not permitted'))).not.toBe('');
+  await expect.poll(() => page.evaluate(async () => (await import('/src/tool-trace-errors.ts' as string)).isolationHintHtml('ls: /Users/you/Documents: Operation not permitted'))).not.toBe('');
   const html = await page.evaluate(async () => {
     const { toolPreview } = await import('/src/tool-trace-cards.ts' as string);
     const shell = (output: string) => toolPreview({ name: 'Bash', status: 'failed', input: JSON.stringify({ command: 'ls ~/Documents' }), output });
     return {
       refused: shell('ls: /Users/you/Documents: Operation not permitted\nExit code 1'),
       other: shell('ls: /Users/you/nope: No such file or directory\nExit code 1'),
+      // An EPERM outside the protected folders (SIP, TCC elsewhere) is not about isolation.
+      system: shell('rm: /usr/bin/x: Operation not permitted\nExit code 1'),
       edit: toolPreview({ name: 'Edit', status: 'failed', input: JSON.stringify({ file_path: '/Users/you/Documents/a.txt', old_string: 'a', new_string: 'b' }), output: 'EPERM: Operation not permitted, open \'/Users/you/Documents/a.txt\'' }),
     };
   });
-  const HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.';
+  const HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them, or turn it off in Settings → Computer use → Isolate agents.';
   const count = (text: string) => text.split(HINT).length - 1;
   expect(count(html.refused)).toBe(1);
   expect(count(html.edit)).toBe(1);
   expect(count(html.other)).toBe(0);
+  expect(count(html.system)).toBe(0);
   // The hint renders in the card as a note.
   await page.setContent(html.refused);
   await expect(page.locator('.tool-trace-card .tool-trace-isolation-hint')).toHaveText(HINT);

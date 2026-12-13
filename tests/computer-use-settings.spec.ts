@@ -112,21 +112,38 @@ test('computer use settings keep a switch on while a slow save runs', async ({ p
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
   const enable = panel.getByRole('switch', { name: 'Enable computer use' });
   await expect(enable).not.toBeChecked();
+  // Every state a switch passes through, recorded in the page: a busy run can't race past the in-flight save the way
+  // polling it from here could. Each entry is [pending (aria-disabled), checked].
+  const record = (id: string) => panel.evaluate((root, id) => {
+    const log: [boolean, boolean][] = (window as any).__switchLog = [];
+    const note = () => {
+      const input = root.querySelector<HTMLInputElement>(`#${id}`);
+      const state: [boolean, boolean] = [input?.getAttribute('aria-disabled') === 'true', Boolean(input?.checked)];
+      if (String(log.at(-1)) !== String(state)) log.push(state);
+    };
+    root.addEventListener('change', note);
+    new MutationObserver(note).observe(root, { subtree: true, childList: true, attributes: true });
+  }, id);
+  // Pending showed the new value (and never the old one), then the switch settled on `settled`.
+  const states = () => page.evaluate(() => {
+    const log: [boolean, boolean][] = (window as any).__switchLog;
+    return { pendingNew: log.some(([p, c]) => p && c), pendingOld: log.some(([p, c]) => p && !c), last: log.at(-1) };
+  });
+  const savedAs = (settled: boolean) => ({ pendingNew: true, pendingOld: false, last: [false, settled] });
   await page.evaluate(() => { (window as any).__computerDelay = { computer_set_settings: 400 }; });
+  await record('computer-enabled');
   await enable.click();
-  // Mid-save: the switch shows the new value (pending: aria-disabled, still focusable), not the old status.
-  await expect(enable).toHaveAttribute('aria-disabled', 'true');
-  await expect(enable).toBeChecked();
-  await expect(enable).not.toHaveAttribute('aria-disabled');
+  // Mid-save: the switch shows the new value (pending: aria-disabled, still focusable), not the old status; then it settles on.
+  await expect.poll(states).toEqual(savedAs(true));
   await expect(enable).toBeChecked();
   // A slow failed save reverts.
   await page.evaluate(() => { (window as any).__computerFail = 'computer_set_settings'; });
   const terminals = panel.getByRole('switch', { name: 'Allow terminal apps' });
+  await record('computer-terminals');
   await terminals.click();
-  await expect(terminals).toHaveAttribute('aria-disabled', 'true');
-  await expect(terminals).toBeChecked();
   await expect(panel.getByRole('alert')).toHaveText('Computer use isn’t responding.');
   await expect(terminals).not.toBeChecked();
+  await expect.poll(states).toEqual(savedAs(false));
 });
 
 test('a switch toggled with Space keeps focus and its node, slides its knob, and leaves the other switches usable', async ({ page }) => {

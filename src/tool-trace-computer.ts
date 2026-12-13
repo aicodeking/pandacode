@@ -19,17 +19,17 @@ const PROTECTED_PATH = /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s]+)\/(?:Documents|D
 const CWD_FAILURE = /getcwd|current working directory/i;
 /** The run's project or worktree path inside a protected folder. */
 const PROTECTED_ROOT = /^(?:~|\/Users\/[^/]+)\/(?:Documents|Desktop|Downloads)(?:\/|$)/;
-export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads.';
+export const ISOLATION_HINT = 'Isolate agents is on, so macOS blocks agents from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them, or turn it off in Settings → Computer use → Isolate agents.';
 export const FORCED_ISOLATION_HINT = 'If this run came from a schedule, bot, Connect, web tab, agent or board Start, computer use runs it isolated, and macOS blocks it from ~/Documents, ~/Desktop and ~/Downloads. Move the project out of them.';
 let isolationActive = false, forcedIsolation = false;
 export function setIsolationActive(on: boolean, forced = false): void { isolationActive = on; forcedIsolation = forced; }
-/** The forced hint shows only when the failure is about a protected folder, so a SIP or TCC refusal elsewhere at this
+/** Either hint shows only when the failure is about a protected folder, so a SIP or TCC refusal elsewhere at this
  *  Mac stays quiet: the output names one or can't read its working directory, or the run's project (`projectPath`)
  *  lives in one. A known path only adds cases: a worker's or subagent's row may come from another worktree. */
 function isolationNote(output: string, projectPath?: string): string {
   const head = output.slice(0, 4000);
   const protectedRun = PROTECTED_PATH.test(head) || CWD_FAILURE.test(head) || (!!projectPath && PROTECTED_ROOT.test(projectPath));
-  const hint = isolationActive ? ISOLATION_HINT : forcedIsolation && protectedRun ? FORCED_ISOLATION_HINT : '';
+  const hint = !protectedRun ? '' : isolationActive ? ISOLATION_HINT : forcedIsolation ? FORCED_ISOLATION_HINT : '';
   return hint && NOT_PERMITTED.test(head) ? `<p class="tool-trace-note tool-trace-isolation-hint">${hint}</p>` : '';
 }
 

@@ -59,7 +59,7 @@ export const fullSetupTeams = new WeakSet<TeamSnapshot>();
 export async function fullSetupTeam<T extends { team: TeamSnapshot | null }>(options: T): Promise<T> {
   const team = options.team;
   if (!team || !guidanceCut(team)) return options;
-  const full = await call<TeamSnapshot | null>('architect_get', { sessionId: team.sessionId }).catch(() => null);
+  const full = await call<TeamSnapshot | null>('architect_get', { attended: true, sessionId: team.sessionId }).catch(() => null);
   if (full?.sessionId !== team.sessionId || full.revision < team.revision) return options;
   fullSetupTeams.add(full);
   return { ...options, team: full };
@@ -115,7 +115,7 @@ export class TeamHydration {
     if (this.hydrating?.panel === panel) { if (this.hydrating.revision < team.revision) this.hydrating.again = true; return; }
     const request = this.hydrating = { panel, revision: team.revision, again: false };
     try {
-      const full = await call<TeamSnapshot | null>('architect_get', { sessionId: taskId });
+      const full = await call<TeamSnapshot | null>('architect_get', { attended: true, sessionId: taskId });
       const shown = host.team();
       if (!full || full.sessionId !== taskId || host.taskId() !== taskId || host.panel() !== panel || this.hydrating !== request || !shown) return;
       if (full.revision >= shown.revision) {

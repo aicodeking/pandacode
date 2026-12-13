@@ -391,8 +391,8 @@ const teamReads = new Map<string, symbol>();
 /** Rereads a team and applies it only if no newer snapshot, removal or later read landed meanwhile (readLatest). A task
  *  on another computer reads the team its host runs; a failed read is left to the next event. */
 function rereadTeam(sessionId: string): void {
-  const command = taskOf(sessionId)?.remoteDevice ? 'remote_team' : 'architect_get';
-  void readLatest(teamReads, sessionId, () => teams.get(sessionId), () => call<TeamSnapshot | null>(command, { sessionId }), team => {
+  const read = () => taskOf(sessionId)?.remoteDevice ? call<TeamSnapshot | null>('remote_team', { sessionId }) : call<TeamSnapshot | null>('architect_get', { sessionId, attended: true });
+  void readLatest(teamReads, sessionId, () => teams.get(sessionId), read, team => {
     if (team?.sessionId === sessionId) onArchitect(team);
   });
 }
@@ -473,7 +473,7 @@ function scheduleTeamRender(composer: boolean): void {
 async function loadTeam(id: string, preloaded?: Promise<TeamSnapshot | null>): Promise<TeamSnapshot | null> {
   const known = teams.has(id), before = teams.get(id);
   // A task on another computer shows the team its host runs; older hosts have none to show.
-  const loaded = preloaded ? await preloaded : taskOf(id)?.remoteDevice ? await call<TeamSnapshot | null>('remote_team', { sessionId: id }).catch(() => null) : await call<TeamSnapshot | null>('architect_get', { sessionId: id });
+  const loaded = preloaded ? await preloaded : taskOf(id)?.remoteDevice ? await call<TeamSnapshot | null>('remote_team', { sessionId: id }).catch(() => null) : await call<TeamSnapshot | null>('architect_get', { attended: true, sessionId: id });
   if (deletedSessions.has(id)) return null;
   // An update or a removal that arrived during the fetch is newer than this snapshot.
   if (teams.has(id) !== known || teams.get(id) !== before) return teams.get(id) ?? null;
@@ -1442,7 +1442,7 @@ async function openRecipes(s: Session, generation: number): Promise<void> {
   modal('Workflow recipes', '<div id="recipes-body"></div>', 'recipes-dialog');
   mountRecipes($('#recipes-body'), {
     call, projectId: s.projectId, provider: s.provider,
-    slashCommands: async () => (await call<{ commands: { name: string }[] }>('list_slash_commands', { sessionId: s.id })).commands.map(c => c.name),
+    slashCommands: async () => (await call<{ commands: { name: string }[] }>('list_slash_commands', { attended: true, sessionId: s.id })).commands.map(c => c.name),
     enqueue: async text => { await addQueueEntry(s.id, text); },
     done: () => { closeModal(); if (s.id === state.sessionId) renderComposer(); void run(dispatchQueue(s.id)); },
   });
@@ -1497,16 +1497,16 @@ function openCommandPanel(task: Session, kind: string, argumentsText = ''): void
   const titles: Record<string, string> = { usage: 'Codex usage', hooks: 'Lifecycle hooks', preferences: 'Codex preferences', imports: 'Import agent setup', conversations: 'Resume a Codex task', plugins: 'Installed plugins', jobs: 'Background commands' };
   const load = (cursor?: string) => kind === 'jobs'
     ? call<CommandPanel>('codex_jobs', { sessionId: task.id })
-    : call<CommandPanel>('codex_command', { sessionId: task.id, request: { action: kind, ...(kind === 'conversations' ? { cursor: cursor ?? null, search: argumentsText || null } : {}) } });
+    : call<CommandPanel>('codex_command', { attended: true, sessionId: task.id, request: { action: kind, ...(kind === 'conversations' ? { cursor: cursor ?? null, search: argumentsText || null } : {}) } });
   void loadCommandCenter().then(({ showCommandCenter }) => { activeCommandView = showCommandCenter(commandDialog(), { title: titles[kind] ?? kind, initialSearch: kind === 'conversations' ? argumentsText : undefined, initialSection: kind === 'usage' && argumentsText === 'daily' ? 'daily' : undefined, load, execute: async (action, payload) => {
     if (action === 'set_preferences') {
-      for (const [id, value] of Object.entries(payload.values as Record<string, unknown>)) await call('codex_command', { sessionId: task.id, request: { action: 'setPreference', id, value } });
+      for (const [id, value] of Object.entries(payload.values as Record<string, unknown>)) await call('codex_command', { attended: true, sessionId: task.id, request: { action: 'setPreference', id, value } });
       slashPicker?.refresh(); return load();
     }
-    if (action === 'import') { const result = await call<CommandPanel>('codex_command', { sessionId: task.id, request: { action: 'importSelected', ids: payload.ids } }); slashPicker?.refresh(); return result; }
+    if (action === 'import') { const result = await call<CommandPanel>('codex_command', { attended: true, sessionId: task.id, request: { action: 'importSelected', ids: payload.ids } }); slashPicker?.refresh(); return result; }
     if (action === 'stop') { await call('codex_jobs', { sessionId: task.id, stopId: payload.id }); return load(); }
     if (action === 'resume' || action === 'fork') {
-      const adopted = await call<Session>('fork_codex_task', { sessionId: task.id, remoteId: payload.id });
+      const adopted = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id, remoteId: payload.id });
       if (!state.sessions.some(s => s.id === adopted.id)) state.sessions.unshift(adopted);
       if (state.sessionId === task.id) { closeModal(); await selectSession(adopted.id, true); } else scheduleNavigation(); return;
     }
@@ -2770,7 +2770,7 @@ function loadModels(id: ProviderId): Promise<ProviderModel[]> {
       savedSelection = result.selectedModelIds.length > 0;
       return (await import('./preview-opencode')).openCodeChoices(result);
     })
-    : call<ProviderModel[]>('list_provider_models', { provider: id });
+    : call<ProviderModel[]>('list_provider_models', { attended: true, provider: id });
   const pending = request.then(models => {
     if (modelCatalogs.get(id)?.pending === pending) {
       const entry = provider(id);
@@ -2836,7 +2836,7 @@ function clearRemoteCatalog<T>(cache: RemoteCatalog<T>): void {
   cache.clear();
 }
 const remoteProviders = (deviceId: string) => cachedFor(remoteCatalogs, deviceId, () => call<Provider[]>('list_providers', { deviceId }));
-const remoteModels = (deviceId: string, id: ProviderId) => cachedFor(remoteModelCatalogs, deviceId + ':' + id, () => call<ProviderModel[]>('list_provider_models', { provider: id, deviceId }));
+const remoteModels = (deviceId: string, id: ProviderId) => cachedFor(remoteModelCatalogs, deviceId + ':' + id, () => call<ProviderModel[]>('list_provider_models', { attended: true, provider: id, deviceId }));
 /** A new task's provider/model on the chosen computer: kept when it exists there, else that computer's first harness. Switching back to local restores the local choice. */
 async function adaptPickerToComputer(task: Session, deviceId: string, name: string): Promise<void> {
   if (isPendingDraft(task.id)) return;
@@ -5174,7 +5174,7 @@ async function respondApproval(sessionId: string, id: string, approved: boolean)
   if (!current?.approvals.has(id) || pendingApprovals.has(approvalKey)) return;
   pendingApprovals.add(approvalKey); renderApprovalBar(); btwPanel.event(sessionId, 'approval');
   try {
-    await call('respond_approval', { sessionId, requestId: id, approved });
+    await call('respond_approval', { sessionId, requestId: id, approved, attended: true });
     current.approvals.delete(id); current.revision++;
     // Answered here: the native cancellation event may never reach this window.
     cancelRequest('approval', sessionId, id);
@@ -5599,13 +5599,13 @@ function renderComposer(): void {
       provider: () => session()?.provider ?? s.provider,
       snapshot: () => isPendingDraft(s.id)
         ? Promise.resolve({ commands: [], warnings: [] })
-        : call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { sessionId: s.id, cachedOnly: true }).then(withWake),
+        : call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { attended: true, sessionId: s.id, cachedOnly: true }).then(withWake),
       load: async force => {
         if (isPendingDraft(s.id)) {
           await taskCreation;
           return { commands: [], warnings: [] };
         }
-        return call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { sessionId: s.id, force }).then(withWake);
+        return call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { attended: true, sessionId: s.id, force }).then(withWake);
       },
       select: () => state.drafts.set(s.id, prompt.value),
     });
@@ -5805,7 +5805,7 @@ async function startHubTask({ projectId, prompt, title, link, send: start }: { p
     if (!task) return false;
     const replace = (next: Session) => { const index = state.sessions.findIndex(item => item.id === next.id); if (index >= 0) state.sessions[index] = next; };
     if (link) replace(await call<Session>('set_task_link', { sessionId: task.id, kind: link.kind, link }));
-    if (title) { await call('update_session', { sessionId: task.id, title }); const current = taskOf(task.id); if (current) current.title = title; }
+    if (title) { await call('update_session', { attended: true, sessionId: task.id, title }); const current = taskOf(task.id); if (current) current.title = title; }
     renderNavigation(); renderHeader();
     const field = promptField();
     if (!field || field.dataset.sessionId !== task.id || !voiceDictation.prepareSubmit()) return false;
@@ -5972,7 +5972,7 @@ async function changeTaskStage(s: Session, stage: TaskStage, offer = true): Prom
   configuringSessions.add(s.id);
   try {
     // There is no archive any more: an archived task left over (old data, a mirror) is settled, and reopening clears the flag.
-    if (stage !== 'completed' && s.archived) await call('update_session', { sessionId: s.id, archived: false });
+    if (stage !== 'completed' && s.archived) await call('update_session', { attended: true, sessionId: s.id, archived: false });
     const changed = await call<Session>('set_task_stage', { sessionId: s.id, stage });
     const index = state.sessions.findIndex(task => task.id === s.id); if (index >= 0) state.sessions[index] = changed;
     if (removedWorktree) {
@@ -6036,8 +6036,8 @@ function readBoardDescription(id: string): Promise<string | undefined> {
   return promise;
 }
 /** A linked pull request turned merged (a refresh saw it, or a merge completed in-app): settle the task
- *  when auto-settle asks for it. No dialog and no retry; a refusal (running agent, active architect team)
- *  leaves the task as it was, and a failed worktree removal is named in the settle toast. */
+ *  when auto-settle asks for it. No dialog and no automatic retry; a refusal (running agent, active architect team)
+ *  leaves the task as it was, and a failed worktree removal is named in the settle toast, with Retry. */
 async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | null, nextState: string): Promise<void> {
   try {
     const task = taskOf(id);
@@ -6056,15 +6056,28 @@ async function maybeAutoSettle(id: string, link: TaskLink, prevState: string | n
       const status = await call<WorktreeStatus | null>('worktree_status', { sessionId: id, attended: true }).catch(() => null);
       const current = taskOf(id);
       if (status && current && taskStage(current) === 'completed' && shouldRemoveWorktree({ removeEnabled: true, exists: status.exists, clean: status.clean, merged: status.merged, hasUpstream: status.hasUpstream, ahead: status.ahead })) {
-        try { const removal = await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true, attended: true }); if (removal.removed) removed = ' · worktree removed'; } catch (error) { removeFailed = true; removed = `. Couldn’t remove the worktree: ${errorText(error).replace(/^Refused:\s*/, '').split('\n')[0].slice(0, 160)}`; }
+        try { if (await removeSettledWorktree(id)) removed = ' · worktree removed'; } catch (error) { removeFailed = true; removed = `. ${removalFailure(error)}`; }
       }
     }
-    notify(`#${link.number} merged — task settled${removed}`, () => {
+    const undo = () => {
       // Undo restores the stage only.
       const again = taskOf(id); if (!again) return;
       run(changeTaskStage(again, before).catch(() => undefined));
-    }, removeFailed ? { tone: 'warn' } : {});
+    };
+    if (!removeFailed) return notify(`#${link.number} merged — task settled${removed}`, undo);
+    notify(`#${link.number} merged — task settled${removed}`, [{ label: 'Retry', run: () => run(retrySettledRemoval(id)) }, { label: 'Undo', run: undo, quiet: true }], { tone: 'warn' });
   } catch { /* An automatic settle never nags. */ }
+}
+const removeSettledWorktree = async (id: string): Promise<boolean> =>
+  (await call<WorktreeRemoval>('remove_worktree', { sessionId: id, deleteBranch: true, attended: true })).removed;
+const removalFailure = (error: unknown): string => `Couldn’t remove the worktree: ${errorText(error).replace(/^Refused:\s*/, '').split('\n')[0].slice(0, 160)}`;
+/** The settle toast's Retry: the same removal, asked for by the user this time, so a failure says so again. */
+async function retrySettledRemoval(id: string): Promise<void> {
+  try {
+    notify(await removeSettledWorktree(id) ? 'Worktree removed' : 'The worktree was already gone');
+  } catch (error) {
+    notify(removalFailure(error), { label: 'Retry', run: () => run(retrySettledRemoval(id)) }, { tone: 'warn' });
+  }
 }
 let sessionsReload = 0;
 let sessionsLoading: Promise<void> | null = null, sessionsTrailing: Promise<void> | null = null;
@@ -7104,7 +7117,7 @@ const RUN_SAFE_SLASH = new Set([...SIDE_SAFE_SLASH, 'status']);
  *  commands that would act on the open thread are refused with a notice. */
 async function btwSlash(side: Session, text: string, toolbar: HTMLElement | null, ownsPanel: () => boolean): Promise<boolean | string> {
   if (!isSlashDraft(text)) return false;
-  const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { sessionId: side.id, text });
+  const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { attended: true, sessionId: side.id, text });
   if (!ownsPanel()) return false;
   const action = resolved.action, args = resolved.arguments;
   if (!action || action === 'btw') return false;
@@ -7114,7 +7127,7 @@ async function btwSlash(side: Session, text: string, toolbar: HTMLElement | null
     if (trigger) await (action === 'model' ? showModel(trigger, side) : showMode(trigger, side));
     return true;
   }
-  if (action === 'rename' && args) { await call('update_session', { sessionId: side.id, title: args }); side.title = args; renderNavigation(); btwPanel.refresh(); return true; }
+  if (action === 'rename' && args) { await call('update_session', { attended: true, sessionId: side.id, title: args }); side.title = args; renderNavigation(); btwPanel.refresh(); return true; }
   if (SIDE_SAFE_SLASH.has(action) || (action === 'plan' && (!args || ['on', 'off'].includes(args)))) { await performSlashAction(action, args, side); return true; }
   notify(`Open the side thread as a full thread to use ${text.split(/\s/)[0]}.`);
   return true;
@@ -7168,12 +7181,12 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     case 'usage': case 'hooks': case 'preferences': case 'imports': case 'conversations': case 'plugins': case 'jobs': openCommandPanel(task, action, argumentsText); break;
     case 'fork': {
-      const fork = await call<Session>('fork_codex_task', { sessionId: task.id }); state.sessions.unshift(fork); await selectSession(fork.id, true);
+      const fork = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); state.sessions.unshift(fork); await selectSession(fork.id, true);
       if (argumentsText) await instruction(fork, argumentsText); break;
     }
     case 'archive': {
       if (task.id === state.sessionId) design.discardPendingWrites();
-      await call('archive_codex_task', { sessionId: task.id });
+      await call('archive_codex_task', { attended: true, sessionId: task.id });
       task.archived = true; design.syncReadOnly(); render(); break;
     }
     case 'delete': await openHarnessConsole(task, '/delete'); break;
@@ -7220,7 +7233,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'resume': showCommands(); break;
     case 'rename':
       if (!argumentsText) showRename();
-      else { await call('update_session', { sessionId: task.id, title: argumentsText }); task.title = argumentsText; renderNavigation(); renderHeader(); }
+      else { await call('update_session', { attended: true, sessionId: task.id, title: argumentsText }); task.title = argumentsText; renderNavigation(); renderHeader(); }
       break;
     case 'copy': {
       const answer = [...state.messages].reverse().find(message => message.role === 'assistant' && message.content.trim());
@@ -7331,7 +7344,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
     const unchanged = () => draftWaitingSends.get(s.id) === waiting && state.generation === generation && intentHolds(held, true);
     if (!unchanged() || btwFromComposer(promptItems)) return;
     if (mode === 'command' && isSlashDraft(text)) {
-      const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { sessionId: s.id, text }).catch(() => null);
+      const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { attended: true, sessionId: s.id, text }).catch(() => null);
       if (!unchanged()) return;
       if (resolved?.action && RUN_SAFE_SLASH.has(resolved.action)) {
         const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
@@ -7809,7 +7822,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   try {
     if (screenshots.length + attachments.imageIds(promptItems).length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
     if (isSlashDraft(text)) {
-      const resolved = await call<{ action: string | null; arguments: string; acceptsAttachments?: boolean }>('resolve_slash_command', { sessionId: s.id, text });
+      const resolved = await call<{ action: string | null; arguments: string; acceptsAttachments?: boolean }>('resolve_slash_command', { attended: true, sessionId: s.id, text });
       if (state.sessionId !== s.id || state.generation !== commandGeneration || promptField()?.value !== draft) throw new Error('Your task or message changed while commands were loading. Send it again.');
       if (!resolved.action && resolved.acceptsAttachments === false && (filePaths.length || browserItems.length || moodboardItems.length || promptItems.length)) throw new Error('This command does not accept attachments. Remove them before running it.');
       if (resolved.action) {
@@ -8080,11 +8093,11 @@ async function createBtw(main: Session, prompt: string): Promise<BtwLink> {
     }
     const draft = btwDrafts.get(main.id);
     if (draft) side = await (await import('./btw-panel')).applyBtwDraft(call, draft, side);
-    await call('update_session', { sessionId: side.id, title });
+    await call('update_session', { attended: true, sessionId: side.id, title });
   } catch (error) {
     // Never leave a half-set-up task behind; the panel keeps its picks and the /btw text comes back.
     const created = side;
-    await call('delete_session', { sessionId: created.id }).catch(() => undefined);
+    await call('delete_session', { attended: true, sessionId: created.id }).catch(() => undefined);
     state.sessions = state.sessions.filter(task => task.id !== created.id);
     throw error;
   }
@@ -9994,7 +10007,7 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
     if (!chosen) throw new Error('Choose an available approval behavior.');
     configuringSessions.add(s.id);
     try {
-      await call('update_session', { sessionId: s.id, mode: id as Mode });
+      await call('update_session', { attended: true, sessionId: s.id, mode: id as Mode });
       if (s.id === state.sessionId) resetPrewarm();
       const saved = taskOf(s.id); if (saved) saved.mode = id as Mode;
       architectView?.modeChanged();
@@ -10380,7 +10393,7 @@ function showDeleteTask(task = session()): void {
     confirm.disabled = true; confirm.setAttribute('aria-busy', 'true'); error.hidden = true;
     void (async () => {
       try {
-        const result = await call<{deletedSessionIds: string[]}>('delete_session', { sessionId: task.id });
+        const result = await call<{deletedSessionIds: string[]}>('delete_session', { attended: true, sessionId: task.id });
         if (chatTask(task)) await forgetChat(task.projectId);
         removeDeletedSessions(result.deletedSessionIds);
         if (ownsDialog()) closeModal();
@@ -10514,7 +10527,7 @@ async function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsL
     : await call<Session>('chat_create', { provider, model, mode: options.mode });
   if (installGuard) rememberPandaOsInstallLock(created.id);
   else if (title) {
-    try { await call('update_session', { sessionId: created.id, title }); created = { ...created, title }; }
+    try { await call('update_session', { attended: true, sessionId: created.id, title }); created = { ...created, title }; }
     catch { /* The chat keeps its default name; the setup still starts. */ }
   }
   state.projects = await call<Project[]>('list_projects');
@@ -10985,7 +10998,7 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
     starting.cancelling = false; remoteStartCancels.delete(s.id); remoteStartAttached(starting.mirrorId ?? s.id);
     if (current) { current.status = 'Stopping agent'; current.revision++; clearAgentInputs(current); }
     renderStream(); renderComposer();
-    await call('stop_session', { sessionId: starting.mirrorId ?? s.id });
+    await call('stop_session', { attended: true, sessionId: starting.mirrorId ?? s.id });
   } catch (error) {
     starting.cancelling = false; remoteStartCancels.delete(s.id);
     if (previousEnding) runEndings.set(s.id, previousEnding); else runEndings.delete(s.id);
@@ -11000,7 +11013,7 @@ async function stopTask(s: Session): Promise<void> {
   const current = state.streams.get(s.id);
   if (current) { current.status = 'Stopping agent'; current.revision++; clearAgentInputs(current); renderStream(); btwPanel.event(s.id, 'status'); }
   const team = teams.get(s.id) && !s.remoteDevice;
-  await call(team ? 'architect_control' : 'stop_session', { sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
+  await call(team ? 'architect_control' : 'stop_session', { attended: true, sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
 }
 /* Cloud agents (docs/cloud-agents.md): connected cloud providers are "Run on" targets too,
  * whether or not Connect is signed in. A cloud task is an ordinary session with `cloud`. */
@@ -11196,7 +11209,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       const current = state.streams.get(sessionId);
       if (current) { current.status = 'Stopping agent'; current.revision++; clearAgentInputs(current); }
       if (sessionId === state.sessionId) { renderStream(); renderComposer(); }
-      await call('stop_session', { sessionId });
+      await call('stop_session', { attended: true, sessionId });
     }
   } finally {
     if (!accepted) restoreComposerDraft(s, draft);
@@ -11957,7 +11970,7 @@ document.addEventListener('submit', event => {
       if (form.id === 'board-task-form') { await saveBoardTaskForm(form, data); }
       else if (form.id === 'open-project-form') {
         const path = String(data.get('path') || '').trim(); if (!path) return; await addProject(path);
-      } else if (form.id === 'rename-form') { const title = String(data.get('title') || '').trim(); if (!title) return; await call('update_session', { sessionId: form.dataset.sessionId || state.sessionId, title }); closeModal(); await reloadSessions(); }
+      } else if (form.id === 'rename-form') { const title = String(data.get('title') || '').trim(); if (!title) return; await call('update_session', { attended: true, sessionId: form.dataset.sessionId || state.sessionId, title }); closeModal(); await reloadSessions(); }
       else if (form.id.startsWith('worktree-')) { await worktrees.submit(form, data); }
       else if (form.id.startsWith('github-')) { await github.submit(form, data); }
       else if (form.id === 'commit-form') { const message = document.querySelector<HTMLTextAreaElement>('#commit-message')!.value.trim(); if (!message) { notify('Enter a commit message.'); return; } const result = await call<string>('git_commit', { ...workspaceContext(), message, attended: true }); await refreshInspector(); notify(result || 'Changes committed'); }

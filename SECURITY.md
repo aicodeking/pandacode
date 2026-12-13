@@ -58,9 +58,21 @@ Computer use on the host Mac (off by default; see
   (`remote::host::handle`), which reaches its Git, Jujutsu and `gh` reads too. A web tab's
   Git, Jujutsu and GitHub reads are isolated per command (the web server forces
   `attended: false`, `WEB_CHECKOUT_COMMANDS`/`WEB_READ_COMMANDS`), as is its Jev browser test.
-  Other commands a tab may call that start programs PandaCode ships or downloads (the Jev
-  runtime install, Skills imports, cloud agents and sandboxes, simulator and VM control,
-  agent updates) are not isolated. An isolated process also loses PandaCode's file
+  Tauri runs a tab's async command on a task no scope reaches, so while computer use is on
+  the web server refuses every async command a tab sends unless its handler isolates (the
+  forced lists) or it is on a reviewed list of commands that start no process
+  (`WEB_ASYNC_NO_SPAWN`), or it only launches agent runs with an unattended origin
+  (`WEB_ISOLATED_BY_ORIGIN`: the board's Start, bot and schedule deliveries, machine-thread
+  wakes). The Codex controls, slash command and model catalogs and Antigravity's connection
+  check isolate their harness CLI from a tab (`WEB_READ_COMMANDS`), as do Stop, delete,
+  rename and the team read (whose wake is made unattended for a tab). A cloud task's sandbox
+  CLI can't start isolated, so a tab never starts it: its Stop ends the local run and says the
+  cloud run must be stopped on the Mac, and its delete of a cloud task is refused. The rest answer "Computer
+  use is on, so a browser tab can't run this": among them agent updates and usage, Codex task
+  settings, Skills installs, the Jev runtime install, local
+  models, model routing, Connect and relay setup, simulator, VM and cloud control
+  (`docs/computer-use.md` lists them all). The no-spawn list is a manual review, not a proof. A harness's or connection's executable, arguments
+  and environment, and Jev's program paths, can only be set in the desktop app. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
   projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It
   does not restart processes already running, and leaves your own terminals as they are;

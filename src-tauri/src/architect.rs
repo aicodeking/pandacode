@@ -1545,16 +1545,30 @@ pub async fn architect_get(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<Option<TeamSnapshot>> {
-    let mut emitted = false;
-    let team = architect_get_state(&state, &session_id, &mut |team| {
-        emitted = true;
-        emit(&app, team);
-    })?;
-    if emitted && team.as_ref().is_some_and(|t| active(&t.status)) {
-        wake(app);
+    crate::tab_scoped(attended, async {
+        let mut emitted = false;
+        let team = architect_get_state(&state, &session_id, &mut |team| {
+            emitted = true;
+            emit(&app, team);
+        })?;
+        if emitted && team.as_ref().is_some_and(|t| active(&t.status)) {
+            wake_from_refresh(&session_id, attended);
+            wake(app);
+        }
+        Ok(team)
+    })
+    .await
+}
+
+/// A refresh's wake runs on the scheduler's own task, which no `tab_scoped` reaches: one nobody
+/// at this Mac asked for (a tab's forced `false`, a caller that sent no flag) wakes the team
+/// unattended, as Connect's wake does, so its next launches can't take an attended origin.
+pub(crate) fn wake_from_refresh(lead: &str, attended: Option<bool>) {
+    if attended != Some(true) {
+        crate::turn_origin::wake_unattended(lead);
     }
-    Ok(team)
 }
 fn architect_get_state(
     state: &AppState,
@@ -2212,7 +2226,10 @@ pub mod commands {
         if action == "resume" {
             crate::turn_origin::resume_team(&session_id, attended);
         }
-        super::architect_control(app, state, session_id, action).await
+        // A tab's call (forced `false`) runs unattended, so Stop never starts a cloud lead's
+        // sandbox CLI unisolated while computer use is on (`cloud_agents::tasks::sandbox_cli_refused`).
+        let control = super::architect_control(app, state, session_id, action);
+        if attended == Some(false) { crate::disclaim::unattended(control).await } else { control.await }
     }
 }
 pub async fn architect_control(
@@ -2231,7 +2248,10 @@ pub async fn architect_control(
     if action == "stop" && crate::runs_team_maintenance(&state, &session_id)? {
         crate::remote::orchestrate::task_stopped(&app, &session_id);
         if crate::cloud_agents::transport::is_cloud(&session_id) {
-            crate::cloud_agents::tasks::stop_run(&app, &session_id);
+            // Refused for an unattended caller while computer use is on; the run still stops here.
+            if let Err(error) = crate::cloud_agents::tasks::stop_run(&app, &session_id) {
+                eprintln!("PandaCode: a cloud team's remote run was left running: {error}");
+            }
         }
     }
     // Right after Pause or Stop the old agents can still be exiting; give them a moment

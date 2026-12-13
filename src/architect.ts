@@ -704,7 +704,7 @@ export class ArchitectView {
     const focused = host.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
     buttons.forEach(button => { button.disabled = true; });
     try {
-      await call('respond_approval', { sessionId, requestId, approved });
+      await call('respond_approval', { sessionId, requestId, approved, attended: true });
       cancelRequest('approval', sessionId, requestId);
       this.live.get(sessionId)?.approvals.delete(requestId);
       // The answered request leaves; focus moves to its worker's row (or the transcript's back button), never to the page.

@@ -1,5 +1,6 @@
 // Native code runs a web-allowed checkout command (web_server.rs `WEB_CHECKOUT_COMMANDS`,
-// `WEB_READ_COMMANDS`) unattended unless its caller sent `attended: true` (fail closed). Only the
+// `WEB_READ_COMMANDS`, which include the Codex, slash command and model catalog commands), a terminal command (`WEB_TERMINAL_COMMANDS`) and an approval or answer
+// (`FAIL_CLOSED_TURN_COMMANDS`) unattended unless its caller sent `attended: true` (fail closed). Only the
 // window calls these over IPC, so every src/ invoke of one passes that literal, or goes through a
 // listed local wrapper whose own invoke passes it.
 import assert from 'node:assert/strict';
@@ -10,11 +11,15 @@ import test from 'node:test';
 /** `file:function` → a wrapper taking the command name as an argument; its body must pass `attended: true`. */
 const WRAPPERS = new Set(['src/jj.ts:act', 'src/github-hub.ts:fetch']);
 
+/** `WEB_TURN_COMMANDS` whose handler reads a missing flag as unattended (`lib.rs` `reply_commands`). */
+const FAIL_CLOSED_TURN_COMMANDS = ['respond_approval', 'respond_user_input'];
+
 export function commands(rust) {
-  return ['WEB_CHECKOUT_COMMANDS', 'WEB_READ_COMMANDS'].flatMap(list => {
+  return ['WEB_CHECKOUT_COMMANDS', 'WEB_READ_COMMANDS', 'WEB_TERMINAL_COMMANDS', 'WEB_TURN_COMMANDS'].flatMap(list => {
     const body = rust.match(new RegExp(`const ${list}: &\\[&str\\] = &\\[([^\\]]*)\\];`))?.[1];
     assert.ok(body, `${list} is in web_server.rs`);
-    return [...body.matchAll(/"(\w+)"/g)].map(match => match[1]);
+    const names = [...body.matchAll(/"(\w+)"/g)].map(match => match[1]);
+    return list === 'WEB_TURN_COMMANDS' ? names.filter(name => FAIL_CLOSED_TURN_COMMANDS.includes(name)) : names;
   });
 }
 
@@ -60,6 +65,7 @@ export function problems(sources, names, wrappers = WRAPPERS) {
       if (/\/\/|^\s*\/?\*/.test(line)) continue; // A comment names a command without calling it.
       const end = match.index + match[0].length;
       if (/\|\s*$/.test(source.slice(0, match.index)) || /^\s*\|/.test(source.slice(end))) continue; // A union type.
+      if (/[!=]==?\s*$/.test(source.slice(0, match.index))) continue; // A comparison (a preview mock), not an invoke.
       const { callee, args } = enclosingCall(source, match.index);
       if (/\battended:\s*true\b/.test(args)) continue;
       if (wrappers.has(`${path}:${callee}`)) {
@@ -73,13 +79,15 @@ export function problems(sources, names, wrappers = WRAPPERS) {
   return found;
 }
 
-test('every window invoke of a web checkout or read command sends `attended: true`', () => {
+test('every window invoke of a web checkout, read, terminal or reply command sends `attended: true`', () => {
   const names = commands(readFileSync('src-tauri/src/web_server.rs', 'utf8'));
   assert.ok(names.includes('jj_log') && names.includes('git_status'), 'both lists are read');
   const sources = Object.fromEntries(files('src').map(path => [path, readFileSync(path, 'utf8')]));
   assert.deepEqual(problems(sources, names), []);
   const used = Object.values(sources).join('\n');
-  for (const name of ['git_branches', 'worktree_status', 'jj_log', 'github_repo_pulls', 'jj_commit']) assert.ok(used.includes(`'${name}'`), `${name} is scanned`);
+  for (const name of FAIL_CLOSED_TURN_COMMANDS) assert.ok(names.includes(name), `${name} is a web turn command`);
+  for (const name of ['start_terminal', 'start_harness_terminal', 'write_terminal']) assert.ok(names.includes(name), `${name} is read`);
+  for (const name of ['git_branches', 'worktree_status', 'jj_log', 'github_repo_pulls', 'jj_commit', 'write_terminal', 'respond_approval', 'respond_user_input', 'codex_command', 'fork_codex_task', 'archive_codex_task', 'list_slash_commands', 'resolve_slash_command', 'list_provider_models', 'provider_check_connection', 'stop_session', 'delete_session', 'update_session', 'architect_get']) assert.ok(used.includes(`'${name}'`), `${name} is scanned`);
 });
 
 test('the scan catches a missing flag, an unlisted wrapper and a wrapper that drops it', () => {
@@ -89,6 +97,7 @@ test('the scan catches a missing flag, an unlisted wrapper and a wrapper that dr
   assert.deepEqual(check(`void host.call<BranchList>('git_branches', { sessionId, attended: false });`), ['src/x.ts: git_branches via call']);
   assert.deepEqual(check(`void host.call<BranchList>('git_branches', {\n  sessionId,\n  attended: true,\n});`), []);
   assert.deepEqual(check(`// 'git_branches' lists branches\ntype C = 'jj_new' | 'other';`), []);
+  assert.deepEqual(check(`if (command === 'git_branches') return [];`), [], 'a comparison is not an invoke');
   const wrapper = `const act = async (command: string) => { await call(command, { ...context, attended: true }); };\nvoid act('jj_new');`;
   assert.deepEqual(check(wrapper), ['src/x.ts: jj_new via act'], 'an unlisted wrapper fails');
   assert.deepEqual(check(wrapper, new Set(['src/x.ts:act'])), []);

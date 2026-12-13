@@ -1959,7 +1959,9 @@ pub(crate) async fn commit(app: &tauri::AppHandle, mut request: Launch) -> Resul
         return Err("Send between 1 byte and 100 KB of text.".into());
     }
     let root = lock(&state)?.workspace_root(&request.project_id, None)?;
-    let (repo, current) = tauri::async_runtime::spawn_blocking(move || start_target(&root)).await.map_err(|e| e.to_string())?;
+    // `crate::blocking` carries a Connect dispatch's unattended scope onto the pool thread, so the
+    // checkout's Git runs isolated while computer use is on (a raw blocking spawn would drop it).
+    let (repo, current) = crate::blocking(move || Ok(start_target(&root))).await?;
     let repo = repo.ok_or(NO_REPO)?;
     let branch = request.branch.clone().filter(|b| !b.trim().is_empty()).or_else(|| Some(current).filter(|b| !b.is_empty()));
     // Images go first, before any row exists: a failed upload leaves the New task as it was.
@@ -2232,6 +2234,19 @@ fn local_event(event: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start's checkout read (`start_target`'s Git) runs on `crate::blocking`, which carries a
+    /// Connect dispatch's unattended scope onto its thread, where `workspace::git_change` reads it.
+    #[tokio::test]
+    async fn a_start_reads_its_checkout_in_the_callers_unattended_scope() {
+        let source = include_str!("mirror.rs");
+        let commit = &source[source.find("pub(crate) async fn commit(").unwrap()..];
+        let commit = &commit[..commit.find("\n}\n").unwrap()];
+        assert!(commit.contains("crate::blocking(move || Ok(start_target(&root)))"));
+        assert!(!commit.contains("spawn_blocking"), "a raw spawn_blocking drops the scope");
+        let carried = crate::disclaim::unattended(crate::blocking(|| Ok(crate::disclaim::scoped_unattended()))).await.unwrap();
+        assert!(carried);
+    }
 
     #[test]
     fn dismiss_error_ids_from_the_host_do_not_reach_this_window() {

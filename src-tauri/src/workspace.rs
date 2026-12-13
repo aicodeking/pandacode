@@ -1604,9 +1604,17 @@ fn refused_lately(root: &Path) -> Option<String> {
 }
 
 /// Whether `error` is isolation refusing Git rather than the repository: the trampoline's or
-/// `isolated_command`'s refusal, or the disclaimed Git denied the folder by macOS.
-fn isolation_refusal(error: &str) -> bool {
-    crate::disclaim::active() && (error.contains("isolated") || error.contains("Operation not permitted"))
+/// `isolated_command`'s own refusal, or EPERM for a checkout under a folder macOS privacy
+/// protects ([`tcc_protected`]), which the disclaimed Git is denied. EPERM elsewhere is a
+/// real permission error and is asked again.
+fn isolation_refusal(root: &Path, error: &str) -> bool {
+    crate::disclaim::active() && (error.contains(" isolated: ") || (error.contains("Operation not permitted") && tcc_protected(root, dirs::home_dir())))
+}
+
+/// Whether `root` is inside `~/Desktop`, `~/Documents` or `~/Downloads`, the folders macOS
+/// privacy (TCC) withholds from a disclaimed process that has no grant of its own.
+fn tcc_protected(root: &Path, home: Option<PathBuf>) -> bool {
+    home.is_some_and(|home| ["Desktop", "Documents", "Downloads"].iter().any(|folder| root.starts_with(home.join(folder))))
 }
 
 /// After a Git read of `root`: a refusal is remembered (the repository is not forgotten, as
@@ -1618,7 +1626,7 @@ fn settle_read<T>(root: &Path, result: &Result<T, String>) {
                 refused.remove(root);
             }
         }
-        Err(error) if isolation_refusal(error) => {
+        Err(error) if isolation_refusal(root, error) => {
             if let Ok(mut refused) = refused_repositories().lock() {
                 refused.insert(root.to_path_buf(), (Instant::now(), error.clone()));
             }
@@ -3717,6 +3725,66 @@ mod tests {
         crate::disclaim::set_computer_use(None);
         assert!(!verified_repositories().lock().unwrap().contains_key(&root));
         refused_repositories().lock().unwrap().remove(&root);
+    }
+
+    /// A refusal older than `REPOSITORY_TTL` is not served; a fresh one answers
+    /// `git_diff_counted` without building a Git command.
+    #[test]
+    fn a_cached_refusal_expires_and_a_fresh_one_spawns_no_git() {
+        let root = std::env::temp_dir().join(format!("refused-{}", uuid::Uuid::new_v4()));
+        let refusal = "pandacode: refused to start git isolated: denied".to_owned();
+        crate::disclaim::set_computer_use(Some(true));
+        let stale = Instant::now().checked_sub(REPOSITORY_TTL + Duration::from_secs(1)).unwrap();
+        refused_repositories().lock().unwrap().insert(root.clone(), (stale, refusal.clone()));
+        let expired = crate::disclaim::launching_as(true, || refused_lately(&root));
+        assert_eq!(expired, None, "an entry older than REPOSITORY_TTL is not served");
+        refused_repositories().lock().unwrap().insert(root.clone(), (Instant::now(), refusal.clone()));
+        let sentinel = vec![std::ffi::OsString::from("untouched")];
+        LAST_GIT.with(|last| *last.borrow_mut() = sentinel.clone());
+        let diff = crate::disclaim::launching_as(true, || git_diff_counted(&root, None, false, Trust::Desktop));
+        crate::disclaim::set_computer_use(None);
+        refused_repositories().lock().unwrap().remove(&root);
+        if cfg!(target_os = "macos") {
+            assert_eq!(diff, Err(refusal));
+            assert_eq!(LAST_GIT.with(|last| last.borrow().clone()), sentinel, "no Git command was built");
+        }
+    }
+
+    /// Only isolation's own refusal, or EPERM under a privacy-protected folder, is cached:
+    /// EPERM elsewhere is a real permission error.
+    #[test]
+    fn only_refusals_isolation_caused_are_cached() {
+        let home = PathBuf::from("/Users/someone");
+        assert!(tcc_protected(&home.join("Documents/app"), Some(home.clone())));
+        assert!(tcc_protected(&home.join("Desktop"), Some(home.clone())));
+        assert!(tcc_protected(&home.join("Downloads/x/y"), Some(home.clone())));
+        assert!(!tcc_protected(&home.join("code/app"), Some(home.clone())));
+        assert!(!tcc_protected(&home.join("Documents-old/app"), Some(home.clone())));
+        assert!(!tcc_protected(&home.join("Documents/app"), None));
+
+        let elsewhere = std::env::temp_dir().join(format!("eperm-{}", uuid::Uuid::new_v4()));
+        let eperm = "fatal: cannot open '.git/index': Operation not permitted";
+        crate::disclaim::set_computer_use(Some(true));
+        let (plain, own) = crate::disclaim::launching_as(true, || {
+            settle_read::<()>(&elsewhere, &Err(eperm.into()));
+            let plain = refused_lately(&elsewhere);
+            (plain, isolation_refusal(&elsewhere, "pandacode: refused to start git isolated: denied"))
+        });
+        let off = isolation_refusal(&elsewhere, "pandacode: refused to start git isolated: denied");
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(plain, None, "EPERM outside a protected folder is not cached");
+        assert_eq!(own, cfg!(target_os = "macos"), "isolation's own refusal is");
+        assert!(!off, "nothing is a refusal while isolation is off");
+        if let Some(home) = dirs::home_dir() {
+            let protected = home.join("Documents").join(format!("eperm-{}", uuid::Uuid::new_v4()));
+            let cached = crate::disclaim::launching_as(true, || {
+                crate::disclaim::set_computer_use(Some(true));
+                let cached = isolation_refusal(&protected, eperm);
+                crate::disclaim::set_computer_use(None);
+                cached
+            });
+            assert_eq!(cached, cfg!(target_os = "macos"), "EPERM under ~/Documents is isolation's");
+        }
     }
     use std::{fs, process::Command};
 

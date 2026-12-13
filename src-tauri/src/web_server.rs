@@ -1176,9 +1176,10 @@ impl Backend for TauriBackend {
             let responder: Box<tauri::ipc::OwnedInvokeResponder<tauri::Wry>> = Box::new(move |_, _, response, _, _| {
                 let _ = tx.send(response);
             });
-            // Sync commands run where the window's own calls do: on the main thread, unattended
-            // (an async command runs on a task of its own, which no scope here reaches: its
-            // handler takes the forced `attended: false`, see `web_args`).
+            // Sync commands run where the window's own calls do: on the main thread, unattended.
+            // An async command runs on a task of its own, which no scope here reaches: while
+            // computer use is on only a forced one (its handler takes `attended: false`, see
+            // `web_args`) or a reviewed no-spawn one gets here (`refused_while_computer_use`).
             if app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder))).is_err() {
                 return Reply::NotReady;
             }
@@ -2119,6 +2120,17 @@ fn web_blocked_command(command: &str) -> bool {
         // person at the desktop (docs/computer-use.md), never a browser tab.
         "computer_status",
         "computer_set_settings",
+        // A harness's executable and environment are what a later launch runs (and with
+        // PandaCode's grants when it starts attended): only the person at this Mac sets them.
+        "provider_set_executable",
+        "provider_set_environment_variable",
+        "provider_remove_environment_variable",
+        "provider_set_global_environment_variable",
+        "provider_remove_global_environment_variable",
+        "provider_set_use_global_environment",
+        // A connection's executable, arguments and environment, and Jev's Python and Chrome paths.
+        "connection_save",
+        "jev_save_configuration",
         "computer_request_permission",
         "computer_approval_answer",
         "computer_handoff_answer",
@@ -2173,7 +2185,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "remote_set_device_grant", "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_agent_sign_in",
     "remote_diagnostics", "remote_diagnostics_export", "remote_resubscribe", "remote_workspace_image",
     "cloud_agent_targets", "cloud_agent_start", "cloud_agent_action", "cloud_agent_set_claude_token",
-    "remote_repo_check", "provider_configuration", "connections_list", "connection_save", "connection_delete",
+    "remote_repo_check", "provider_configuration", "connections_list", "connection_delete",
     "connection_assign", "connection_pool_set", "connection_new_account", "connection_pool_member_set",
     "account_pool_status", "account_pool_clear", "account_sign_in_start", "account_sign_in_code", "bambooed_status",
     "account_sign_in_cancel", "agent_usage", "agent_usage_asking_claude", "tray_seen", "usage_ledger",
@@ -2193,10 +2205,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
     "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
     "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",
-    "list_opencode_models", "save_opencode_models", "provider_set_executable",
-    "provider_set_environment_variable", "provider_remove_environment_variable",
-    "provider_set_global_environment_variable", "provider_remove_global_environment_variable",
-    "provider_set_use_global_environment", "provider_save_glm_key", "provider_remove_glm_key",
+    "list_opencode_models", "save_opencode_models", "provider_save_glm_key", "provider_remove_glm_key",
     "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
     "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
     "provider_save_commandcode_key", "provider_remove_commandcode_key", "provider_set_mimo_endpoint",
@@ -2255,7 +2264,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "get_run_script", "get_run_script_preview", "run_turn_checks", "start_run_script_terminal",
     "start_terminal", "write_terminal", "resize_terminal", "close_terminal", "get_terminal_activity",
     "read_terminal_output", "get_terminal_preferences", "get_metrics", "list_local_servers",
-    "jev_configuration", "jev_save_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
+    "jev_configuration", "jev_decision_models", "jev_doctor", "jev_install_runtime",
     "jev_start", "jev_watch_run", "jev_cancel", "jev_list_runs", "jev_read_run", "jev_assist_prepare",
     "jev_assist_run", "jev_assist_list", "jev_assist_save_rules", "web_server_status", "web_server_configure",
     "web_server_rotate_token", "app_version",
@@ -2346,17 +2355,140 @@ const WEB_CHECKOUT_COMMANDS: &[&str] = &[
 /// Reads that run Git, Jujutsu or `gh` in a checkout (its fsmonitor, clean filters, signing,
 /// `core.sshCommand`) are unattended from a tab too: `attended: false` is forced and the handler
 /// runs its body in `lib.rs`'s `tab_scoped`, so everything it reaches runs isolated while computer
-/// use is on. `jev_start`'s browser-test runner likewise. A web-allowed handler that reaches Git,
-/// Jujutsu, `gh` or another program it must not start with PandaCode's grants goes in a list here.
+/// use is on. `jev_start`'s browser-test runner likewise, and the commands that start a harness
+/// CLI (Codex's app-server, a slash command or model catalog probe, Antigravity's connection
+/// check), whose `providers::launch` command is built inside the scope. Stop, delete and
+/// `update_session` too (a Codex rename's app-server; a cloud task's sandbox CLI, which can't
+/// start isolated, is refused instead: `cloud_agents::tasks::sandbox_cli_refused`), and
+/// `architect_get`, whose refresh wake is unattended for a tab (`architect::wake_from_refresh`). A web-allowed handler
+/// that reaches Git, Jujutsu, `gh` or another program it must not start with PandaCode's grants
+/// goes in a list here.
 const WEB_READ_COMMANDS: &[&str] = &[
     "jj_log", "worktree_status", "git_branches", "github_status", "github_repos", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_pull_request",
     "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request", "jev_start",
+    "codex_command", "fork_codex_task", "archive_codex_task", "list_slash_commands", "resolve_slash_command",
+    "list_provider_models", "provider_check_connection", "stop_session", "delete_session", "update_session", "architect_get",
 ];
 
 fn forced_unattended(command: &str) -> bool {
     [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS].iter().any(|list| list.contains(&command))
+}
+
+/// The web-allowed commands that are plain `fn`s: Tauri runs them on the main thread, inside the
+/// dispatch's `launching_as(true, ..)` (see `invoke` in [`TauriBackend`]), so everything they
+/// start is unattended. `web_gate_sets_cover_every_async_web_command` keeps this list exactly
+/// the sync ones.
+const WEB_SYNC_COMMANDS: &[&str] = &[
+    "support_details", "local_models_cancel_install", "local_monitor_preferences", "model_health_list",
+    "model_health_clear", "app_update_install_supported", "tray_seen", "set_queue_hold", "list_app_tools",
+    "agent_ui_request_active", "resolve_agent_ui_action", "user_stylesheet_read", "web_server_status",
+    "web_server_rotate_token", "app_version",
+];
+
+/// Async web-allowed commands reviewed to start no process (no Git, `gh`, provider CLI,
+/// terminal, script or helper): Tauri runs an async command on a task no dispatch scope
+/// reaches, so these are the only async commands besides the forced lists (whose handlers
+/// read `attended` and isolate) that a tab may run while computer use is on. An agent run one
+/// of these admits (a bot, schedule or orchestration run) launches through `disclaim::launching`
+/// with the origin recorded for it, not on this task. Review a command's whole call path before
+/// adding it.
+const WEB_ASYNC_NO_SPAWN: &[&str] = &[
+    // Threads, projects, files and the composer (DB rows, the app's own files, in-process reads
+    // of the checkout; no Git, no `rg`).
+    "add_project", "remove_project", "rename_project", "list_projects", "reorder_sessions", "list_sessions",
+    "pin_session", "dismiss_error_messages", "get_task", "create_session", "create_board_task",
+    "update_task_details", "configure_session", "set_reasoning_effort", "get_messages", "get_subagent",
+    "list_subagents", "discard_draft", "sessions_missing", "prompt_activity", "set_task_link",
+    "import_prompt_image", "prompt_image", "read_document_file", "describe_folder", "list_files",
+    "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp", "workspace_checkout_id",
+    "workspace_image", "tool_image", "resolve_workspace_files", "prepare_file_preview", "search_files",
+    "search_text", "read_file", "project_icon", "recipes_list", "recipes_save", "recipes_delete",
+    "recipes_dry_run", "get_run_script", "get_run_script_preview", "remote_workspace_image", "remote_resubscribe",
+    "pandaos_create_install_chat", "close_terminal", "resize_terminal", "read_terminal_output",
+    "get_terminal_preferences", "chat_create", "chat_cleanup", "bootstrap_state", "open_thread",
+    "turn_change_diff", "turn_change_summary", "task_token_usage", "usage_ledger",
+    // Task controls, teams and the queue (a running Codex is only asked, never started).
+    "codex_jobs", "fork_session_at_message", "get_message_content", "export_task", "save_task_export",
+    "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
+    "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
+    "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
+    // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
+    "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
+    "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
+    "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
+    "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
+    "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",
+    "bot_shared_channel_create", "bot_shared_channel_detail", "bot_shared_channel_stop",
+    "bot_shared_channel_update", "bot_shared_channels", "schedule_delete", "schedule_runs", "schedule_snooze",
+    "scheduler_settings", "schedules_list",
+    // Design Mode, progress, Jev records and Assist (HTTP only), moodboards.
+    "design_audit", "design_canvas_read", "design_canvas_repack", "design_canvas_save", "design_comments",
+    "design_delete", "design_doc_read", "design_doc_save", "design_list", "design_read", "design_rename",
+    "design_save_comments", "design_system_extract", "design_system_read", "design_system_save", "design_write",
+    "progress_clear", "progress_list", "progress_media", "progress_thumb", "jev_cancel", "jev_configuration",
+    "jev_decision_models", "jev_list_runs", "jev_read_run", "jev_watch_run", "jev_assist_list",
+    "jev_assist_prepare", "jev_assist_run", "jev_assist_save_rules", "add_moodboard_image", "create_moodboard",
+    "delete_moodboard", "import_moodboard_images", "list_moodboards", "moodboard_image", "read_moodboard",
+    "remove_moodboard_image", "rename_moodboard", "update_moodboard_image",
+    // Settings: files, the secret store file and HTTP (voice downloads, themes, sign-in codes).
+    "voice_configuration", "voice_delete_profile", "voice_save_profile", "voice_select_profile",
+    "voice_local_cancel_download", "voice_local_catalog", "voice_local_delete", "voice_local_download",
+    "voice_local_select", "voice_preferences", "voice_update_preferences", "agents_dock_preferences",
+    "agents_dock_save_preferences", "agents_dock_snapshot", "model_routing_exclusions",
+    "model_routing_set_exclusions", "model_routing_set_tiers", "model_routing_tier_models", "model_routing_tiers",
+    "crash_recovery_take", "crash_restart_enabled", "remote_set_host_enabled", "remote_set_notify_enabled",
+    "remote_sign_in_cancel", "remote_sign_in_start", "remote_status", "remote_targets", "remote_device_grants",
+    "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_set_device_grant",
+    "orchestration_children", "orchestration_threads", "orchestration_pending", "orchestration_set_link",
+    "orchestration_status", "remote_team", "remote_worker_messages", "remote_diagnostics",
+    "remote_diagnostics_export", "cloud_agent_targets", "cloud_agent_set_claude_token", "provider_configuration",
+    "connections_list", "connection_assign", "connection_delete", "connection_new_account",
+    "connection_pool_member_set", "connection_pool_set", "account_pool_clear", "account_pool_status",
+    "bambooed_status", "harness_privacy", "harness_privacy_set", "provider_set_claude_connection_mode",
+    "provider_set_claude_cli_refresh", "provider_save_glm_key", "provider_remove_glm_key", "provider_save_mimo_key",
+    "provider_remove_mimo_key", "provider_save_alibaba_key", "provider_remove_alibaba_key",
+    "provider_save_deepseek_key", "provider_remove_deepseek_key", "provider_save_commandcode_key",
+    "provider_remove_commandcode_key", "provider_set_mimo_endpoint", "save_opencode_models", "themes_list",
+    "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list",
+    "skills_matrix", "skills_remove", "skills_scan", "skills_set_pinned", "skill_manager_list",
+    "skill_manager_reset", "skill_manager_set", "cloud_set_inherit_environment", "local_models_save_host",
+];
+
+/// Refusal for an async command [`refused_while_computer_use`] keeps from a tab.
+const COMPUTER_USE_WEB_ERROR: &str = "Computer use is on, so a browser tab can't run this: it could start a program \
+     with PandaCode's Accessibility and Screen Recording access. Use the desktop app, or turn computer use off.";
+
+/// Async commands whose only programs are an agent run they launch, or a bot, schedule or
+/// orchestration wake that launches one, always with `Origin::Unattended` whatever the caller
+/// sent (none takes `attended`): the board's Start (`launch_task_in_project`, or `architect_start`
+/// with `from_task`), bot deliveries (`launch_unattended`, `architect_start_in_project`), schedule
+/// firings (`send_prompt(.., Origin::Unattended)`, or `message_queue::add`, unattended) and
+/// machine-thread wakes (`launch_app_turn`). Such a run's harness starts isolated while computer use
+/// is on (`disclaim::launching`), like a tab's `send_message`. Anything else on the path that may
+/// start a program keeps a command out of this list.
+/// `web_gate_admits_agent_runs_only_with_an_unattended_origin` checks it.
+const WEB_ISOLATED_BY_ORIGIN: &[&str] = &[
+    "start_task", "set_task_stage", "bot_message", "bot_run_schedule_now", "bot_schedule_create",
+    "bot_schedule_set_enabled", "bot_set_paused", "bot_failover_decide", "bot_shared_channel_post",
+    "bot_shared_channel_continue", "bot_shared_channel_reassign", "schedule_create", "schedule_update",
+    "schedule_set_enabled", "schedule_run_now", "scheduler_set_settings", "orchestration_link_respond",
+    "remote_cancel_start",
+];
+
+/// The dispatch gate: while computer use is on, a tab may run only a sync command, a forced
+/// command (its handler isolates whatever it starts), an agent run isolated by its origin, or a
+/// reviewed no-spawn async command.
+/// Everything else is refused before it runs, so an async handler that starts a program
+/// without isolation can't be reached from a tab, and a new async command is refused until
+/// reviewed. With computer use off nothing is refused here.
+fn refused_while_computer_use(command: &str) -> bool {
+    crate::disclaim::forced(true)
+        && !(WEB_SYNC_COMMANDS.contains(&command)
+            || forced_unattended(command)
+            || WEB_ISOLATED_BY_ORIGIN.contains(&command)
+            || WEB_ASYNC_NO_SPAWN.contains(&command))
 }
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
@@ -2433,6 +2565,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
             return guard_reply(shared.token_ok(request.bearer()), Response::json(200, &Value::from(0u64)));
         }
         _ => {}
+    }
+    if refused_while_computer_use(&call.command) {
+        return Response::error(403, COMPUTER_USE_WEB_ERROR);
     }
     if insecure_password_call(&call.command, &args, request, peer) {
         return Response::error(403, INSECURE_PASSWORD_ERROR);
@@ -3444,7 +3579,8 @@ mod tests {
                 let Some(start) = chunk.find("fn ") else { continue };
                 let name: String = chunk[start + 3..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 let body = &chunk[..chunk.find("\n}\n").unwrap_or(chunk.len())];
-                // `architect_get` is a read: its wake only resumes work an active team already has due.
+                // `architect_get` is a read: its wake only resumes work an active team already has due, and a
+                // tab's makes the team unattended first (`architect_get_wakes_a_team_unattended_for_a_tab`).
                 if ["wake(", "::accept(", "lift_turn("].iter().any(|call| body.contains(call)) && web_allowed_command(&name) && name != "architect_get" {
                     found.push((name, body.to_owned()));
                 }
@@ -3507,34 +3643,241 @@ mod tests {
         assert!(unknown, "a caller that sent no flag is unattended");
     }
 
-    /// Fails when a web dispatch could bypass the unattended scope: every forced list is forced,
-    /// every checkout read runs its body under `tab_scoped`, a `lib.rs` handler a tab may call
-    /// that reaches Git, Jujutsu or `gh` is in a forced list, and the main-thread hop (sync
-    /// commands) is unattended.
+    /// Every checkout read is forced unattended and runs its body under `tab_scoped`, and the
+    /// main-thread hop (sync commands) is unattended. Which async commands a tab reaches at all
+    /// while computer use is on is `web_gate_sets_cover_every_async_web_command`'s.
     #[test]
-    fn no_web_dispatch_reaches_a_checkout_outside_the_unattended_scope() {
-        let (lib, jev) = (include_str!("lib.rs"), include_str!("jev.rs"));
+    fn web_checkout_reads_run_their_body_in_the_unattended_scope() {
+        let sources = [include_str!("lib.rs"), include_str!("jev.rs"), include_str!("task_controls.rs"), include_str!("providers/acp.rs"), include_str!("architect.rs")];
+        // A renamed handler (`#[tauri::command(rename = "...")]`) is the `fn` after its attribute.
         let body_of = |source: &'static str, command: &str| -> Option<&'static str> {
-            let start = source.find(&format!("async fn {command}("))?;
+            let start = match source.find(&format!("#[tauri::command(rename = \"{command}\")]")) {
+                Some(attribute) => attribute + source[attribute..].find("async fn ")?,
+                None => source.find(&format!("async fn {command}("))?,
+            };
             Some(&source[start..start + source[start..].find("\n}\n").unwrap()])
         };
         for command in WEB_READ_COMMANDS {
             assert!(web_allowed_command(command), "{command}");
             let forced = web_args(command, serde_json::json!({ "attended": true }));
             assert_eq!(forced["attended"], false, "{command}");
-            let body = body_of(lib, command).or_else(|| body_of(jev, command)).unwrap_or_else(|| panic!("{command}"));
+            let body = sources.iter().find_map(|source| body_of(source, command)).unwrap_or_else(|| panic!("{command}"));
             assert!(body.contains("attended: Option<bool>") && body.contains("tab_scoped(attended, "), "{command}");
-        }
-        let reaches = ["github::", "github_hub::", "github_pull::", "jj::", "workspace::git_", "workspace::worktree", "task_branches(", "task_worktree_status("];
-        for command in WEB_ALLOWED_COMMANDS {
-            let Some(body) = body_of(lib, command) else { continue };
-            if reaches.iter().any(|reach| body.contains(reach)) {
-                assert!(forced_unattended(command), "{command} reaches Git, Jujutsu or gh from a tab: add it to a forced list");
-            }
         }
         let source = include_str!("web_server.rs");
         assert!(source.contains("app.run_on_main_thread(move || crate::disclaim::launching_as(true, || webview.on_message(request, responder)))"));
         assert!(source.contains("let args = web_args(&call.command, args);"));
+    }
+
+    /// `architect_get`'s refresh wake runs on the scheduler's task, out of `tab_scoped`'s reach: a tab's
+    /// (forced `false`) or a flagless call makes the team and its lead's follow-up unattended before
+    /// it wakes, so the team can't launch with an attended origin; the window's keeps the team's.
+    #[test]
+    fn architect_get_wakes_a_team_unattended_for_a_tab() {
+        use crate::turn_origin::{record_run, set_team, team_launch_origin, follow_up_unattended, Origin};
+        for (attended, unattended) in [(Some(false), true), (None, true), (Some(true), false)] {
+            let lead = format!("web-get-{}", uuid::Uuid::new_v4());
+            set_team(&lead, Origin::Attended);
+            record_run(&lead, Origin::Attended);
+            crate::architect::wake_from_refresh(&lead, attended);
+            assert_eq!(team_launch_origin(&lead, &lead).is_unattended(), unattended, "{attended:?}");
+            assert_eq!(follow_up_unattended(&lead), unattended, "{attended:?}");
+            set_team(&lead, Origin::Unattended);
+            crate::turn_origin::forget_session(&lead);
+        }
+        assert_eq!(web_args("architect_get", serde_json::json!({ "sessionId": "s", "attended": true }))["attended"], false);
+        let source = include_str!("architect.rs");
+        let get = &source[source.find("pub async fn architect_get(").unwrap()..];
+        let get = &get[..get.find("\n}\n").unwrap()];
+        let (refresh, wake) = (get.find("wake_from_refresh(&session_id, attended);").unwrap(), get.find("wake(app);").unwrap());
+        assert!(refresh < wake && get.contains("crate::tab_scoped(attended, async {"));
+    }
+
+    /// A tab's Stop or delete of a cloud task never starts the sandbox CLI while computer use is on:
+    /// it starts without the disclaim trampoline. Stop still ends the local run first.
+    #[tokio::test]
+    async fn a_tab_never_starts_a_cloud_sandbox_cli_while_computer_use_is_on() {
+        crate::disclaim::set_computer_use(Some(true));
+        let tab = crate::disclaim::unattended(async { crate::cloud_agents::tasks::sandbox_cli_refused() }).await;
+        let window = crate::cloud_agents::tasks::sandbox_cli_refused();
+        crate::disclaim::set_computer_use(Some(false));
+        let off = crate::disclaim::unattended(async { crate::cloud_agents::tasks::sandbox_cli_refused() }).await;
+        crate::disclaim::set_computer_use(None);
+        assert_eq!((tab, window, off), (cfg!(target_os = "macos"), false, false));
+        let lib = include_str!("lib.rs");
+        let stop = &lib[lib.find("pub(crate) async fn stop_session(").unwrap()..];
+        let stop = &stop[..stop.find("\n}\n").unwrap()];
+        let (cloud, local) = (stop.find("cloud_agents::tasks::stop_run(&app, &session_id)").unwrap(), stop.find("tx.send(RunInput::Stop)").unwrap());
+        assert!(cloud < local && stop.trim_end().ends_with("cloud"), "the local run stops before a refused cloud kill is reported");
+        let delete = &lib[lib.find("pub(crate) async fn delete_session_with_attachment_cleanup(").unwrap()..];
+        assert!(delete.find("sandbox_cli_refused()").unwrap() < delete.find("task_deletion::delete_session(").unwrap(), "refused before anything is deleted");
+        let tasks = include_str!("cloud_agents/tasks.rs");
+        for head in ["pub(crate) fn stop_run(", "pub(crate) fn forget_machine("] {
+            let body = &tasks[tasks.find(head).unwrap()..];
+            assert!(body.find("if sandbox_cli_refused()").unwrap() < body.find("std::thread::spawn").unwrap(), "{head}");
+        }
+    }
+
+    /// A tab's `WEB_ISOLATED_BY_ORIGIN` command can't choose its run's origin (no handler takes
+    /// `attended`, and nothing is forced into its args), and every launch it reaches names
+    /// `Origin::Unattended`: so the run is recorded unattended and its harness starts isolated
+    /// while computer use is on, like a tab's `send_message`.
+    #[test]
+    fn web_gate_admits_agent_runs_only_with_an_unattended_origin() {
+        let scanned = scanned_commands();
+        for command in WEB_ISOLATED_BY_ORIGIN {
+            let found: Vec<&ScannedCommand> = scanned.iter().filter(|scanned| scanned.wire.as_deref().unwrap_or(&scanned.name) == *command).collect();
+            assert!(!found.is_empty(), "{command}");
+            for handler in found {
+                assert!(handler.signature.contains("fn ") && !handler.signature.contains("attended"), "{command} lets its caller choose the origin: {}", handler.signature);
+            }
+            let args = serde_json::json!({ "sessionId": "s", "attended": true });
+            assert_eq!(web_args(command, args.clone()), args, "{command}: no flag to force, the handler ignores it");
+        }
+        let body_of = |source: &'static str, head: &str| -> &'static str {
+            let start = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            &source[start..start + source[start..].find("\n}\n").unwrap()]
+        };
+        let (lib, launch, architect) = (include_str!("lib.rs"), include_str!("turn_launch.rs"), include_str!("architect.rs"));
+        for (source, head) in [
+            (lib, "async fn launch_task_in_project("),
+            (lib, "pub(crate) async fn launch_app_turn("),
+            (launch, "pub(crate) async fn launch_unattended("),
+            (architect, "pub(crate) async fn architect_start_in_project("),
+        ] {
+            let body = body_of(source, head);
+            assert!(body.contains("Origin::Unattended") && !body.contains("Origin::Attended") && !body.contains("from_unattended"), "{head}");
+        }
+        let start = body_of(lib, "async fn start_task(");
+        assert!(start.contains("architect::architect_start(app, state, session_id, prompt, None, None, None, Some(true), None)"), "the board's team Start is `from_task`");
+        assert!(start.contains("launch_task_in_project(app, state, session_id, None, None, None)"));
+        assert!(body_of(architect, "pub async fn architect_start(").contains("if from_task == Some(true) { Origin::Unattended } else { origin }"));
+        let firing = include_str!("schedules/firing.rs");
+        assert!(firing.contains("crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None, crate::turn_origin::Origin::Unattended)"));
+        assert!(include_str!("message_queue.rs").contains("insert(store, session_id, text, attachments, Origin::Unattended)"), "a queued schedule or bot message is unattended");
+        // No attended origin anywhere on the bot, schedule and orchestration paths.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("bots.rs"), root.join("schedules.rs"), root.join("remote/orchestrate.rs"), root.join("turn_launch.rs")];
+        for dir in ["bots", "bots/channels", "schedules", "remote/orchestrate"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+                files.push(entry.path());
+            }
+        }
+        for path in files.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "rs") && !path.to_string_lossy().contains("test")) {
+            let source = std::fs::read_to_string(&path).unwrap();
+            let production = source.split("\n#[cfg(test)]").next().unwrap();
+            assert!(!production.contains("Origin::Attended") && !production.contains("from_unattended("), "{}", path.display());
+        }
+        // The recorded origin is what isolates the run's harness.
+        let task = format!("web-origin-{}", uuid::Uuid::new_v4());
+        crate::turn_origin::record_run(&task, crate::turn_origin::Origin::Unattended);
+        crate::disclaim::set_computer_use(Some(true));
+        let isolated = crate::disclaim::launching(&task, crate::disclaim::active);
+        crate::disclaim::set_computer_use(None);
+        crate::turn_origin::forget_session(&task);
+        assert_eq!(isolated, cfg!(target_os = "macos"));
+    }
+
+    /// The dispatch gate's sets, derived from every `#[tauri::command]` in `src-tauri/src`:
+    /// `WEB_SYNC_COMMANDS` is exactly the web-allowed sync commands; every web-allowed async
+    /// command is in at most one of the forced lists (its handler isolates) and
+    /// `WEB_ASYNC_NO_SPAWN` (reviewed: starts no process); one in neither is refused while
+    /// computer use is on. A new async command is therefore refused until someone reviews it.
+    #[test]
+    fn web_gate_sets_cover_every_async_web_command() {
+        use std::collections::BTreeSet;
+        let scanned = scanned_commands();
+        let wire = |command: &ScannedCommand| command.wire.clone().unwrap_or_else(|| command.name.clone());
+        // A name defined twice counts as async if either is: the gate must not treat it as sync.
+        let is_async: BTreeSet<String> = scanned.iter().filter(|command| command.is_async).map(wire).collect();
+        let known: BTreeSet<String> = scanned.iter().map(wire).collect();
+        assert!(is_async.len() > 300, "parsed only {} async commands", is_async.len());
+        for command in WEB_ALLOWED_COMMANDS {
+            assert!(known.contains(*command), "{command} is not a command");
+        }
+        let sync: BTreeSet<&str> = WEB_ALLOWED_COMMANDS.iter().copied().filter(|command| !is_async.contains(*command)).collect();
+        assert_eq!(sync, WEB_SYNC_COMMANDS.iter().copied().collect(), "WEB_SYNC_COMMANDS must be exactly the web-allowed sync commands");
+        for command in WEB_ASYNC_NO_SPAWN {
+            assert!(web_allowed_command(command), "{command} is not web-allowed");
+            assert!(is_async.contains(*command), "{command} is sync: it needs no review");
+            assert!(!forced_unattended(command), "{command} is both forced and no-spawn");
+        }
+        for command in WEB_ISOLATED_BY_ORIGIN {
+            assert!(web_allowed_command(command) && is_async.contains(*command), "{command}");
+            assert!(!forced_unattended(command) && !WEB_ASYNC_NO_SPAWN.contains(command), "{command} is in two sets");
+        }
+        for list in [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS] {
+            for command in list {
+                assert!(web_allowed_command(command), "{command} is not web-allowed");
+            }
+        }
+        let unique = |list: &[&str]| list.iter().collect::<BTreeSet<_>>().len() == list.len();
+        assert!(unique(WEB_ASYNC_NO_SPAWN) && unique(WEB_SYNC_COMMANDS) && unique(WEB_ALLOWED_COMMANDS) && unique(WEB_ISOLATED_BY_ORIGIN));
+        // The async commands left to the gate: they reach a program a tab or the checkout names
+        // (finding r20), or were not proven to start none.
+        crate::disclaim::set_computer_use(Some(true));
+        let refused: Vec<&str> = WEB_ALLOWED_COMMANDS.iter().copied().filter(|command| refused_while_computer_use(command)).collect();
+        // Their programs are not all built inside a scope (the agent updaters' package managers,
+        // usage checks on raw `spawn_blocking` threads).
+        for command in [
+            "check_agent_updates", "agent_usage", "update_agent", "list_providers", "read_document", "get_metrics", "remote_start_task",
+        ] {
+            assert!(!WEB_ASYNC_NO_SPAWN.contains(&command) && !forced_unattended(command) && !WEB_ISOLATED_BY_ORIGIN.contains(&command), "{command} starts a program");
+            assert_eq!(refused.contains(&command), cfg!(target_os = "macos"), "{command}");
+        }
+        for command in [
+            "send_message", "git_status", "start_terminal", "app_version", "list_sessions", "get_messages", "codex_command",
+            "list_slash_commands", "list_provider_models", "provider_check_connection", "start_task", "bot_message", "schedule_run_now",
+            "stop_session", "delete_session", "update_session", "architect_get",
+        ] {
+            assert!(!refused.contains(&command), "{command}");
+        }
+        crate::disclaim::set_computer_use(Some(false));
+        assert!(WEB_ALLOWED_COMMANDS.iter().all(|command| !refused_while_computer_use(command)), "computer use off: nothing refused");
+        crate::disclaim::set_computer_use(None);
+        // The dispatch runs the gate before anything else reaches the backend.
+        let source = include_str!("web_server.rs");
+        let gate = source.find("    if refused_while_computer_use(&call.command) {").unwrap();
+        assert!(gate < source.find("    let args = web_args(&call.command, args);").unwrap());
+        assert!(gate > source.find("    if web_blocked_command(&call.command) || (shared.backend.enforces_allowlist()").unwrap());
+    }
+
+    /// Through `/api/invoke`: an async command in no gate set is refused while computer use is
+    /// on (macOS, where computer use exists) and reaches the backend when it is off; a reviewed
+    /// one passes either way. Single-threaded, so the server reads this thread's switch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_gate_refuses_unscoped_async_commands_while_computer_use_is_on() {
+        let h = harness().await;
+        let invoke = |command: &str| serde_json::json!({ "command": command, "args": {} }).to_string();
+        let headers = [host(h.addr), bearer(&h.token)];
+        crate::disclaim::set_computer_use(Some(true));
+        let refused = request(h.addr, "POST", "/api/invoke", &headers, &invoke("update_agent")).await;
+        let reviewed = request(h.addr, "POST", "/api/invoke", &headers, &invoke("list_sessions")).await;
+        crate::disclaim::set_computer_use(Some(false));
+        let off = request(h.addr, "POST", "/api/invoke", &headers, &invoke("update_agent")).await;
+        crate::disclaim::set_computer_use(None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(refused.status, 403);
+            assert!(refused.text().contains("Computer use is on"), "{}", refused.text());
+        } else {
+            assert_eq!(refused.status, 404, "no computer use here: the fake answers Unknown");
+        }
+        assert_eq!((reviewed.status, off.status), (404, 404), "both reach the fake, which answers Unknown");
+        let invoked = lock(&h.fake.invoked).clone();
+        let expected = if cfg!(target_os = "macos") { vec!["list_sessions", "update_agent"] } else { vec!["update_agent", "list_sessions", "update_agent"] };
+        assert_eq!(invoked, expected);
+        h.server.stop().await;
+    }
+
+    #[test]
+    fn launch_configuration_is_desktop_only() {
+        for command in [
+            "provider_set_executable", "provider_set_environment_variable", "provider_remove_environment_variable",
+            "provider_set_global_environment_variable", "provider_remove_global_environment_variable", "provider_set_use_global_environment",
+            "connection_save", "jev_save_configuration",
+        ] {
+            assert!(!web_allowed_command(command) && web_blocked_command(command), "{command}");
+        }
     }
 
     #[test]
@@ -3608,7 +3951,9 @@ mod tests {
         let retry_fn = &lib[lib.find("asyncfnretry_last_turn(").unwrap()..];
         assert!(retry_fn[..retry_fn.find(".await?;").unwrap()].contains("attended:Option<bool>") && retry_fn.contains("origin:turn_origin::retry_origin(&session_id,attended),"));
         assert!(lib.contains("architect::commands::architect_control,"), "the registered command is the one that reads `attended`");
-        assert!(squash(include_str!("architect.rs")).contains("ifaction==\"resume\"{crate::turn_origin::resume_team(&session_id,attended);}super::architect_control("));
+        let architect = squash(include_str!("architect.rs"));
+        assert!(architect.contains("ifaction==\"resume\"{crate::turn_origin::resume_team(&session_id,attended);}"));
+        assert!(architect.contains("letcontrol=super::architect_control(app,state,session_id,action);ifattended==Some(false){crate::disclaim::unattended(control).await}else{control.await}"), "a tab's control runs unattended");
         // A goal a tab sets, pauses, resumes or clears launches unattended; the window's own stays attended.
         for action in ["set", "pause", "resume", "clear", "get"] {
             let forced = web_args("task_goal", serde_json::json!({ "sessionId": task, "request": { "action": action }, "attended": true }));
@@ -5031,7 +5376,21 @@ mod tests {
     /// carry that, not the Rust name. This is a pure source scan: Tauri expands the macro at
     /// compile time and `main_invoke_handler` only names the Rust functions.
     fn command_renames() -> std::collections::BTreeMap<String, String> {
-        use std::collections::BTreeMap;
+        scanned_commands().into_iter().filter_map(|command| Some((command.name, command.wire?))).collect()
+    }
+
+    /// One `#[tauri::command]` function in `src-tauri/src`: its Rust name, the wire name a
+    /// `rename = "..."` gives it, and whether it is an `async fn` (Tauri runs those on a task of
+    /// their own, which the web dispatch's main-thread scope does not reach).
+    struct ScannedCommand {
+        name: String,
+        wire: Option<String>,
+        is_async: bool,
+        /// The `fn` line through its parameters (up to the body's `{`).
+        signature: String,
+    }
+
+    fn scanned_commands() -> Vec<ScannedCommand> {
         use std::path::{Path, PathBuf};
 
         fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -5112,10 +5471,12 @@ mod tests {
             }
         }
 
-        /// Name of the `fn` this attribute decorates (`pub async fn` and friends included).
-        fn decorated_fn(source: &str, attribute_end: usize) -> Option<String> {
+        /// Name of the `fn` this attribute decorates (`pub async fn` and friends included), and
+        /// whether an `async` qualifier comes before it.
+        fn decorated_fn(source: &str, attribute_end: usize) -> Option<(String, bool)> {
             let limit = (attribute_end + 64 * 1024).min(source.len());
             let mut at = attribute_end;
+            let mut is_async = false;
             loop {
                 at = skip_trivia(source, at);
                 if at >= limit {
@@ -5135,6 +5496,7 @@ mod tests {
                         break;
                     }
                 }
+                is_async |= &source[start..at] == "async";
                 if &source[start..at] == "fn" {
                     let name = skip_trivia(source, at);
                     let mut end = name;
@@ -5146,7 +5508,7 @@ mod tests {
                             break;
                         }
                     }
-                    return (end > name).then(|| source[name..end].to_owned());
+                    return (end > name).then(|| (source[name..end].to_owned(), is_async));
                 }
             }
         }
@@ -5189,7 +5551,7 @@ mod tests {
 
         let mut files = Vec::new();
         rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        let mut renames = BTreeMap::new();
+        let mut commands = Vec::new();
         for path in files {
             let Ok(source) = std::fs::read_to_string(&path) else { continue };
             let mut at = 0;
@@ -5197,12 +5559,12 @@ mod tests {
                 let start = at + offset;
                 let Some(end) = attribute_end(&source, start) else { break };
                 at = end;
-                let Some(wire) = renamed_to(&source[start..end]) else { continue };
-                let Some(name) = decorated_fn(&source, end) else { continue };
-                renames.insert(name, wire);
+                let Some((name, is_async)) = decorated_fn(&source, end) else { continue };
+                let signature = source[end..].find('{').map_or("", |brace| &source[end..end + brace]).to_owned();
+                commands.push(ScannedCommand { name, wire: renamed_to(&source[start..end]), is_async, signature });
             }
         }
-        renames
+        commands
     }
 
     #[test]
@@ -5226,7 +5588,7 @@ mod tests {
         // The shipped renames must resolve, and the allowlist must carry the wire name, so
         // reverting any one of these three to its Rust name fails here.
         for (rust, wire) in [
-            ("delete_session_with_attachment_cleanup", "delete_session"),
+            ("delete_session_command", "delete_session"),
             ("model_routing_status_command", "model_routing_status"),
             ("model_routing_configure_command", "model_routing_configure"),
         ] {

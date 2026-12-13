@@ -2034,12 +2034,28 @@ async fn read_scan<T: Send + 'static>(
     blocking(move || scan_read_only(&store, scan)).await
 }
 
+/// Delete from the window (`attended: true`) or a tab (forced `false`), in `tab_scoped`.
 #[tauri::command(rename = "delete_session")]
-async fn delete_session_with_attachment_cleanup(
+async fn delete_session_command(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    session_id: String,
+    attended: Option<bool>,
+) -> Result<task_deletion::DeletedSessions> {
+    tab_scoped(attended, delete_session_with_attachment_cleanup(app, window, session_id)).await
+}
+
+/// An unattended delete (a tab, Connect) of a cloud task is refused while computer use is on,
+/// before anything is deleted: its machine's delete runs the sandbox CLI, which can't start
+/// isolated (`cloud_agents::tasks::sandbox_cli_refused`).
+pub(crate) async fn delete_session_with_attachment_cleanup(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     session_id: String,
 ) -> Result<task_deletion::DeletedSessions> {
+    if cloud_agents::tasks::sandbox_cli_refused() && cloud_agents::transport::is_cloud(&session_id) {
+        return Err(cloud_agents::tasks::SANDBOX_CLI_REFUSED.into());
+    }
     let deleted = task_deletion::delete_session(app.clone(), window, session_id).await?;
     for sid in &deleted.deleted_session_ids {
         cloud::colab::activity::forget_session(sid);
@@ -2771,8 +2787,23 @@ fn create_pandaos_install_chat(
     result
 }
 
-#[tauri::command]
-async fn update_session(
+/// `update_session` from the window (`attended: true`) or a tab (forced `false`): a Codex rename's
+/// app-server starts inside `tab_scoped`, isolated for a tab while computer use is on.
+#[tauri::command(rename = "update_session")]
+#[allow(clippy::too_many_arguments)]
+async fn update_session_command(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    title: Option<String>,
+    archived: Option<bool>,
+    model: Option<String>,
+    mode: Option<String>,
+    attended: Option<bool>,
+) -> Result<()> {
+    tab_scoped(attended, update_session(app, state, session_id, title, archived, model, mode)).await
+}
+pub(crate) async fn update_session(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -3553,23 +3584,27 @@ async fn list_slash_commands(
     session_id: String,
     force: Option<bool>,
     cached_only: Option<bool>,
+    attended: Option<bool>,
 ) -> Result<slash_commands::Catalog> {
-    let (provider, cwd) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        let task = store.session(&session_id)?;
-        let cwd = if task.remote_device.is_some() {
-            store.workspace_root(&task.project_id, None)?
-        } else {
-            store.workspace_root(&task.project_id, Some(&session_id))?
+    tab_scoped(attended, async {
+        let (provider, cwd) = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let task = store.session(&session_id)?;
+            let cwd = if task.remote_device.is_some() {
+                store.workspace_root(&task.project_id, None)?
+            } else {
+                store.workspace_root(&task.project_id, Some(&session_id))?
+            };
+            let main = store.workspace_root(&task.project_id, None)?;
+            skill_manager::remember_project(&cwd, &task.project_id, &main);
+            (task.provider, cwd)
         };
-        let main = store.workspace_root(&task.project_id, None)?;
-        skill_manager::remember_project(&cwd, &task.project_id, &main);
-        (task.provider, cwd)
-    };
-    if cached_only.unwrap_or(false) {
-        return slash_commands::snapshot(&provider, &cwd).await;
-    }
-    slash_commands::catalog(&provider, &cwd, force.unwrap_or(false)).await
+        if cached_only.unwrap_or(false) {
+            return slash_commands::snapshot(&provider, &cwd).await;
+        }
+        slash_commands::catalog(&provider, &cwd, force.unwrap_or(false)).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3577,23 +3612,27 @@ async fn resolve_slash_command(
     state: State<'_, AppState>,
     session_id: String,
     text: String,
+    attended: Option<bool>,
 ) -> Result<slash_commands::Resolution> {
-    if text.len() > MESSAGE_LIMIT {
-        return Err("Message must be under 16 MiB.".into());
-    }
-    let (provider, cwd) = {
-        let store = state.store.lock().map_err(|e| e.to_string())?;
-        let task = store.session(&session_id)?;
-        let cwd = if task.remote_device.is_some() {
-            store.workspace_root(&task.project_id, None)?
-        } else {
-            store.workspace_root(&task.project_id, Some(&session_id))?
+    tab_scoped(attended, async {
+        if text.len() > MESSAGE_LIMIT {
+            return Err("Message must be under 16 MiB.".into());
+        }
+        let (provider, cwd) = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let task = store.session(&session_id)?;
+            let cwd = if task.remote_device.is_some() {
+                store.workspace_root(&task.project_id, None)?
+            } else {
+                store.workspace_root(&task.project_id, Some(&session_id))?
+            };
+            let main = store.workspace_root(&task.project_id, None)?;
+            skill_manager::remember_project(&cwd, &task.project_id, &main);
+            (task.provider, cwd)
         };
-        let main = store.workspace_root(&task.project_id, None)?;
-        skill_manager::remember_project(&cwd, &task.project_id, &main);
-        (task.provider, cwd)
-    };
-    slash_commands::resolve(&provider, &cwd, &text).await
+        slash_commands::resolve(&provider, &cwd, &text).await
+    })
+    .await
 }
 
 struct PreparedCommand {
@@ -5677,8 +5716,19 @@ fn runs_team_maintenance(state: &AppState, session_id: &str) -> Result<bool> {
     let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
     Ok(agents.get(session_id).is_some_and(|agent| agent.team_maintenance))
 }
-#[tauri::command]
-async fn stop_session(
+/// Stop from the window (`attended: true`) or a tab (forced `false`): run in `tab_scoped`, so a
+/// tab's Stop ends the local run but never starts a cloud sandbox CLI unisolated while computer
+/// use is on (`cloud_agents::tasks::stop_run`).
+#[tauri::command(rename = "stop_session")]
+async fn stop_session_command(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    attended: Option<bool>,
+) -> Result<()> {
+    tab_scoped(attended, stop_session(app, state, session_id)).await
+}
+pub(crate) async fn stop_session(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -5696,9 +5746,8 @@ async fn stop_session(
             Err(error) => team_stop_failed(&state, &session_id, error)?,
         }
     }
-    if cloud_agents::transport::is_cloud(&session_id) {
-        cloud_agents::tasks::stop_run(&app, &session_id);
-    }
+    // The local run stops either way; a refused cloud kill is reported after it.
+    let cloud = if cloud_agents::transport::is_cloud(&session_id) { cloud_agents::tasks::stop_run(&app, &session_id) } else { Ok(()) };
     if let Some(tx) = state
         .agents
         .lock()
@@ -5708,7 +5757,7 @@ async fn stop_session(
         tx.send(RunInput::Stop)
             .map_err(|_| "Agent has stopped.".to_string())?;
     }
-    Ok(())
+    cloud
 }
 /// Stop's store side. Saved before the run hears of it: a quit right after Stop must not leave
 /// the task looking interrupted by the restart (which a machine-thread wake resumes). Whether
@@ -5750,20 +5799,20 @@ fn refuse_unattended_reply(agent: &RunningAgent, session_id: &str, reply: Unatte
     }
 }
 
-/// The webview's `respond_approval` and `respond_user_input`. `attended: false` (forced by
-/// `web_server::web_args` for a web access tab) adds Connect's computer-run refusals under the
-/// agents lock; the window sends no flag.
+/// The webview's `respond_approval` and `respond_user_input`. Only the window's `attended: true`
+/// skips Connect's computer-run refusals under the agents lock; a web access tab's (forced
+/// `false` by `web_server::web_args`) and a caller that sent nothing get them (fail closed).
 mod reply_commands {
     use super::*;
 
     #[tauri::command]
     pub(crate) async fn respond_approval(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, approved: bool, attended: Option<bool>) -> Result<()> {
-        approval_reply(app, state, session_id, request_id, approved, attended == Some(false)).await
+        approval_reply(app, state, session_id, request_id, approved, unattended(attended)).await
     }
 
     #[tauri::command]
     pub(crate) async fn respond_user_input(app: tauri::AppHandle, state: State<'_, AppState>, session_id: String, request_id: String, response: serde_json::Value, attended: Option<bool>) -> Result<()> {
-        answer_reply(app, state, session_id, request_id, response, attended == Some(false)).await
+        answer_reply(app, state, session_id, request_id, response, unattended(attended)).await
     }
 }
 
@@ -5862,12 +5911,15 @@ fn forget_provider_details(force: bool) {
     }
 }
 #[tauri::command]
-async fn list_provider_models(app: tauri::AppHandle, provider: String, force: Option<bool>, device_id: Option<String>) -> Result<serde_json::Value> {
-    let force = force.unwrap_or(false);
-    if let Some(remote) = remote::catalog::models(&app, device_id, &provider, force).await? {
-        return Ok(remote);
-    }
-    serde_json::to_value(local_provider_models(Some(&app), &provider, force).await?).map_err(|e| e.to_string())
+async fn list_provider_models(app: tauri::AppHandle, provider: String, force: Option<bool>, device_id: Option<String>, attended: Option<bool>) -> Result<serde_json::Value> {
+    tab_scoped(attended, async {
+        let force = force.unwrap_or(false);
+        if let Some(remote) = remote::catalog::models(&app, device_id, &provider, force).await? {
+            return Ok(remote);
+        }
+        serde_json::to_value(local_provider_models(Some(&app), &provider, force).await?).map_err(|e| e.to_string())
+    })
+    .await
 }
 pub(crate) async fn local_provider_models(
     app: Option<&tauri::AppHandle>,
@@ -11085,8 +11137,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         start_task,
         configure_session,
         set_reasoning_effort,
-        update_session,
-        delete_session_with_attachment_cleanup,
+        update_session_command,
+        delete_session_command,
         chats::chat_create,
         chats::chat_cleanup,
         get_messages,
@@ -11112,7 +11164,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         recipes_dry_run,
         providers::acp::provider_check_connection,
         resolve_slash_command,
-        stop_session,
+        stop_session_command,
         reply_commands::respond_approval,
         reply_commands::respond_user_input,
         list_agent_integrations,

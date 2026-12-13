@@ -79,3 +79,17 @@ test('a long multi-line removal error is trimmed to its first line without the R
   await expect(text).not.toContainText('second line');
   await expect(page.locator('#toast')).toHaveAttribute('data-warn', '');
 });
+
+test('Retry on the settle toast runs the same worktree removal again', async ({ page }) => {
+  await open(page, false, 'The worktree is locked.');
+  const removals = async () => (await calls(page)).filter(call => call.command === 'remove_worktree');
+  await expect.poll(async () => (await removals()).length).toBe(1);
+  const toast = page.locator('#toast');
+  await expect(toast).toContainText('Couldn’t remove the worktree: The worktree is locked.');
+  await toast.getByRole('button', { name: 'Retry' }).click();
+  await expect.poll(async () => (await removals()).length).toBe(2);
+  const [first, second] = await removals();
+  expect(second.args).toEqual(first.args);
+  await expect(toast.locator('.toast-text')).toHaveText('Couldn’t remove the worktree: The worktree is locked.');
+  await expect(toast.getByRole('button', { name: 'Retry' })).toBeVisible();
+});

@@ -532,3 +532,16 @@ test('a shared modal dims the busy chip and the handoff panel: both stack under 
   expect(z[0]).toBeLessThan(z[2]);
   expect(z[1]).toBeLessThan(z[2]);
 });
+
+test('at 1440×940 a busy or held chip that clips a long app name carries the full line in its tip', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await openComputerApp(page);
+  const text = page.locator('.computer-busy .computer-busy-text');
+  // Either the whole line fits, or its tooltip is the whole line.
+  const readable = (line: string) => expect.poll(() => text.evaluate((el, line) => el.textContent === line
+    && (el.scrollWidth <= el.clientWidth || (el as HTMLElement).dataset.tip === line), line)).toBe(true);
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Google Chrome', agent: 'Claude Code', busy: true }));
+  await readable('Claude Code is using Google Chrome');
+  await page.getByRole('group', { name: 'Computer use' }).getByRole('button', { name: /^Take over/ }).click();
+  await readable('You have control of Google Chrome');
+});

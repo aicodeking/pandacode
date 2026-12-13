@@ -439,11 +439,11 @@ function onClick(event: MouseEvent): void {
   else if (action === 'stop' && target.dataset.session) {
     // The button hides once the thread stops, so focus moves to the row first.
     target.closest('.lineage-row')?.querySelector<HTMLElement>('.lineage-open')?.focus();
-    void h.call('stop_session', { sessionId: target.dataset.session }).then(syncOrchestration, fail);
+    void h.call('stop_session', { attended: true, sessionId: target.dataset.session }).then(syncOrchestration, fail);
   } else if (action === 'stop-all' || action === 'stop-waiting') {
     const list = (children.get(h.sessionId()) ?? []).filter(action === 'stop-all' ? live : child => RUNNING.has(child.status));
     (action === 'stop-all' ? panel?.querySelector<HTMLElement>('.lineage-open') : document.querySelector<HTMLElement>('#prompt'))?.focus();
-    void Promise.all(list.map(child => h.call('stop_session', { sessionId: child.sessionId }))).then(syncOrchestration, fail);
+    void Promise.all(list.map(child => h.call('stop_session', { attended: true, sessionId: child.sessionId }))).then(syncOrchestration, fail);
   }
 }
 

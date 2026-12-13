@@ -745,5 +745,8 @@ pub(crate) async fn test_archive_discards_warm_spare(session_id: &str, archive: 
 #[path = "warm_tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "warm_tests_more.rs"]
+mod tests_more;
+#[cfg(test)]
 #[path = "warm_budget_tests.rs"]
 mod budget_tests;

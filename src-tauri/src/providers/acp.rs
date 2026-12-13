@@ -2511,32 +2511,35 @@ fn connection_status(result: Result<(Value, Option<Value>), DiscoveryFailure>) -
 /// agent request. The official ACP server owns its sign-in; finding its binary
 /// alone does not establish that its account can open a session.
 #[tauri::command]
-pub async fn provider_check_connection(provider: String) -> Result<ConnectionStatus, String> {
-    if provider != "antigravity" { return Err("Connection checks are supported for Antigravity ACP.".into()); }
-    let Some(path) = super::executable(&provider).filter(|path| path.is_file()) else {
-        return Ok(ConnectionStatus { installed: false, acp_ready: false, session_ready: false, state: "missing", message: "Install the agy CLI or select the official Antigravity ACP server executable.".into() });
-    };
-    let command = match super::provider_command(&provider, &path) {
-        Ok(command) => command,
-        Err(message) => return Ok(connection_status(Err(DiscoveryFailure { acp_ready: false, authentication_required: false, message }))),
-    };
-    let mut command = command;
-    antigravity_args(&mut command);
-    let discovery = super::acp_catalog::begin("antigravity", &path);
-    let _temp = super::AgentTemp::redirect(&mut command);
-    let scratch = match ScratchDir::new("acp-check") {
-        Ok(dir) => dir,
-        Err(message) => {
-            return Ok(connection_status(Err(DiscoveryFailure {
-                acp_ready: false,
-                authentication_required: false,
-                message,
-            })));
-        }
-    };
-    let result = inspect_state(command, scratch.path(), false, false, true, DISCOVERY_STARTUP, COMMAND_GRACE).await;
-    if let Ok((metadata, _)) = &result { super::acp_catalog::store(discovery, metadata); }
-    Ok(connection_status(result))
+pub async fn provider_check_connection(provider: String, attended: Option<bool>) -> Result<ConnectionStatus, String> {
+    crate::tab_scoped(attended, async {
+        if provider != "antigravity" { return Err("Connection checks are supported for Antigravity ACP.".into()); }
+        let Some(path) = super::executable(&provider).filter(|path| path.is_file()) else {
+            return Ok(ConnectionStatus { installed: false, acp_ready: false, session_ready: false, state: "missing", message: "Install the agy CLI or select the official Antigravity ACP server executable.".into() });
+        };
+        let command = match super::provider_command(&provider, &path) {
+            Ok(command) => command,
+            Err(message) => return Ok(connection_status(Err(DiscoveryFailure { acp_ready: false, authentication_required: false, message }))),
+        };
+        let mut command = command;
+        antigravity_args(&mut command);
+        let discovery = super::acp_catalog::begin("antigravity", &path);
+        let _temp = super::AgentTemp::redirect(&mut command);
+        let scratch = match ScratchDir::new("acp-check") {
+            Ok(dir) => dir,
+            Err(message) => {
+                return Ok(connection_status(Err(DiscoveryFailure {
+                    acp_ready: false,
+                    authentication_required: false,
+                    message,
+                })));
+            }
+        };
+        let result = inspect_state(command, scratch.path(), false, false, true, DISCOVERY_STARTUP, COMMAND_GRACE).await;
+        if let Ok((metadata, _)) = &result { super::acp_catalog::store(discovery, metadata); }
+        Ok(connection_status(result))
+    })
+    .await
 }
 
 const MAX_STEERS: usize = 16;
@@ -3117,7 +3120,7 @@ mod tests {
         } else {
             None
         };
-        let status = provider_check_connection("antigravity".into()).await;
+        let status = provider_check_connection("antigravity".into(), Some(true)).await;
         if let Some(root) = &owned_root {
             let _ = std::fs::remove_dir_all(root);
         }

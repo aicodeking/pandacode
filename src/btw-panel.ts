@@ -22,7 +22,7 @@ export async function applyBtwDraft(call: BtwPanelHost['call'], draft: Session, 
   let current = side;
   if (draft.provider !== current.provider || (draft.model || 'default') !== (current.model || 'default')) current = await step('model', () => call<Session>('configure_session', { sessionId: current.id, provider: draft.provider, model: draft.model }));
   if ((draft.reasoningEffort ?? null) !== (current.reasoningEffort ?? null)) current = await step('reasoning effort', () => call<Session>('set_reasoning_effort', { sessionId: current.id, reasoningEffort: draft.reasoningEffort ?? null }));
-  if (draft.mode !== current.mode) { await step('permissions', () => call('update_session', { sessionId: current.id, mode: draft.mode })); current = { ...current, mode: draft.mode }; }
+  if (draft.mode !== current.mode) { await step('permissions', () => call('update_session', { attended: true, sessionId: current.id, mode: draft.mode })); current = { ...current, mode: draft.mode }; }
   return current;
 }
 export interface BtwPanelHost {
@@ -379,8 +379,8 @@ export class BtwPanel {
     const provider = () => this.host.providerFor(side.id) ?? side.provider;
     const slash = mountSlashCommands(field, {
       contextKey: () => `${context()}:${provider()}`, provider,
-      snapshot: () => this.host.call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { sessionId: side.id, cachedOnly: true }),
-      load: force => this.host.call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { sessionId: side.id, force }),
+      snapshot: () => this.host.call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { attended: true, sessionId: side.id, cachedOnly: true }),
+      load: force => this.host.call<{ commands: SlashCommand[]; warnings: string[] }>('list_slash_commands', { attended: true, sessionId: side.id, force }),
       select: () => {}, // Both pickers dispatch input after changing the field.
     });
     const mentions = mountFileMentions(field, {

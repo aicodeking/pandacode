@@ -17,7 +17,7 @@ export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
 export type SendOrigin = { attended: true } | { followUp: true };
 const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
 /** Native refused a queued entry nobody at this Mac wrote into a run with computer tools (`Not delivered: …`). */
-const NOT_FROM_YOU = 'PandaCode can’t confirm this message was sent at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends.';
+const NOT_FROM_YOU = 'PandaCode can’t confirm this message was sent at this Mac, so it can’t go into a run that uses your apps. It will send when the run ends. To send it now as yours, copy it into the composer.';
 
 /** The workspace state the queue reads and writes (src/main.ts's `state`). */
 export interface QueueState {
@@ -335,7 +335,7 @@ export function createQueueOps(d: QueueDeps) {
     sendFirst.set(s.id, { id, stopping: true, hold: state.queueHolds.get(s.id) });
     d.runEndings.set(s.id, 'stopped');
     const team = teams.get(s.id) && !s.remoteDevice;
-    await call(team ? 'architect_control' : 'stop_session', { sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
+    await call(team ? 'architect_control' : 'stop_session', { attended: true, sessionId: s.id, ...(team ? { action: 'stop' } : {}) });
     d.notify('Stopping the run to send this message…');
   }
   /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */

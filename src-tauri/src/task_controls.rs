@@ -177,14 +177,18 @@ pub(super) async fn codex_command(
     state: State<'_, AppState>,
     session_id: String,
     request: command_operations::Request,
+    attended: Option<bool>,
 ) -> Result<Value> {
-    let (_, cwd) = context(&state, &session_id)?;
-    if matches!(request, command_operations::Request::Logout)
-        && !crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.is_empty()
-    {
-        return Err("Stop running tasks before signing out.".into());
-    }
-    command_operations::execute(&cwd, request).await
+    crate::tab_scoped(attended, async {
+        let (_, cwd) = context(&state, &session_id)?;
+        if matches!(request, command_operations::Request::Logout)
+            && !crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?.is_empty()
+        {
+            return Err("Stop running tasks before signing out.".into());
+        }
+        command_operations::execute(&cwd, request).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -482,8 +486,9 @@ pub(super) async fn fork_codex_task(
     state: State<'_, AppState>,
     session_id: String,
     remote_id: Option<String>,
+    attended: Option<bool>,
 ) -> Result<Session> {
-    fork_codex(&state, session_id, remote_id).await
+    crate::tab_scoped(attended, fork_codex(&state, session_id, remote_id)).await
 }
 
 /// `/fork`: the task lease refuses a team worker's session, and so does this explicitly, so a
@@ -597,18 +602,17 @@ fn existing_codex_task(store: &Store, remote_id: &str) -> Result<Option<String>>
 pub(super) async fn archive_codex_task(
     state: State<'_, AppState>,
     session_id: String,
+    attended: Option<bool>,
 ) -> Result<()> {
-    let _lease = TaskLease::acquire(&state, &session_id)?;
-    let (task, cwd) = context(&state, &session_id)?;
-    if let Some(remote) = task.resume_id {
-        command_operations::mutate_thread(
-            &cwd,
-            &remote,
-            command_operations::ThreadMutation::Archive,
-        )
-        .await?;
-    }
-    mark_archived(&state.store, &session_id)
+    crate::tab_scoped(attended, async {
+        let _lease = TaskLease::acquire(&state, &session_id)?;
+        let (task, cwd) = context(&state, &session_id)?;
+        if let Some(remote) = task.resume_id {
+            command_operations::mutate_thread(&cwd, &remote, command_operations::ThreadMutation::Archive).await?;
+        }
+        mark_archived(&state.store, &session_id)
+    })
+    .await
 }
 
 fn mark_archived(store: &Mutex<Store>, session_id: &str) -> Result<()> {
