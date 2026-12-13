@@ -30,7 +30,7 @@ pub(crate) use offers::trusted as offers_trusted;
 mod revoked;
 mod watch;
 pub(crate) use watch::{full_keys, watch_full, Watch};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use watch::{watch_keys, FullKeys};
 
 const FILE: &str = "connect-grants.json";
@@ -541,7 +541,7 @@ fn answer(grants: &mut Grants, peer: &Peer, host: &str, method: &str) -> (Result
 }
 
 /// [`answer`] for a device holding `scope`: the real decision and wording, for tests elsewhere.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn answer_as(scope: Scope, host: &str, device: &str, method: &str) -> Result<()> {
     let mut grants = Grants::default();
     let peer = Peer { id: device.into(), name: "Laptop".into(), platform: "macOS".into(), fingerprint: "fp-laptop".into(), online: true, offer: None };
