@@ -22,7 +22,8 @@
 //! saved credentials stay here.
 mod handlers;
 pub(crate) use handlers::METHODS;
-#[cfg(test)]
+// The relay-path tests drive shell-script CLIs, so they run on unix only.
+#[cfg(all(test, unix))]
 use handlers::{parse_call, serve, Host};
 #[cfg(test)]
 use super::{Access, Run};
@@ -455,7 +456,7 @@ fn kill_where(pick: impl Fn(&str) -> bool) {
 /// (after `block_in_place`, say).
 struct Keeper {
     _alive: std::sync::mpsc::Sender<()>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -472,7 +473,7 @@ fn spawn_kept(mut command: tokio::process::Command) -> std::io::Result<(tokio::p
         let _ = ended.recv();
     })?;
     let child = child.recv().map_err(|_| std::io::Error::other("the sign-in thread ended"))??;
-    Ok((child, Keeper { _alive: alive, #[cfg(test)] thread: _thread }))
+    Ok((child, Keeper { _alive: alive, #[cfg(all(test, unix))] thread: _thread }))
 }
 
 /// Kills the CLI's process group if the sign-in's task is dropped before the CLI ended (the runtime

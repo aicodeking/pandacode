@@ -2,6 +2,7 @@ use super::*;
 
 /// Passes a code straight to `provider`'s running CLI (a fake one: it may read a line in any
 /// state); false when none runs. The Code method itself goes through [`pass_code`].
+#[cfg(unix)]
 fn send_code(provider: &str, code: String) -> bool {
     logins().get(provider).filter(|login| login.live()).and_then(|login| login.control.as_ref()).is_some_and(|control| control.send(Control::Code(code)).is_ok())
 }
@@ -745,5 +746,6 @@ mod lifecycle {
     }
 }
 
+#[cfg(unix)]
 #[path = "agents_relay_tests.rs"]
 mod relay;
