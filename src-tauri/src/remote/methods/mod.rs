@@ -21,6 +21,7 @@ use std::pin::Pin;
 use tauri::Manager;
 
 pub(crate) mod admin;
+pub(crate) mod agents;
 pub(crate) mod bots;
 pub(crate) mod composer;
 pub(crate) mod design;
@@ -202,7 +203,7 @@ impl PartialEq for Parsed {
 
 /// Every feature group, in the order `host.hello` lists them. A new feature file adds
 /// itself here (and its `mod` line above) once.
-const GROUPS: [(&str, &[Method]); 18] = [
+const GROUPS: [(&str, &[Method]); 19] = [
     ("hello", HELLO),
     ("threads", threads::METHODS),
     ("composer", composer::METHODS),
@@ -221,6 +222,7 @@ const GROUPS: [(&str, &[Method]); 18] = [
     ("search", search::METHODS),
     ("rooms", rooms::METHODS),
     ("bots", bots::METHODS),
+    ("agents", agents::METHODS),
 ];
 
 /// Every registry method.

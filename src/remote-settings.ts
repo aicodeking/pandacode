@@ -7,6 +7,9 @@ import { escape, icon } from './dom';
 import { errorText } from './error-text';
 import { infoMark } from './tooltip';
 import { mountOrchestrationSettings } from './machine-orchestration';
+import { mountRemoteAgentLogin } from './remote-agent-login';
+
+const SIGNED_OUT_AGENT_NOTE = '<h3 class="settings-heading" id="agent-sign-in" tabindex="-1">Agent sign-in</h3><p class="remote-note">Sign in to PandaCode Connect above, then sign Claude Code and Codex in on your other computers from here.</p>';
 import { APPROVE_SCOPES, SCOPE_HELP, SCOPE_LABELS, groupFingerprint, type DeviceGrant, type GrantScope, type PairCode } from './remote-pairing-prompt';
 import type { RemoteDevice, RemoteHost, RemoteSignIn, RemoteStatus } from './remote-types';
 
@@ -122,6 +125,14 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     if (keep) { const again = main.querySelector<HTMLElement>(`#${CSS.escape(keep)}`); again?.focus(); if (again instanceof HTMLInputElement && caret !== null) again.setSelectionRange(caret, caret); }
     if (status?.signedIn && !unmountOrchestration) unmountOrchestration = mountOrchestrationSettings(orchestration, host);
     else if (!status?.signedIn && unmountOrchestration) { unmountOrchestration(); unmountOrchestration = undefined; orchestration.innerHTML = ''; }
+    if (status?.signedIn && !agentSignIn) agentSignIn = mountRemoteAgentLogin(agentLogin, host);
+    else if (!status?.signedIn) {
+      if (agentSignIn) { agentSignIn.dispose(); agentSignIn = undefined; }
+      // Where the provider cards' Agent sign-in shortcut lands before Connect is signed in.
+      const note = status ? SIGNED_OUT_AGENT_NOTE : '';
+      if (agentLogin.innerHTML !== note) agentLogin.innerHTML = note;
+    }
+    if (devicesLoaded) agentSignIn?.update(devices);
   }
   const apply = (next: RemoteStatus) => { status = next; if (next.signedIn) { code = undefined; signingIn = false; } else { pairCode = undefined; grants = []; } };
   async function loadGrants(): Promise<void> {
@@ -236,9 +247,9 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     host.listen('remote://pair-code-used', () => { if (pairCode) { host.notify('Pairing code used'); showCode(undefined); } }),
   ];
   // The orchestration section keeps its own state, so it lives beside the redrawn body.
-  root.innerHTML = `<div class="remote-main"></div><div class="remote-orchestration"></div><details class="settings-fold remote-diagnostics-section" hidden><summary><h3>Diagnostics</h3>${icon('chevron')}</summary><div class="remote-diagnostics-body"></div></details>`;
-  const main = root.querySelector<HTMLElement>('.remote-main')!, orchestration = root.querySelector<HTMLElement>('.remote-orchestration')!;
-  let unmountOrchestration: (() => void) | undefined;
+  root.innerHTML = `<div class="remote-main"></div><div class="remote-agent-login-section"></div><div class="remote-orchestration"></div><details class="settings-fold remote-diagnostics-section" hidden><summary><h3>Diagnostics</h3>${icon('chevron')}</summary><div class="remote-diagnostics-body"></div></details>`;
+  const main = root.querySelector<HTMLElement>('.remote-main')!, orchestration = root.querySelector<HTMLElement>('.remote-orchestration')!, agentLogin = root.querySelector<HTMLElement>('.remote-agent-login-section')!;
+  let unmountOrchestration: (() => void) | undefined, agentSignIn: ReturnType<typeof mountRemoteAgentLogin> | undefined;
   const section = root.querySelector<HTMLElement>('.remote-diagnostics-section')!;
   void import('./remote-diagnostics').then(module => {
     const mount = (module as { mountRemoteDiagnostics?: (container: HTMLElement) => void }).mountRemoteDiagnostics;
@@ -249,5 +260,5 @@ export function mountRemoteSettings(root: HTMLElement, host: RemoteHost): () => 
     section.hidden = false;
   }).catch(() => undefined);
   void load();
-  return () => { disposed = true; window.clearTimeout(expiry); unmountOrchestration?.(); for (const u of unlisten) void u.then(fn => fn(), () => undefined); };
+  return () => { disposed = true; window.clearTimeout(expiry); unmountOrchestration?.(); agentSignIn?.dispose(); for (const u of unlisten) void u.then(fn => fn(), () => undefined); };
 }

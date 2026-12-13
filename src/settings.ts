@@ -101,6 +101,8 @@ export interface SettingsView {
 const sectionOf = (page: SettingsPage) => SECTIONS.find(section => section.pages.some(item => item.id === page))!;
 
 /** Key-based plans that run through Claude Code; they are set up under Providers, not listed as agents. */
+/** How long a shortcut into another page waits for the part it points at (a page may draw it late). */
+const REVEAL_WAIT_MS = 10_000;
 const PLANS = new Set<ProviderId>(['glm', 'mimo', 'alibaba']);
 
 /** A row: title, its control, then the info mark named after it (after the control in Tab order); the help's
@@ -628,6 +630,26 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
       const fold = [...panels.get(target.dataset.section as SettingsPage)!.querySelectorAll<HTMLDetailsElement>('details.settings-fold')].find(item => item.querySelector('summary')?.textContent?.trim() === target.dataset.fold);
       if (fold) { fold.open = true; fold.scrollIntoView({ block: 'nearest' }); }
     }
+    if (target.dataset.reveal) reveal(panels.get(target.dataset.section as SettingsPage)!, target.dataset.reveal, target.dataset.revealMissing);
+  };
+  /** Scrolls to and focuses `selector` on the page just shown, waiting up to 10 s for a page that draws it late. If it
+   * never comes and the page is still shown, `missing` is said politely and focus goes to the page's heading. */
+  const reveal = (panel: HTMLElement, selector: string, missing?: string) => {
+    const go = () => { const found = panel.querySelector<HTMLElement>(selector); found?.scrollIntoView({ block: 'start' }); found?.focus({ preventScroll: true }); return !!found; };
+    if (go()) return;
+    const watch = new MutationObserver(() => { if (go()) { watch.disconnect(); window.clearTimeout(giveUp); } });
+    watch.observe(panel, { childList: true, subtree: true });
+    const giveUp = window.setTimeout(() => {
+      watch.disconnect();
+      if (!missing || panel.hidden) return;
+      let note = panel.querySelector<HTMLElement>('[data-reveal-note]');
+      if (!note) { note = document.createElement('p'); note.className = 'sr-only'; note.setAttribute('role', 'status'); note.setAttribute('aria-live', 'polite'); note.dataset.revealNote = ''; panel.append(note); }
+      const heading = panel.querySelector<HTMLElement>('.settings-panel-head h2');
+      if (heading) { heading.tabIndex = -1; heading.focus(); }
+      // Set after the region is in place, so it is announced.
+      const text = missing;
+      window.setTimeout(() => { note!.textContent = text; }, 50);
+    }, REVEAL_WAIT_MS);
   };
   /** The section list moves like a native sidebar and a section's pages like a segmented control: arrows, Home and End. */
   const keydown = (event: KeyboardEvent) => {

@@ -2,8 +2,10 @@
 import type { RemoteDevice, RemoteSignIn, RemoteStatus, RemoteTarget } from './remote-types';
 import type { Access, LinkRequest, OrchestrationStatus } from './machine-orchestration';
 import { previewOnPandaOs, previewRelay, previewRelayConnecting, previewRelayView } from './preview-relay';
+import { previewAgentSignIn } from './preview-agent-login';
 
-const THIS = 'dev-this';
+/** This computer's device id; tests may set `__thisDeviceId` (a real 36-character UUID, say) before the page loads. */
+const THIS: string = (window as any).__thisDeviceId ?? 'dev-this';
 let signedIn = false, hostEnabled = false, notifyEnabled = false, remoteFullAccess = false;
 let devices: RemoteDevice[] = [], cancelSignIn: (() => void) | undefined;
 const offline = new Set<string>(), revoked = new Set<string>();
@@ -12,7 +14,7 @@ const sampleDevices = (): RemoteDevice[] => allDevices().filter(device => !revok
 const allDevices = (): RemoteDevice[] => [
   { id: THIS, name: 'This Mac', platform: 'macOS', fingerprint: '3fa91c07d2b64e58a1e07c94b25d3f66', host: hostEnabled, online: true, lastSeen: Date.now(), current: true },
   { id: 'dev-studio', name: 'Studio iMac', platform: 'macOS', fingerprint: '9b02e4aa71c3d6050c8e2b7f41a96d13', host: true, online: !offline.has('dev-studio'), lastSeen: Date.now(), current: false },
-  { id: 'dev-nas', name: 'Home NAS', platform: 'Linux', fingerprint: '17aa5e90b3c4d2867f30e1ac95b4c028', host: true, online: true, lastSeen: Date.now(), current: false },
+  { id: 'dev-nas', name: 'Home NAS', platform: 'Linux', fingerprint: '17aa5e90b3c4d2867f30e1ac95b4c028', host: true, online: !offline.has('dev-nas'), lastSeen: Date.now(), current: false },
   { id: 'dev-laptop', name: 'Old laptop', platform: 'Windows', fingerprint: 'c4d81f3e0a9957b26e3d0a8c17f4b952', host: true, online: false, lastSeen: Date.now() - 86_400_000, current: false },
   { id: 'dev-mini', name: 'ProMini', platform: 'macOS', fingerprint: '5e60b1d2c3a49f78a0b1c2d3e4f50617', host: !hostOff.has('dev-mini'), online: true, lastSeen: Date.now(), current: false },
 ];
@@ -83,6 +85,7 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
       (w.__remoteResubscribes ??= []).push(args);
       if (w.__remoteResubscribeHold) return new Promise<void>(resolve => { w.__remoteResubscribeRelease = () => { w.__remoteResubscribeHold = false; resolve(); }; });
       return {};
+    case 'remote_agent_sign_in': return previewAgentSignIn(args);
     case 'remote_revoke_device': devices = devices.filter(d => d.id !== args.deviceId); links.delete(args.deviceId); emit('remote://presence', devices); return {};
     // Other online computers with remote control on; preview.ts mocks remote_repo_check and remote_start_task.
     case 'remote_targets': return (signedIn ? sampleDevices() : []).filter(d => !d.current && d.host && d.online).map((d): RemoteTarget => ({ deviceId: d.id, name: d.name, platform: d.platform, online: d.online, lastSeen: d.lastSeen }));

@@ -6461,6 +6461,17 @@ diff --git a/README.md b/README.md\n@@ -1 +1 @@\n-x\n+y\n";
     }
 
     #[test]
+    fn a_batch_of_agent_sign_in_status_needs_full_for_its_call() {
+        // handle() checks "batch", then every call it names; status needs Full, so a Control device is refused
+        // (grants.rs `a_control_device_is_refused_agent_sign_in_status_even_in_a_batch`).
+        let params = json!({"calls": [{"method": "agents.signIn.status", "params": {}}]});
+        assert!(parse(true, "batch", &params).is_ok(), "status is read-only, so a batch may name it");
+        let checked: Vec<_> = std::iter::once("batch").chain(batch_methods("batch", &params)).collect();
+        assert_eq!(checked, ["batch", "agents.signIn.status"]);
+        assert_eq!(super::super::grants::method_access("agents.signIn.status"), "full");
+    }
+
+    #[test]
     fn batch_calls_are_checked_one_by_one() {
         let params = json!({"calls": [{"method": "tasks.list", "params": {}}, {"method": "task.diff", "params": {}}]});
         assert_eq!(batch_methods("batch", &params).collect::<Vec<_>>(), ["tasks.list", "task.diff"]);
