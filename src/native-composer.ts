@@ -25,7 +25,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   let editor: Editor | undefined, paused: HTMLTextAreaElement | null = null;
   let pausedSession: string | undefined, deferredSession: string | undefined;
   let webComposition: HTMLTextAreaElement | undefined, compositionEnded = 0;
-  let cachedAppearance: Style | undefined, mirroring = false;
+  let cachedAppearance: Style | undefined, mirroring = false, pendingWebInput: Event | undefined;
   let nativeDraft: { prompt: HTMLTextAreaElement; session: string | undefined } | undefined;
   let undoDraft: { prompt: HTMLTextAreaElement; session: string | undefined } | undefined;
   let undoRequest: { prompt: HTMLTextAreaElement; session: string | undefined; direction: Undo } | undefined;
@@ -64,14 +64,45 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   function noteNativeEdit(entry: Editor, data: Snapshot): void {
     if (entry.mirror !== data.text) undoDraft = { prompt: entry.prompt, session: entry.prompt.dataset.sessionId };
   }
-  function mirror(entry: Editor, data: Snapshot, notifySelection = false): void {
+  function sameValueWebEdit(base: string, snap: Snapshot, selected?: Editor['webSelection']): boolean {
+    return Boolean(selected?.edited && snap.text === base
+      && snap.selectionStart === snap.selectionEnd && snap.selectionStart === selected.end);
+  }
+  function hasSameValueWebEdit(entry: Editor): boolean {
+    const selected = entry.webSelection, { prompt } = entry;
+    return Boolean(selected?.edited && prompt.value === entry.mirror
+      && prompt.selectionStart === prompt.selectionEnd && prompt.selectionStart === selected.end);
+  }
+  function withPendingEdit<T extends NativeSnapshot & { composing?: boolean }>(entry: Editor, data: T): T {
+    // AppKit flushes a pending edit just before reporting navigation. Until this activation merges it,
+    // diff at the typing caret, but keep the latest selection and revision for the write.
+    const prior = entry.activation?.native;
+    if (!prior?.nativeEdit || prior.composing || data.composing || data.nativeEdit || data.rev < prior.rev
+      || data.mergeId !== prior.mergeId || data.text !== prior.text) return data;
+    const editCaret = prior.editCaret ?? (prior.selectionStart === prior.selectionEnd ? prior.selectionStart : undefined);
+    return editCaret === undefined ? data : { ...data, nativeEdit: true, editCaret };
+  }
+  function clearSelectionIfMoved(entry: Editor, data: NativeSnapshot): void {
+    // A selection-only change can arrive while the WebKit edit is waiting to rebase.
+    // AppKit's next key then belongs at its new caret, outside the original replacement.
+    if (entry.webSelection && !data.nativeEdit && data.text === entry.mirror
+      && (data.selectionStart !== entry.webSelection.start || data.selectionEnd !== entry.webSelection.end)) {
+      entry.webSelection = undefined;
+    }
+  }
+  function mirror(entry: Editor, data: NativeSnapshot, notifySelection = false): void {
     const { prompt } = entry;
     const changed = prompt.value !== data.text;
     if (entry.late !== null) {
       // The first mirror moves the textarea caret off WebKit's own: remember it for keys WebKit still delivers.
       const late = entry.late ?? { start: prompt.selectionStart, end: prompt.selectionEnd, next: prompt.selectionEnd };
-      entry.late = changed ? shiftLate(late, textEdit(prompt.value, data)) : late;
+      const selected = late.start < late.end && prompt.selectionStart === late.start && prompt.selectionEnd === late.end ? late : undefined;
+      entry.late = changed || data.nativeEdit
+        ? shiftLate(late, textEdit(prompt.value, data, selected, Boolean(data.nativeEdit)))
+        : late;
     }
+    entry.webSelection = undefined;
+    pendingWebInput = undefined;
     if (changed) value.set!.call(prompt, data.text);
     entry.mirror = prompt.value;
     if (prompt.selectionStart !== data.selectionStart || prompt.selectionEnd !== data.selectionEnd) {
@@ -90,6 +121,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   }
   function change(entry: Editor, data: Change): void {
     if (!activationMatches(entry) || !remember(data.rev)) return;
+    data = withPendingEdit(entry, data);
+    clearSelectionIfMoved(entry, data);
     entry.native = data;
     if (entry.newTask) { entry.newTask.change = data; schedule(); return; }
     if (entry.activation && !(entry.activation.rebase && data.composing)) { entry.activation.native = data; schedule(); return; }
@@ -101,7 +134,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     if (entry.forcing) { entry.pendingChange = data; return; }
     const cleared = submittedClear(entry);
     if (!cleared && entry.submission && data.text !== entry.submission.text) entry.submission = undefined;
-    const written = entry.prompt.value !== entry.mirror;
+    const webEdited = hasSameValueWebEdit(entry);
+    const written = entry.prompt.value !== entry.mirror || webEdited && (data.text !== entry.mirror || Boolean(data.nativeEdit));
     if (written && !cleared && (entry.composing || data.composing)) entry.deferredWrite = true;
     if (written && !entry.deferredWrite && !cleared) {
       // The page edited the text this change does not include yet: rebase the page edit onto it, never drop it.
@@ -116,7 +150,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     if (cleared) { entry.pendingChange = data; schedule(); }
     else if (!written) { entry.pageFirst = false; mirror(entry, data, true); }
     else if (!data.composing) {
-      const restored = mergeHandoff(entry.mirror, webSnapshot(entry.prompt, data.rev), data, editsFirst(entry));
+      const restored = mergeHandoff(entry.mirror, webSnapshot(entry.prompt, data.rev), data, editsFirst(entry), entry.webSelection,
+        webEdited, Boolean(data.nativeEdit));
       mirror(entry, restored, true);
       entry.mirror = data.text;
       if (restored.text !== data.text) {
@@ -141,7 +176,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   /** AppKit's text at Return plus the page edits it has not taken yet, each once, in typing order. */
   function submittedDraft(entry: Editor, text: string, { rev, mergeId }: Action): Snapshot {
     const current = webSnapshot(entry.prompt, rev), native = entry.native;
-    const onto = native?.rev === rev && native.text === text ? native
+    const onto: NativeSnapshot = native?.rev === rev && native.text === text ? native
       : { text, rev, selectionStart: text.length, selectionEnd: text.length };
     const first = editsFirst(entry);
     const sent = entry.activation?.sent;
@@ -150,10 +185,12 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       const accepted = mergeHandoff(sent.web, current, { ...sent.merged, rev }, first);
       return mergeHandoff(sent.merged.text, accepted, onto, first);
     }
-    return submittedClear(entry) ? onto : mergeHandoff(entry.mirror, current, onto, first || Boolean(sent?.first));
+    return submittedClear(entry) ? onto : mergeHandoff(entry.mirror, current, onto, first || Boolean(sent?.first), entry.webSelection,
+      sameValueWebEdit(entry.mirror, current, entry.webSelection), Boolean(onto.nativeEdit));
   }
   function detach(entry: Editor, yieldPopup = false): void {
     editor = undefined;
+    pendingWebInput = undefined;
     paused = entry.prompt;
     pausedSession = paused.dataset.sessionId;
     clearStalePause(host.prompt());
@@ -243,9 +280,13 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       return;
     }
     noteNativeEdit(entry, native);
+    native = withPendingEdit(entry, native);
     const sent = activation?.sent, accepted = sent && sent.id === native.mergeId;
+    const selected = accepted ? undefined : entry.webSelection;
+    const webEdited = sameValueWebEdit(base, atHide ?? web, selected);
     mirror(entry, detachMerge(accepted ? sent.web : base, native, web, atHide,
-      editsFirst(entry, activation) || (!accepted && Boolean(sent?.first)), Boolean(activation || entry.deferredWrite)));
+      editsFirst(entry, activation) || (!accepted && Boolean(sent?.first)), Boolean(activation || entry.deferredWrite),
+      selected, webEdited, Boolean(native.nativeEdit)));
   }
   function stop(): void {
     if (stopped) return;
@@ -307,6 +348,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       const entry = editor, old = value.get!.call(prompt);
       const submission = entry?.submission;
       const session = prompt.dataset.sessionId;
+      if (entry?.webSelection && text !== old) { entry.webSelection = undefined; pendingWebInput = undefined; }
       // A write that only appends to the draft (a quote, a report) is inserted text, after AppKit's unmirrored keys. Any
       // other (a restore, a replacement), or any while the takeover is open, came first (see `editsFirst`).
       if (entry?.prompt === prompt && text !== old && !(old.trim() && text.startsWith(old) && !entry.activation?.id)) entry.pageFirst = true;
@@ -382,7 +424,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       // A page edit (a key WebKit accepted before the takeover, an inserted name, a programmatic write) is based on
       // the mirror. Forcing it would erase AppKit keys typed since, so rebase it onto AppKit's text like a takeover.
       const end = entry.mirror.length;
-      const native = entry.native?.text === entry.mirror ? entry.native
+      // The mirror already includes this revision's edits. Only its live selection and revision still apply.
+      const native = entry.native?.text === entry.mirror ? { ...entry.native, nativeEdit: false, editCaret: undefined }
         : { text: entry.mirror, selectionStart: end, selectionEnd: end, rev: UNKNOWN_REV, composing: false };
       entry.activation = { session, native, rebase: true };
     }
@@ -390,7 +433,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     if (native?.composing) return;
     const web = webSnapshot(prompt, lastRev);
     const merged = native && (activation?.keepDraftSelection && !native.text ? web
-      : mergeHandoff(entry.mirror, web, native, editsFirst(entry, activation)));
+      : mergeHandoff(entry.mirror, web, native, editsFirst(entry, activation), entry.webSelection,
+        sameValueWebEdit(entry.mirror, web, entry.webSelection), Boolean(native.nativeEdit)));
     const submitted = submittedClear(entry);
     if (submitted && entry.composing) return;
     const requested = submitted ? { text: '', selectionStart: 0, selectionEnd: 0 } : merged ?? web;
@@ -439,8 +483,10 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       entry.forcing = false;
       if (!result.active || result.conflict) entry.pageFirst ||= sentFirst;
       const sentText = result.active && (sendWebText || merged)
-        ? { ...requested, rev: result.rev, mergeId: sent?.id, composing: false } : undefined;
-      const known = result.conflict ?? result.snapshot ?? sentText;
+        ? { text: requested.text, selectionStart: requested.selectionStart, selectionEnd: requested.selectionEnd, rev: result.rev, mergeId: sent?.id, composing: false } : undefined;
+      const reported = result.conflict ?? result.snapshot;
+      const snapshot = reported && withPendingEdit(entry, reported);
+      const known = snapshot ?? sentText;
       if (known && known.rev >= (entry.native?.rev ?? UNKNOWN_REV)) entry.native = known;
       const conflict = sendWebText && !activation ? result.conflict : undefined;
       const sameActivation = activationMatches(entry, activation);
@@ -486,7 +532,7 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       if (activation && entry.activation === activation) {
         const inFlight = activation.native;
         if (merged && !result.conflict) {
-          const committed = { ...merged, rev: result.rev, mergeId: sent?.id, composing: false };
+          const committed = { text: merged.text, selectionStart: merged.selectionStart, selectionEnd: merged.selectionEnd, rev: result.rev, mergeId: sent?.id, composing: false };
           const latest = inFlight && inFlight.rev > result.rev ? inFlight : committed;
           if (canMirror && prompt.value !== web.text) {
             // Page edits made during the flight meet the AppKit keys in `committed` (see `editsFirst`).
@@ -494,19 +540,24 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
             entry.mirror = committed.text;
             activation.native = latest;
           } else {
+            entry.webSelection = undefined;
+            pendingWebInput = undefined;
             entry.activation = undefined;
             entry.mirror = web.text;
             if (canMirror) change(entry, latest);
           }
         } else {
-          const latest = inFlight && inFlight.rev >= result.rev ? inFlight : result.conflict ?? result.snapshot;
+          const latest = inFlight && inFlight.rev >= result.rev ? inFlight : snapshot;
+          if (latest) clearSelectionIfMoved(entry, latest);
           activation.native = latest ?? { ...web, rev: result.rev, composing: false };
-          if (canMirror && prompt.value === entry.mirror) {
+          const sameValueEdit = Boolean(latest && hasSameValueWebEdit(entry) && (latest.text !== entry.mirror || latest.nativeEdit));
+          if (canMirror && prompt.value === entry.mirror && !sameValueEdit) {
             entry.activation = undefined;
             if (latest) change(entry, latest);
           } else if (canMirror && activation.rebase && latest?.composing) change(entry, latest);
         }
-        reconcileActivation = canMirror && (prompt.value !== entry.mirror || Boolean(merged && result.conflict));
+        reconcileActivation = canMirror && (prompt.value !== entry.mirror || Boolean(merged && result.conflict)
+          || Boolean(activation.native && hasSameValueWebEdit(entry) && (activation.native.text !== entry.mirror || activation.native.nativeEdit)));
       }
       if (!attached) return;
       if (relinquish) { hide(); return; }
@@ -591,6 +642,8 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
       const sent = entry.activation?.sent;
       if (action === 'submit' && text !== undefined) {
         const data = submittedDraft(entry, text, payload);
+        entry.webSelection = undefined;
+        pendingWebInput = undefined;
         entry.activation = undefined;
         value.set!.call(entry.prompt, data.text);
         entry.mirror = entry.prompt.value;
@@ -697,8 +750,20 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
   function relocateLateKey(event: Event): void {
     const entry = editor, input = event as InputEvent;
     if (!entry || entry.late === null || mirroring || !input.isTrusted || input.isComposing || event.target !== entry.prompt) return;
-    entry.pageFirst = true;
     const { prompt } = entry, late = entry.late;
+    if (!late && /^(insert|delete)/.test(input.inputType) && prompt.selectionStart < prompt.selectionEnd && prompt.value === entry.mirror) {
+      entry.webSelection = { start: prompt.selectionStart, end: prompt.selectionEnd };
+      pendingWebInput = input;
+    }
+    // AppKit already removed the selection this queued delete targeted. Only a
+    // subsequent delete should reach the neighboring text on either side.
+    if (late?.selectionReplaced && /^delete(Content|Word)(Backward|Forward)$/.test(input.inputType)) {
+      holdLateWindow(entry);
+      late.selectionReplaced = false;
+      event.preventDefault();
+      return;
+    }
+    entry.pageFirst = true;
     if (!prompt.dataset.nativeInput) return;
     holdLateWindow(entry);
     if (!late) return; // Nothing was mirrored yet, so WebKit's caret is still its own.
@@ -715,6 +780,15 @@ export async function installNativeComposer(host: Host, preview: boolean, ipc: I
     schedule();
   }
   document.addEventListener('beforeinput', relocateLateKey, { capture: true, signal });
+  document.addEventListener('input', event => {
+    const entry = editor, pending = pendingWebInput;
+    pendingWebInput = undefined;
+    if (mirroring || !entry?.webSelection || event.target !== entry.prompt) return;
+    if (pending) {
+      if (pending.defaultPrevented) { entry.webSelection = undefined; return; }
+      entry.webSelection.edited = true;
+    }
+  }, { capture: true, signal });
   document.addEventListener('keydown', event => {
     const prompt = host.prompt();
     if (event.defaultPrevented || !event.metaKey || event.ctrlKey || event.altKey || event.key?.toLowerCase() !== 'z'

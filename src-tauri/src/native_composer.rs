@@ -153,6 +153,9 @@ pub(crate) struct HideResult {
     pub selection_start: usize,
     pub selection_end: usize,
     pub rev: u64,
+    /// An identical replacement and a caret move can have the same text and selection.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_edit: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tab_forwarded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,6 +474,7 @@ mod macos {
                 selection_start: 11,
                 selection_end: 11,
                 rev: 5,
+                native_edit: false,
                 tab_forwarded: false,
                 merge_id: None,
             },
@@ -503,10 +507,171 @@ mod macos {
         );
     }
 
+    // Coalescing can skip revisions. Keep the origin of the current revision
+    // through every snapshot, including a final hide or a refused page write.
+    struct EditorRevision {
+        value: Cell<u64>,
+        native_edit: Cell<bool>,
+    }
+
+    impl EditorRevision {
+        fn new(rev: u64) -> Self {
+            Self { value: Cell::new(rev), native_edit: Cell::new(false) }
+        }
+
+        fn get(&self) -> u64 {
+            self.value.get()
+        }
+
+        fn advance(&self, native_edit: bool) {
+            self.value.set(self.get() + 1);
+            self.native_edit.set(native_edit);
+        }
+
+        fn snapshot(&self, text: String, length: usize, range: NSRange, merge_id: Option<u64>) -> HideResult {
+            let mut snapshot = HideResult {
+                text,
+                selection_start: range.location.min(length),
+                selection_end: range.location.saturating_add(range.length).min(length),
+                rev: self.get(),
+                native_edit: self.native_edit.get(),
+                tab_forwarded: false,
+                merge_id,
+            };
+            snapshot.normalize_line_endings();
+            snapshot
+        }
+
+        fn navigate<T>(
+            &self,
+            previous: NSRange,
+            current: NSRange,
+            pending: &RefCell<Option<T>>,
+            invalidate: impl FnOnce(T),
+            mut emit: impl FnMut(NSRange),
+        ) {
+            if previous == current {
+                return;
+            }
+            // AppKit already moved the selection. Only the new revision owns that range.
+            finish_pending_change(pending, invalidate, || emit(previous));
+            self.advance(false);
+            emit(current);
+        }
+
+        fn synced(&self, applied: bool, state: &SyncState) {
+            // Reactivation and same-text page writes can reuse the revision.
+            let selection = state.selection_start.is_some() && state.selection_end.is_some();
+            if state.activation_id.is_some() || (applied && (state.text.is_some() || selection)) {
+                self.native_edit.set(false);
+            }
+        }
+    }
+
+    #[test]
+    fn identical_replacement_and_navigation_have_distinct_snapshots() {
+        let change = |rev: &EditorRevision| Change {
+            snapshot: HideResult {
+                text: "abcd".into(),
+                selection_start: 2,
+                selection_end: 2,
+                rev: rev.get(),
+                native_edit: rev.native_edit.get(),
+                ..HideResult::default()
+            },
+            composing: false,
+        };
+        let mut expected = serde_json::json!({
+            "text": "abcd", "selectionStart": 2, "selectionEnd": 2, "rev": 2, "composing": false
+        });
+        let caret = EditorRevision::new(1);
+        caret.advance(false);
+        assert_eq!(serde_json::to_value(change(&caret)).unwrap(), expected);
+
+        let edit = EditorRevision::new(1);
+        edit.advance(true);
+        expected["nativeEdit"] = true.into();
+        assert_eq!(serde_json::to_value(change(&edit)).unwrap(), expected);
+        assert_eq!(serde_json::to_value(change(&edit).snapshot).unwrap()["nativeEdit"], true);
+    }
+
+    #[test]
+    fn coalesced_edit_origin_expires_on_navigation_page_write_or_reactivation() {
+        let state = |value| serde_json::from_value::<SyncState>(value).unwrap();
+        let geometry = state(serde_json::json!({"active": true}));
+        let page = state(serde_json::json!({"active": true, "text": "abcd"}));
+        let selection = state(serde_json::json!({"active": true, "selectionStart": 2, "selectionEnd": 2}));
+        let activation = state(serde_json::json!({"active": true, "activationId": "new"}));
+        let rev = EditorRevision::new(5);
+        assert!(!rev.native_edit.get());
+        rev.advance(true);
+        rev.advance(true);
+        rev.synced(true, &geometry);
+        rev.synced(false, &page);
+        assert_eq!(rev.get(), 7);
+        assert!(rev.native_edit.get());
+        rev.advance(false);
+        assert!(!rev.native_edit.get());
+        for (applied, sync) in [(true, &page), (true, &selection), (false, &activation)] {
+            rev.advance(true);
+            let before = rev.get();
+            rev.synced(applied, sync);
+            assert_eq!(rev.get(), before);
+            assert!(!rev.native_edit.get());
+        }
+    }
+
+    #[cfg(test)]
+    fn navigation_changes(pending: bool, current: NSRange) -> Vec<serde_json::Value> {
+        let rev = EditorRevision::new(1);
+        rev.advance(true);
+        let timer = RefCell::new(pending.then_some(()));
+        let invalidated = Cell::new(false);
+        let mut events = Vec::new();
+        rev.navigate(
+            NSRange::new(2, 0),
+            current,
+            &timer,
+            |()| invalidated.set(true),
+            |range| {
+                assert_eq!(invalidated.get(), pending);
+                events.push(serde_json::to_value(Change {
+                    snapshot: rev.snapshot("abcd".into(), 4, range, Some(9)),
+                    composing: false,
+                }).unwrap());
+            },
+        );
+        assert_eq!(timer.borrow().is_some(), pending && events.is_empty());
+        events
+    }
+
+    #[test]
+    fn left_flushes_identical_replacement_at_its_original_caret() {
+        assert_eq!(navigation_changes(true, NSRange::new(1, 0)), vec![
+            serde_json::json!({"text":"abcd","selectionStart":2,"selectionEnd":2,
+                "rev":2,"nativeEdit":true,"mergeId":9,"composing":false}),
+            serde_json::json!({"text":"abcd","selectionStart":1,"selectionEnd":1,
+                "rev":3,"mergeId":9,"composing":false}),
+        ]);
+    }
+
+    #[test]
+    fn navigation_after_timer_fired_only_emits_the_new_selection() {
+        assert_eq!(navigation_changes(false, NSRange::new(1, 1)), vec![
+            serde_json::json!({"text":"abcd","selectionStart":1,"selectionEnd":2,
+                "rev":3,"mergeId":9,"composing":false}),
+        ]);
+    }
+
+    #[test]
+    fn unchanged_selection_leaves_edit_batched() {
+        assert!(navigation_changes(true, NSRange::new(2, 0)).is_empty());
+    }
+
     struct EditorState {
         owner: WebviewWindow,
         webview: Retained<WKWebView>,
-        rev: Cell<u64>,
+        rev: EditorRevision,
         active: Cell<bool>,
         syncing: Cell<bool>,
         composing: Cell<bool>,
@@ -585,7 +750,7 @@ mod macos {
                 unsafe { msg_send![super(self), didChangeText] }
                 let state = self.ivars();
                 if !state.syncing.get() && state.active.get() {
-                    self.revise();
+                    state.rev.advance(true);
                     let composing = self.hasMarkedText();
                     let changed = state.composing.replace(composing) != composing;
                     if composing || changed {
@@ -737,7 +902,7 @@ mod macos {
             let this = Self::alloc(mtm).set_ivars(EditorState {
                 owner,
                 webview,
-                rev: Cell::new(rev),
+                rev: EditorRevision::new(rev),
                 active: Cell::new(false),
                 syncing: Cell::new(false),
                 composing: Cell::new(false),
@@ -839,26 +1004,13 @@ mod macos {
                 })
         }
 
-        fn revise(&self) -> u64 {
-            let rev = self.ivars().rev.get() + 1;
-            self.ivars().rev.set(rev);
-            rev
+        fn snapshot(&self) -> HideResult {
+            self.snapshot_at(self.selectedRange())
         }
 
-        fn snapshot(&self) -> HideResult {
+        fn snapshot_at(&self, range: NSRange) -> HideResult {
             let text = self.string();
-            let length = text.length();
-            let range = self.selectedRange();
-            let mut snapshot = HideResult {
-                text: text.to_string(),
-                selection_start: range.location.min(length),
-                selection_end: range.location.saturating_add(range.length).min(length),
-                rev: self.ivars().rev.get(),
-                tab_forwarded: false,
-                merge_id: self.ivars().merge_id.get(),
-            };
-            snapshot.normalize_line_endings();
-            snapshot
+            self.ivars().rev.snapshot(text.to_string(), text.length(), range, self.ivars().merge_id.get())
         }
 
         fn emit(&self, name: &str, payload: impl Serialize + Clone) {
@@ -871,17 +1023,21 @@ mod macos {
                 return;
             }
             self.flush_pending_change();
-            self.revise();
+            self.ivars().rev.advance(false);
             self.emit_change();
         }
 
         fn emit_change(&self) {
+            self.emit_change_at(self.selectedRange());
+        }
+
+        fn emit_change_at(&self, range: NSRange) {
             let composing = self.hasMarkedText();
             self.ivars().composing.set(composing);
             self.emit(
                 "native-composer-change",
                 Change {
-                    snapshot: self.snapshot(),
+                    snapshot: self.snapshot_at(range),
                     composing,
                 },
             );
@@ -916,8 +1072,15 @@ mod macos {
 
         fn selection_changed(&self, previous: NSRange, rev: u64) {
             // A text edit moves the caret too. Its deferred snapshot already includes the selection.
-            if self.ivars().rev.get() == rev && self.selectedRange() != previous {
-                self.change_now();
+            let state = self.ivars();
+            if state.rev.get() == rev && !state.syncing.get() && state.active.get() {
+                state.rev.navigate(
+                    previous,
+                    self.selectedRange(),
+                    &state.change_timer,
+                    |timer| timer.invalidate(),
+                    |range| self.emit_change_at(range),
+                );
             }
         }
 
@@ -1082,7 +1245,7 @@ mod macos {
         fn replace_text(&self, text: &NSString) {
             self.setString(text);
             self.reset_undo();
-            self.revise();
+            self.ivars().rev.advance(false);
             self.ivars().placeholder_drawn.set(false);
             self.setNeedsDisplay(true);
         }
@@ -2119,6 +2282,7 @@ mod macos {
         let reconciled =
             reconcile_submitted_clear(&mut state, before, editor.hasMarkedText(), || editor.snapshot());
         let applied = editor.sync_text(&state);
+        editor.ivars().rev.synced(applied, &state);
         let merge_id = &editor.ivars().merge_id;
         merge_id.set(applied_merge_id(merge_id.get(), applied, &state));
         if state.reset_undo && !editor.hasMarkedText() {
@@ -2127,7 +2291,7 @@ mod macos {
         if reconciled && editor.ivars().rev.get() == before {
             // Changes emitted before reconciliation still describe the submitted draft.
             editor.reset_undo();
-            editor.revise();
+            editor.ivars().rev.advance(false);
         }
         editor.ivars().syncing.set(false);
         let conflict = (state.text.is_some() && !applied).then(|| Change {

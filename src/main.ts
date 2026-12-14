@@ -5784,14 +5784,23 @@ async function startHubTask({ projectId, prompt, title, link, send: start }: { p
   // Keep creation, linking and sending together so the next action cannot take over this draft.
   await pressCreation({ key: JSON.stringify(['github', projectId, prompt, title, link, start]), action: 'new-task', work: async () => {
     await github.status(projectId);
-    const task = await startTask(projectId) ? openedDraft(projectId) : undefined;
-    if (!task) return false;
-    const replace = (next: Session) => { const index = state.sessions.findIndex(item => item.id === next.id); if (index >= 0) state.sessions[index] = next; };
-    if (link) replace(await call<Session>('set_task_link', { sessionId: task.id, kind: link.kind, link }));
-    if (title) { await call('update_session', { sessionId: task.id, title }); const current = taskOf(task.id); if (current) current.title = title; }
-    renderNavigation(); renderHeader();
-    const field = promptField();
-    if (!field || field.dataset.sessionId !== task.id || !voiceDictation.prepareSubmit()) return false;
+    // The placeholder keeps its textarea when creation settles. Even an edit back to empty
+    // or an IME composition without committed text cancels the prefill and automatic send.
+    const edited = new WeakSet<EventTarget>(), watch = new AbortController();
+    const noteEdit = (event: Event) => { if (event.target) edited.add(event.target); };
+    for (const name of ['input', 'compositionstart']) $('#composer-area').addEventListener(name, noteEdit, { signal: watch.signal });
+    let field: HTMLTextAreaElement | null;
+    try {
+      const task = await startTask(projectId) ? openedDraft(projectId) : undefined;
+      if (!task) return false;
+      field = promptField();
+      const replace = (next: Session) => { const index = state.sessions.findIndex(item => item.id === next.id); if (index >= 0) state.sessions[index] = next; };
+      if (link) replace(await call<Session>('set_task_link', { sessionId: task.id, kind: link.kind, link }));
+      if (title) { await call('update_session', { sessionId: task.id, title }); const current = taskOf(task.id); if (current) current.title = title; }
+      renderNavigation(); renderHeader();
+      if (!field || field !== promptField() || field.dataset.sessionId !== task.id || openedDraft(projectId)?.id !== task.id
+        || edited.has(field) || field.value || draftKept(task.id) || !voiceDictation.prepareSubmit()) return false;
+    } finally { watch.abort(); }
     field.value = prompt;
     field.dispatchEvent(new Event('input', { bubbles: true }));
     field.focus();

@@ -188,8 +188,9 @@ test('a window losing focus never parks the prompt, empty or not, nor fires its 
 test('an Option-modified printable or dead key restores an idle prompt', async ({ page }) => {
   await page.clock.install();
   const field = await openComposer(page);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
   for (const key of ['é', 'Dead']) {
-    await page.clock.fastForward(2_300);
+    await page.clock.runFor(2_300);
     expect(await parked(field)).toEqual({ focused: false, ready: '1' });
     await page.evaluate(key => document.body.dispatchEvent(new KeyboardEvent('keydown', { key, altKey: true, bubbles: true, cancelable: true })), key);
     await expect(field).toBeFocused();
