@@ -166,7 +166,14 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
     else anchor.setAttribute('aria-expanded', originalExpanded);
     if (originalControls === null) anchor.removeAttribute('aria-controls');
     else anchor.setAttribute('aria-controls', originalControls);
-    if (restoreFocus) (anchor.isConnected ? anchor : anchorId ? document.getElementById(anchorId) : null)?.focus({ preventScroll: true });
+    if (restoreFocus) {
+      const trigger = anchor.isConnected ? anchor : anchorId ? document.getElementById(anchorId) : null;
+      trigger?.focus({ preventScroll: true });
+      // Clearing aria-expanded hides More if the row moved away from the pointer.
+      if (trigger?.matches('.task-more') && document.activeElement !== trigger) {
+        trigger.closest('.task-row')?.querySelector<HTMLElement>('.task-item')?.focus({ preventScroll: true });
+      }
+    }
     hidePopover(panel);
     onClose();
   }
@@ -178,7 +185,9 @@ export function openChoiceMenu(options: ChoiceMenuOptions): () => void {
     const leftEdge = (viewport?.offsetLeft ?? 0) + 12, topEdge = (viewport?.offsetTop ?? 0) + 12;
     const width = Math.max(0, (viewport?.width ?? innerWidth) - 24);
     const height = Math.max(0, (viewport?.height ?? innerHeight) - 24);
-    const rect = options.point ? new DOMRect(options.point.x, options.point.y, 0, 0) : anchor.getBoundingClientRect();
+    // A sidebar refresh can move the same More button into a new row.
+    const row = anchor.matches('.task-more') && anchor.closest('.task-row');
+    const rect = options.point ? new DOMRect(options.point.x, options.point.y, 0, 0) : (row || anchor).getBoundingClientRect();
     panel.style.position = 'fixed';
     // One-line rows need room for a label and its detail: 280px unless the caller sizes it.
     panel.style.width = `${Math.min(340, options.width ?? Math.max(280, rect.width), width)}px`;

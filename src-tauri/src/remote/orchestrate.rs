@@ -59,7 +59,7 @@ fn deadline(name: &str) -> Duration {
     }
 }
 
-fn catalog() -> &'static [Value] {
+pub(crate) fn catalog() -> &'static [Value] {
     static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let machine = json!({"type":"string","maxLength":200,"description":"Computer id or name from machine_list (case-insensitive)."});

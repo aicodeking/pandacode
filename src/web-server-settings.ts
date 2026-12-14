@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /* Settings → Connections → Remote access → Web access: serve this live PandaCode session to a browser on a
  * chosen port and bind address. The server binds to 127.0.0.1 by default, optional trusted host names let a
  * named address (a Tailscale MagicDNS name) reach it, and every link carries a secret access token. */
@@ -502,10 +503,7 @@ export function mountWebServerSettings(root: HTMLElement, host: WebServerHost): 
     const copied = () => host.notify('Session link copied');
     const failed = () => (host.notifyError ?? host.notify)('Couldn’t copy the link; use Open instead');
     const fallback = () => { if (copyWithSelection(link)) copied(); else failed(); };
-    // Plain HTTP on a LAN or Tailscale address is not a secure context, so navigator.clipboard is missing there.
-    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-    if (typeof clipboard?.writeText !== 'function') { fallback(); return; }
-    try { void clipboard.writeText(link).then(copied, fallback); } catch { fallback(); }
+    void copyToClipboard(link).then(copied, fallback);
   }
   /** The pre-Clipboard-API copy: a hidden read-only textarea, selected and copied, then removed. */
   function copyWithSelection(text: string): boolean {

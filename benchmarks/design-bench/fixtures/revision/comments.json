@@ -1,0 +1,58 @@
+[
+  {
+    "id": "c1",
+    "artboard": "overview.html",
+    "selector": "#daily-title",
+    "bbox": {
+      "x": 24,
+      "y": 24,
+      "width": 342,
+      "height": 42
+    },
+    "text": "Change only the heading text to \"Your quiet morning\".",
+    "status": "open",
+    "createdAt": 1700000000000
+  },
+  {
+    "id": "c2",
+    "artboard": "overview.html",
+    "selector": "#complete",
+    "bbox": {
+      "x": 24,
+      "y": 210,
+      "width": 342,
+      "height": 32
+    },
+    "text": "Increase this button height to exactly 48px. Keep its width and placement.",
+    "status": "open",
+    "createdAt": 1700000000000
+  },
+  {
+    "id": "c3",
+    "artboard": "details.html",
+    "selector": "#reflection-note",
+    "bbox": {
+      "x": 24,
+      "y": 100,
+      "width": 342,
+      "height": 30
+    },
+    "text": "Set the note text color to #404040 so it is readable on the white surface.",
+    "status": "open",
+    "createdAt": 1700000000000
+  },
+  {
+    "id": "c4",
+    "artboard": "details.html",
+    "selector": "#back",
+    "bbox": {
+      "x": 24,
+      "y": 210,
+      "width": 342,
+      "height": 48
+    },
+    "text": "Change only the button label to \"Back to today\".",
+    "status": "open",
+    "createdAt": 1700000000000
+  }
+]

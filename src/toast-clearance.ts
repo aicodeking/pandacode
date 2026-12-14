@@ -3,8 +3,8 @@
  * or the action dock. It sits in the conversation pane instead: its right edge 16px inside the
  * pane (or 8px left of an inspector drawn over the pane, or of the dock when it would reach it), its
  * bottom 8px above the composer, or 16px above the pane's bottom when there is no composer. It
- * may cover the transcript, which then gets as much room at its end (`--toast-room` on the
- * transcript, an end spacer in turn-card.css), so its last message can scroll clear of the
+ * may cover the transcript, which then gets as much room at its end (the real tail spacer
+ * in turn-card.css), so its last message can scroll clear of the
  * toast; a transcript at its bottom stays there. The place is set through `--toast-right`,
  * `--toast-lift` and `--toast-max` (read by `.toast.toast-dismissible` in design-system.css), at
  * once, never animated (layout never animates). In the board and GitHub views (no composer) it
@@ -16,6 +16,43 @@
  * the same way (`data-crowded`) and is back, unannounced, once there is room or the drawer closes.
  * Ordinary toasts keep their corner because they leave by themselves. */
 import { hasFollowOwner, isFollowingTranscript } from './transcript-scroll';
+
+/** Clearance belongs to a leaf element: changing it must not invalidate inherited styles throughout the transcript. */
+type TranscriptRoom = 'tail' | 'toast' | 'notice';
+const transcriptTails = new WeakMap<HTMLElement, { element: HTMLElement; tail: number; toast: number; notice: number; onClearance: Set<(clearance: number) => void> }>();
+function transcriptTail(scroller: HTMLElement) {
+  let tail = transcriptTails.get(scroller);
+  if (!tail) {
+    const element = document.createElement('div');
+    element.className = 'transcript-tail-spacer';
+    element.setAttribute('aria-hidden', 'true');
+    tail = { element, tail: 0, toast: 0, notice: 0, onClearance: new Set() };
+    transcriptTails.set(scroller, tail);
+  }
+  return tail;
+}
+/** Reuses the same spacer after a redraw; it is outside the window's tracked rows, so trimming leaves it alone. */
+export function transcriptTailSpacer(scroller: HTMLElement): HTMLElement {
+  const { element } = transcriptTail(scroller);
+  if (scroller.lastElementChild !== element) scroller.append(element);
+  return element;
+}
+export function transcriptRoom(scroller: HTMLElement, part: TranscriptRoom): number { return transcriptTail(scroller)[part]; }
+export function onTranscriptClearanceChange(scroller: HTMLElement, listener: (clearance: number) => void): () => void {
+  const { onClearance } = transcriptTail(scroller);
+  onClearance.add(listener);
+  return () => { onClearance.delete(listener); };
+}
+export function setTranscriptRoom(scroller: HTMLElement, part: TranscriptRoom, px: number): void {
+  const tail = transcriptTail(scroller), next = Math.max(0, Math.round(px));
+  if (tail[part] === next) return;
+  tail[part] = next;
+  transcriptTailSpacer(scroller).style.height = `${tail.tail + tail.toast + tail.notice}px`;
+  if (part !== 'tail') {
+    const clearance = tail.toast + tail.notice;
+    for (const listener of tail.onClearance) listener(clearance);
+  }
+}
 
 /** MIN_WIDTH: the narrowest the notice is drawn, starting GAP inside the pane. */
 const GAP = 8, INSET = 16, MIN_WIDTH = 180;
@@ -39,9 +76,12 @@ const visible = (element: Element | null): Rect | undefined => {
  *  being near the end: a reader scrolling up from the bottom is a pixel or two away from it for a frame. */
 export function makeRoom(transcript: HTMLElement | null, room: number): void {
   const value = room > 0 ? `${Math.round(room)}px` : '';
-  if (!transcript || transcript.style.getPropertyValue(ROOM) === value) return;
+  if (!transcript) return;
+  const isTranscript = transcript.id === 'transcript';
+  if (isTranscript ? transcriptRoom(transcript, 'notice') === Math.max(0, Math.round(room)) : transcript.style.getPropertyValue(ROOM) === value) return;
   const atBottom = hasFollowOwner(transcript) ? isFollowingTranscript(transcript) : transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 2;
-  if (value) transcript.style.setProperty(ROOM, value); else transcript.style.removeProperty(ROOM);
+  if (isTranscript) setTranscriptRoom(transcript, 'notice', room);
+  else if (value) transcript.style.setProperty(ROOM, value); else transcript.style.removeProperty(ROOM);
   if (atBottom) transcript.scrollTop = transcript.scrollHeight;
 }
 

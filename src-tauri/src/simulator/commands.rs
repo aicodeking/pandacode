@@ -14,6 +14,55 @@ pub async fn simulator_status(app: AppHandle) -> Result<Status> {
     crate::blocking(move || Ok(app.state::<Simulators>().status())).await
 }
 
+/// Installs AXe through Homebrew, then answers the panel's usual status.
+#[tauri::command]
+pub async fn simulator_axe_install(app: AppHandle) -> Result<Status> {
+    crate::blocking(move || {
+        install_axe()?;
+        Ok(app.state::<Simulators>().status())
+    })
+    .await
+}
+
+#[cfg(target_os = "macos")]
+fn install_axe() -> Result<()> {
+    use crate::workspace::{checked, run_process};
+    use std::sync::Mutex;
+
+    static INSTALLING: Mutex<()> = Mutex::new(());
+    let _installing = INSTALLING.try_lock().map_err(|_| "AXe is already being installed.")?;
+    if super::axe_path().is_some() {
+        return Ok(());
+    }
+    let brew = crate::providers::tool_path("brew").ok_or_else(|| {
+        format!("Homebrew is needed to install AXe. Install Homebrew from brew.sh, or run `{}` another way.", super::AXE_INSTALL)
+    })?;
+    let mut command = std::process::Command::new(brew);
+    command
+        .args(["install", "cameroncooke/axe/axe"])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("NONINTERACTIVE", "1");
+    checked(run_process(command, "Homebrew", super::OUTPUT_LIMIT, Duration::from_secs(600))?)
+        .map_err(|error| format!("Could not install AXe: {}", error.lines().last().unwrap_or(&error)))?;
+    if super::axe_path().is_none() {
+        return Err("Homebrew finished, but AXe was not found afterwards. Check that its bin folder is on PATH.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_axe() -> Result<()> {
+    Err("AXe installation is supported only on macOS.".into())
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[test]
+fn axe_install_is_unsupported_outside_macos() {
+    assert_eq!(install_axe().unwrap_err(), "AXe installation is supported only on macOS.");
+}
+
 #[tauri::command]
 pub async fn simulator_select(app: AppHandle, udid: Option<String>) -> Result<Status> {
     crate::blocking(move || {

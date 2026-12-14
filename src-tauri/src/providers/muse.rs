@@ -8,8 +8,25 @@ use super::*;
 pub(super) const SIGN_IN: &str =
     "Muse Code is not signed in. Run `muse login` in a terminal, then send again.";
 
+/// Shown instead of [`SIGN_IN`] when Muse's stderr says the macOS Keychain timed out
+/// while reading the saved login: the login is still saved, so retrying the turn is
+/// the fix and running `muse login` again changes nothing.
+pub(super) const KEYCHAIN_RETRY: &str =
+    "Muse Code couldn't read your saved login because the macOS Keychain didn't answer. Your login is still saved; send this turn again.";
+
 /// Longest Muse auth reason kept next to the sign-in hint.
 const AUTH_REASON_LIMIT: usize = 400;
+
+/// Muse reports a Keychain read timeout only on stderr, never in its `authRequired`
+/// message, so the caller promotes it into the shown reason. Bounded like any other
+/// Muse auth reason; `None` keeps the genuine not-logged-in wording.
+pub(super) fn keychain_timeout(diagnostic: &str) -> Option<String> {
+    diagnostic
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("Keychain didn't answer within"))
+        .map(|line| limited(line, AUTH_REASON_LIMIT))
+}
 
 // Lifecycle request IDs. Steers, decisions and answers use IDs from `FIRST_COMMAND`.
 const INITIALIZE: u64 = 1;
@@ -122,6 +139,8 @@ pub(super) fn parse_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
             .filter(|effort| efforts.iter().any(|option| option.id == *effort))
             .map(str::to_owned);
         models.push(ModelInfo {
+            local: None,
+            max_output_tokens: None,
             speed_tiers: Vec::new(),
             name: model_text(entry["displayLabel"].as_str(), id, 160),
             description: model_text(entry["description"].as_str(), "", 200),
@@ -435,6 +454,9 @@ impl Protocol {
                         self.muse.session_mcp = Some(json!({"mcpServers":servers}));
                     } else if self.mcp_server.is_some() && self.mcp_required {
                         return Err("This Muse Code version cannot attach PandaCode's agent tools. Update Muse Code and retry.".into());
+                    } else {
+                        self.mcp_server = None;
+                        self.mcp_tool_names.clear();
                     }
                 }
                 // The live catalog is read on this same host before the session
@@ -736,6 +758,18 @@ impl Protocol {
             }
         }
         let subject = &params["subject"];
+        if self.config.mode == "plan"
+            && subject.get("command").is_none_or(Value::is_null)
+            && subject.get("path").is_none_or(Value::is_null)
+            && self
+                .verified_host_tool_name(field(params, "toolName"))
+                .is_some_and(|tool| acp::is_plan_delegated_host_tool(&tool))
+        {
+            if let Some(decision) = self.muse_decide(&value, true) {
+                step.write.push(decision);
+                return Ok(());
+            }
+        }
         let label = subject["command"]
             .as_str()
             .map(|command| format!("Run `{command}`"))
@@ -1206,6 +1240,27 @@ mod tests {
         let step = p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"failed","error":{"kind":"modelError","message":"quota","retryable":false,"quota":{"limitKind":"tierLimit","resetsAtMs":1792739112000_i64}}}))).unwrap();
         assert_eq!(step.events[0].kind, "limited");
         assert_eq!(step.failure.as_deref(), Some("quota"));
+    }
+
+    #[test]
+    fn keychain_timeout_promotes_to_its_own_retry_reason() {
+        // Issue #667: the Keychain sentence only ever appears on Muse's stderr.
+        let stderr = "muse serve: exit reason recorded: stdin_closed\nmacOS Keychain didn't answer within 5 seconds, so Muse Code couldn't read your saved meta login. Your login is still saved; try again.";
+        let reason = keychain_timeout(stderr).unwrap();
+        assert_eq!(reason, "macOS Keychain didn't answer within 5 seconds, so Muse Code couldn't read your saved meta login. Your login is still saved; try again.");
+        let shown = format!("{KEYCHAIN_RETRY}\nMuse Code said: {reason}");
+        assert!(shown.contains("Your login is still saved"));
+        assert!(shown.contains("send this turn again"));
+        assert!(!shown.contains("muse login"));
+        // A genuine not-logged-in stderr keeps the sign-in wording.
+        assert_eq!(keychain_timeout("muse: not logged in\n"), None);
+    }
+
+    #[test]
+    fn keychain_reason_is_bounded_like_other_auth_reasons() {
+        let long = format!("macOS Keychain didn't answer within 5 seconds. {}", "detail ".repeat(200));
+        let reason = keychain_timeout(&long).unwrap();
+        assert!(reason.chars().count() <= AUTH_REASON_LIMIT);
     }
 
     #[test]
@@ -1731,6 +1786,132 @@ mod tests {
         p.receive(frame("item/completed", json!({"item":{"itemId":"e","kind":"userMessage","turnId":TURN_ID,"revision":1,"status":"completed","text":"x","commandId":command,"steered":true}}))).unwrap();
         assert!(!p.receive(frame("turn/completed", json!({"turnId":TURN_ID,"terminal":"completed"}))).unwrap().done);
         assert!(p.receive(json!({"jsonrpc":"2.0","id":steer["id"],"result":{"commandId":command,"status":"accepted","turnId":TURN_ID}})).unwrap().done);
+    }
+
+    #[test]
+    fn plan_mode_delegates_verified_host_tools_and_blocks_spoofs() {
+        let server_name = "pandacode_architect_0123456789abcdef";
+        let (mut p, _) = started("plan", "default", false);
+        p.mcp_server = Some(json!({
+            "type": "http",
+            "name": server_name,
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer t"}]
+        }));
+        p.mcp_tool_names.insert("pandacode_design_write".into());
+        p.mcp_tool_names.insert("pandacode_dispatch_workers".into());
+        p.mcp_tool_names.insert("pandacode_read_moodboard".into());
+        p.mcp_tool_names.insert("pandacode_schedule_wakeup".into());
+
+        let make_req = |id: u64, tool_name: &str, subject: Value, choices: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "approval/request",
+                "params": {
+                    "sessionId": SESSION_ID,
+                    "approvalId": format!("appr-{id}"),
+                    "turnId": TURN_ID,
+                    "taskId": format!("task-{id}"),
+                    "itemId": format!("item-{id}"),
+                    "toolCallId": format!("call-{id}"),
+                    "toolName": tool_name,
+                    "rawArgs": "{}",
+                    "subject": subject,
+                    "currentRequirementId": {"approvalId": format!("appr-{id}"), "sourceIndex": 0},
+                    "availableChoices": choices,
+                    "protectedWrite": false,
+                    "judgeEscalated": false
+                }
+            })
+        };
+        let once_choices = json!([
+            {"choiceId": "allow_once", "label": "Allow once", "decision": "approved", "scope": "once"},
+            {"choiceId": "abort", "label": "Reject", "decision": "abort", "scope": "once"}
+        ]);
+
+        // (a) Registered Design, Team, and moodboard host tools with non-shell/non-file subject delegate cleanly.
+        for (idx, tool_name) in [
+            format!("mcp__{server_name}__pandacode_design_write"),
+            format!("{server_name}__pandacode_dispatch_workers"),
+            format!("mcp__{server_name}__pandacode_read_moodboard"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_req(
+                    10 + idx as u64,
+                    tool_name,
+                    json!({"kind": "mcp"}),
+                    once_choices.clone(),
+                ))
+                .unwrap();
+            assert_eq!(step.write.len(), 2, "muse must ack and decide for {tool_name}");
+            assert_eq!(step.write[0]["id"], 10 + idx as u64);
+            assert_eq!(step.write[1]["method"], "approval/decide");
+            assert_eq!(step.write[1]["params"]["choiceId"], "allow_once");
+            assert!(step.events.is_empty(), "delegated {tool_name} must not emit generic approval");
+        }
+
+        // (b) Lasting-only choice is never auto-approved.
+        let lasting_choices = json!([
+            {"choiceId": "allow_rule", "label": "Always allow", "decision": "approvedPolicyAmendment", "scope": "localPersistent"}
+        ]);
+        let lasting = p
+            .receive(make_req(
+                30,
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                json!({"kind": "mcp"}),
+                lasting_choices,
+            ))
+            .unwrap();
+        assert_eq!(lasting.write.len(), 1, "lasting-only must only ack, not decide");
+        assert!(lasting.events.iter().any(|e| e.kind == "approval"));
+
+        // (c) Shell/file subjects, mutating/unregistered/wrong-server/spoofed/single-underscore tools are NOT auto-approved.
+        for (idx, (tool_name, subject)) in [
+            ("bash".to_string(), json!({"kind": "shell", "command": "rm -rf /"})),
+            ("write_file".to_string(), json!({"kind": "file", "path": "src/main.rs"})),
+            (format!("mcp__{server_name}__pandacode_design_write"), json!({"kind": "shell", "command": "ls"})),
+            (format!("mcp__{server_name}__pandacode_design_write"), json!({"kind": "file", "path": "src/main.rs"})),
+            (format!("{server_name}_pandacode_design_write"), json!({"kind": "mcp"})),
+            ("mcp__pandacode_architect__pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            ("mcp__evil__pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            ("pandacode_design_write".to_string(), json!({"kind": "mcp"})),
+            (format!("mcp__{server_name}__pandacode_design_patch"), json!({"kind": "mcp"})),
+            (format!("mcp__{server_name}__pandacode_schedule_wakeup"), json!({"kind": "mcp"})),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = p
+                .receive(make_req(
+                    50 + idx as u64,
+                    tool_name,
+                    subject.clone(),
+                    once_choices.clone(),
+                ))
+                .unwrap();
+            assert_eq!(step.write.len(), 1, "muse must NOT auto-decide {tool_name} ({subject})");
+            assert!(
+                step.events.iter().any(|e| e.kind == "approval"),
+                "muse must emit approval for {tool_name} ({subject})"
+            );
+        }
+
+        // (d) Unattached server (`mcp_server = None`) never auto-approves.
+        p.mcp_server = None;
+        let detached = p
+            .receive(make_req(
+                90,
+                &format!("mcp__{server_name}__pandacode_design_write"),
+                json!({"kind": "mcp"}),
+                once_choices,
+            ))
+            .unwrap();
+        assert_eq!(detached.write.len(), 1);
+        assert!(detached.events.iter().any(|e| e.kind == "approval"));
     }
 
     #[test]

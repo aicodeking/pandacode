@@ -12,6 +12,7 @@ img,svg,video,canvas{max-width:100%}
 /* Inline code, samp and tt are 0.9em of their parent with inherited leading; only pre defaults to the mono size. */
 :where(code,samp,tt){font-size:var(--code-inline-size);line-height:inherit;letter-spacing:var(--tracking-none)}
 pre{font-size:var(--mono-size);line-height:var(--leading-code)}
+pre:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 :where(pre :is(code,samp,tt)){font-size:inherit;line-height:inherit}
 td,th{text-align:start}
 :where(thead th:not([scope="row" i],[scope="rowgroup" i]),th:is([scope="col" i],[scope="colgroup" i])){font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading);letter-spacing:var(--tracking-none)}

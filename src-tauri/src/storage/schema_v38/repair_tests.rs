@@ -5,6 +5,17 @@ use super::super::*;
 use super::tests::{current_database, schema_38_index_names, v38_counts, TempDir, BOT_INDEXES, HEALTHY};
 use super::*;
 
+#[test]
+fn repair_restores_projects_before_adding_its_display_name() {
+    let (_directory, path) = current_database("missing-projects");
+    let mut db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE projects;").unwrap();
+
+    repair_v38_objects(&mut db, SCHEMA_VERSION).unwrap();
+    assert!(project_display_name_present(&db).unwrap());
+    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
+}
+
 /// A file database with one running task holding running tool and subagent rows that no
 /// tracker knows about: its triggers and tables are dropped and `user_version` is set.
 fn database_without_trackers(version: i64) -> (TempDir, std::path::PathBuf, String) {

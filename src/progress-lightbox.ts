@@ -2,6 +2,7 @@ import { escape, icon } from './dom';
 import { legend, linkMarks } from './progress-marks';
 import { lazyThumbs } from './progress-media';
 import { play, still } from './progress-motion';
+import { releaseOnEnd } from './motion';
 import type { Snapshot } from './progress-pip';
 
 /* The large view of one iteration: a modal <dialog> with the annotated image (numbered
@@ -68,9 +69,15 @@ export function openLightbox(host: LightboxHost): Lightbox {
     dialog.classList.add('is-closing');
     observer.disconnect();
     stageObserver.disconnect();
-    const done = () => { dialog.close(); dialog.remove(); host.closed(); };
+    let backdrop: Animation | undefined;
+    // The exit fills hold the closing frame until the dialog is gone; then they are dropped (WebKit otherwise keeps them
+    // and the dialog alive).
+    const done = () => {
+      dialog.close(); dialog.remove(); host.closed();
+      for (const animation of [exit, backdrop]) if (animation) { releaseOnEnd(animation); animation.cancel(); }
+    };
     const exit = play(q('.pp-lb-plate'), [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(.97) translateY(6px)' }], 200, { fill: 'forwards', easing: 'cubic-bezier(.4,0,1,1)' });
-    if (!still()) try { dialog.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'forwards', pseudoElement: '::backdrop' }); } catch { /* no ::backdrop animation here */ }
+    if (!still()) try { backdrop = dialog.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'forwards', pseudoElement: '::backdrop' }); } catch { /* no ::backdrop animation here */ }
     if (exit) exit.finished.then(done, done); else done();
   }
 

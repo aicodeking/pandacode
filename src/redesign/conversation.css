@@ -2,56 +2,133 @@
  * Selectors are scoped under .conversation-pane so they win over the component sheets (worktrees.css,
  * model-picker.css, wallpapers.css) that load later or carry more specificity. */
 
-/* ---------- Composer (the reference's left column): an outer card holding the input's inner card and a tray ---------- */
-.conversation-pane .composer-area .composer{display:flex;flex-direction:column;gap:4px;padding:var(--ds-card-pad);border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out}
-.workspace .conversation-pane .composer-area .composer:focus-within,.workspace[data-scene] .conversation-pane .composer-area .composer:focus-within{border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
-.workspace[data-scene] .conversation-pane .composer-area .composer{border-color:var(--ds-border);background:var(--ds-card)}
-/* The input is the nested card: its own hairline, the inner fill and a soft shadow. Typing strengthens its hairline. */
-.composer-input{display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out,box-shadow var(--ds-ease-out) ease-out}
-/* Typing strengthens the hairline; the --focus ring (hairline plus 1px outside) needs the keyboard, because text fields match :focus-visible however they got focus. */
-.conversation-pane .composer-area .composer-input:has(#prompt:focus){border-color:var(--ds-border-strong);transition-duration:var(--ds-ease-in)}
-:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt:focus-visible){border-color:var(--focus);box-shadow:0 0 0 1px var(--focus),var(--ds-shadow-card)}
+/* ---------- Composer: one sheet. Resolve the card tint against the page for AppKit's opaque text surface.
+ * The sky supplies its glass on the outer card only; streaming and solid surfaces supply the page fill. */
+.workspace .conversation-pane .composer-area .composer{display:flex;flex-direction:column;gap:4px;padding:var(--ds-card-pad);border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background-color:var(--composer-fill,color-mix(in srgb,var(--text) var(--composer-tint,3%),var(--bg)));box-shadow:var(--ds-shadow-card);transition:border-color var(--ds-ease-out) ease-out}
+html[data-theme="dark"] .conversation-pane .composer{--composer-tint:2%}
+.workspace .conversation-pane .composer-area :is(.composer,.composer-box):is(:focus-within,.is-idle-parked:where(:has(#prompt[data-caret-park="idle"])),:has(:where(#prompt.is-idle-parked[data-caret-park="idle"]))),
+.workspace[data-scene] .conversation-pane .composer-area :is(.composer,.composer-box):is(:focus-within,.is-idle-parked:where(:has(#prompt[data-caret-park="idle"])),:has(:where(#prompt.is-idle-parked[data-caret-park="idle"]))){border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
+.workspace[data-scene] .conversation-pane .composer-area .composer{border-color:var(--ds-border)}
+/* Keep both 1px edges in layout: the parked launch field and the adopted prompt share this origin. */
+.conversation-pane .composer-input{display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid transparent;border-radius:var(--ds-inner-radius);background-color:inherit;box-shadow:none;transition:border-color var(--ds-ease-out) ease-out}
+.workspace[data-scene="sky"] .conversation-pane .composer-input{background-color:var(--bg)}
+/* Text fields also match :focus-visible after a click. Only keyboard navigation adds the ring. */
+:root:not([data-streaming]) #composer:has(#prompt:is(:focus,[data-caret-park="idle"],[data-native-input="1"])){border-color:var(--ds-border-strong)}
+.conversation-pane .composer-area .composer-input:has(#prompt:is(:focus,[data-caret-park="idle"],[data-native-input="1"])){border-color:transparent;transition-duration:var(--ds-ease-in)}
+:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt:is(:focus-visible,[data-caret-park="idle"],[data-native-input="1"])){border-color:var(--focus);outline:2px solid var(--focus);outline-offset:-1px;box-shadow:none}
+.workspace .conversation-pane .composer-area :is(.composer,.composer-box,.composer-input):has(:where(#prompt[data-caret-park="idle"])){transition:none}
 .conversation-pane .composer-input textarea{flex:1;min-width:0;min-height:60px;padding:16px 0 6px 16px}
-.conversation-pane .composer-input textarea::placeholder{color:var(--faint)}
+.conversation-pane .composer-input textarea::placeholder{color:var(--muted)}
+/* No `contain` on the input row or the prompt: WebKit already makes the textarea's inner editor a relayout boundary, layout
+ * containment without size containment is not one, and paint containment clips, which composites the clipping element (its
+ * own backing store) as soon as anything inside it is composited. */
 /* Empty holders take no flex gap, so nothing sits between the box's edge and the input. */
 .composer>:is(.attachments,.browser-context-attachments):empty{display:none}
+/* Constrain the flex parent so the grid gets a definite height when it shrinks.
+ * A max-height on the grid alone leaves auto tracks at their intrinsic sizes.
+ * Reserve 48px of transcript above the composer in a 540px desktop window. */
+.conversation-pane .composer-area:has(>#composer>:not(.composer-input,.composer-toolbar,.composer-steer-bar,[hidden],:empty)){
+  display:flex;flex-direction:column;max-height:calc(100dvh - 103px)
+}
+.conversation-pane .composer-area #composer:has(>:not(.composer-input,.composer-toolbar,.composer-steer-bar,[hidden],:empty)){
+  display:grid;min-height:0
+}
+#composer{container:composer / inline-size;grid-template-columns:minmax(0,1fr)}
+#composer>*{grid-column:1/-1}
+#composer>:is(.queue-panel,.design-mode-strip-slot,.council-strip-slot,.attachments,.wake-strip){
+  min-width:0;min-height:0;overflow:auto;scroll-padding:3px;scrollbar-width:thin
+}
+/* A small bias gives a wrapped queue heading and two 30px entries room. */
+#composer>.queue-panel{min-height:12px}
+#composer>.wake-strip{min-height:36px}
+#composer .wake-line{padding-inline:7px 11px}
+/* A resized form can be narrower than its host. Query the usable space inside
+ * the frame, leaving the whole row to each section until both columns fit. */
+.conversation-pane .composer-area #composer:has(>.queue-panel){
+  grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);column-gap:0
+}
+@container composer (width > 600px) and (width > 42.857rem){
+  #composer:has(.design-mode-strip-toggle[aria-expanded=true]):not(:has(>.council-strip-slot:not(:empty)))>:is(.queue-panel,.design-mode-strip-slot){grid-column:auto}
+  #composer:not(:has(>.council-strip-slot:not(:empty)))>.design-mode-strip-slot:has(.design-mode-strip-toggle[aria-expanded=true]){border-inline-start:1px solid var(--ds-border)}
+}
+
+/* Files share the draft's text and action edges. Keep partial-read details
+ * visible under the filename when two columns no longer fit. */
+#composer>.attachments{display:block;padding:0 11px 0 17px;max-height:max(180px,12rem)}
+#composer>.attachments:empty{display:none}
+#composer .attachments>.prompt-chip{display:flex;max-width:none;min-height:36px;padding:3px 0;border-radius:0}
+#composer .attachments>.prompt-chip:not([data-missing]){background:transparent}
+#composer .attachments>.prompt-chip+.prompt-chip{border-top:1px solid var(--ds-border)}
+#composer .prompt-chip-text{flex:1;overflow-wrap:anywhere}
+#composer .prompt-chip-text :is(.prompt-chip-name,small){white-space:normal;overflow:visible}
+#composer .attachments>.prompt-chip button{scroll-margin-block:1.5rem;display:grid;place-items:center;width:28px;height:28px;border-radius:var(--ds-control-radius)}
+@container composer (min-width:38rem){
+  #composer .prompt-chip-text{display:grid;grid-template-columns:minmax(0,1fr) 16em;gap:12px;align-items:baseline}
+}
 .composer-actions{display:flex;align-items:center;gap:10px;flex:none}
 /* The paperclip sits outside the pill, muted, as in the reference. */
 .conversation-pane .composer-actions>[data-action="attach"]{flex:none;width:36px;height:36px;color:var(--muted)}
 .conversation-pane .composer-actions>[data-action="attach"]:not(:disabled):hover{color:var(--text)}
 .composer-actions>[data-action="attach"] .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg)}
-/* The send pill: a quiet rounded pill (dark: below the page; light: page-coloured) with a hairline, holding the arrow or the red stop square. Press scales the button inside, never the pill's anchor. */
-.composer-pill{display:inline-flex;align-items:center;justify-content:center;min-width:62px;height:36px;border-radius:var(--ds-control-radius);background:var(--bg);box-shadow:inset 0 0 0 1px var(--ds-border-strong),var(--ds-shadow-raised)}
-html[data-theme="dark"] .composer-pill{background:color-mix(in srgb,var(--bg) 60%,black)}
-html[data-theme] .workspace .conversation-pane .composer-area .composer-pill>.send-button{width:62px;height:36px;border-radius:inherit;background:transparent;color:var(--text);box-shadow:none;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
-html[data-theme] .workspace .conversation-pane .composer-area .composer-pill>.send-button:not(:disabled):hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
-html[data-theme] .workspace .conversation-pane .composer-area .composer-pill>.send-button:not(:disabled):active{background:var(--ds-row-press);scale:var(--ds-press)}
-html[data-theme] .workspace .conversation-pane .composer-area .composer-pill>.send-button.stop-button{color:var(--ds-danger)}
-.composer-pill>.send-button .icon{--icon-size:18px;--icon-stroke:var(--icon-stroke-md)}
-.composer-pill>.stop-button .icon{--icon-size:32px;width:32px;height:32px;fill:currentColor;stroke-width:0}
+/* A 62px primary keeps the desktop action group at 154px. Retry and checking can still grow. */
+.composer-pill{display:inline-flex;align-items:center;justify-content:center;min-width:62px;height:36px;border-radius:var(--ds-control-radius);box-shadow:var(--ds-shadow-raised)}
+#composer .composer-pill>.send-button{width:62px;height:36px;border-radius:inherit;background-color:var(--ds-primary-bg);color:var(--ds-primary-fg);box-shadow:inset 0 0 0 1px var(--ds-border-strong);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+#composer .composer-pill>.send-button:not(:disabled):hover{background-color:var(--ds-primary-hover);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
+#composer .composer-pill>.send-button:not(:disabled):active{scale:var(--ds-press)}
+/* Compact the running queue's controls by width alone. Changing their width
+ * in response to line wrapping would invalidate the measured prompt height. */
+@container composer (max-width:386px) or ((width < 20rem) and (width <= 406px)){
+  #composer:has(>.queue-panel) .composer-actions{gap:0}
+  #composer:has(>.queue-panel) .composer-pill:has(>.send-button){min-width:40px}
+  #composer:has(>.queue-panel) .composer-pill>.send-button{width:40px}
+}
+/* At enlarged type the two-line editor is already tall enough for a column. */
+@container composer (width < 20rem) and (width <= 406px){
+  #composer:has(>.queue-panel) .composer-actions:has(.stop-button){flex-direction:column;gap:2px}
+  #composer:has(>.queue-panel) .composer-actions:has(.stop-button)>button{height:32px}
+}
+/* Empty prompts still accept a click. Only bots accept an attachment without text. */
+.conversation-pane:not(.bot-thread) #composer:has(#prompt:placeholder-shown) .send-button:not(.stop-button),
+#composer:has(#prompt:placeholder-shown):not(:has(#attachments>*)) .send-button:not(.stop-button),
+#composer .composer-pill>.send-button:disabled:not(.stop-button){background-color:var(--ds-raised);color:var(--muted)}
+#composer .composer-pill>.stop-button{color:var(--ds-danger);background-color:color-mix(in srgb,var(--ds-danger) 7%,var(--ds-raised))}
+#composer .composer-pill>.stop-button:not(:disabled):hover{background-color:color-mix(in srgb,var(--ds-danger) 14%,var(--ds-raised))}
+.composer-pill>.send-button .icon{--icon-size:24px;--icon-stroke:1.85}
+.composer-pill>.stop-button .icon{--icon-size:28px;fill:currentColor;stroke-width:0}
 .composer-pill>:is(.remote-checking,.remote-composer-retry){height:36px;border-radius:inherit}
-/* The steer bar (the reference's row above the input): pencil, the plain muted steer arrow, ✕, at the card's end. It holds its height for the whole run, so the first keystroke never moves the prompt; with nothing typed only a dim arrow shows. */
-.composer-steer-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:36px;padding:0 6px}
+@container composer (max-width:28rem){
+  #composer .composer-pill>:is(.remote-checking,.remote-composer-retry){max-width:6rem;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;display:block}
+  #composer .remote-composer-retry .icon{display:none}
+}
+/* Keep the row stable throughout the run. Edit and Clear need text, but a file alone can enable Queue. */
+.composer-steer-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:36px;padding-inline:17px 11px}
 .composer-steer-bar>.icon-button{flex:none;width:32px;height:32px;border-radius:var(--ds-control-radius);color:var(--muted);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,opacity var(--ds-ease-in) ease-out}
 .composer-steer-bar>.icon-button:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
 .composer-steer-bar>.icon-button .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg)}
 .composer-steer-bar:has(~.composer-input #prompt:placeholder-shown)>.icon-button{visibility:hidden;opacity:0}
-.composer-steer-bar:has(~.composer-input #prompt:placeholder-shown)>.steer-button{color:var(--faint)}
+#composer .composer-steer-bar>.steer-button[aria-disabled="true"]{color:var(--faint)}
 .conversation-pane .composer-steer-bar>.steer-button{position:relative;justify-content:center;width:32px;height:32px;margin:0;padding:0;gap:6px;border-radius:var(--ds-control-radius);background:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-regular);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 .conversation-pane .composer-steer-bar>.steer-button:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
 .conversation-pane .composer-steer-bar>.steer-button .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg)}
 
 /* The tray: the model (logo + name) and branch keep their text; mode, Team, Saver, computer and checkout are icons with the label in .sr-only and a tooltip. No fills at rest. */
-.conversation-pane .composer-tray{justify-content:flex-start;padding:0 4px;gap:2px}
-.conversation-pane .composer-tray .composer-tools{flex:0 1 auto;gap:6px}
+.conversation-pane .composer-tray{position:relative;justify-content:flex-start;padding:0 6px 0 8px;gap:4px}
+/* Spend the existing gap on a rule aligned to the text and primary action. */
+.conversation-pane .composer-tray::before{content:"";position:absolute;inset:-4px 11px auto 17px;border-top:1px solid var(--ds-border);pointer-events:none}
+.conversation-pane .composer-tray .composer-tools{flex:0 1 auto;gap:4px}
+.conversation-pane .composer-tray:has(.branch-chip) .composer-tools{margin-inline-end:auto}
+.conversation-pane .composer-tray .context-ring{width:36px;height:36px}
 .conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button){height:36px;padding:0 8px;gap:7px;border-radius:var(--ds-control-radius);background:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-medium);box-shadow:none;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
-.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button):not(:disabled):hover,
-.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button)[aria-expanded="true"]{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
+.conversation-pane .composer-tray .composer-design-mode-button{height:36px;padding:0 8px;gap:7px;border-radius:var(--ds-control-radius);background:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-medium);box-shadow:none;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button):not(:disabled):hover,
+.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button)[aria-expanded="true"]{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
 /* Open or pressed is neutral, never the accent: the id in :is() outranks the accent rules in styles.css and wallpapers.css, which carry #team-trigger. */
-html[data-theme] .workspace .conversation-pane .composer-tray :is(#model-picker-trigger,.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button):is([aria-expanded="true"],:not(:disabled):active){background:var(--ds-row-press);color:var(--text);box-shadow:none}
-.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button) .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg);color:inherit}
-.conversation-pane .composer-tray :is(.model-picker,.mode-picker)>.icon:last-child,.conversation-pane .composer-tray .composer-team-button>.icon:last-child:not(:first-child){display:none}
+html[data-theme] .workspace .conversation-pane .composer-tray :is(#model-picker-trigger,.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button):is([aria-expanded="true"],:not(:disabled):active){background:var(--ds-row-press);color:var(--text);box-shadow:none}
+.conversation-pane .composer-tray :is(.model-picker,.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button) .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg);color:inherit}
+.conversation-pane .composer-tray .mode-picker>.icon:last-child,.conversation-pane .composer-tray .composer-team-button>.icon:last-child:not(:first-child){display:none}
+.conversation-pane .composer-tray .model-picker>.icon:last-child{width:var(--icon-xs);height:var(--icon-xs);color:var(--muted)}
 .conversation-pane .composer-tray .model-picker>.provider-small{display:inline-grid;place-items:center}
+.conversation-pane .composer-tray .model-picker :is(.provider-small,.provider-small .provider-logo){width:var(--icon-lg);height:var(--icon-lg)}
 /* Locked during a run, the tray still reads as the reference's muted labels; only the pointer and the hover go. */
 html[data-theme] .workspace .conversation-pane .composer-tray :is(.model-picker,.mode-picker):disabled{opacity:1;color:var(--muted)}
 /* Access mode: the icon says it. Standard stays neutral; Approve for me carries the same trust as Accept edits. */
@@ -61,38 +138,38 @@ html[data-theme] .workspace .conversation-pane .composer-tray :is(.model-picker,
 .conversation-pane .composer-tray .mode-picker .icon{color:var(--mode-tone,inherit);transition:color var(--ds-ease-out) ease-out}
 /* Its only visible ink is the icon, so the icon alone carries the colour (120 ms in, 180 ms out); the button's own
  * colour would run a second, differently timed transition the icon inherits mid-way. */
-.conversation-pane .composer-tray .mode-picker{transition:background-color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.conversation-pane .composer-tray .mode-picker{margin-inline-end:4px;transition:background-color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 .conversation-pane .composer-tray .mode-picker:is(:not(:disabled):hover,[aria-expanded="true"]){transition-duration:var(--ds-ease-in),var(--spring-fast-duration)}
 .conversation-pane .composer-tray .mode-picker:is(:not(:disabled):hover,[aria-expanded="true"]) .icon{transition-duration:var(--ds-ease-in)}
 /* Team and Saver, on: tone and fill. The id in :is() matches the neutral open and press rule above, so an open menu keeps the state. */
 .conversation-pane .composer-tray .composer-team-button{--tray-tone:var(--ds-tone-team);--tray-fill:var(--ds-tone-team-fill)}
 .conversation-pane .composer-tray .composer-saver-button{--tray-tone:var(--ds-tone-saver);--tray-fill:var(--ds-tone-saver-fill)}
-html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,.composer-team-button,.composer-saver-button,.composer-council-button):is([data-on],[aria-pressed=true]){color:var(--tray-tone);background:var(--tray-fill)}
-html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,.composer-team-button,.composer-saver-button,.composer-council-button):is([data-on],[aria-pressed=true]):is(:not(:disabled):hover,:not(:disabled):active,[aria-expanded="true"]){background:color-mix(in srgb,var(--tray-tone) 20%,transparent)}
+html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button):is([data-on],[aria-pressed=true]){color:var(--tray-tone);background:var(--tray-fill)}
+html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button):is([data-on],[aria-pressed=true]):is(:not(:disabled):hover,:not(:disabled):active,[aria-expanded="true"]){background:color-mix(in srgb,var(--tray-tone) 20%,transparent)}
 .conversation-pane .composer-tray .composer-saver-button{gap:4px}
 .conversation-pane .composer-tray .composer-saver-button b{min-width:0;height:auto;padding:0;background:none;color:inherit;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-medium)}
 /* Icon-only items keep their label in the DOM, whatever the ≤650px window rules in styles.css say about spans. */
 .conversation-pane .composer-tray :is(.mode-picker,.composer-team-button)>.sr-only{display:block}
-.conversation-pane .composer-tray :is(.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button){position:relative;flex:none;justify-content:center;min-width:36px}
+.conversation-pane .composer-tray :is(.mode-picker,.composer-team-button,.composer-saver-button,.composer-council-button,.composer-design-mode-button){position:relative;flex:none;justify-content:center;min-width:36px}
 .model-effort-pill{display:inline-flex;align-items:center;gap:7px;margin-left:18px}
 .model-effort-pill[hidden]{display:none}
 .conversation-pane .composer-tray .model-picker .model-effort{color:inherit}
 .conversation-pane .composer-tray .composer-team-button:is([aria-pressed=true],[data-on],[aria-busy=true]){color:var(--text)}
 
 /* The model item always keeps its name, truncating last; a narrow composer drops the effort's label. */
-.conversation-pane .composer-tray .model-picker{flex:0 1 auto;min-width:0}
-.conversation-pane .composer-tray .model-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.conversation-pane .composer-tray .model-picker{flex:0 1 auto;min-width:0;color:var(--text);gap:8px}
+.conversation-pane .composer-tray .model-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit}
 @container composer (max-width:980px){
   .conversation-pane .composer-tray :is(.model-effort,.team-model-count){display:none}
-  .conversation-pane .composer-tray .model-effort-pill{margin-left:8px}
+  .conversation-pane .composer-tray .model-effort-pill{margin-left:0}
 }
 
-/* ---------- The tray's checkout items: computer and checkout kind after Saver, the branch and any PR at the far right. The bar is display:contents, so they are the tray's own flex items. ---------- */
+/* ---------- The context ring, computer and checkout travel with the branch and any PR. Without a branch the tray packs left. ---------- */
 .workspace .conversation-pane .composer-area .composer-tray>.composer-context{display:contents}
 .workspace .conversation-pane .composer-area .composer-tray>.composer-context:is(.bot-thread *){display:none}
 .composer-tray .composer-context>:is(.composer-computer,.composer-local,.branch-chip,.link-chip){display:inline-flex;align-items:center;gap:7px;min-width:0;max-width:none;height:36px;min-height:0;padding:0 8px;border:0;background:none;box-shadow:none;color:var(--muted);font-family:inherit;font-size:var(--type-body);font-weight:var(--weight-medium);line-height:var(--type-body-leading);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 .composer-tray .composer-context>:is(.composer-computer,.composer-local,.branch-chip,.link-chip){border-radius:var(--ds-control-radius)}
-.composer-tray .composer-context>.composer-local+*{margin-left:auto}
+.composer-tray .composer-context>.branch-chip{padding-inline-end:4px;font-size:var(--type-meta);font-weight:var(--type-meta-weight);line-height:var(--type-meta-leading)}
 .composer-tray .composer-context .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg);color:inherit}
 /* Menus are in each item's aria-haspopup; a quiet tray draws no chevrons. */
 .composer-tray .composer-context>*>.icon:last-child:not(:first-child){display:none}
@@ -120,14 +197,17 @@ html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,
 
 @media(prefers-contrast:more){
   html[data-theme] .workspace .conversation-pane :is(.composer,.composer-input){border-color:var(--border);box-shadow:none}
+  #composer>.composer-input:has(#prompt){border-color:var(--text)}
   html[data-theme] .workspace .composer-pill{box-shadow:inset 0 0 0 1px var(--border)}
 }
 @media(forced-colors:active){
+  #composer>.composer-input:has(#prompt){border-color:CanvasText;outline-color:Highlight}
+  #composer .composer-tray::before{border-color:CanvasText}
   .composer-pill{outline:1px solid ButtonText;outline-offset:-1px}
   /* The bubble's fill is erased by system colours; its edge keeps it a bubble. */
   .conversation-pane :is(#transcript,.thread-mirror-rows)>.user-message>.message-content{border:1px solid CanvasText}
   /* System colours erase the tones, so an on state keeps an outline. */
-  .composer-tray :is(.composer-team-button[data-on],.composer-team-button[aria-pressed=true],.composer-saver-button[aria-pressed=true],.composer-council-button[data-on]){outline:1px solid Highlight;outline-offset:-1px}
+  .composer-tray :is(.composer-team-button[data-on],.composer-team-button[aria-pressed=true],.composer-saver-button[aria-pressed=true],.composer-council-button[data-on],.composer-design-mode-button[data-on]){outline:1px solid Highlight;outline-offset:-1px}
 }
 
 /* ---------- Transcript: messages, trace rows and cards on the design-system tones ---------- */
@@ -184,14 +264,31 @@ html[data-theme] .conversation-pane .approval-allow:hover:not(:disabled){backgro
 @media(prefers-reduced-motion:reduce){.composer-tray *,.conversation-pane .tool-trace>summary{transition:none}}
 /* In a tight tray the branch truncates first (to its floor; its shrink outweighs the model's tools 10000:1, so they give up nothing until it is there), and the model last. */
 .composer-tray .composer-context>.composer-computer{flex:none;white-space:nowrap}
-.composer-tray .composer-context>.branch-chip{flex:0 10000 auto;min-width:min(7rem,25%)}
+.composer-tray .composer-context>.branch-chip{flex:0 10000 auto;min-width:54px}
 .composer-tray .composer-context>.composer-local{flex:none;white-space:nowrap}
+@container composer (max-width:720px){
+  .conversation-pane .composer-tray,.conversation-pane .composer-tray .composer-tools{gap:2px}
+}
 /* Narrowing leaves the PR only its icon (its name stays in aria-label). */
 @container composer (max-width:520px){
   .composer-tray .composer-context>.link-chip>span:not(.link-chip-state){display:none}
 }
+@container composer (max-width:490px){
+  /* At 360px a computer, usage ring and issue can all share the row. Give the model the saved space. */
+  .conversation-pane .composer-tray{--tray-slot:clamp(var(--control-sm),10cqi - 6.6px,var(--control-lg));padding-inline:6px;gap:0}
+  .conversation-pane .composer-tray .composer-tools{gap:0}
+  .conversation-pane .composer-tray .composer-tools>button,.composer-tray .composer-context>:is(.composer-computer,.composer-local,.link-chip){min-width:var(--tray-slot);padding-inline:0;justify-content:center}
+  .conversation-pane .composer-tray .context-ring{width:var(--tray-slot)}
+  .conversation-pane .composer-tray .mode-picker{margin-inline-end:0}
+  .conversation-pane .composer-tray .composer-tools>.model-picker{min-width:0;padding-inline:4px;gap:4px}
+  .composer-tray .composer-context>.branch-chip{max-width:22%;gap:4px;padding-inline:4px}
+}
 @container composer (max-width:460px){
   .composer-tray .composer-context>.composer-local[data-checkout="local"]{display:none}
+}
+@container composer (max-width:400px){
+  /* thread-tiles.css hides the branch name here. Release its space back to the model. */
+  .composer-tray .composer-context>.branch-chip{flex:none;min-width:var(--tray-slot);justify-content:center}
 }
 
 /* ---------- The composer's segmented controls hand their highlight to the gliding thumb (trackSegment) ---------- */

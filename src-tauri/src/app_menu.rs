@@ -7,8 +7,16 @@
 //! surfaces that works even when the page cannot be read (#556). It stores the choice natively
 //! for the next launch and tells the page, which turns the setting off or on.
 //! Every other item stays as Tauri makes it.
+//!
+//! The menu is installed once the window has drawn its first frame (`install`), never before the
+//! run loop: a main menu set before `finishLaunching` makes AppKit customize it there
+//! (`_customizeMainMenu` → `_addTextInputMenuItems`), which loads WritingToolsUI on the main thread
+//! (≈300 ms on a cold launch) while the web content process waits on that run loop. Set after
+//! launch, `setMainMenu:` customizes it then, so the Edit menu still gains Writing Tools, Start
+//! Dictation and Emoji & Symbols, and every key equivalent works from that point.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
@@ -58,6 +66,25 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     app_menu.insert(&solid, solid_item_index(&texts()?))?;
     app.manage(SolidItem(solid));
     Ok(menu)
+}
+
+/// Builds and sets the app menu once, on the main thread. Called at the first frame
+/// (`boot_painted`) and, if the window never reports one, from the startup fallback.
+pub(crate) fn install(app: &AppHandle) {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let scheduled = app.run_on_main_thread(move || {
+        let result = build(&handle).and_then(|menu| handle.set_menu(menu).map(|_| ()));
+        if let Err(error) = result {
+            eprintln!("The app menu is unavailable: {error}");
+        }
+    });
+    if let Err(error) = scheduled {
+        eprintln!("The app menu is unavailable: {error}");
+    }
 }
 
 /// Quit takes the same exit path as the menu bar item's Quit; Solid Surfaces stores the new

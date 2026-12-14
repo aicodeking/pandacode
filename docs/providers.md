@@ -8,8 +8,18 @@ entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and
 from PATH and common per-user installation folders; provider settings report the
 actual path and version. The `default` model delegates model selection to the CLI.
 
+### Pi
+
 Pi's managed Windows installation is supported without a separate global npm
 installation, including launchers that leave the `node` command unquoted.
+
+To use a local Unsloth model, start Unsloth and load the model. In Pi's
+`~/.pi/agent/models.json` (or `models.json` in the Pi connection's config folder),
+add a provider with `api` set to `openai-completions`, `baseUrl` set to the
+running server's `/v1` URL, `apiKey` set to its API key, and `models` containing
+the served model's `id`. Select that model under Pi in the PandaCode composer.
+See [Unsloth Start](https://unsloth.ai/docs/integrations/unsloth-start) and
+[Pi model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint).
 
 ### Mistral Vibe
 
@@ -53,7 +63,12 @@ no inference. Codex discovery creates no thread. Both processes have bounded out
 (1 MiB total, 256 KiB per frame), deadlines (15 seconds for Claude, 8 for Codex), and
 process-group cleanup on completion, cancellation, or failure. Only picker metadata
 crosses the desktop bridge; account information in initialization is discarded.
-Unavailable catalogs leave the configured/default choice and custom model IDs usable.
+For harnesses that accept arbitrary model IDs, select the harness in the picker
+and use its custom model option to enter the exact ID. The harness resolves the
+ID at runtime. If catalog discovery fails, the configured model, **Default**,
+and manual ID entry remain available where supported. Advertised-only harnesses
+such as GitHub Copilot CLI, Devin CLI, and Antigravity restrict explicit
+selections to advertised IDs.
 The frontend caches successful catalogs for five minutes without a background poll.
 
 Kimi reads `provider list --json` without creating an ACP session. A typed whitelist
@@ -274,8 +289,7 @@ Code: `src-tauri/src/account_pool.rs` and `src-tauri/src/providers/pool.rs`.
 
 Some networks and some providers need environment variables on the harness — a
 proxy behind `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` is the common case.
-Settings → Providers has two places for them, both in `provider-settings.json`
-(`provider_settings.rs`):
+Settings → Providers has two places for them (`provider_settings.rs`):
 
 - **Global environment variables** are added to every harness PandaCode starts.
 - Each provider's card has its own **Environment variables** list, plus a
@@ -285,11 +299,28 @@ Settings → Providers has two places for them, both in `provider-settings.json`
 Variable names use letters, digits and underscores and cannot start with a
 digit (the same rule named connections use), values stay under 4096 characters
 with no NUL, and there are at most 64 variables per provider and in the global
-set. Values are plain settings: they live in the settings file on this computer
-and are never sent back to the interface — the page lists only their names, and
-a saved value is replaced by typing it again. A variable that carries a
-credential belongs to a [named connection](#named-connections), whose Secret
-values go to the secure store.
+set, counting plain and secret names together. Both lists offer the same
+**Secret** tickbox when adding a variable:
+
+- **Plain (the default).** The value is saved in `provider-settings.json` on
+  this computer and stays visible in the list after it is added. **Replace**
+  edits it in place; the page never pre-fills the saved value, so the new one
+  is typed in full.
+- **Secret.** Tick **Secret** and the value goes to PandaCode's secrets store
+  (`secret_store.rs`) under the provider settings service, accounts
+  `env/<provider>/<name>` and `env/*/<name>` for the global set — names only
+  stay in `provider-settings.json`, in `secretEnvironment` and
+  `secretGlobalEnvironment`. The page shows the variable masked (`••••••••`)
+  and never receives the value. **Replace** overwrites it without revealing
+  the old one. If a secret's stored value cannot be read at launch it is
+  skipped, so one broken secret never blocks the harness.
+
+A name is plain or secret, never both: replacing a variable with the other
+kind moves it. A platform without a secure store (and the browser preview)
+cannot add secrets — the tickbox is disabled and explained there, and a plain
+variable still works. A variable that carries a credential the harness itself
+signs in with more naturally belongs to a [named connection](#named-connections),
+whose Secret values go to the same store.
 
 At launch the layers are applied in order, each winning over the last: the
 environment PandaCode inherited, then the global set (unless the provider opted
@@ -309,13 +340,17 @@ model, and the API rejects the run as `unrecognized_model`. Credentials and
 `ANTHROPIC_BASE_URL` are untouched in "Inherit" mode, so a gateway keeps
 working.
 
-The effective set is applied to everything that spawns the harness: tasks
+The global and per-provider sets are applied to everything that spawns the
+harness: tasks
 (`run_inner` in `providers.rs`), warm Claude agents (`providers/warm.rs`, whose
 adoption key carries a fingerprint of the saved variables, so an edit always
 starts the next turn cold), the harness console in the terminal panel
 (`terminal.rs`), model catalogs and slash command discovery, Claude login and
-usage probes, and Codex integration discovery. Tasks running on another
-computer use that computer's environment instead. Saving a variable refreshes
+usage probes, and Codex integration discovery. A named connection's environment
+is added only where a task runs with that connection (`run_inner` in
+`providers.rs` and `providers/warm.rs`), not to catalogs, discovery or usage
+checks. Tasks running on another computer use that computer's environment
+instead. Saving a variable refreshes
 the affected provider's cached catalogs and usage, so the next query runs with
 the new setting.
 
@@ -377,6 +412,45 @@ console to confirm the account and login method. A detected saved login does not
 verify its plan, quota, expiry, or access to a particular model. See Claude's
 [authentication precedence](https://code.claude.com/docs/en/authentication#authentication-precedence)
 and [environment variable reference](https://code.claude.com/docs/en/env-vars).
+
+### Background Claude warm-up
+
+In the desktop app, background Claude warm-up is on by default; turn off
+**Settings → Agents → Warm up Claude ahead of time** (saved as `'0'`) to disable
+it. An eligible idle local Claude thread can warm after a short dwell
+(including when you open a new draft) or when it remains visible after its run
+ends. Clicking to focus the prompt, typing, pasting or moving the pointer onto
+Send can also start a warm-up. This starts Claude Code and your configured MCP
+servers before you send a message. Claude Code may contact your configured
+model provider at startup, and the MCP servers may contact their own providers.
+At most one warm process waits, with a 15-second idle timeout that a matching
+warm-up request renews. Save-Data and `prefers-reduced-data` skip dwell and
+run-end requests. In macOS Low Power Mode, those requests can only renew a
+matching process already waiting. `providers/warm_budget.rs` bounds spawns. Turning the setting off cancels
+pending warm-up and retires the waiting spare. The browser app does not offer
+this setting.
+
+### Claude Code launch defaults
+
+PandaCode trims Claude Code's launch configuration to keep the first model
+request smaller. These defaults apply to task launches, including background
+warm-up. GLM, MiMo and Alibaba share the feature trims.
+
+| Launch default | Effect |
+| --- | --- |
+| `CLAUDE_CODE_DISABLE_WORKFLOWS=1` | Disables Claude Code workflows and omits their tool schema. PandaCode handles team orchestration. |
+| `CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL=1` | Omits the bundled `claude-api` skill listing. |
+| `CLAUDE_CODE_DISABLE_CRON=1` | Disables session-scoped scheduling, including `/loop`. Claude Code's scheduler needs a session that stays open between turns. |
+| `--disallowedTools` includes `ReportFindings` and `DesignSync` | Omits two tools whose results require Claude's findings panel or design sync UI. Their schemas would otherwise be sent with each request. |
+| `ENABLE_TOOL_SEARCH=true` | Defers MCP tool schemas until Claude searches for them. PandaCode sets this default only for the Claude Code provider. Relays keep their own defaults for endpoint compatibility. |
+
+To remove an environment-based trim, open **Settings → Providers**, find the
+provider's **Environment variables** list, and set the relevant
+`CLAUDE_CODE_DISABLE_*` variable above to `0`. For tool search, use
+`ENABLE_TOOL_SEARCH=auto` for threshold-based loading or `false` to load schemas
+up front. Saved provider values win (`set_unless_user_set` in `providers.rs`).
+The separate `--disallowedTools` list still applies, including `CronCreate`,
+`ReportFindings` and `DesignSync`. See [Claude Code's environment variable reference](https://code.claude.com/docs/en/env-vars).
 
 ## Failed turns: retry and sign-in
 
@@ -793,6 +867,19 @@ note. A fallback is refused when the server's current mode looks more
 permissive than the chosen one (an edit or bypass mode for Plan or Standard, a
 bypass mode for Accept edits).
 
+### Antigravity MCP tool schemas
+
+Antigravity's model-facing translator cannot represent long enums, arrays of
+objects, or some validator keywords, and a tool whose schema carries them is
+dropped from the model's list silently. PandaCode serves it a reduced subset:
+long enums become strings with the choices in the description and object arrays
+become string arrays whose descriptions name the fields. PandaCode still
+validates every argument against the full catalog, and only the wire schema is
+reduced. A status line names the tools whose schemas were simplified, so nothing
+goes missing unnoticed. Because `pandacode_dispatch_workers` and the other team
+tools no longer disappear, worker dispatch and Council reviews work in
+Antigravity sessions. Other harnesses receive the catalog unchanged.
+
 **Connection check.** In Settings, expand Antigravity's installation details and
 choose **Check connection**. This separately verifies ACP initialization and an
 empty session, reports a required sign-in or failed startup, and allows retry. It
@@ -940,13 +1027,17 @@ an API key in Settings → Agents, then send again.”
 **Multiple accounts.** Command Code has an **accounts** card in Settings → Agents →
 Providers, the same shape as Claude Code's and Codex's: one row per account with its
 own usage, **Add account** to create one, and a per-task account choice in the task's
-actions menu. An account is a named connection carrying its own
-`COMMAND_CODE_API_KEY` Secret. The login file is shared under `$HOME/.commandcode`;
-Command Code has no separate config folder, so the key is what distinguishes accounts,
-and **Add account** therefore opens the connection form rather than creating a folder.
-A connection without its own key uses the default setup's shared login. A task uses
-its connection's account; the globally saved key is only the fallback for tasks
-without a connection key.
+actions menu. An account is a named connection, and **Add account** opens the
+connection form rather than creating a folder. The form has a **Command Code API key**
+field; the value is stored as a Secret and is what makes the account distinct. Exactly
+one Command Code account may use the default `command-code login`. Saving a second
+account without its own key is refused with “Only one Command Code account can use the
+default command-code login. Give this account its own Command Code API key.”
+`command-code login` is a browser OAuth flow, but it always writes
+`$HOME/.commandcode/auth.json` and Command Code has no config-folder override, so
+PandaCode cannot give two accounts separate CLI logins; a second account needs its own
+key. A task uses its connection's account; the globally saved key is only the fallback
+for tasks without a connection key.
 
 Command Code accounts are **not pooled**. The card has no pool switch and no browser
 sign-in, because pooling needs a mid-run usage-limit event and a local harness session
@@ -1358,6 +1449,8 @@ drives it with the shared ACP adapter (`providers/hermes.rs`). Official docs: [h
 **Configuration and sign-in.** Hermes stores its credentials and LLM provider settings in `~/.hermes/config.yaml` or `.env` (configure with `hermes acp --setup` or by editing `~/.hermes/config.yaml`). The agent supports Nous, OpenRouter, OpenAI, Anthropic, Together, Fireworks, and local endpoints. If `session/new` returns ACP `-32000`, PandaCode reports that Hermes is not configured and suggests running `hermes acp --setup`.
 
 **Models.** Hermes is model-agnostic. The model picker offers **Default** (which delegates model selection to Hermes' own `~/.hermes/config.yaml` configuration) alongside any models Hermes advertises through ACP `configOptions`. Custom model identifiers (such as `nous/hermes-3-llama-3.1-405b` or `anthropic/claude-sonnet-4`) can also be entered directly.
+
+**PandaCode tools.** `hermes acp` accepts the HTTP MCP bridge PandaCode sends in `session/new`, but its `initialize` omits `mcpCapabilities` even though the session supports it. PandaCode recovers that one missing field for this agent only (`providers/hermes.rs::supports_unadvertised_http_mcp`), so the bridge stays instead of being dropped; a build that advertises `mcpCapabilities.http: false` is still refused.
 
 **Approvals.** Standard (`ask`) requests approval for shell commands and dangerous actions; Accept edits (`auto`) automatically allows file edits while prompting for commands; Plan mode (`plan`) enforces read-only investigation and declines state-changing actions; Full access (`full`) skips approvals (equivalent to Hermes' `--yolo` flag).
 

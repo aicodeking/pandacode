@@ -392,6 +392,8 @@ fn allow_side(store: &crate::storage::Store, task: &crate::storage::Session) -> 
 impl BtwAsk {
     /// The linked side thread if it can take another question, else a new one (`createBtw`).
     fn side(&self, state: &AppState) -> Result<(crate::storage::Session, bool)> {
+        // The gate stays held while the Store is released for path resolution below.
+        let _mode_gate = crate::task_mode_gate::write();
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let main = local_session_from(&store, &self.session_id)?;
         allow_side(&store, &main)?;
@@ -409,7 +411,15 @@ impl BtwAsk {
             // Only a fork keeps a worktree checkout; its copied transcript stays hidden.
             let page = store.message_page(&main.id, None)?;
             let last = page.messages.iter().rev().find(|m| m.id > 0 && (m.role == "user" || m.role == "assistant")).ok_or("Send a first message in this task before asking on the side.")?;
-            return Ok((crate::conversation_fork::at_message(&store, &main.id, last.id)?, true));
+            let message_id = last.id;
+            let paths = store.workspace_paths(&main.project_id, Some(&main.id))?;
+            drop(store);
+            crate::storage::Store::resolve_workspace_paths(paths)?;
+            let store = state.store.lock().map_err(|error| error.to_string())?;
+            return Ok((
+                crate::conversation_fork::copy(&store, &main.id, message_id, false)?,
+                true,
+            ));
         }
         Ok((new_side(&store, &main)?, true))
     }
@@ -831,7 +841,7 @@ async fn ledger_summary(app: &tauri::AppHandle, refresh: bool) -> Value {
 impl Run for UsageGet {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            let providers: Vec<Value> = crate::installed_providers().await.into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
+            let providers: Vec<Value> = crate::installed_providers(ctx.app).await.into_iter().filter(|p| p.installed).map(|p| json!({ "id": p.id, "name": p.name })).collect();
             let ledger = ledger_summary(ctx.app, self.refresh).await;
             let task = match self.session_id {
                 None => Value::Null,

@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import { call } from './bridge';
 
 interface SupportDetails { version: string; platform: string; architecture: string; }
@@ -26,7 +27,7 @@ export function mountSupportDetails(host: HTMLDetailsElement): () => void {
     if (!loaded || disposed || copying) return;
     copying = true; copy.setAttribute('aria-busy', 'true');
     try {
-      await navigator.clipboard.writeText(output.value);
+      await copyToClipboard(output.value);
       if (!disposed) status.textContent = 'App details copied. Paste them into your support request.';
     } catch {
       if (!disposed) {

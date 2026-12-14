@@ -185,9 +185,9 @@ test.describe('long threads in tiles', () => {
     const before = await scroller.evaluate((node, wanted) => {
       node.scrollTop = 1;
       return [...node.querySelectorAll('.user-prose')].find(item => item.textContent === wanted)!.getBoundingClientRect().top;
-    }, text(70));
+    }, text(84));
     await expect(tile(page, 'session-2').getByText(text(59), { exact: true })).toHaveCount(1, { timeout: 20_000 });
-    await expect.poll(() => scroller.evaluate((node, wanted) => [...node.querySelectorAll('.user-prose')].find(item => item.textContent === wanted)!.getBoundingClientRect().top, text(70))).toBeCloseTo(before, 0);
+    await expect.poll(() => scroller.evaluate((node, wanted) => [...node.querySelectorAll('.user-prose')].find(item => item.textContent === wanted)!.getBoundingClientRect().top, text(84))).toBeCloseTo(before, 0);
   });
 
   test('a folded tool in an unfocused tile draws its body when it opens', async ({ page }) => {

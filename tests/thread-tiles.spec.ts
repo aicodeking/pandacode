@@ -206,9 +206,7 @@ test.describe('thread tiles', () => {
     const first = (await current(page))!, other = (await threads(page)).find(id => id !== first)!;
     await row(page, other).click({ modifiers: ['Meta'] });
     await expect(page.locator('.thread-tile')).toHaveCount(2);
-    // The unfocused tile is the live mirror, and its own scene has painted behind it.
     const layer = tile(page, first).locator(':scope>.thread-sky');
-    await expect(layer).toHaveAttribute('data-gl', '');
     const rows = tile(page, first).locator('.thread-mirror-rows');
     await expect(rows).toBeVisible();
     // A tall non-readable pad at the top of the rows: the pointer over it stirs this tile's sky onto its rAF burst.
@@ -226,8 +224,16 @@ test.describe('thread tiles', () => {
     const canvas = layer.locator(':scope>canvas:not(.thread-sky-fade)');
     const paints = () => canvas.evaluate(node => (window as any).__paints(node) as number);
     const sampled = await paints();
+    // Wake the mirror sky with a pointer event inside its own layer before counting live frames.
+    await layer.evaluate(node => {
+      const rect = node.getBoundingClientRect();
+      node.dispatchEvent(new PointerEvent('pointermove', {
+        clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, pointerType: 'mouse', bubbles: true,
+      }));
+    });
+    await expect(layer).toHaveAttribute('data-gl', '');
     await expect.poll(paints, { intervals: [50], timeout: 4000 }).toBeGreaterThan(sampled);
-    // Past the tile sky's growth window, same reason as `burstOverTranscript` in tests/sky.spec.ts.
+    // Past the tile sky's growth window, same reason as `burstOverTranscript` in tests/sky/reader-holds.spec.ts.
     await page.waitForTimeout(400);
     // A tile stuck to the bottom re-pins when the pad grows (`stick` in thread-tiles.ts), which scrolls the pad
     // above the mirror. Put it back on screen after that pin; a scroll position is not reader intent, so it holds nothing.
@@ -294,8 +300,10 @@ test.describe('thread tiles', () => {
     // The unfocused tile is the read-only view, and it holds the mirror composer.
     const mirror = tile(page, first).locator('.thread-mirror');
     await expect(mirror).toBeVisible();
-    // The tile's own scene is on: its sky layer has painted behind the mirror.
-    await expect(tile(page, first).locator(':scope>.thread-sky')).toHaveAttribute('data-gl', '');
+    // The inactive tile shows its CSS sky behind the mirror before any pointer activity.
+    const layer = tile(page, first).locator(':scope>.thread-sky');
+    await expect(layer).toHaveAttribute('data-sky-state', 'deferred');
+    await expect(layer).toHaveCSS('background-image', /^linear-gradient/);
     const composer = mirror.locator('.thread-mirror-composer');
     await expect(composer).toBeVisible();
     // The plain fill still has to carry the glass: the same `color-mix(--bg 92%)` the main pane gives its composer, checked

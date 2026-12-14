@@ -56,15 +56,16 @@
 .browser-sample h2{font-size:var(--type-title);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight);font-weight:var(--type-title-weight);margin:20px 0}
 .browser-sample p{font-size:var(--type-body);color:var(--muted);line-height:var(--type-body-leading)}
 .browser-sample-button{background:var(--accent);color:var(--on-accent);padding:11px 17px;border-radius:var(--ds-control-radius);font-weight:var(--weight-medium);font-size:var(--type-body);margin-top:16px}
-.browser-context-attachments{display:flex;gap:8px;flex-wrap:wrap;padding:10px 12px 0}
+.browser-context-attachments{display:grid;grid-template-columns:minmax(0,1fr);padding:2px 11px 2px 17px;min-height:0;max-height:180px;overflow:auto;scroll-padding:3px;scrollbar-width:thin}
 .browser-context-attachments:empty{display:none}
-.browser-context-chip{display:flex;align-items:center;gap:8px;max-width:250px;background:var(--ds-fill);border-radius:var(--radius-chip);padding:6px 8px;font-size:var(--type-meta);min-width:0}
+.browser-context-chip{display:flex;align-items:center;gap:8px;padding-block:4px;font-size:var(--type-meta);min-width:0}
 .browser-context-chip>img{width:48px;height:36px;object-fit:cover;object-position:top;border-radius:var(--radius-hair)}
 .browser-context-chip>.icon{width:18px;height:18px;flex-shrink:0;color:var(--muted)}
-.browser-context-chip>span{display:flex;flex-direction:column;gap:3px;min-width:0}
+.browser-context-chip+.browser-context-chip{border-top:1px solid var(--ds-border)}
+.browser-context-chip>span{display:flex;flex:1;flex-direction:column;gap:3px;min-width:0}
 .browser-context-chip strong{font-weight:var(--weight-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .browser-context-chip small{font-size:var(--type-caption);line-height:var(--type-caption-leading);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
-.browser-context-chip button{padding:4px;display:flex;margin-left:2px;border-radius:var(--radius-hair);color:var(--muted)}
+.browser-context-chip button{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:var(--ds-control-radius);color:var(--muted)}
 .browser-context-chip button .icon{width:12px;height:12px}
 /* Resizing the inspector can make the browser narrower than the viewport breakpoint. */
 @container browser-panel (max-width:30em){
@@ -76,9 +77,12 @@
 }
 @media(min-width:1450px){.workspace.browser-open{--sidebar-default-width:250px;--conversation-min-width:400px;--browser-inspector-track:minmax(480px,44vw)}}
 @media(max-width:1150px){.workspace.browser-open{--sidebar-default-width:205px;--conversation-min-width:330px;--browser-inspector-track:minmax(390px,43vw)}.browser-toolbar{padding-inline:6px;gap:1px}.browser-tool{width:26px}.browser-home{padding:24px 16px}}
-@media(max-width:1000px){.workspace.browser-open{--sidebar-default-width:195px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}.workspace.browser-open:is(.sidebar-collapsed,.board-view){grid-template-columns:minmax(0,1fr)}.browser-open .inspector{position:absolute;right:0;top:55px;bottom:28px;width:var(--inspector-width,min(560px,calc(100vw - 215px)));z-index:8;box-shadow:-12px 0 30px rgb(0 0 0 / .15)}}
-@media(max-width:1000px){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(24px) saturate(1.05);-webkit-backdrop-filter:blur(24px) saturate(1.05)}}
+/* 921–1000px the browser stays docked like every inspector view (the shell's overlay breakpoint is 920px, which also closes
+ * the inspector and moves the dock); its track's floor drops so sidebar + thread + browser always fit. */
+@media(max-width:1000px){.workspace.browser-open{--sidebar-default-width:195px;--browser-inspector-track:minmax(360px,40vw)}}
+@media(max-width:920px){.workspace.browser-open{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}.workspace.browser-open:is(.sidebar-collapsed,.board-view){grid-template-columns:minmax(0,1fr)}.browser-open .inspector{position:absolute;right:0;top:55px;bottom:28px;width:var(--inspector-width,min(560px,calc(100vw - 215px)));z-index:8;box-shadow:-12px 0 30px rgb(0 0 0 / .15)}}
+@media(max-width:920px){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:color-mix(in srgb,var(--panel) 84%,transparent);backdrop-filter:blur(24px) saturate(1.05);-webkit-backdrop-filter:blur(24px) saturate(1.05)}}
 @media(max-width:650px){.workspace.browser-open{grid-template-columns:58px minmax(0,1fr)}.browser-open .inspector{width:var(--inspector-width,calc(100vw - 59px))}.browser-address>span{display:none}.browser-tool{width:24px}.browser-home{padding:20px 12px}}
 @media(prefers-reduced-motion:reduce){.browser-server,.browser-tool,.browser-address{transition:none}}
 @media(prefers-contrast:more){.browser-servers{outline:1px solid var(--border);outline-offset:-1px}.browser-address{box-shadow:inset 0 0 0 1px var(--border)}}
-@media(prefers-reduced-transparency:reduce){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){html[data-theme] .workspace.browser-open>.inspector:has(.browser-panel){background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}}

@@ -1,6 +1,5 @@
 .workspace.board-view{grid-template-columns:minmax(0,1fr) var(--inspector-width,302px)}
 .workspace.board-view.inspector-closed{grid-template-columns:minmax(0,1fr)}
-.work-area{display:flex;flex:1;min-height:0;min-width:0;position:relative;overflow:hidden}
 /* The board sits on the main pane's own surface, like the conversation, so the header row is no band. */
 .project-board{position:relative;isolation:isolate;flex:1;min-width:0;display:flex;flex-direction:column;background:transparent;padding:28px 24px 12px;overflow:hidden}
 .board-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}

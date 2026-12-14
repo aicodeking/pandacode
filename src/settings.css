@@ -197,6 +197,8 @@ html[data-native-platform=macos] .settings-nav-head{padding-left:72px}
 .settings-page-root .vsix-choice{flex:1;justify-content:flex-start;text-align:left}
 .settings-page-root .project-path{overflow-wrap:anywhere}
 .settings-page-root .project-row-actions{display:flex;gap:8px}
+/* Settings → Projects: the inline display-name field reads like the native selects around it. */
+html[data-theme] .settings-page-root .project-row-actions input[name="displayName"]{flex:0 1 14rem;width:14rem;min-width:8rem;min-height:32px;padding-inline:10px;border:0;border-radius:var(--ds-control-radius);background-color:var(--ds-fill);color:var(--text);font:inherit;font-size:var(--type-body);font-weight:var(--type-body-weight)}
 /* Settings → Agents → Privacy: one row per harness with what the telemetry switch does there. */
 .harness-privacy-list{list-style:none;margin:2px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
 .harness-privacy-list .setting-row>div{display:flex;align-items:center;flex-wrap:nowrap;gap:12px}
@@ -273,3 +275,7 @@ html[data-theme] .settings-page-root select:disabled{opacity:.5;cursor:default}
 .recommended-state{display:inline-flex;align-items:center;gap:4px;font-size:var(--type-meta);white-space:nowrap;color:var(--faint)}
 .recommended-state.ds-success{color:var(--ds-success)}
 .recommended-state .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+/* Settings → Agents → Providers: the Bambooed card sits above the provider cards. */
+#bambooed-settings{margin-bottom:24px}
+.bambooed-card .ds-row-trail>:is(.ds-btn,.ds-btn-primary){min-width:96px}
+.bambooed-card>.bambooed-message{margin:6px 0 2px;padding:0 var(--ds-row-pad-x)}

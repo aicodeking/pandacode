@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 // ?sections adds preview threads for every section: running, waiting for approval, a failed run
 // and a usage limit (Active); two unseen finished turns (Finished); a pinned task; a chat; a long
@@ -14,10 +14,231 @@ async function open(page: Page): Promise<void> {
   await page.goto('/?sections');
   await expect(page.locator('.task-item.selected')).toHaveCount(1);
 }
+async function requestAnswer(page: Page): Promise<void> {
+  await page.evaluate(() => (window as any).__previewEmit('agent-event', {
+    sessionId: 'sections-running', requestId: 'sidebar:question', kind: 'input_request', text: '',
+    data: { kind: 'questions', questions: [{ id: 'theme', header: 'Theme', question: 'Which theme?' }] },
+  }));
+}
 /** Finished is capped per section; lift the cap to reach every row. */
 const showAllFinished = (page: Page) => section(page, 'review').getByRole('button', { name: /^Show \d+ more$/ }).click();
 
+// Inspect the actual ?sections rows in a single layout pass. A loaded, correctly sized
+// image can still be the wrong provider, clipped by its row or covered by the actions.
+async function expectInlineRows(page: Page, width: number) {
+  const tasks = page.locator('#navigation .task-item');
+  await expect(tasks).toHaveCount(33); // All 18 finished and the first 10 settled, plus Pinned and Active.
+  const issues = await tasks.evaluateAll(async (items, width) => {
+    const issues: string[] = [];
+    const visible = (el: Element) => el.getBoundingClientRect().width > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const assets = { claude: 'claude.svg', codex: 'openai.svg', kimi: 'kimi.png' };
+    const names = { claude: 'Claude Code', codex: 'Codex', kimi: 'Kimi Code' };
+    await Promise.all(items.map(item => item.querySelector<HTMLImageElement>('.task-provider')!.decode()));
+    for (const item of items) {
+      const id = item.getAttribute('data-id')!;
+      const fail = (reason: string) => issues.push(`${id}: ${reason}`);
+      const provider = ['sections-approval', 'sections-review-2', 'session-2', 'session-4'].includes(id) ? 'codex'
+        : ['session-3', 'sections-done-3'].includes(id) ? 'kimi' : 'claude';
+      const line = item.querySelector<HTMLElement>(':scope > .task-line.task-top:only-child')!;
+      const logo = line.querySelector<HTMLImageElement>(':scope > .task-provider.provider-logo:first-child')!;
+      const tile = line.querySelector<HTMLElement>(':scope > .task-app-icon')!;
+      const title = line.querySelector<HTMLElement>(':scope > .task-title')!;
+      const project = line.querySelector<HTMLElement>(':scope > .task-project')!.textContent!;
+      const indicator = line.querySelector<HTMLElement>(':scope > .task-indicator')!;
+      const signal = line.querySelector<HTMLElement>(':scope > :is(.task-status, .task-age)')!;
+      const row = item.getBoundingClientRect();
+      if (!item.matches('.task-row.task-row-oneline > button.task-item.task-oneline') ||
+          !item.nextElementSibling?.matches('.task-actions') || !tile.matches('.task-provider + .task-app-icon') ||
+          !title.matches('.task-app-icon + .task-title') || indicator.nextElementSibling !== signal) fail('row structure');
+      if (item.querySelectorAll('.provider-logo').length !== 1 || logo.dataset.provider !== provider ||
+          !new URL(logo.src).pathname.endsWith('/' + assets[provider]) || logo.getAttribute('aria-hidden') !== 'true') fail('provider');
+      // Codex scales its canvas to compensate for whitespace. The layout slot remains 16px.
+      if (!visible(logo) || logo.offsetWidth !== 16 || logo.offsetHeight !== 16) fail('hidden or undersized provider');
+      const mark = logo.getBoundingClientRect();
+      if (Math.abs(mark.left + mark.width / 2 - row.left - 16) > 0.5) fail('agent column misaligned');
+      if (visible(tile) !== (width === 235) || (width === 235 && (tile.offsetWidth !== 16 || tile.offsetHeight !== 16))) fail('project tile');
+      if (visible(signal) !== (width === 235 || signal.matches('.task-runtime, .task-status'))) fail('status or age visibility');
+      if (signal.matches('.task-status') && (signal.scrollWidth > signal.clientWidth || getComputedStyle(signal).clipPath !== 'none')) fail('clipped status');
+      for (const attr of ['aria-label', 'data-tip']) {
+        const detail = item.getAttribute(attr) ?? '';
+        if (![title.textContent!, names[provider], project, indicator.getAttribute('aria-label') ?? ''].every(value => detail.includes(value))) fail(attr);
+      }
+      if (row.height !== 32 || !visible(title) || title.clientWidth < 32) fail('row or title size');
+      let edge = row.left;
+      for (const part of line.querySelectorAll(':scope > :not(.task-project)')) {
+        if (!visible(part)) continue;
+        // A decision's transparent 6px slot stays in the DOM when its redundant glyph disappears.
+        if (part === indicator && signal.matches('.task-status')) {
+          const glyph = getComputedStyle(part, '::before');
+          if (width === 190) {
+            if (glyph.content !== 'none') fail('redundant decision glyph');
+            continue;
+          }
+          if (glyph.content === 'none' || glyph.maskImage === 'none') fail('missing decision glyph');
+        }
+        const box = part.getBoundingClientRect();
+        if (box.left < edge - 0.5 || box.right > row.right + 0.5 || box.top < row.top - 0.5 || box.bottom > row.bottom + 0.5) {
+          fail(`${part.className} overlaps or leaves row`);
+        }
+        edge = box.right;
+      }
+    }
+    return issues;
+  }, width);
+  expect(issues).toEqual([]);
+}
+
+async function expectDecision(task: Locator, word: string) {
+  const status = task.locator('.task-status');
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText(word, { useInnerText: true });
+  await expect(task.locator('.task-provider')).toBeVisible();
+  const problems = await task.evaluate(item => {
+    const label = item.querySelector<HTMLElement>('.task-status')!;
+    const rect = label.getBoundingClientRect(), row = item.getBoundingClientRect();
+    const title = item.querySelector('.task-title')!.getBoundingClientRect();
+    const actions = [...item.nextElementSibling!.querySelectorAll('button')].map(el => el.getBoundingClientRect());
+    return {
+      clipped: label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight || getComputedStyle(label).clipPath !== 'none',
+      overlap: rect.left < title.right || rect.right > row.right || actions.some(button => button.width && button.left < rect.right),
+      missing: !label.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+    };
+  });
+  expect(problems, word).toEqual({ clipped: false, overlap: false, missing: false });
+}
+
+for (const theme of ['light', 'dark']) {
+  for (const width of [235, 190]) {
+    test(`inline decisions preserve agents, labels and controls at ${width}px in ${theme} mode`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 800 });
+      await page.addInitScript(({ theme, width }) => {
+        localStorage.setItem('pandacode.theme', theme);
+        localStorage.setItem('pandacode.sidebarWidth', String(width));
+      }, { theme, width });
+      await open(page);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      const sidebar = page.locator('.workspace > .sidebar');
+      expect((await sidebar.boundingBox())!.width).toBe(width);
+      const strip = sidebar.locator('.sidebar-actions');
+      await expect(strip.getByRole('button', { name: /^New task/ })).toBeVisible();
+      await expect(strip.getByRole('button', { name: 'New chat', exact: true })).toBeVisible();
+      await expect(strip.getByRole('button', { name: 'Search everything', exact: true })).toBeVisible();
+      await expect(sidebar.getByRole('searchbox', { name: 'Filter tasks', exact: true })).toBeVisible();
+      const buttons = await strip.locator('button').evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().toJSON()));
+      expect(buttons).toHaveLength(3);
+      for (const [i, button] of buttons.entries()) {
+        expect(button.top).toBe(buttons[0].top);
+        expect(button.height).toBe(32);
+        expect(button.width).toBeGreaterThanOrEqual(24);
+        if (i) expect(button.left).toBeGreaterThanOrEqual(buttons[i - 1].right);
+      }
+      await expect(sidebar.locator('.section-count:visible')).toHaveText(['1', '4', '18', '12']);
+      await showAllFinished(page);
+      await toggle(page).click();
+      await page.mouse.move(1000, 400);
+      await expect(row(page, 'sections-pinned')).toHaveAttribute('aria-current', 'page');
+      await expectInlineRows(page, width);
+      const overflow = await sidebar.evaluate(el => [el, ...el.querySelectorAll('.sidebar-actions, .sidebar-projects, .sidebar-search, #navigation, .task-list, .task-item')]
+        .filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className));
+      expect(overflow).toEqual([]);
+      await toggle(page).click();
+      await page.mouse.move(1000, 400);
+
+      const approval = row(page, 'sections-approval');
+      const running = row(page, 'sections-running');
+      const unread = row(page, 'sections-review-1');
+      // The actions replace an old age, while a live clock and an unread dot must stay clear.
+      for (const [task, selector] of [[running, '.task-runtime'], [unread, '.task-indicator.unread']] as const) {
+        await task.hover({ position: { x: 16, y: 16 } });
+        await expect(task.locator('.task-provider')).toBeVisible();
+        const state = task.locator(selector);
+        await expect(state).toBeVisible();
+        const start = task.locator('+ .task-actions > button:visible').first();
+        await expect(start).toBeVisible();
+        const stateBox = (await state.boundingBox())!;
+        expect(stateBox.x + stateBox.width).toBeLessThanOrEqual((await start.boundingBox())!.x);
+      }
+      await page.mouse.move(1000, 400);
+      await expect(running.locator('.task-runtime')).toBeVisible();
+      const arc = running.locator('.task-indicator.running');
+      await expect(arc).toBeVisible();
+      expect(await arc.evaluate(el => getComputedStyle(el, '::after').content)).not.toBe('none');
+      await expect(unread.locator('.task-indicator.unread')).toBeVisible();
+      await expect(row(page, 'sections-limited').locator('.task-status > .task-reset')).toHaveText(/· .*\d/);
+      await running.press('ArrowDown');
+      await expect(approval).toBeFocused();
+      await expect(approval.locator('.task-provider[data-provider="codex"]')).toBeVisible();
+      await expect(page.getByRole('tooltip')).toContainText('Migrate settings storage');
+      for (const detail of ['pandacode', 'Codex', 'Needs approval']) await expect(page.getByRole('tooltip')).toContainText(detail);
+      await expectDecision(approval, 'Approval');
+      await page.keyboard.press('Shift+F10');
+      await expect(menu(page)).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(approval).toBeFocused();
+      await approval.press('Enter');
+      await expect(approval).toHaveAttribute('aria-current', 'page');
+
+      // Exercise a real question as well as the three static decision fixtures.
+      await requestAnswer(page);
+      for (const [id, word] of [['approval', 'Approval'], ['failed', 'Failed'], ['limited', 'Limited'], ['running', 'Answer']]) {
+        const task = row(page, 'sections-' + id);
+        await expectDecision(task, word);
+        const left = (await task.locator('.task-title').boundingBox())!.x;
+        await task.hover({ position: { x: 16, y: 16 } });
+        await expectDecision(task, word);
+        expect((await task.locator('.task-title').boundingBox())!.x).toBe(left);
+        const more = action(page, 'Task actions: ' + await task.locator('.task-title').textContent());
+        await expect(more).toBeVisible();
+        const button = (await more.boundingBox())!;
+        expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(24);
+        if (id === 'approval') {
+          await expect(more).toHaveAccessibleDescription(/Codex/);
+          await more.click();
+          await expect(menu(page)).toBeVisible();
+          await page.keyboard.press('Escape');
+        }
+      }
+    });
+  }
+}
+
 test.describe('sidebar sections', () => {
+  for (const trigger of ['hover', 'keyboard focus']) {
+    test(`live task tooltip follows elapsed time and a question during ${trigger}`, async ({ page }) => {
+      // Leave room to centre the wider answer text without hitting the viewport margin.
+      await page.addInitScript(() => localStorage.setItem('pandacode.sidebarWidth', '320'));
+      await page.clock.install();
+      await open(page);
+      const task = row(page, 'sections-running'), timer = task.locator('.task-runtime');
+      await expect(timer).toBeVisible();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      if (trigger === 'hover') await task.hover({ position: { x: 16, y: 16 } });
+      else await row(page, 'sections-approval').press('ArrowUp');
+      const tip = page.getByRole('tooltip');
+      await expect(tip).toContainText('orbit · Claude Code · Running');
+      const button = await task.elementHandle(), bubble = await tip.elementHandle();
+      const initial = await timer.textContent();
+      await page.clock.runFor(2100);
+      await expect(timer).not.toHaveText(initial!);
+      const elapsed = await timer.textContent();
+      await expect(task).toHaveAttribute('data-tip', new RegExp(`Running · ${elapsed}$`));
+      expect.soft(await tip.textContent()).toBe(await task.getAttribute('data-tip'));
+
+      await requestAnswer(page);
+      await page.clock.runFor(100);
+      await expect(task.locator('.task-status')).toHaveText('Answer');
+      await expect(task).toHaveAccessibleName(/Speed up the search index.*orbit · Claude Code · Needs your answer/);
+      expect(await tip.textContent()).toBe(await task.getAttribute('aria-label'));
+      expect(await button.evaluate((el, pseudo) => el.matches(pseudo), trigger === 'hover' ? ':hover' : ':focus')).toBe(true);
+      expect(await bubble.evaluate(el => el.isConnected)).toBe(true);
+      const rowBox = (await task.boundingBox())!, tipBox = (await tip.boundingBox())!;
+      expect(Math.abs(tipBox.x + tipBox.width / 2 - rowBox.x - rowBox.width / 2)).toBeLessThan(1);
+      if (trigger === 'hover') await page.mouse.wheel(0, 30);
+      else await page.keyboard.press('Escape');
+      await expect(tip).toHaveCount(0);
+    });
+  }
+
   test('lists pinned, then work that needs you, finished work and chats, each under a heading with a count', async ({ page }) => {
     await open(page);
     const active = page.getByRole('region', { name: 'Active tasks', exact: true });
@@ -40,9 +261,7 @@ test.describe('sidebar sections', () => {
     expect(await page.locator('#navigation > .task-group').evaluateAll(groups => groups.slice(0, 3).map(g => (g as HTMLElement).dataset.threadGroup))).toEqual(['pinned', 'active', 'review']);
     await expect(section(page, 'chats')).toHaveCount(0);
     await expect(section(page, 'all')).toHaveCount(0);
-    // Two-line cards in Pinned, Active and Finished; cards are compact.
-    const card = await row(page, 'sections-approval').boundingBox();
-    expect(card!.height).toBeLessThanOrEqual(54);
+    expect((await row(page, 'sections-approval').boundingBox())!.height).toBe(32);
     // Each thread appears once.
     for (const id of ['sections-running', 'sections-review-1', 'session-1', 'sections-chat']) await expect(row(page, id)).toHaveCount(1);
   });
@@ -51,11 +270,11 @@ test.describe('sidebar sections', () => {
     await page.addInitScript(() => localStorage.setItem('pandacode.sidebar.sort', JSON.stringify({ perProject: 3 })));
     await open(page);
     await expect(section(page, 'review').locator('.task-item')).toHaveCount(3);
-    // Its text starts where the section's heading does.
+    // Its text starts under the titles, past the provider and project.
     const textLeft = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getBoundingClientRect().left; };
-    const headingLeft = await section(page, 'review').locator('.group-heading').evaluate(textLeft);
+    const titleLeft = await section(page, 'review').locator('.task-title').first().evaluate(textLeft);
     const moreLeft = await section(page, 'review').getByRole('button', { name: 'Show 15 more', exact: true }).evaluate(textLeft);
-    expect(Math.abs(moreLeft - headingLeft)).toBeLessThan(1);
+    expect(Math.abs(moreLeft - titleLeft)).toBeLessThan(1);
     await section(page, 'review').getByRole('button', { name: 'Show 15 more', exact: true }).click();
     await expect(section(page, 'review').locator('.task-item')).toHaveCount(18);
     await section(page, 'review').getByRole('button', { name: 'Show less', exact: true }).click();
@@ -63,13 +282,22 @@ test.describe('sidebar sections', () => {
     await expect(section(page, 'pinned').locator('.folder-more')).toHaveCount(0);
   });
 
-  test('a long title keeps its branch tail and PR visible on the row', async ({ page }) => {
+  test('a long title keeps its PR and worktree mark, with full branch details in the tooltip', async ({ page }) => {
     await open(page);
     await showAllFinished(page);
     const long = row(page, 'sections-long');
     await expect(long.locator('.task-link')).toHaveText('#482');
+    await expect(long.locator('.task-link')).toBeVisible();
     await expect(long.locator('.task-worktree')).toHaveAttribute('aria-label', 'Worktree');
+    await expect(long.locator('.task-worktree')).toBeVisible();
+    await expect(long.locator('.task-title')).toHaveCSS('text-overflow', 'ellipsis');
     await expect(long).toHaveAttribute('title', /pandacode\/sidebar-redesign-compact-rows/);
+    await expect(long).toHaveAttribute('data-tip', /pandacode\/sidebar-redesign-compact-rows/);
+    await long.hover({ position: { x: 50, y: 16 } });
+    const tip = page.getByRole('tooltip');
+    await expect(tip).toContainText('Redesign the sidebar rows so long titles, branches and pull requests all fit on one line');
+    await expect(tip).toContainText('pandacode/sidebar-redesign-compact-rows');
+    await expect(tip).toContainText('Claude Code');
   });
 
   test('Active and Finished fold from their headings and stay folded after reload', async ({ page }) => {
@@ -402,6 +630,8 @@ $&`);
       await page.addInitScript(([theme, wallpaper]) => { localStorage.setItem('pandacode.theme', theme); localStorage.setItem('pandacode.wallpaperPreferences', JSON.stringify({ version: 3, enabled: wallpaper, visibility: 20, blur: 0, set: 'automatic', pinned: null })); }, [theme, wallpaper] as const);
       await page.setViewportSize({ width: 1280, height: 640 });
       await open(page);
+      // The compact list can now fit its default cap. Exercise a genuinely scrolling list.
+      await showAllFinished(page);
       expect(await page.locator('.workspace').evaluate(node => node.hasAttribute('data-wallpaper'))).toBe(wallpaper);
       const dock = section(page, 'completed');
       // No fill of its own: solid, frosted and native sidebar materials all show through unchanged.
@@ -440,16 +670,16 @@ test('every row keeps one indicator node: a state change fades and moves nothing
   expect(after.faded).toContain('background-color');
   expect(await age()).toEqual(before);
 
-  // Every state, on a card and on a one-line row: the slot's neighbours stay put, the paint changes.
+  // Every state in the main list and the Settled dock: the slot's neighbours stay put, the paint changes.
   const states = ['running', 'attention', 'failed', 'limited', 'unread', ''];
-  for (const selector of ['#navigation .task-item:not(.task-oneline)', '#navigation .completed-group .task-item.task-oneline']) {
+  for (const selector of ['#navigation .pinned-group .task-item.task-oneline', '#navigation .completed-group .task-item.task-oneline']) {
     const results = await page.locator(selector).first().evaluate((item, states) => {
       const node = item.querySelector<HTMLElement>('.task-indicator')!, next = node.nextElementSibling!;
       return states.map(state => {
         node.className = `task-indicator ${state}`.trim();
         document.documentElement.style.setProperty('--ds-ease-in', '0s'); document.documentElement.style.setProperty('--ds-ease-out', '0s');
         const self = getComputedStyle(node), mark = getComputedStyle(node, '::before'), box = next.getBoundingClientRect(), row = item.getBoundingClientRect();
-        return { state, place: [box.left, box.top, row.height], slot: self.width, dot: self.backgroundColor, mark: mark.backgroundColor, ring: mark.boxShadow };
+        return { state, place: [box.left, box.top, row.height], slot: self.width, dot: self.backgroundColor, mark: mark.backgroundColor, glyph: mark.maskImage };
       });
     }, states);
     const clear = 'rgba(0, 0, 0, 0)';
@@ -457,19 +687,25 @@ test('every row keeps one indicator node: a state change fades and moves nothing
       expect(result.place).toEqual(results[0].place);
       expect(result.slot).toBe('6px');
       expect(result.dot === clear).toBe(result.state !== 'unread');
-      if (result.state === 'limited' && selector.includes(':not')) expect(result.ring).not.toContain(`${clear} 0px 0px 0px 2px inset`);
-      else expect(result.mark === clear).toBe(result.state === 'unread' || result.state === '');
+      expect(result.mark === clear).toBe(result.state === 'unread' || result.state === '');
+      if (result.state === 'limited') expect(result.glyph).toContain('circle');
     }
     await page.evaluate(() => { document.documentElement.style.removeProperty('--ds-ease-in'); document.documentElement.style.removeProperty('--ds-ease-out'); });
   }
 });
 
-test('rows sit on the section card with no inner panel, and the open thread is an inset card with a shadow', async ({ page }) => {
+test('inline decisions keep sections flat and the open thread an inset card with a shadow', async ({ page }) => {
   await page.goto('/?sections');
   const row = page.locator('#navigation .task-item.selected').first();
   await expect(row).toBeVisible();
-  const list = page.locator('#navigation .task-group:not(.completed-group) > .task-list').first();
-  expect(await list.evaluate(el => { const style = getComputedStyle(el); return [style.borderTopWidth, style.backgroundColor, style.boxShadow]; })).toEqual(['0px', 'rgba(0, 0, 0, 0)', 'none']);
+  const sections = page.locator('#navigation .task-group:not(.completed-group)');
+  for (const panels of [sections, sections.locator(':scope > .task-list')]) {
+    await expect(panels).toHaveCount(3);
+    expect(await panels.evaluateAll(nodes => nodes.map(el => {
+      const style = getComputedStyle(el);
+      return [style.borderTopWidth, style.backgroundColor, style.boxShadow];
+    }))).toEqual(Array(3).fill(['0px', 'rgba(0, 0, 0, 0)', 'none']));
+  }
   const shadow = await row.evaluate(el => getComputedStyle(el).boxShadow);
   expect(shadow).toContain('inset');
   expect(shadow.split(/,\s*(?![^(]*\))/).length).toBeGreaterThan(1);

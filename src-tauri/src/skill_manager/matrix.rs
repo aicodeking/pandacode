@@ -61,6 +61,8 @@ pub(crate) fn rules(harness: &str) -> Rules {
         // `cline --system` replaces the whole system prompt and Cline has no append flag.
         "muse" => (Exact::None, false, Console::MuseConfig),
         "hermes" => (Exact::None, false, Console::HermesEnvironment),
+        // Local turns can carry reminders and have no harness console.
+        "local" => (Exact::None, false, Console::None),
         _ => (Exact::None, false, Console::None),
     };
     Rules {

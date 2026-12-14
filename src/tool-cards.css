@@ -117,14 +117,9 @@
 .tc-progress{display:inline-block;width:46px;height:4px;border-radius:var(--radius-hair);background:var(--border);overflow:hidden}
 .tc-progress span{display:block;height:100%;background:var(--ds-success)}
 
-/* Running: one quiet status line where the result will land, swept by the same soft band as the
-   running step's header (trace-motion.css). */
+/* Running: one status line where the result will land. */
 .tc-running{margin:0;color:var(--muted)}
 .tc-term>.tc-running{padding:8px 12px;background:var(--panel);font-size:var(--thread-font);line-height:var(--type-prose-leading)}
-@media(prefers-reduced-motion:no-preference){
-  .tc-running{-webkit-mask-image:linear-gradient(90deg,#000 0 42%,rgb(0 0 0 / .28) 50%,#000 58% 100%);mask-image:linear-gradient(90deg,#000 0 42%,rgb(0 0 0 / .28) 50%,#000 58% 100%);-webkit-mask-size:300% 100%;mask-size:300% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;animation:tc-shimmer 1.6s linear infinite}
-}
-@keyframes tc-shimmer{from{-webkit-mask-position:100% 0;mask-position:100% 0}to{-webkit-mask-position:0 0;mask-position:0 0}}
 
 /* Raw record: a `</>` toggle in the card's top-right corner (tool-activity.ts), shown on hover or focus
    (opacity only, so it stays in the tab order); the raw sections open below the card. */

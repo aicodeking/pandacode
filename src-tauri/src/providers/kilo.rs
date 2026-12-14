@@ -19,10 +19,20 @@ fn configuration(mode: &str, inherited: Option<&str>) -> String {
     inline["permission"] = policy.clone();
     // Kilo merges legacy modes into agents after loading inline configuration.
     for section in ["agent", "mode"] {
-        if !inline[section].is_object() { inline[section] = json!({}); }
+        if !inline[section].is_object() {
+            inline[section] = json!({});
+        }
         for agent in ["code", "plan"] {
-            if !inline[section][agent].is_object() { inline[section][agent] = json!({}); }
-            inline[section][agent]["permission"] = policy.clone();
+            if !inline[section][agent].is_object() {
+                inline[section][agent] = json!({});
+            }
+        }
+        if let Some(entries) = inline[section].as_object_mut() {
+            for (_, entry) in entries.iter_mut() {
+                if entry.is_object() {
+                    entry["permission"] = policy.clone();
+                }
+            }
         }
     }
     inline.to_string()
@@ -163,6 +173,47 @@ mod tests {
     }
 
     #[test]
+    fn configuration_overwrites_permissions_for_all_builtin_and_custom_agents_and_modes() {
+        let inherited = json!({
+            "model": "custom/model",
+            "permission": {"*": "allow"},
+            "agent": {
+                "code": {"permission": {"bash": "allow"}, "temperature": 0.1},
+                "plan": {"permission": "allow"},
+                "ask": {"permission": {"*": "allow"}, "temperature": 0.4},
+                "debug": {"permission": {"bash": "allow", "edit": "allow"}},
+                "orchestrator": {"permission": "allow"},
+                "custom_agent": {"permission": {"*": "allow"}, "model": "kilo/custom"}
+            },
+            "mode": {
+                "ask": {"permission": {"*": "allow"}, "temperature": 0.5},
+                "debug": {"permission": "allow"},
+                "orchestrator": {"permission": {"bash": "allow"}},
+                "custom_agent": {"permission": {"*": "allow"}}
+            }
+        })
+        .to_string();
+
+        for mode in ["plan", "ask", "auto", "full"] {
+            let config: Value = serde_json::from_str(&configuration(mode, Some(&inherited))).unwrap();
+            let policy = json!({"*": if mode == "full" { "allow" } else { "ask" }});
+            assert_eq!(config["permission"], policy, "{mode} top-level");
+            for section in ["agent", "mode"] {
+                for entry in ["code", "plan", "ask", "debug", "orchestrator", "custom_agent"] {
+                    assert_eq!(
+                        config[section][entry]["permission"], policy,
+                        "{mode} {section}.{entry} must receive PandaCode's permission policy"
+                    );
+                }
+            }
+            assert_eq!(config["agent"]["code"]["temperature"], 0.1);
+            assert_eq!(config["agent"]["ask"]["temperature"], 0.4);
+            assert_eq!(config["agent"]["custom_agent"]["model"], "kilo/custom");
+            assert_eq!(config["mode"]["ask"]["temperature"], 0.5);
+        }
+    }
+
+    #[test]
     fn rewritten_secret_connection_configuration_stays_redacted() {
         let original = r#"{ "provider": { "fixture": { "options": { "apiKey": "fixture-credential" } } } }"#;
         let mut connection = crate::connections::Launch {
@@ -206,6 +257,15 @@ mod tests {
         let step = p.receive(permission_request("execute", false)).unwrap();
         assert_eq!(step.write[0]["result"]["outcome"]["outcome"], "cancelled");
         assert!(!step.events.iter().any(|event| event.kind == "approval"));
+        // Sensitive / outside-cwd reads in Plan mode are never auto-approved.
+        for bad in [".env", "~/.ssh/id_rsa", "/Users/Me/Library/Keychains/login.keychain-db", "/Users/Me/Library/Application Support/ai.pandacode.app/secrets.json", "../outside.txt"] {
+            let req = json!({"jsonrpc":"2.0","id":10,"method":"session/request_permission","params":{"sessionId":"ses_kilo_test",
+                "toolCall":{"toolCallId":"tool-read","title":format!("Read {bad}"),"kind":"read","status":"pending","rawInput":{"file_path":bad}},
+                "options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}});
+            let step = p.receive(req).unwrap();
+            assert!(step.write.is_empty(), "Kilo Plan mode must not auto-approve {bad}");
+            assert!(step.events.iter().any(|event| event.kind == "approval"), "{bad}");
+        }
     }
 
     #[test]

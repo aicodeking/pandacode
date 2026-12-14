@@ -9,10 +9,10 @@
  * under one key per project instead (`pandacode.draft:new:<project id>`), which the next New task
  * in that project takes over. A shared
  * bot channel's composer text is kept the same way under `pandacode.draft:channel:<channel id>`.
- * Without a write timer every change is written at once. The app passes one (`DraftWriteTimer`): the
- * first change of a burst is written at once, later ones at most every DRAFT_WRITE_DELAY (a draft
- * can be 100 KB, too much to rewrite on every keystroke), and `flush()` writes what is waiting
- * (window hidden, pagehide, app-quitting, a thread switch). Removing one (sending it, clearing it)
+ * Without a write timer every change is written at once. The app passes one (`DraftWriteTimer`):
+ * typing updates memory immediately and coalesces storage writes into DRAFT_WRITE_DELAY windows
+ * (a draft can be 100 KB), and `flush()` writes what is waiting at once. A hard crash before a write
+ * can lose the pending changes. Removing a draft (sending it, clearing it)
  * is always written at once, so a crash never brings a sent prompt back. A draft is dropped only when
  * it is older than DRAFT_MAX_AGE or dated more than a day ahead (at launch, then daily and when the window shows again),
  * malformed, too large, pushed out by DRAFTS_BYTE_BUDGET (oldest first; a full store drops more
@@ -36,6 +36,7 @@
  * again: another reload, or the launch after the native dialog's Restart PandaCode) opens no
  * thread by itself and names the noted one. */
 
+import { afterTypingQuiet } from './stream-priority.ts';
 import { attachmentsBytes, fromStored, toStored } from './draft-attachments.ts';
 import type { PromptAttachment } from './attachments.ts';
 
@@ -76,16 +77,19 @@ export const DRAFT_FUTURE_SLACK = 24 * 60 * 60 * 1000;
 export const DRAFTS_BYTE_BUDGET = 1_000_000;
 /** How often a running app drops expired drafts, besides when its window shows again. */
 export const EXPIRE_EVERY = 24 * 60 * 60 * 1000;
-/** With a write timer, changes after the first of a burst are written at most this often (ms). */
+/** With a write timer, changes are coalesced for this long (ms). */
 export const DRAFT_WRITE_DELAY = 300;
 /** Schedules the coalesced draft writes; `cancel` takes what `wait` returned. */
 export interface DraftWriteTimer { wait: Schedule; cancel: (handle: unknown) => void }
-/** The browser's timers, for the app's drafts. */
-export const browserDraftTimer: DraftWriteTimer = { wait: (run, ms) => setTimeout(run, ms), cancel: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) };
+/** The browser's timers, for the app's drafts: yields to typing quiet so storage writes never land in a keystroke frame. */
+export const browserDraftTimer: DraftWriteTimer = {
+  wait: (run, ms) => afterTypingQuiet(run, ms),
+  cancel: handle => { (handle as () => void)(); },
+};
 
 const bytes = (text: string) => text.length * 2;
 /** A draft is kept when it is within the size cap and has text or at least one attachment. */
-const keepsDraft = (text: string, attachments: number) => text.length <= MAX_DRAFT_CHARS && (Boolean(text.trim()) || attachments > 0);
+const keepsDraft = (text: string, attachments: number) => text.length <= MAX_DRAFT_CHARS && (/\S/.test(text) || attachments > 0);
 
 function safeRead(store: Pick<Store, 'getItem'>, key: string): string | null {
   try { return store.getItem(key); } catch { return null; }
@@ -132,7 +136,7 @@ export class PersistedDrafts extends Map<string, string> {
   private readonly claimed = new Map<string, string>();
   /** Changed drafts waiting for the write timer. */
   private readonly pending = new Set<string>();
-  /** The running write window; undefined when the next change may be written at once. */
+  /** The running write window, if any. */
   private window: unknown;
   private loaded = false;
   private keeping: boolean;
@@ -163,13 +167,23 @@ export class PersistedDrafts extends Map<string, string> {
 
   override set(id: string, text: string): this {
     if (!this.loaded) return super.set(id, text);
-    this.claim(id);
-    if (super.get(id) === text) return this;
+    if (super.get(id) === text) {
+      if (!this.pending.has(id)) this.reclaim(id);
+      return this;
+    }
     super.set(id, text);
     this.savedAt.set(id, this.now());
-    if (!keepsDraft(text, this.attached.get(id)?.length ?? 0)) { this.pending.delete(id); this.unstore(id); }
-    else if (this.timer && this.window !== undefined) this.pending.add(id);
-    else { this.write(id); this.openWindow(); }
+    if (!keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
+      this.pending.delete(id);
+      this.claim(id, false);
+      this.unstore(id);
+    } else if (!this.timer) this.write(id);
+    else if (this.keeping) {
+      // If New tasks share a project key, the last edit owns it.
+      this.pending.delete(id);
+      this.pending.add(id);
+      this.openWindow();
+    }
     return this;
   }
 
@@ -217,21 +231,19 @@ export class PersistedDrafts extends Map<string, string> {
     this.writePending();
   }
 
-  /** Changes in the next DRAFT_WRITE_DELAY wait for the timer; a window that wrote something stays open one more. */
   private openWindow(): void {
-    if (!this.timer) return;
-    this.window = this.timer.wait(() => {
+    if (this.window !== undefined) return;
+    this.window = this.timer?.wait(() => {
       this.window = undefined;
-      if (this.writePending()) this.openWindow();
+      this.writePending();
     }, DRAFT_WRITE_DELAY);
   }
 
-  private writePending(): boolean {
-    if (!this.pending.size) return false;
+  private writePending(): void {
+    if (!this.pending.size) return;
     const ids = [...this.pending];
     this.pending.clear();
     for (const id of ids) if (super.has(id)) this.write(id);
-    return true;
   }
 
   override delete(id: string): boolean {
@@ -315,6 +327,8 @@ export class PersistedDrafts extends Map<string, string> {
     else {
       if (super.has(key)) { super.delete(key); this.savedAt.delete(key); this.stored.delete(key); this.pending.delete(key); }
       for (const [other, owned] of this.claimed) if (owned === key) { this.claimed.delete(other); this.stored.delete(other); this.pending.delete(other); }
+      // A synchronous handoff also supersedes edits whose project key has yet to be claimed.
+      for (const other of this.pending) if (other !== id && this.newTaskKey(other) === key) this.pending.delete(other);
       this.claimed.set(id, key);
     }
     // Moved to another project, published, or a New task again: its text moves to the new key.

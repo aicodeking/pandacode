@@ -28,6 +28,10 @@ mod offers;
 #[cfg(test)]
 pub(crate) use offers::trusted as offers_trusted;
 mod revoked;
+mod watch;
+pub(crate) use watch::{full_keys, watch_full, Watch};
+#[cfg(all(test, unix))]
+pub(crate) use watch::{watch_keys, FullKeys};
 
 const FILE: &str = "connect-grants.json";
 const LABEL: &str = "PandaCode Connect device grants";
@@ -362,11 +366,13 @@ impl Grants {
     }
 }
 
-/// A pending device's refusal, with what to do about it. Starts with `Waiting for approval on
+/// A pending device's refusal, with what to do about it: grant Control, or Full for a method
+/// only Full may call (agent sign-in, starting tasks). Starts with `Waiting for approval on
 /// <host>.`, which the app matches (src/main.ts `scopeRefusal`).
-fn waiting_for_approval(host: &str, device: &str) -> String {
+pub(super) fn waiting_for_approval(host: &str, device: &str, method: &str) -> String {
+    let need = if method_access(method) == "full" { "full" } else { "control" };
     format!(
-        "Waiting for approval on {host}. Next: grant this device (ID {device}) there: in PandaCode, Remote access › Devices; on a PandaOS server, the desktop menu PandaCode Connect › Change device access, or `sudo panda-connect grant {device} control`."
+        "Waiting for approval on {host}. Next: grant this device (ID {device}) {need} access there: in PandaCode, Remote access › Devices; on a PandaOS server, the desktop menu PandaCode Connect › Change device access, or `sudo panda-connect grant {device} {need}`."
     )
 }
 
@@ -375,7 +381,7 @@ fn waiting_for_approval(host: &str, device: &str) -> String {
 /// desktop menu first, then the command with this device's id and the level `method` needs. The
 /// openings (`can only view tasks on <host>`, `is not allowed to do that on <host>`) are what the app
 /// matches (src/main.ts `scopeRefusal`).
-fn refusal(scope: Scope, host: &str, device: &str, method: &str) -> String {
+pub(super) fn refusal(scope: Scope, host: &str, device: &str, method: &str) -> String {
     let need = method_access(method);
     let how = format!(
         "Next: give this device (ID {device}) {need} access there: in PandaCode, Remote access › Devices; on a PandaOS server, the desktop menu PandaCode Connect › Change device access › {}, or `sudo panda-connect grant {device} {need}`.",
@@ -383,6 +389,8 @@ fn refusal(scope: Scope, host: &str, device: &str, method: &str) -> String {
     );
     match scope {
         Scope::Blocked => format!("{host} has blocked this device."),
+        // Agent sign-in (methods/agents.rs) starts no task: say what it needs, not what tasks need.
+        _ if method.starts_with("agents.signIn.") => format!("Signing agents in on {host} needs Full access. {how}"),
         Scope::View => format!("This device can only view tasks on {host}. {how}"),
         Scope::Control => format!(
             "This device is not allowed to do that on {host}: it has Control, which follows and steers existing tasks; starting new tasks needs Full. {how}"
@@ -515,18 +523,30 @@ fn emit_grants(app: &tauri::AppHandle) {
 pub(crate) fn check(app: &tauri::AppHandle, device: &str, method: &str) -> Result<()> {
     let snap = snapshot(app);
     let peer = snap.peers.iter().find(|peer| peer.id == device).ok_or(super::UNKNOWN_DEVICE)?;
-    let verdict = with(&snap.dir, |grants| grants.decide(peer, method));
-    match verdict {
-        Verdict::Allow => Ok(()),
-        Verdict::Pending { announce } => {
-            if announce {
-                let _ = app.emit("remote://device-pending", json!({"deviceId": peer.id, "name": peer.name, "fingerprint": peer.fingerprint}));
-                emit_grants(app);
-            }
-            Err(waiting_for_approval(&snap.host, &peer.id))
-        }
-        Verdict::Denied(scope) => Err(refusal(scope, &snap.host, &peer.id, method)),
+    let (answer, announce) = with(&snap.dir, |grants| answer(grants, peer, &snap.host, method));
+    if announce {
+        let _ = app.emit("remote://device-pending", json!({"deviceId": peer.id, "name": peer.name, "fingerprint": peer.fingerprint}));
+        emit_grants(app);
     }
+    answer
+}
+
+/// [`check`]'s decision and its wording, and whether to announce a newly pending device.
+fn answer(grants: &mut Grants, peer: &Peer, host: &str, method: &str) -> (Result<()>, bool) {
+    match grants.decide(peer, method) {
+        Verdict::Allow => (Ok(()), false),
+        Verdict::Pending { announce } => (Err(waiting_for_approval(host, &peer.id, method)), announce),
+        Verdict::Denied(scope) => (Err(refusal(scope, host, &peer.id, method)), false),
+    }
+}
+
+/// [`answer`] for a device holding `scope`: the real decision and wording, for tests elsewhere.
+#[cfg(all(test, unix))]
+pub(crate) fn answer_as(scope: Scope, host: &str, device: &str, method: &str) -> Result<()> {
+    let mut grants = Grants::default();
+    let peer = Peer { id: device.into(), name: "Laptop".into(), platform: "macOS".into(), fingerprint: "fp-laptop".into(), online: true, offer: None };
+    grants.set(&peer, scope);
+    answer(&mut grants, &peer, host, method).0
 }
 
 /// The approved scope `device` holds here as `host.hello` reports it (`view`, `control` or
@@ -884,10 +904,36 @@ mod tests {
 
     #[test]
     fn the_waiting_refusal_says_how_to_grant_this_device() {
-        let text = waiting_for_approval("box", "3f2a9c1e-0000-4000-8000-000000000001");
+        let text = waiting_for_approval("box", "3f2a9c1e-0000-4000-8000-000000000001", "tasks.list");
         assert!(text.starts_with("Waiting for approval on box. "), "{text}");
         assert!(text.contains("sudo panda-connect grant 3f2a9c1e-0000-4000-8000-000000000001 control"), "{text}");
         assert!(text.contains("PandaCode Connect › Change device access"), "{text}");
+    }
+
+    #[test]
+    fn a_control_device_is_refused_agent_sign_in_status_even_in_a_batch() {
+        let mut grants = Grants::default();
+        let laptop = peer("3f2a9c1e-0000-4000-8000-000000000001", "aa11bb22");
+        grants.set(&laptop, Scope::Control);
+        // host::handle checks the batch and then each call it names (host.rs `batch_methods`).
+        assert!(answer(&mut grants, &laptop, "box", "batch").0.is_ok());
+        let (status, _) = answer(&mut grants, &laptop, "box", "agents.signIn.status");
+        assert!(status.unwrap_err().contains("Signing agents in on box needs Full access."));
+    }
+
+    #[test]
+    fn a_pending_device_asking_to_sign_agents_in_is_told_to_grant_full() {
+        let mut grants = Grants::default();
+        let phone = peer("3f2a9c1e-0000-4000-8000-000000000001", "aa11bb22");
+        let (sign_in, announce) = answer(&mut grants, &phone, "box", "agents.signIn.start");
+        let text = sign_in.unwrap_err();
+        assert!(announce);
+        assert!(text.starts_with("Waiting for approval on box. "), "{text}");
+        assert!(text.contains("sudo panda-connect grant 3f2a9c1e-0000-4000-8000-000000000001 full`"), "{text}");
+        assert!(!text.contains("control"), "{text}");
+        let (list, announce) = answer(&mut grants, &phone, "box", "tasks.list");
+        assert!(!announce);
+        assert!(list.unwrap_err().contains("grant 3f2a9c1e-0000-4000-8000-000000000001 control`"));
     }
 
     #[test]
@@ -904,6 +950,20 @@ mod tests {
         assert!(view.starts_with("This device can only view tasks on box. "), "{view}");
         assert!(view.contains(&format!("`sudo panda-connect grant {device} control`")), "{view}");
         assert!(view.contains("Change device access › Control"), "{view}");
+    }
+
+    #[test]
+    fn an_agent_sign_in_refusal_names_full_access_and_no_tasks() {
+        let device = "3f2a9c1e-0000-4000-8000-000000000001";
+        for scope in [Scope::View, Scope::Control, Scope::Pending] {
+            for method in ["agents.signIn.status", "agents.signIn.start", "agents.signIn.code", "agents.signIn.cancel"] {
+                let text = refusal(scope, "pandaos", device, method);
+                assert!(text.starts_with("Signing agents in on pandaos needs Full access. "), "{text}");
+                assert!(text.contains(&format!("`sudo panda-connect grant {device} full`")), "{text}");
+                assert!(!text.to_lowercase().contains("task"), "{text}");
+            }
+        }
+        assert_eq!(refusal(Scope::Blocked, "pandaos", device, "agents.signIn.start"), "pandaos has blocked this device.");
     }
 
     #[test]

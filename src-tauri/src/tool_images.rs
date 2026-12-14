@@ -334,28 +334,284 @@ fn check_opened(file: &File, within: Option<&Path>) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn on_network_filesystem(file: &File) -> bool {
     use std::os::unix::io::AsRawFd;
-    // SAFETY: fstatfs fills the zeroed struct for a valid descriptor.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    let filled = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } == 0;
-    filled && !is_local_mount(stat.f_flags)
+    filesystem_stat(file.as_raw_fd()).is_ok_and(|stat| !is_local_mount(stat.f_flags))
 }
 
 #[cfg(target_os = "linux")]
 fn on_network_filesystem(file: &File) -> bool {
     use std::os::unix::io::AsRawFd;
-    // SAFETY: fstatfs fills the zeroed struct for a valid descriptor.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
-        return false;
-    }
-    // `f_type` is `c_long` or `c_uint` by target; every magic fits in 32 bits.
-    #[allow(clippy::unnecessary_cast)]
-    is_network_magic(stat_magic(stat.f_type as i64))
+    filesystem_stat(file.as_raw_fd()).is_ok_and(|stat| is_network_magic(linux_magic(&stat)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn on_network_filesystem(_file: &File) -> bool {
     false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn filesystem_stat(fd: std::os::fd::RawFd) -> std::io::Result<libc::statfs> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: fstatfs initializes the struct on success.
+    if unsafe { libc::fstatfs(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_magic(stat: &libc::statfs) -> u32 {
+    // The ABI can use a signed or unsigned field. Compare the low 32 bits.
+    #[allow(clippy::unnecessary_cast)]
+    stat_magic(stat.f_type as i64)
+}
+
+/// Which mounts a checkout open accepts. Design writes and their recovery need local
+/// filesystem semantics ([`MountPolicy::Local`]); Search, Git and Connect reads only
+/// need the same confinement (a pinned root, no-follow component opens) and so also
+/// accept NFS, SMB, 9p, FUSE and other network mounts ([`MountPolicy::Any`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MountPolicy {
+    Local,
+    Any,
+}
+
+thread_local! {
+    static MOUNT_POLICY: std::cell::Cell<MountPolicy> =
+        const { std::cell::Cell::new(MountPolicy::Local) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIMULATED_REMOTE_MOUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The policy checkout opens on this thread follow (Local unless a caller widened it).
+pub(crate) fn mount_policy() -> MountPolicy {
+    MOUNT_POLICY.with(std::cell::Cell::get)
+}
+
+/// Runs `action` with checkout opens on this thread following `policy`, restoring the
+/// previous policy afterwards (also on unwind).
+pub(crate) fn with_mount_policy<T>(policy: MountPolicy, action: impl FnOnce() -> T) -> T {
+    struct Restore(MountPolicy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOUNT_POLICY.with(|current| current.set(self.0));
+        }
+    }
+    let _restore = Restore(MOUNT_POLICY.with(|current| current.replace(policy)));
+    action()
+}
+
+/// Tests: every mount on this thread reads as remote (as an NFS or FUSE checkout would).
+#[cfg(test)]
+pub(crate) fn with_simulated_remote_mounts<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SIMULATED_REMOTE_MOUNTS.with(|current| current.set(self.0));
+        }
+    }
+    let _restore = Restore(SIMULATED_REMOTE_MOUNTS.with(|current| current.replace(true)));
+    action()
+}
+
+#[cfg(test)]
+pub(crate) fn remote_mounts_simulated() -> bool {
+    SIMULATED_REMOTE_MOUNTS.with(std::cell::Cell::get)
+}
+
+/// [`require_local_directory`] under [`MountPolicy::Local`]; any mount under `Any`.
+#[cfg(unix)]
+pub(crate) fn require_directory_mount(
+    fd: std::os::fd::RawFd,
+    policy: MountPolicy,
+) -> std::io::Result<()> {
+    match policy {
+        MountPolicy::Local => require_local_directory(fd),
+        MountPolicy::Any => Ok(()),
+    }
+}
+
+/// A directory whose physical identity is private to the host. The literal home path may
+/// be an ancestor of a checkout. A child of that checkout with the same identity is an alias.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) struct ProtectedDirectory {
+    pub(crate) identity: std::fs::Metadata,
+    pub(crate) allowed_ancestor: Option<PathBuf>,
+    pub(crate) refusal: &'static str,
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+thread_local! {
+    static PROTECTED_DIRECTORIES: std::cell::RefCell<Vec<ProtectedDirectory>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Applies Connect's protected identities to this thread's confined directory walks.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn with_protected_directories<T>(
+    directories: Vec<ProtectedDirectory>,
+    action: impl FnOnce() -> T,
+) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROTECTED_DIRECTORIES.with_borrow_mut(|current| current.truncate(self.0));
+        }
+    }
+    let _restore = Restore(PROTECTED_DIRECTORIES.with_borrow_mut(|current| {
+        let previous = current.len();
+        current.extend(directories);
+        previous
+    }));
+    action()
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn same_directory_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn check_protected_directory(
+    directory: &File,
+    named_ancestor: Option<&Path>,
+) -> std::io::Result<()> {
+    PROTECTED_DIRECTORIES.with_borrow(|protected| {
+        if !protected.is_empty() {
+            let opened = directory.metadata()?;
+            for entry in protected {
+                let literal_ancestor = named_ancestor.is_some() && named_ancestor == entry.allowed_ancestor.as_deref();
+                if !literal_ancestor && same_directory_identity(&opened, &entry.identity) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, entry.refusal));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Opens directory `name` under `parent` without following a link. `Local` also refuses
+/// network mounts (and on Linux probes without activating autofs); `Any` accepts them.
+#[cfg(unix)]
+pub(crate) fn open_directory_at(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    policy: MountPolicy,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    open_directory_at_impl(parent, name, policy, None)
+}
+
+/// Names a checkout ancestor so an ordinary traversal through the literal home path can
+/// proceed under the same policy that refuses a mounted alias of it.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(crate) fn open_checkout_directory_at(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    policy: MountPolicy,
+    ancestor: Option<&Path>,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    open_directory_at_impl(parent, name, policy, ancestor)
+}
+
+#[cfg(unix)]
+fn open_directory_at_impl(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    policy: MountPolicy,
+    _ancestor: Option<&Path>,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let directory = if policy == MountPolicy::Local {
+        open_local_directory_at(parent, name)?
+    } else {
+        let raw = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    };
+    #[cfg(any(target_os = "linux", all(unix, test)))]
+    let directory = {
+        let file = File::from(directory);
+        check_protected_directory(&file, _ancestor)?;
+        file.into()
+    };
+    Ok(directory)
+}
+
+/// Design directories must support local filesystem semantics. Treat FUSE as
+/// unverified because remote FUSE filesystems share the kernel's FUSE magic.
+#[cfg(unix)]
+pub(crate) fn require_local_directory(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    #[cfg(test)]
+    if remote_mounts_simulated() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ERR_NETWORK,
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let local = is_local_mount(filesystem_stat(fd)?.f_flags);
+    #[cfg(target_os = "linux")]
+    let local = is_local_design_magic(linux_magic(&filesystem_stat(fd)?));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let local = {
+        let _ = fd;
+        true
+    };
+    if !local {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ERR_NETWORK,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_local_design_magic(magic: u32) -> bool {
+    !is_network_magic(magic)
+        && !matches!(
+            magic,
+            0x564c       // NCP
+                | 0x6b41_4653 // kAFS
+                | 0x0102_1997 // 9P
+                | 0x6573_5546 // FUSE, including SSHFS
+                | 0x0187 // autofs
+        )
+}
+
+#[cfg(test)]
+#[test]
+fn design_directory_mount_validation_refuses_network_and_automount_types() {
+    for magic in
+        NETWORK_MAGICS
+            .into_iter()
+            .chain([0x564c, 0x6b41_4653, 0x0102_1997, 0x6573_5546, 0x0187])
+    {
+        assert!(!is_local_design_magic(magic), "{magic:#x}");
+    }
+    for magic in [0xef53, 0x9123_683e, 0x0102_1994, 0x794c_7630] {
+        assert!(is_local_design_magic(magic), "{magic:#x}");
+    }
+    assert!(!is_local_mount(0));
+    assert!(is_local_mount(MNT_LOCAL));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::fd::AsRawFd;
+        assert!(require_local_directory(-1).is_err());
+        let local = File::open(std::env::temp_dir()).unwrap();
+        require_local_directory(local.as_raw_fd()).unwrap();
+    }
 }
 
 /// macOS `statfs.f_flags`: a mount without `MNT_LOCAL` is remote.
@@ -458,6 +714,24 @@ fn image_format(mime: &str) -> Result<image::ImageFormat, String> {
         "image/webp" => Ok(ImageFormat::WebP),
         _ => Err(ERR_NOT_IMAGE.into()),
     }
+}
+
+/// Validates raster image bytes before returning them to a webview: checks magic bytes
+/// against PNG/JPEG/GIF/WebP (and `expected_mime` when provided), header dimensions
+/// (`MAX_DECODE_SIDE` / `MAX_DECODE_PIXELS`), and total animation canvas pixels
+/// (`MAX_ANIMATION_PIXELS`).
+pub(crate) fn validate_raster_bytes(
+    bytes: &[u8],
+    expected_mime: Option<&str>,
+) -> Result<&'static str, String> {
+    let mime = sniff_image(bytes).ok_or_else(|| ERR_NOT_IMAGE.to_string())?;
+    if expected_mime.is_some_and(|expected| expected != mime) {
+        return Err(ERR_NOT_IMAGE.into());
+    }
+    let (width, height) = header_dimensions(bytes, mime)?;
+    checked_dimensions(width, height)?;
+    checked_animation(width, height, animation_frames(bytes, mime))?;
+    Ok(mime)
 }
 
 /// The image's size from its header alone (nothing is decoded).
@@ -728,3 +1002,67 @@ pub fn load_sized(
 #[cfg(test)]
 #[path = "tool_images_tests.rs"]
 mod tests;
+
+/// Probe Linux mountpoints without activating autofs, then open the same directory.
+#[cfg(unix)]
+pub(crate) fn open_local_directory_at(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    let probe = {
+        let raw = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let probe = unsafe { OwnedFd::from_raw_fd(raw) };
+        require_local_directory(probe.as_raw_fd())?;
+        probe
+    };
+    #[cfg(target_os = "linux")]
+    let (parent, name) = (probe.as_raw_fd(), c".");
+    let raw = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let directory = unsafe { OwnedFd::from_raw_fd(raw) };
+    require_local_directory(directory.as_raw_fd())?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let probe = std::fs::File::from(probe).metadata()?;
+        let opened = std::fs::File::from(directory.try_clone()?).metadata()?;
+        if !probe.is_dir() || (probe.dev(), probe.ino()) != (opened.dev(), opened.ino()) {
+            return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+        }
+    }
+    Ok(directory)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_path_probe_opens_local_directory_and_refuses_links() {
+    use std::os::fd::AsRawFd;
+    let root = std::env::temp_dir().join(format!("panda-opath-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+    let parent = std::fs::File::open(&root).unwrap();
+    assert!(open_local_directory_at(parent.as_raw_fd(), c"dir").is_ok());
+    assert!(open_local_directory_at(parent.as_raw_fd(), c"link").is_err());
+    assert!(open_local_directory_at(parent.as_raw_fd(), c"missing").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}

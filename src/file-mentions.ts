@@ -56,7 +56,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   panel.innerHTML = `<header>${icon('file')}<strong>Project files</strong><span>@</span></header><div class="file-mention-list" id="file-mentions-${++pickerId}" role="listbox" aria-label="Project files"></div><p class="file-mention-status" role="status" aria-live="polite"></p><footer><span>↑ ↓ navigate</span><span>Tab or ↵ mention</span></footer>`;
   const list = panel.querySelector<HTMLElement>('.file-mention-list')!;
   const status = panel.querySelector<HTMLElement>('.file-mention-status')!;
-  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, textarea.getAttribute(name)]));
+  const controlled = textarea.getAttribute('aria-controls');
+  const ownedByOther = Boolean(controlled && /^(?:slash-commands|file-mentions)-\d+$/.test(controlled));
+  const original = new Map(['role', 'aria-autocomplete', 'aria-haspopup', 'aria-controls', 'aria-expanded', 'aria-activedescendant'].map(name => [name, ownedByOther ? null : textarea.getAttribute(name)]));
   const listeners = new AbortController(), signal = listeners.signal;
   const rows = new Map<string, HTMLButtonElement>();
   // Only a handful of queries from the current composer are retained; native discovery
@@ -178,9 +180,11 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   // drops it there: a panel closed by a blur still opens again on the refocus that restores the same text and caret.
   function refresh(): void {
     if (disposed) return;
+    const value = textarea.value;
+    if (!opened && !value.includes('@')) { reread(); return; }
     const key = options.contextKey();
     if (key !== context) { close(); context = key; cache.clear(); files = []; active = ''; error = ''; dismissed = ''; }
-    const now: Read = { value: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
+    const now: Read = { value, start: textarea.selectionStart, end: textarea.selectionEnd, key,
       composing, focused: document.activeElement === textarea, editable: !textarea.disabled && !textarea.readOnly, dismissed };
     if (read && sameRead(read, now)) return;
     read = now;

@@ -1,4 +1,5 @@
 import { escape, icon } from './dom';
+import { copyToClipboard } from './clipboard.ts';
 import './message-actions.css';
 
 /** Keys identify saved messages or a live text buffer; never embed message text. */
@@ -13,37 +14,7 @@ async function copyText(value: string | undefined | Promise<string | undefined>)
     if (text === undefined) throw new Error('This message is no longer available. Please reopen the conversation.');
     return text;
   });
-  // Begin the write during the click itself. WebKit requires user activation,
-  // while a saved message can arrive from the native database asynchronously.
-  if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-    const blob = resolved.then(text => new Blob([text], { type: 'text/plain' }));
-    void blob.catch(() => {});
-    try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]); return; }
-    catch { /* Older webviews may support writeText instead. */ }
-  }
-  const text = await resolved;
-  try {
-    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
-  } catch { /* Use the user-gesture fallback below. */ }
-  const focused = document.activeElement as HTMLElement | null;
-  const input = focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement ? focused : null;
-  const inputSelection = input ? [input.selectionStart, input.selectionEnd, input.selectionDirection] as const : null;
-  const selection = window.getSelection();
-  const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index).cloneRange()) : [];
-  const field = document.createElement('textarea');
-  field.value = text; field.readOnly = true;
-  field.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
-  // Stay inside an open modal: its focus trap makes document.body inert.
-  (focused?.closest('dialog[open]') ?? document.body).append(field);
-  try {
-    field.select();
-    if (!document.execCommand('copy')) throw new Error('Could not copy this message. Please select its text and copy it manually.');
-  } finally {
-    field.remove();
-    focused?.focus({ preventScroll: true });
-    if (input && inputSelection && inputSelection[0] !== null && inputSelection[1] !== null) input.setSelectionRange(inputSelection[0], inputSelection[1], inputSelection[2] ?? undefined);
-    if (selection && ranges.length) { selection.removeAllRanges(); ranges.forEach(range => selection.addRange(range)); }
-  }
+  await copyToClipboard(resolved);
 }
 
 export function bindMessageActions(root: HTMLElement, options: {

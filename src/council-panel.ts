@@ -1,8 +1,8 @@
 import { escape, icon, isImeKey, morph } from './dom';
-import { reducedMotion, springKeyframes, trackSegment } from './motion';
+import { reducedMotion, releaseOnEnd, springKeyframes, trackSegment } from './motion';
 import { hidePopover, showPopover } from './popover-motion';
 import { teamActive, type CouncilConfig, type TeamSnapshot } from './architect-types';
-import { COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
+import { COUNCIL_KEY, COUNCIL_REVIEWERS, COUNCIL_ROUNDS, COUNCIL_TARGETS, councilDefaults, councilForNewThreads, setCouncilForNewThreads, councilAsking, councilNotice, councilProgress, councilStateText, firstAndFinal, finishedBelow, formatScore, outOfTen, provisional, saveCouncilDefaults, seatScore, type CouncilProgress, type CouncilRound, type CouncilSeatWorker } from './council';
 
 /* Council in the composer: the tray's settings button and panel, and one compact strip inside the prompt box (its state,
  * the reviewers on demand, and what to do next). The Agents flyout shows the same state line and rows. */
@@ -65,6 +65,14 @@ function face(native: TeamSnapshot | null): { label: string; on: boolean; cue: '
 }
 
 export function createCouncil(host: CouncilHost) {
+  let newThreads = councilForNewThreads();
+  window.addEventListener('storage', event => {
+    if (event.storageArea === localStorage && (event.key === COUNCIL_KEY || event.key === null)) {
+      newThreads = councilForNewThreads();
+      const setting = panel?.querySelector<HTMLInputElement>('.council-new-threads');
+      if (setting) setting.checked = newThreads;
+    }
+  });
   let panel: HTMLElement | undefined, panelSession = '', cleanup: (() => void) | undefined, panelCount = 0;
   /** The control that opened the panel (the composer button, or the strip's Lower target or Raise max rounds). */
   let opener: HTMLElement | undefined;
@@ -178,7 +186,7 @@ export function createCouncil(host: CouncilHost) {
     const lowestNote = shown && typeof lowest === 'number' ? ` · lowest ${open ? 'so far' : 'now'} ${formatScore(lowest)}` : '';
     const lowestLine = panel.querySelector<HTMLElement>('.council-lowest')!;
     if (lowestLine.textContent !== lowestNote) lowestLine.textContent = lowestNote;
-    panel.querySelector<HTMLInputElement>('.council-new-threads')!.checked = councilForNewThreads();
+    panel.querySelector<HTMLInputElement>('.council-new-threads')!.checked = newThreads;
     // The switch is busy while an automatic team starts for it.
     const sw = panel.querySelector<HTMLInputElement>('.council-switch')!, starting = pending.has(sessionId) && !host.team(sessionId);
     if (sw.getAttribute('aria-busy') !== String(starting)) sw.setAttribute('aria-busy', String(starting));
@@ -346,7 +354,7 @@ export function createCouncil(host: CouncilHost) {
     const remember = !anchor.closest('.council-strip');
     const onChange = (event: Event) => {
       const input = event.target as HTMLInputElement;
-      if (input.classList.contains('council-new-threads')) { setCouncilForNewThreads(input.checked); return; }
+      if (input.classList.contains('council-new-threads')) { newThreads = input.checked; setCouncilForNewThreads(newThreads); return; }
       // Classic team setup and no team yet: the user sets the team up first, rather than an automatic team starting.
       if (input.checked && !host.team(sessionId) && host.classicSetup()) {
         input.checked = false; close();
@@ -431,11 +439,10 @@ export function createCouncil(host: CouncilHost) {
     document.querySelector<HTMLElement>('#prompt')?.focus({ preventScroll: true });
   }
   /** "Turn on for new threads": Council on for a new thread (its team starting, or its first send), with the defaults. */
-  /** Resolves to the reason it failed, or '' (also when there was nothing to do). Classic team setup starts no automatic team. */
-  const enableForNewThread = async (sessionId: string): Promise<string> => {
-    if (!councilForNewThreads() || host.classicSetup() || pending.has(sessionId) || host.team(sessionId)?.config.council) return '';
-    await apply(sessionId, councilDefaults(), false);
-    return failures.get(sessionId) ?? '';
+  /** Returns a promise only when there is a change to apply. The promise resolves to a refusal or ''. */
+  const enableForNewThread = (sessionId: string): Promise<string> | undefined => {
+    if (!newThreads || host.classicSetup() || pending.has(sessionId) || host.team(sessionId)?.config.council) return;
+    return apply(sessionId, councilDefaults(), false).then(() => failures.get(sessionId) ?? '');
   };
   return { button, strip, open, close, sync, act, toggle, dismiss, enableForNewThread };
 }
@@ -542,7 +549,7 @@ function paintStrip(slot: HTMLElement, team: TeamSnapshot | null): void {
   const html = team ? stripHtml(team) : '', id = slot.dataset.sessionId!, shown = slot.querySelector<HTMLElement>(':scope > .council-strip');
   if (!html && shown) {
     if (shown.dataset.leaving) return;
-    const out = motion(id, 'strip', '', shown, element => [element.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(4px)' }], { duration: STRIP_EXIT_MS, easing: 'ease-in', fill: 'forwards' })]);
+    const out = motion(id, 'strip', '', shown, element => [releaseOnEnd(element.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(4px)' }], { duration: STRIP_EXIT_MS, easing: 'ease-in', fill: 'forwards' }))]);
     if (!out.length) { slot.replaceChildren(); return; }
     shown.dataset.leaving = 'true'; shown.inert = true;
     setTimeout(() => { if (shown.dataset.leaving && shown.parentElement === slot) slot.replaceChildren(); }, STRIP_EXIT_MS);
@@ -553,7 +560,7 @@ function paintStrip(slot: HTMLElement, team: TeamSnapshot | null): void {
   const strip = slot.querySelector<HTMLElement>(':scope > .council-strip');
   if (!strip) return;
   loaded(id);
-  const entered = motion(id, 'strip', 'shown', strip, element => [element.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' })], { fromNothing: true });
+  const entered = motion(id, 'strip', 'shown', strip, element => [releaseOnEnd(element.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' }))], { fromNothing: true });
   if (entered.length) return;
   const state = strip.querySelector<HTMLElement>('.council-strip-state');
   motion(id, 'strip-state', state?.textContent ?? '', state, element => fade(element, 180, 0.4));
@@ -606,16 +613,16 @@ function motion(sessionId: string, subject: string, value: string, element: HTML
 }
 /** `from`: a kept node that changes cross-fades from part-way (never blinking to nothing); a new one fades from 0. */
 function fade(element: Element | null | undefined, duration = 160, from = 0): Animation[] {
-  return element ? [element.animate([{ opacity: from }, { opacity: 1 }], { duration, easing: 'ease-out' })] : [];
+  return element ? [releaseOnEnd(element.animate([{ opacity: from }, { opacity: 1 }], { duration, easing: 'ease-out' }))] : [];
 }
 /** A small scale pop on a short spring (a touch of overshoot), for a cue that needs noticing. */
 function pop(element: Element): Animation[] {
   const { keyframes, duration } = springKeyframes({ response: 0.22, damping: 0.72 }, progress => ({ scale: String(0.9 + 0.1 * progress) }));
-  return [element.animate(keyframes, { duration, easing: 'linear' })];
+  return [releaseOnEnd(element.animate(keyframes, { duration, easing: 'linear' }))];
 }
 /** A score lands once: it fades and scales in on a short spring from 0.94 (about 300 ms); its ink changes by the score's
  *  CSS colour transition. The number is final from the first frame, so a screen reader never hears a count. */
 function land(score: HTMLElement): Animation[] {
   const { keyframes, duration } = springKeyframes({ response: 0.22 }, progress => ({ opacity: Math.min(1, progress * 1.6), scale: String(0.94 + 0.06 * progress) }));
-  return [score.animate(keyframes, { duration, easing: 'linear' })];
+  return [releaseOnEnd(score.animate(keyframes, { duration, easing: 'linear' }))];
 }

@@ -289,9 +289,9 @@ fn steered_and_other_takes_count_as_deliveries() {
     assert_eq!(deliveries(&task), 1, "and counts nothing");
     remove(&store, &second.id).unwrap();
     assert_eq!(deliveries(&task), 1, "a user's own remove is not a delivery");
-    let main = include_str!("../../../src/main.ts");
-    let steer = &main[main.find("async function steerQueued(").unwrap()..];
-    let steer = &steer[..steer.find("\n}\n").unwrap()];
+    let queue_ops = include_str!("../../../src/message-queue-ops.ts");
+    let steer = &queue_ops[queue_ops.find("async function steerQueued(").unwrap()..];
+    let steer = &steer[..steer.find("\n  }\n").unwrap()];
     assert!(steer.contains("call('queue_take_steered', { id })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
     assert!(include_str!("../lib.rs").contains("message_queue::queue_take_steered,"));
     let channels = include_str!("../bots/shared_channels.rs");

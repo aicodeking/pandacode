@@ -1,92 +1,53 @@
 // Warm paths for the inspector's Changes view: the viewer module, its worker pool and
-// themes start once a diff is likely (preloadDiffsWhenWanted), and the pool warms the grammars of the
-// files in the current git status first. The patch splitting here is shared with
-// mounting, so every viewer derives the same pool cache keys.
+// themes start only on real intent (preloadDiffsWhenWanted: a diff target hovered or focused, or
+// preloadDiffsAfterPaint when a diff or code view is about to mount), never on a timer or because a
+// panel is visible: the engine (worker JSC heap, Shiki WASM, grammars) costs hundreds of MB in
+// WebContent. diff-viewer retires it again once no diff or code view has been mounted for a while,
+// and forgets this preload so the next intent starts it afresh. The patch splitting here is shared
+// with mounting, so every viewer derives the same pool cache keys.
 
 let preloaded: Promise<unknown> | undefined;
-/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once. */
+/** Imports the diff viewer and starts @pierre/diffs, its worker pool and themes, once per engine life. */
 export function preloadDiffs(): Promise<unknown> {
   preloaded ??= import('./diff-viewer').then(viewer => viewer.preloadDiffViewer()).catch(() => { preloaded = undefined; });
   return preloaded;
 }
+/** Called by diff-viewer when it retires the engine: the next intent or mount starts a new one. */
+export function forgetDiffPreload(): void { preloaded = undefined; }
 
 let afterPaint = false;
 /** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
 export function preloadDiffsAfterPaint(): void {
-  disarm();
   if (preloaded || afterPaint) return;
   afterPaint = true;
   requestAnimationFrame(() => setTimeout(() => { afterPaint = false; void preloadDiffs(); }, 0));
 }
 
-/** With no diff asked for, the engine starts this long after boot, at the next idle moment, if the inspector is open
- *  (diffSurfaceOpen) and the current project's git status has changes (noteChangedPaths). Otherwise it waits for intent,
- *  for the inspector to open or for a change to appear: a closed inspector never loads the workers and Shiki on its own. */
-export const DIFF_IDLE_AFTER = 15_000;
 /** Pointing at or focusing one of these is a diff about to be opened: change rows, Open diff, the Changes tab. */
 export const DIFF_INTENT = '.turn-changes, [data-action="open-turn-diff"], [data-action="tab-changes"], .cv-file, .change-review-files';
-let disarm: () => void = () => {};
-/** Set once the idle moment passed without a reason to load (no changes, or the inspector closed): noted changes or the
- *  inspector opening run it again. */
-let idleWaiting: (() => void) | undefined;
-
-/** The inspector, where Changes, the file tree and open files live, is shown and not on its way out. */
-export function diffSurfaceOpen(doc: Pick<Document, 'getElementById'> = document): boolean {
-  const inspector = doc.getElementById('inspector');
-  return Boolean(inspector && !inspector.hidden && !inspector.hasAttribute('data-leaving') && !inspector.closest('.inspector-closed'));
-}
-
-/** Calls `opened` when #inspector's hidden or data-leaving attribute changes; returns the stop function. */
-function watchInspector(doc: Pick<Document, 'getElementById'>, opened: () => void): () => void {
-  const inspector = doc.getElementById('inspector');
-  if (!inspector || typeof MutationObserver !== 'function') return () => {};
-  const observer = new MutationObserver(opened);
-  observer.observe(inspector, { attributes: true, attributeFilter: ['hidden', 'data-leaving'] });
-  return () => observer.disconnect();
-}
+let watching: Pick<Document, 'addEventListener'> | undefined;
 
 /**
  * Starts the engine only when a diff is likely: something matching DIFF_INTENT is hovered or
- * focused (keyboard focus counts), `preloadDiffsAfterPaint()` is called (the Changes tab or a file
- * or diff view opened), or DIFF_IDLE_AFTER has passed, the page is idle, the inspector is open and the
- * current project's git status has changes. A diff opened before any of these still renders: mounting
- * starts the engine itself.
+ * focused (keyboard focus counts). The listeners stay for the app's life, so intent after the engine
+ * retired starts it again. There is no idle preload: a diff opened without any intent still renders,
+ * since mounting starts the engine itself.
  */
-export function preloadDiffsWhenWanted(doc: Pick<Document, 'addEventListener' | 'removeEventListener' | 'getElementById'> = document, win: Pick<Window, 'setTimeout' | 'clearTimeout'> & { requestIdleCallback?: (run: () => void, options?: { timeout: number }) => number } = window): void {
-  if (preloaded || afterPaint) return;
-  disarm();
-  const near = (event: Event) => { if ((event.target as Element | null)?.closest?.(DIFF_INTENT)) preloadDiffsAfterPaint(); };
-  let armed = true, unwatch = () => {};
-  const wanted = () => armed && changedNames.length > 0 && diffSurfaceOpen(doc);
-  // The changes may be gone or the inspector closed by the idle moment: then it waits for the next chance again.
-  const idle = () => {
-    if (!armed) return;
-    unwatch(); unwatch = () => {};
-    if (wanted()) { whenIdle(); return; }
-    idleWaiting = idle;
-    unwatch = watchInspector(doc, () => { if (wanted()) idle(); });
+export function preloadDiffsWhenWanted(doc: Pick<Document, 'addEventListener'> = document): void {
+  if (watching === doc) return;
+  watching = doc;
+  const near = (event: Event) => {
+    if (preloaded || afterPaint) return;
+    if ((event.target as Element | null)?.closest?.(DIFF_INTENT)) preloadDiffsAfterPaint();
   };
-  const whenIdle = () => { idleWaiting = undefined; if (typeof win.requestIdleCallback === 'function') win.requestIdleCallback(() => { if (wanted()) preloadDiffsAfterPaint(); else idle(); }, { timeout: 2_000 }); else preloadDiffsAfterPaint(); };
-  const timer = win.setTimeout(idle, DIFF_IDLE_AFTER);
   doc.addEventListener('pointerover', near, { passive: true });
   doc.addEventListener('focusin', near);
-  disarm = () => {
-    disarm = () => {};
-    armed = false;
-    idleWaiting = undefined;
-    unwatch();
-    win.clearTimeout(timer);
-    doc.removeEventListener('pointerover', near);
-    doc.removeEventListener('focusin', near);
-  };
 }
 
 let changedNames: string[] = [];
 /** File names in the current git status, so the pool warms their grammars first. */
 export function noteChangedPaths(paths: string[]): void {
   changedNames = paths.slice(0, 50).map(path => path.slice(path.lastIndexOf('/') + 1));
-  const waiting = idleWaiting;
-  if (waiting && changedNames.length) waiting();
 }
 export function likelyFileNames(): string[] { return changedNames; }
 

@@ -1,7 +1,8 @@
 /** A bot's conversation pane: chat bubbles, grouped messages, day and unread dividers, hover
  *  actions (copy, reply, react), the working indicator and a steps row per finished turn.
  *  Only bot threads (`.bot-thread`) use it; the transcript itself is built by main.ts. */
-import { failoverCardHtml, modelSwitchMarkerHtml, type Activity, type Bot, type FailoverAsk } from './bots';
+import { failoverCardHtml, modelSwitchMarkerHtml } from './bot-markers';
+import type { Activity, Bot, FailoverAsk } from './bots';
 import { botAvatarHtml } from './bot-avatars';
 import { escape, icon } from './dom';
 import { formatDuration } from './turn-activity';
@@ -380,7 +381,6 @@ function tick(): void {
   const stalled = !waiting && now - activity.get(current)!.at > STALL_MS;
   const progress = GENERIC_STATUS.has(current.status) ? '' : current.status;
   const label = stalled ? `Waiting for ${live.provider}…` : progress || labels.get(current)!;
-  indicator.toggleAttribute('data-shimmer', !stalled && !waiting);
   const text = indicator.querySelector<HTMLElement>('.bot-working-label')!, elapsed = indicator.querySelector<HTMLElement>('.bot-working-elapsed')!;
   if (text.textContent !== label) {
     text.textContent = label;

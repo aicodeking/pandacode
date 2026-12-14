@@ -173,10 +173,13 @@ test('PR patch bytes evict oldest entries and oversized mounted patches leave on
 });
 
 test('detached thread rows reuse ordinary windows and evict by count, markup size and widened history', () => {
-  const { leftRowsCache } = load('transcript-view');
+  const { leftRowsCache } = load('transcript-view-memory', {}, {
+    './dom': { pruneCodeScroll() {}, syncCodeScrollIn() {}, unobserveCodeScrollInAll() {} },
+    './transcript-window': { releaseDeferredRows() {} },
+  });
   const node = { parentNode: null, contains: other => other === node };
   const entry = (html, trimmed = new Map()) => ({ rows: [{ html, nodes: [node] }], trimmed, keys: ['1'] });
-  const cache = leftRowsCache(2, 10, 3);
+  const cache = leftRowsCache(2, 3, undefined, 20);
   const ordinary = entry('abc');
   cache.keep('first', ordinary);
   assert.equal(cache.holds(node), true);
@@ -195,7 +198,7 @@ test('detached thread rows reuse ordinary windows and evict by count, markup siz
   cache.keep('attached', { rows: [{ html: '', nodes: [attached] }], trimmed: new Map(), keys: ['1'] });
   assert.equal(cache.take('attached'), undefined, 'nodes already adopted elsewhere are not reused');
   // Individually small windows still leave when together they outgrow the markup budget (count 3 < limit 5).
-  const aggregate = leftRowsCache(5, 10, 100);
+  const aggregate = leftRowsCache(5, 100, undefined, 20);
   for (const id of ['a', 'b', 'c']) aggregate.keep(id, entry('abcd'));
   assert.equal(aggregate.take('a'), undefined, 'total markup over the budget evicts the oldest below the count limit');
   assert.ok(aggregate.take('c'), 'the newest window stays');

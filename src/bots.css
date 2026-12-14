@@ -1,10 +1,15 @@
+/* The sheet scrolls inside itself when open: the pane takes the scroll, so a long form or list
+ * never grows the sheet past the screen edge and clips its last row. Scoped to [open] because an
+ * explicit display here would undo the browser's display:none for a closed dialog. */
 dialog.bots-dialog{width:min(960px,calc(100vw - 32px));max-height:90dvh}
+dialog.bots-dialog[open]{display:flex;flex-direction:column;overflow:hidden}
+dialog.bots-dialog>.bots{flex:1 1 auto;min-height:0}
 .bots{--bots-on-accent:var(--on-accent);display:grid;grid-template-columns:200px minmax(0,1fr);gap:18px;min-height:min(560px,72dvh);--bots-line:color-mix(in srgb,var(--border) 70%,transparent)}
 .bots [hidden]{display:none!important}
 .bots[aria-busy=true] .bots-detail{cursor:progress}
 
 /* Bot list */
-.bots-list{display:flex;flex-direction:column;min-width:0;padding-right:14px;}
+.bots-list{display:flex;flex-direction:column;min-width:0;min-height:0;padding-right:14px;}
 .bots-list-head{display:flex;align-items:center;justify-content:space-between;margin:0 0 6px;font-size:var(--type-heading);line-height:var(--type-heading-leading);font-weight:var(--type-heading-weight);color:var(--muted);letter-spacing:var(--tracking-tight)}
 .bots-rows{display:flex;flex-direction:column;gap:2px;overflow-y:auto}
 .bots-row{display:flex;align-items:center;gap:10px;width:100%;padding:7px 8px;border-radius:var(--ds-control-radius);text-align:left;color:var(--text)}
@@ -20,7 +25,9 @@ dialog.bots-dialog{width:min(960px,calc(100vw - 32px));max-height:90dvh}
 .bot-avatar.large{width:46px;height:46px;font-size:var(--type-title);line-height:var(--type-title-leading);font-weight:var(--type-title-weight);letter-spacing:var(--tracking-tight)}
 
 /* Detail */
-.bots-detail{display:flex;flex-direction:column;min-width:0;overflow-y:auto;padding-right:2px}
+/* min-height:0 lets the scrolling pane shrink inside the sheet instead of pushing it past the
+ * window; the thin scrollbar makes the pane's own scroll visible. */
+.bots-detail{display:flex;flex-direction:column;min-width:0;min-height:0;overflow-y:auto;scrollbar-width:thin;padding-right:2px}
 .bots-head{display:flex;align-items:center;gap:14px;margin-bottom:14px}
 .bots-title{flex:1;min-width:0}
 .bots-title h3{margin:0;font-size:var(--type-title);line-height:var(--type-title-leading);font-weight:var(--type-title-weight);letter-spacing:var(--tracking-tight)}

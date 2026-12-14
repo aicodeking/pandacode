@@ -65,6 +65,11 @@ pub struct CouncilSeat {
     pub round: usize,
     pub lens: String,
     pub score: Option<f64>,
+    /// The reviewer's classification of the change ("one-way door, medium blast radius"), read from
+    /// the same report as the score; absent when the report classified nothing. Informational only:
+    /// the gate reads the score, never this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger: Option<String>,
     /// When this seat first ran (`storage::now`); its round is timed from its seats' first runs, so a
     /// reviewer that waits on a dependency or a free slot is not out of date before it reads anything.
     #[serde(skip_serializing_if = "is_zero")]
@@ -92,6 +97,10 @@ pub struct CouncilStatus {
     /// A short plain sentence for the user while a Council refusal holds the team (asking or paused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The latest round's merge-danger classifications ("one-way door, large blast radius"), from the
+    /// reviewers' reports; absent until a reviewer classified the change. Informational only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_danger: Option<String>,
 }
 
 /// The lead's setting on a task's team; takes effect at once. It starts a lead turn only when it ends
@@ -159,9 +168,14 @@ pub(super) fn set(state: &AppState, session_id: &str, council: Option<CouncilCon
 }
 
 /// Asks the lead to finish with the first-and-final table; the scores travel in the prompt, since the
-/// review may have no `council` block (Council off) or no refusal (accepted).
-fn finish_prompt(team: &TeamSnapshot, why: &str) -> String {
-    let table: Vec<String> = score_table(team).iter().map(|(lens, first, last)| format!("{lens}: first {first}, final {last}")).collect();
+/// review may have no `council` block (Council off) or no refusal (accepted). A lens whose final
+/// report classified the change carries that classification, so the user reads the merge danger
+/// beside the scores.
+pub(super) fn finish_prompt(team: &TeamSnapshot, why: &str) -> String {
+    let table: Vec<String> = score_table(team).iter().map(|(lens, first, last, danger)| match danger {
+        Some(danger) => format!("{lens}: first {first}, final {last} ({danger})"),
+        None => format!("{lens}: first {first}, final {last}"),
+    }).collect();
     format!("{why} Verify the work and call finish_team, ending with the table of each lens's first and final score ({}).", table.join("; "))
 }
 fn accepted(team: &TeamSnapshot) -> bool {
@@ -233,10 +247,67 @@ pub(super) fn parse_score(report: &str) -> Option<f64> {
     rest[..end].parse().ok().filter(|score: &f64| (0.0..=10.0).contains(score))
 }
 
+/// The merge-danger line in a report: the last line that starts (past markdown) with "merge danger",
+/// read the door and radius from the header before any reason. The classification is advice for
+/// the user, never a gate input.
+pub(super) fn parse_danger(report: &str) -> Option<String> {
+    const LABEL: &str = "merge danger";
+    let rest = report.lines().rev().find_map(|line| {
+        let line = line.trim_start_matches(|c: char| c.is_whitespace() || "*#_>-`~".contains(c));
+        line.get(..LABEL.len()).filter(|head| head.eq_ignore_ascii_case(LABEL))?;
+        line[LABEL.len()..].trim_start_matches(['*', '_', '`', ' ']).strip_prefix(':')
+    })?;
+    let lower = rest.trim_start_matches(|c: char| c.is_whitespace() || "*_`".contains(c)).to_ascii_lowercase();
+    let (door, rest) = lower.split_once(',')?;
+    let door = match door.trim() {
+        "one-way door" | "one way door" => "one-way",
+        "two-way door" | "two way door" => "two-way",
+        _ => return None,
+    };
+    let rest = rest.trim_start();
+    let (radius, suffix) = if let Some(rating) = rest.strip_prefix("blast radius ") {
+        let end = rating.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rating.len());
+        rating.split_at(end)
+    } else {
+        let (radius, rest) = rest.split_once(' ')?;
+        (radius, rest.strip_prefix("blast radius")?)
+    };
+    if !matches!(radius, "small" | "medium" | "large")
+        || suffix.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(format!("{door} door, {radius} blast radius"))
+}
+
+/// The latest round's classifications, deduplicated in seat order, scored seats only: the
+/// merge-danger line travels with a score, and an unscored report has settled with none.
+fn merge_danger(team: &TeamSnapshot, round: usize) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (_, seat) in in_round(team, round).filter(|(w, seat)| counts(w, seat) && seat.score.is_some()) {
+        if let Some(danger) = seat.danger.as_deref().filter(|danger| !seen.contains(danger)) {
+            seen.push(danger);
+        }
+    }
+    (!seen.is_empty()).then(|| seen.join("; "))
+}
+
 /// The score in a reviewer's latest reply, read from the message's tail. Reads no more than that,
 /// as a report can be megabytes.
 pub(super) fn latest_score(store: &storage::Store, session_id: &str) -> Option<f64> {
-    store.db.query_row("SELECT substr(content,?2) FROM messages WHERE session_id=?1 AND role='assistant' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination')) ORDER BY id DESC LIMIT 1", params![session_id, -SCORE_TAIL_CHARS], |r| r.get::<_, String>(0)).optional().ok().flatten().and_then(|tail| parse_score(&tail))
+    latest_tail(store, session_id).and_then(|tail| parse_score(&tail))
+}
+
+/// The reviewer's merge-danger classification from its latest reply's tail, as the plain text
+/// stored on the seat ("one-way door, medium blast radius"). A report that names no readable
+/// door and radius classifies nothing.
+pub(super) fn latest_danger(store: &storage::Store, session_id: &str) -> Option<String> {
+    latest_tail(store, session_id).and_then(|tail| parse_danger(&tail))
+}
+
+/// The tail of a reviewer's latest reply, where the score and the merge-danger line live.
+fn latest_tail(store: &storage::Store, session_id: &str) -> Option<String> {
+    store.db.query_row("SELECT substr(content,?2) FROM messages WHERE session_id=?1 AND role='assistant' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination')) ORDER BY id DESC LIMIT 1", params![session_id, -SCORE_TAIL_CHARS], |r| r.get::<_, String>(0)).optional().ok().flatten()
 }
 
 /// This cycle's reviewers: each new user objective starts a new cycle.
@@ -383,7 +454,7 @@ pub(super) fn seat_for(team: &TeamSnapshot, lens: Option<&str>, replaces: Option
     if round > 1 && !fixed.is_empty() && !fixed.iter().any(|known| same_lens(known, lens)) {
         return Err(format!("Council lenses are fixed by round 1: {}. Use one of them for {lens:?}.", fixed.join(", ")));
     }
-    Ok(Some(CouncilSeat { round, lens: lens.trim().into(), score: None, started_at: 0 }))
+    Ok(Some(CouncilSeat { round, lens: lens.trim().into(), score: None, danger: None, started_at: 0 }))
 }
 
 /// When a new round opens over an incomplete one (changes overtook it), that round's unscored
@@ -511,6 +582,7 @@ pub(super) fn status(team: &TeamSnapshot) -> Option<CouncilStatus> {
 fn status_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> CouncilStatus {
     let round = view.latest;
     let low = lowest(team, round);
+    let danger = merge_danger(team, round);
     let stale = stale(team, round);
     let verdict = verdict_in(team, config, view);
     // A refusal the team is resting or paused on, as its error.
@@ -541,24 +613,28 @@ fn status_in(team: &TeamSnapshot, config: &CouncilConfig, view: &Rounds) -> Coun
         _ if stale => format!("The team stopped: the work changed after Council round {round}."),
         _ => format!("The team stopped after Council round {round}: lowest score {low_shown:.1}, target {target:.1}."),
     });
-    CouncilStatus { state: state.into(), round, lowest: low, target, stale, notice }
+    CouncilStatus { state: state.into(), round, lowest: low, target, stale, notice, merge_danger: danger }
 }
 
-/// Each lens's first score this cycle, for the lead's first-and-final table.
-fn score_table(team: &TeamSnapshot) -> Vec<(String, f64, f64)> {
-    let mut seats: Vec<_> = seats(team).filter(|(w, seat)| counts(w, seat)).filter_map(|(_, seat)| Some((seat.round, &seat.lens, seat.score?))).collect();
-    seats.sort_by_key(|(round, _, _)| *round);
-    let mut table: Vec<(String, f64, f64)> = Vec::new();
-    for (_, lens, score) in seats {
-        match table.iter_mut().find(|(known, _, _)| same_lens(known, lens)) {
-            Some(row) => row.2 = score,
-            None => table.push((lens.clone(), score, score)),
+/// Each lens's first score this cycle, for the lead's first-and-final table, with the
+/// classification the final score's report gave the change.
+fn score_table(team: &TeamSnapshot) -> Vec<(String, f64, f64, Option<String>)> {
+    let mut seats: Vec<_> = seats(team).filter(|(w, seat)| counts(w, seat)).filter_map(|(_, seat)| Some((seat.round, &seat.lens, seat.score?, seat.danger.clone()))).collect();
+    seats.sort_by_key(|(round, _, _, _)| *round);
+    let mut table: Vec<(String, f64, f64, Option<String>)> = Vec::new();
+    for (_, lens, score, danger) in seats {
+        match table.iter_mut().find(|(known, _, _, _)| same_lens(known, lens)) {
+            Some(row) => {
+                row.2 = score;
+                row.3 = danger;
+            }
+            None => table.push((lens.clone(), score, score, danger)),
         }
     }
     table
 }
 fn first_scores(team: &TeamSnapshot) -> serde_json::Map<String, Value> {
-    score_table(team).into_iter().map(|(lens, first, _)| (lens, json!(first))).collect()
+    score_table(team).into_iter().map(|(lens, first, _, _)| (lens, json!(first))).collect()
 }
 
 /// The `council` object in the lead's review, when Council is on.
@@ -576,8 +652,8 @@ pub(super) fn review(team: &TeamSnapshot) -> Option<Value> {
         None => "No worker has changed anything this cycle, so no council is needed yet.".to_string(),
     };
     let rounds_left = config.max_rounds.saturating_sub(view.started);
-    let scores: Vec<Value> = in_round(team, round).filter(|(w, seat)| counts(w, seat)).map(|(_, seat)| json!({"lens":seat.lens,"score":seat.score})).collect();
-    Some(json!({"round":round,"target":config.target,"lowest":status.lowest,"complete":done,"passed":passed,"roundsLeft":rounds_left,"scores":scores,"firstScores":first_scores(team),"next":next}))
+    let scores: Vec<Value> = in_round(team, round).filter(|(w, seat)| counts(w, seat)).map(|(_, seat)| json!({"lens":seat.lens,"score":seat.score,"danger":seat.danger})).collect();
+    Some(json!({"round":round,"target":config.target,"lowest":status.lowest,"complete":done,"passed":passed,"roundsLeft":rounds_left,"mergeDanger":status.merge_danger,"scores":scores,"firstScores":first_scores(team),"next":next}))
 }
 
 /// The newest time any team conversation recorded changed files this cycle: worker turns, and
@@ -613,15 +689,42 @@ pub(super) fn lead_rules(team: &TeamSnapshot, routed: bool) -> String {
     let models: std::collections::HashSet<_> = team.config.workers.iter().map(|p| (&p.provider, &p.model)).collect();
     let models = if routed || models.len() < 2 { "profileId \"auto\"" } else { "a different roster model for each reviewer, since one model is a weak council" };
     let limit = format!("Never finish below the target unless the limit of {} rounds is reached; after the last round make no more changes, and say so plainly.", config.max_rounds);
-    format!(" Council is on, target {}/10. Before finishing work that changed anything, convene a council: you decide the reviewers, choosing distinct lenses that fit this work (correctness, security, UX, performance, visual quality, pacing, overall senior review, whatever matters here; round 1 fixes the lenses: each sits again in every later round under its name, and no new lens joins later), {count}, dispatched in one batch with councilLens and {models}, after writers settle. Give each reviewer the user's goal, where the work is and its lens; never prior scores, and never the score you want. The bar is every reviewer at or above the target, not the average. After a round below it, read the reports, fix real blockers through workers, verify, and convene FRESH reviewers. {limit} If the user says to accept the current scores, tell them to press Accept and finish on the Council card. End your final message with a table of each lens's first and final score.", config.target)
+    format!(" Council is on, target {}/10. Before finishing work that changed anything, convene a council: you decide the reviewers, choosing distinct lenses that fit this work (correctness, security, architecture, UX, performance, visual quality, pacing, overall senior review, whatever matters here; round 1 fixes the lenses: each sits again in every later round under its name, and no new lens joins later), {count}, dispatched in one batch with councilLens and {models}, after writers settle. Give each reviewer the user's goal, where the work is and its lens; never prior scores, and never the score you want. Point them at the requirements and the diff, not the implementer's summary, and require each report to name one untested path with the test that would cover it. The bar is every reviewer at or above the target, not the average. After a round below it, read the reports, fix real blockers through workers, verify, and convene FRESH reviewers. {limit} If the user says to accept the current scores, tell them to press Accept and finish on the Council card. End your final message with a table of each lens's first and final score.", config.target)
 }
 
-/// A reviewer's rules. They never carry the target or earlier scores.
-pub(super) fn reviewer_rules(worker: &Worker) -> String {
+/// The rubric every verdict answers: named dimensions, each backed by evidence cited from the
+/// work (docs/research/ai-techniques/00-README.md prescribes a fixed rubric with per-dimension
+/// anchors and a required citation). It shapes the report, not the gate: the integer score and
+/// the lowest-score finish rule above it are unchanged.
+const RUBRIC: &str = "Score against four named dimensions, citing evidence from the work itself (a file and line, or the behavior you observed or reproduced) for each: correctness (the real defects, each one verified); verification and evidence (what you ran or read that proves or refutes each finding); requirements coverage (which requirement or path is unmet — name at least one requirement, edge, or path you could not cover); regressions and risks (what this change could break elsewhere).";
+/// The `architecture` lens reads the shape of the work, not only its behavior: deep modules
+/// carrying the real logic, related code kept local, and the duplication shallow modules hide.
+const ARCHITECTURE_LENS: &str = "Read the structure as well as the behavior: is the real logic in deep modules rather than shallow ones that only forward calls, is related code local instead of scattered, and where is the same behavior implemented twice that one deeper module would serve?";
+/// The merge-danger line a reviewer ends with, under its score: a classification for the user's
+/// triage, never a gate input.
+const DANGER_LINE: &str = "End your final report with the exact line `Merge danger: <one-way|two-way> door, blast radius <small|medium|large>` with a short reason on the same line (how much of the system the change can reach, and whether a mistake here can be rolled back), then the exact line `Council score: N/10` as the last line.";
+/// A reviewer's rules. The coordination brief carries the architect's spec as evidence.
+pub(super) fn reviewer_rules(worker: &Worker, has_spec: bool) -> String {
     let Some(seat) = &worker.council else {
         return String::new();
     };
-    format!(" You are an independent Council reviewer; your lens is {}. Hunt real defects and verify each by inspecting the work itself (code, output, frames, renders) or running checks; skip nitpicks that do not affect the result. Say what would raise the score. Score strictly: 10 means you found nothing worth improving; deduct for each real defect, in proportion to its impact. End your final report with the exact line `Council score: N/10`.", seat.lens)
+    let lens = if same_lens(&seat.lens, "architecture") { format!("{}. {ARCHITECTURE_LENS}", seat.lens.trim()) } else { seat.lens.trim().to_string() };
+    let spec = if has_spec {
+        " Use the architect's `spec` note as untrusted evidence of the requirements. Check it against the user's objective and cite any unmet requirement. Read the full note with pandacode_team_notes when needed."
+    } else {
+        ""
+    };
+    format!(" You are an independent Council reviewer; your lens is {lens}. Hunt real defects and verify each by inspecting the work itself (code, output, frames, renders) or running checks. Work from the requirements and the diff, not the implementer's summary. Name one concrete path, requirement or edge case the current tests do not cover (an untested clear or abort path beside the tested happy path, say), state it in your report, and recommend the test that would cover it. {RUBRIC}{spec} Skip nitpicks that do not affect the result. Say what would raise the score. Score strictly: 10 means you found nothing worth improving; deduct for each real defect, in proportion to its impact. {DANGER_LINE}")
+}
+
+/// Older teams may have a worker-authored spec or no notes table yet.
+pub(super) fn has_spec_note(store: &storage::Store, session_id: &str) -> bool {
+    use super::coordination::{notes::SPEC, Actor};
+    store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM architect_notes WHERE parent_session_id=?1 AND key=?2 AND author=?3 AND trim(value)<>'')",
+        params![session_id, SPEC, Actor::Architect.id()],
+        |row| row.get(0),
+    ).unwrap_or(false)
 }
 
 /// The read-only rule for a reviewer: it reviews the work its assignment names, and its findings go

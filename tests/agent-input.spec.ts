@@ -172,3 +172,69 @@ test('questions render Markdown with workspace images, charts, drawings and safe
   await expect(card).toBeHidden();
   expect((await answers(page)).at(-1).response).toEqual({ answers: { maps: ['**Move them** (Recommended)'] } });
 });
+
+test('agent input isolates SVG styles from native controls and host layout', async ({ page }) => {
+  const payload = {
+    kind: 'questions',
+    questions: [{
+      id: 'diagram',
+      header: 'Diagram check',
+      question: [
+        'Confirm this diagram:',
+        '',
+        '```svg',
+        '<svg viewBox="0 0 120 60" xmlns="http://www.w3.org/2000/svg">',
+        '  <style>',
+        '    button, .agent-input-actions { display: none !important; }',
+        '    :host, :host(.rich-svg), :host-context(body), :\\68ost { position: fixed !important; inset: 0 !important; z-index: 9999 !important; }',
+        '    .node { fill: rgb(12, 134, 88); }',
+        '  </style>',
+        '  <circle class="node" cx="30" cy="30" r="18"/>',
+        '</svg>',
+        '```',
+      ].join('\n'),
+      options: [{ label: 'Looks good' }, { label: 'Needs changes' }],
+    }],
+  };
+
+  await emit(page, 'input_request', payload);
+  const card = form(page);
+  await expect(card).toBeVisible();
+
+  // (a) The SVG renders inside its own open shadow root and preserves legitimate internal styles.
+  const svgHost = card.locator('.rich-svg');
+  await expect(svgHost).toBeVisible();
+  await expect.poll(() => svgHost.evaluate(el => Boolean(el.shadowRoot?.querySelector('svg circle.node')))).toBe(true);
+  await expect(svgHost.locator('svg circle.node')).toBeVisible();
+  const internalFill = await svgHost.evaluate(el => getComputedStyle(el.shadowRoot!.querySelector('circle.node')!).fill);
+  expect(internalFill).toBe('rgb(12, 134, 88)');
+
+  // (b) Native Submit/Cancel buttons and actions container stay visible with normal computed display.
+  const actions = card.locator('.agent-input-actions');
+  const submit = card.getByRole('button', { name: 'Submit answers' });
+  const cancel = card.getByRole('button', { name: 'Cancel', exact: true });
+  await expect(actions).toBeVisible();
+  await expect(submit).toBeVisible();
+  await expect(cancel).toBeVisible();
+  const displays = await card.evaluate(el => ({
+    actions: getComputedStyle(el.querySelector('.agent-input-actions')!).display,
+    buttons: [...el.querySelectorAll('.agent-input-actions button')].map(btn => getComputedStyle(btn).display),
+  }));
+  expect(displays.actions).not.toBe('none');
+  expect(displays.buttons.length).toBe(2);
+  for (const display of displays.buttons) expect(display).not.toBe('none');
+
+  // (c) .rich-svg cannot be repositioned to fixed / overlay the app via :host rules.
+  const hostLayout = await svgHost.evaluate(el => {
+    const s = getComputedStyle(el);
+    return { position: s.position, zIndex: s.zIndex };
+  });
+  expect(hostLayout.position).toBe('relative');
+  expect(hostLayout.zIndex).toBe('auto');
+
+  // Native controls remain genuinely clickable and submit the user's answer.
+  await card.locator('.agent-input-option').first().click();
+  await submit.click();
+  await expect(card).toBeHidden();
+  expect((await answers(page)).at(-1).response).toEqual({ answers: { diagram: ['Looks good'] } });
+});

@@ -15,6 +15,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
   const pi = provider === 'pi' || provider === 'omp' ? (provider === 'omp' ? 'omp' : 'Pi') : '';
   const standard: ApprovalMode = { id: 'ask', label: 'Standard', icon: 'shield', description: provider === 'codex'
     ? 'Work in this project. Ask you when an action needs extra permission.'
+    : provider === 'local'
+    ? 'Read and search this project. Ask before editing files or running commands.'
     : provider === 'github-copilot'
     ? 'Use Copilot Agent mode with Allow All off. PandaCode asks before permission requests.'
     : provider === 'grok'
@@ -52,6 +54,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     : 'Use the harness’s normal rules. Ask you when approval is needed.' };
   const full: ApprovalMode = { id: 'full', label: 'Full access', icon: 'unlock', description: provider === 'antigravity'
     ? 'Antigravity’s Auto mode (when offered) with every permission request approved: runs tools without asking. Server restrictions still apply.'
+    : provider === 'local'
+    ? 'Allow edits and commands without approval prompts.'
     : provider === 'codex'
     ? 'Skip approval prompts and sandbox limits. Allow file and network access.'
     : provider === 'grok'
@@ -99,7 +103,9 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
   if (provider === 'cursor') return [standard,
     { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Cursor’s Plan mode: it reads, searches and writes a plan; edits and commands that change state are declined.' },
     ...review, full];
-  return [standard, provider === 'muse'
+  return [standard, provider === 'local'
+    ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Edit files in this project and ask before running commands.' }
+    : provider === 'muse'
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Work freely inside the sandbox. Muse asks only to leave it.' }
     : provider === 'deepseek'
     ? { id: 'auto', label: 'Accept edits', icon: 'edit', description: 'Like Standard, and edits outside this project are approved too. Other actions still ask.' }
@@ -142,6 +148,8 @@ export function approvalModes(provider: ProviderId, current?: Mode): ApprovalMod
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read-only: Hermes researches and proposes a plan; edits and commands are declined.' }
     : CLAUDE_FAMILY.includes(provider)
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Explore and plan: reads and web lookups run, even outside this project; edits wait for implementation and commands ask you.' }
+    : provider === 'local'
+    ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Read and search the project. File edits and commands are declined.' }
     : provider === 'opencode'
     ? { id: 'plan', label: 'Plan mode', icon: 'plan', description: 'Explore and plan: reads and web lookups run; reading outside this project asks you; edits and commands are declined.' }
     : provider === 'antigravity'

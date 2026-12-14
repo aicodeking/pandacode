@@ -2,8 +2,14 @@
    actions, then a section list beside one panel of grouped rows. Settings.css loads only with
    Settings, so the look is repeated here. The Bots window shows the list as a row of sections. */
 .bots{--bots-inset:color-mix(in srgb,var(--text) 4%,transparent);--bots-hover:color-mix(in srgb,var(--text) 6%,transparent);--bots-card:color-mix(in srgb,var(--panel) 60%,transparent)}
+/* Both bots windows are fixed sheets when open: the pane inside scrolls, so a long profile or form
+ * never grows the sheet past the screen edge. Scoped to [open] so a closed dialog keeps the
+ * browser's display:none instead of being painted over the app. */
 dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
-.bots.bots-single{display:block;min-height:min(520px,70dvh)}
+dialog.bot-settings-dialog[open]{display:flex;flex-direction:column;overflow:hidden}
+dialog.bot-settings-dialog>.bots{flex:1 1 auto;min-height:0}
+.bots.bots-single{display:flex;flex-direction:column;min-height:min(520px,70dvh)}
+.bots-single>.bots-detail{flex:1 1 auto;min-height:0}
 .bots-detail{display:flex;flex-direction:column;gap:14px;min-width:0}
 
 /* Header */
@@ -132,7 +138,7 @@ dialog.bot-settings-dialog{width:min(880px,calc(100vw - 32px));max-height:88dvh}
 .bp-avatar-badge{position:absolute;right:-3px;bottom:-3px;display:grid;place-items:center;width:22px;height:22px;border-radius:50%;border:1px solid var(--border);background:var(--panel);color:var(--muted)}
 .bp-avatar-badge .icon{width:12px;height:12px}
 .bp-avatar-button:hover .bp-avatar-badge{color:var(--text)}
-.bp-avatar-pop{position:absolute;left:0;top:calc(100% + 8px);z-index:30;display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:330px;padding:12px;border-radius:var(--radius-popover);background:var(--glass-warm,var(--panel));backdrop-filter:blur(30px) saturate(1.6);-webkit-backdrop-filter:blur(30px) saturate(1.6);box-shadow:0 16px 40px -14px var(--glass-shadow-deep,rgb(0 0 0 / .3))}
+.bp-avatar-pop{position:absolute;left:0;top:calc(100% + 8px);z-index:30;display:flex;flex-direction:column;align-items:flex-start;gap:8px;width:330px;overflow-y:auto;overscroll-behavior:contain;padding:12px;border-radius:var(--radius-popover);background:var(--glass-warm,var(--panel));backdrop-filter:blur(30px) saturate(1.6);-webkit-backdrop-filter:blur(30px) saturate(1.6);box-shadow:0 16px 40px -14px var(--glass-shadow-deep,rgb(0 0 0 / .3))}
 .bp-avatar-pop h5{margin:2px 0 0;font-size:var(--type-subheading);line-height:var(--type-subheading-leading);font-weight:var(--type-subheading-weight);color:var(--muted)}
 .bp-avatar-pop .avatar-upload{display:none}
 .bp-avatar-pop .avatar-swatch{width:30px;height:30px}

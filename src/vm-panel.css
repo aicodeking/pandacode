@@ -32,3 +32,12 @@
 
 html[data-theme] .workspace[data-wallpaper]>.inspector:has(>.vm-panel:not([hidden])){background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
 .workspace[data-wallpaper] .vm-panel{--vm-glass:var(--workspace-frost-surface);--vm-blur:var(--workspace-frost)}
+
+@media(prefers-contrast:more),(prefers-reduced-transparency:reduce){
+  html[data-theme] .workspace[data-wallpaper]>.inspector:has(>.vm-panel:not([hidden])){background:var(--panel)}
+  .vm-panel,.workspace[data-wallpaper] .vm-panel{--vm-glass:var(--panel);--vm-blur:none}
+  .vm-actions{background:var(--panel);backdrop-filter:none;-webkit-backdrop-filter:none}
+}
+@media(prefers-contrast:more){
+  .vm-actions{outline:1px solid var(--text)}
+}

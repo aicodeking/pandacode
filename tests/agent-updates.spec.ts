@@ -69,6 +69,27 @@ test.describe('Agent updates', () => {
     expect(await calls(page, 'check_agent_updates')).toHaveLength(1);
   });
 
+  // An empty prompt idle for 2 s parks its caret (caret-park.ts, idle CPU); the passive popup must not own the keyboard,
+  // so the park still happens and the next key lands in the prompt with its caret back.
+  test('the passive popup leaves an idle, empty prompt focused with a visible caret', async ({ page }) => {
+    await open(page);
+    const prompt = page.getByRole('textbox', { name: 'Message your coding agent' });
+    await automatic(page);
+    await prompt.focus();
+    await expect(prompt).toBeFocused();
+    await expect(prompt).toHaveValue('');
+    await page.keyboard.press('Shift');
+    await page.clock.runFor(2_200);
+    await expect(popup(page)).toBeVisible();
+    await expect(prompt).not.toHaveAttribute('data-caret-quiet');
+    await expect(prompt).toHaveAttribute('data-caret-park', 'idle');
+    await page.keyboard.press('h');
+    await expect(prompt).toBeFocused();
+    await expect(prompt).toHaveValue('h');
+    await expect(prompt).not.toHaveAttribute('data-caret-quiet');
+    await expect(prompt).not.toHaveAttribute('data-caret-park');
+    expect(await prompt.evaluate(el => getComputedStyle(el).caretColor)).not.toBe('rgba(0, 0, 0, 0)');
+  });
   test('Later remembers these versions across app reopen while manual checks remain available', async ({ page }) => {
     await open(page); await automatic(page);
     await popup(page).getByRole('button', { name: 'Later', exact: true }).click();

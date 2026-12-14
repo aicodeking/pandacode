@@ -50,8 +50,8 @@
 .tool-trace-more-steps.is-failed{color:var(--ds-danger)}
 @media(prefers-contrast:more){.tool-trace[data-tool-failed]>:is(summary,.tool-trace-summary)>.tool-trace-verb.is-lead{color:var(--text)}}
 .tool-trace>:is(summary,.tool-trace-summary)>.tool-trace-badge{margin-left:2px}
-/* Outside the step rail (which shimmers instead) the running verb breathes. */
-@media(prefers-reduced-motion:no-preference){.tool-trace[data-tool-status="running"]:not(.is-steps .tool-trace) .tool-trace-verb{animation:state-pulse 1.6s ease-in-out infinite}}
+/* Outside the step rail (where the leading glyph pulses instead) the running verb breathes. */
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .tool-trace[data-tool-status="running"]:not(.is-steps .tool-trace) .tool-trace-verb{animation:state-pulse 1.6s ease-in-out infinite}}
 
 /* One card chrome for every kind (MCP rows, rich cards, fallbacks), from the design system: a --ds-card fill one step
  * off the surface, a 1px --ds-border hairline and --ds-shadow-card; ~14px text on 20px lines, rows unruled.
@@ -213,13 +213,17 @@ html[data-theme="light"] .is-steps{--trace-head-verb:color-mix(in srgb,var(--tex
 .trace-status-rest{color:var(--trace-head-verb);white-space:pre}
 .trace-glyph{display:inline-grid;place-items:center;flex:none;width:16px;height:16px;color:var(--ds-info)}
 .trace-glyph .icon{width:14px;height:14px;stroke-width:2.2}
-/* Before the first step: a 2x2 cluster of dots; while the answer streams: three level bars (animated in trace-motion.css). */
+/* Before the first step: a 2x2 cluster of dots; while the answer streams: three level bars. Neither animates its own
+ * dots or bars: the header's one pulse carries them (trace-motion.css). */
 .trace-glyph.is-dots{grid-template-columns:repeat(2,4px);gap:3px;place-content:center}
 .trace-glyph>i{display:block;width:4px;height:4px;border-radius:50%;background:currentColor}
 .trace-glyph.is-bars{display:inline-flex;align-items:flex-end;justify-content:center;gap:2px;height:12px;margin-block:2px}
-.trace-glyph.is-bars>i{width:3px;height:100%;border-radius:var(--radius-hair);transform-origin:bottom}
+.trace-glyph.is-bars>i{width:3px;height:100%;border-radius:var(--radius-hair)}
 .trace-glyph.is-bars>i:nth-child(1){height:45%}.trace-glyph.is-bars>i:nth-child(2){height:70%}
-.trace-glyph>i:nth-child(2){--trace-delay:-.3s}.trace-glyph>i:nth-child(3){--trace-delay:-.6s}.trace-glyph>i:nth-child(4){--trace-delay:-.9s}
+@media(forced-colors:active){
+  .trace-glyph{color:CanvasText}
+  .trace-glyph>i{background-color:CanvasText;forced-color-adjust:none}
+}
 /* Before the first step the header is one closed-looking line: nothing hangs below it yet. */
 .live-activity:not(:has(.tool-activity))>.turn-activity-summary>.icon{transform:none;rotate:none}
 .is-steps .tool-group{margin:0}
@@ -240,7 +244,7 @@ html[data-theme="light"] .is-steps{--trace-head-verb:color-mix(in srgb,var(--tex
 .is-steps .tool-trace-object.is-mono{font-size:var(--mono-size)}
 .is-steps .tool-trace>summary>.tool-trace-chevron{width:12px;height:12px}
 .is-steps .tool-activity-body{margin:2px 0 8px 28px}
-/* The newest live step reads dark (and shimmers, trace-motion.css) until the next one starts. */
+/* The newest live step reads dark (with a static label; only the header's leading glyph pulses, trace-motion.css) until the next one starts. */
 .live-activity:not([data-folded]) .live-tools>.tool-group:last-of-type .tool-trace:last-child>summary .tool-trace-verb{color:var(--trace-live-verb)}
 .live-activity:not([data-folded]) .live-tools>.tool-group:last-of-type .tool-trace:last-child>summary .tool-trace-object{color:var(--text)}
 /* No chevron until there is a result to open, like the reference. */

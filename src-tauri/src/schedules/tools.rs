@@ -228,6 +228,35 @@ fn tasks(store: &Store, project_id: &str, running: &HashSet<String>) -> Result<V
     rows.map(|row| row.map(|(id, title)| json!({"id": id, "title": title, "running": running.contains(&id)})).map_err(|e| e.to_string())).collect()
 }
 
+/// Refuses schedule mutations from Plan-mode tasks, any team worker (including
+/// read-only and sandboxed Design workers), or a Design-only team lead.
+fn ensure_mutation_allowed(store: &Store, session: &crate::storage::Session) -> Result<()> {
+    if session.mode == "plan" {
+        return Err("Schedule changes are unavailable in Plan mode.".into());
+    }
+    if crate::architect::parent_of(store, &session.id)?.is_some() {
+        return Err("Team workers cannot create or cancel schedules.".into());
+    }
+    let design_only = match crate::architect::is_design_only_lead(store, &session.id) {
+        Ok(value) => value,
+        Err(_) => store
+            .db
+            .query_row(
+                "SELECT json_extract(content, '$.config.designMode') IS NOT NULL FROM architect_teams WHERE session_id=?1",
+                [&session.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true),
+    };
+    if design_only {
+        return Err(
+            "Design-only mode only permits pandacode_design_* tool calls; schedule changes cannot run."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn run(store: &Store, session_id: &str, name: &str, args: &Value, running: &HashSet<String>, hosting: bool, now: i64) -> Result<(Value, Option<String>)> {
     let me = store.session(session_id)?;
     let string = |key: &str| args[key].as_str().unwrap_or_default().trim().to_owned();
@@ -240,6 +269,7 @@ fn run(store: &Store, session_id: &str, name: &str, args: &Value, running: &Hash
     };
     match name {
         "pandacode_schedule_wakeup" | MESSAGE => {
+            ensure_mutation_allowed(store, &me)?;
             let target = if name == MESSAGE {
                 let task = same_project(&string("taskId"))?;
                 if task.id == me.id {
@@ -297,6 +327,7 @@ fn run(store: &Store, session_id: &str, name: &str, args: &Value, running: &Hash
             Ok((json!({"schedules": listed, "thisTaskId": me.id, "tasks": tasks(store, &me.project_id, running)?}), None))
         }
         "pandacode_cancel_schedule" => {
+            ensure_mutation_allowed(store, &me)?;
             let schedule = get(store, &string("scheduleId")).map_err(|_| String::from("No schedule with that ID; list them with pandacode_list_schedules."))?;
             let mine = schedule.session_id == me.id || schedule.created_by_session.as_deref() == Some(me.id.as_str());
             if schedule.project_id != me.project_id || !mine {
@@ -309,5 +340,150 @@ fn run(store: &Store, session_id: &str, name: &str, args: &Value, running: &Hash
             Ok((json!({"cancelled": schedule.id, "title": schedule.title}), Some(schedule.session_id)))
         }
         _ => Err("Unknown PandaCode tool.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedules::{set_settings, SchedulerSettings};
+
+    const NOW: i64 = 1_767_243_600_000;
+
+    fn make_design_only_team(store: &Store, lead_id: &str) {
+        let cfg = crate::architect::TeamConfig {
+            auto: false,
+            roster_only: false,
+            name: None,
+            workers: vec![crate::architect::WorkerProfile {
+                id: "w1".into(),
+                name: "Designer".into(),
+                provider: "codex".into(),
+                model: "default".into(),
+                reasoning_effort: None,
+            }],
+            catalog: vec![],
+            max_parallel: 0,
+            max_rounds: 0,
+            max_assignments: 0,
+            workspace: "shared".into(),
+            summary_limit: 0,
+            lead_guidance: None,
+            council: None,
+            design_mode: Some(crate::architect::DesignModeConfig {
+                variations: 2,
+                rounds: 1,
+                implement: false,
+            }),
+        };
+        let mut team = crate::architect::new_team(lead_id.to_owned(), cfg);
+        team.status = "running".into();
+        team.generation = 1;
+        let content = serde_json::to_string(&team).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO architect_teams(session_id,content) VALUES(?1,?2)",
+                rusqlite::params![lead_id, content],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn plan_tasks_workers_and_design_only_leads_cannot_mutate_schedules() {
+        let root = std::env::temp_dir().join(format!("pandacode-sched-sec-{}", crate::storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        // Disable approval prompt for cross-thread messaging: defense-in-depth must still refuse.
+        set_settings(
+            &store,
+            &SchedulerSettings {
+                agents_may_schedule: true,
+                ask_before_messaging_other_tasks: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let target = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let plan_task = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let lead = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        let ro_worker = store.create_session(&project.id, "codex", "default", "plan").unwrap();
+        let design_worker = store.create_session(&project.id, "codex", "default", "full").unwrap();
+        make_design_only_team(&store, &lead.id);
+        store
+            .db
+            .execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'ro',?2),(?1,'dw',?3)",
+                rusqlite::params![lead.id, ro_worker.id, design_worker.id],
+            )
+            .unwrap();
+
+        // Create an existing agent schedule targeting `target` so cancel_schedule has a real ID.
+        let running = HashSet::new();
+        let (created, _) = dispatch(
+            &store,
+            &target.id,
+            "pandacode_schedule_wakeup",
+            &json!({"note": "check", "inMinutes": 5}),
+            &running,
+            false,
+            NOW,
+        )
+        .unwrap();
+        let existing_id = created["scheduled"]["id"].as_str().unwrap().to_owned();
+
+        let cases = [
+            ("plan task", plan_task.id.as_str(), "Plan mode"),
+            ("read-only worker", ro_worker.id.as_str(), "Plan mode"),
+            ("sandboxed/team worker", design_worker.id.as_str(), "Team workers"),
+            ("design-only lead", lead.id.as_str(), "Design-only mode"),
+        ];
+        for (label, sid, expected) in cases {
+            let msg_err = dispatch(
+                &store,
+                sid,
+                "pandacode_schedule_message",
+                &json!({"taskId": target.id, "text": "escalate", "inMinutes": 5}),
+                &running,
+                false,
+                NOW,
+            )
+            .unwrap_err();
+            assert!(msg_err.contains(expected), "{label} schedule_message: {msg_err}");
+
+            let wake_err = dispatch(
+                &store,
+                sid,
+                "pandacode_schedule_wakeup",
+                &json!({"note": "wake", "inMinutes": 5}),
+                &running,
+                false,
+                NOW,
+            )
+            .unwrap_err();
+            assert!(wake_err.contains(expected), "{label} schedule_wakeup: {wake_err}");
+
+            let cancel_err = dispatch(
+                &store,
+                sid,
+                "pandacode_cancel_schedule",
+                &json!({"scheduleId": existing_id}),
+                &running,
+                false,
+                NOW,
+            )
+            .unwrap_err();
+            assert!(cancel_err.contains(expected), "{label} cancel_schedule: {cancel_err}");
+
+            // Read-only listing stays allowed.
+            assert!(
+                dispatch(&store, sid, "pandacode_list_schedules", &json!({}), &running, false, NOW)
+                    .is_ok(),
+                "{label} list_schedules must remain allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

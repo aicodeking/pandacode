@@ -262,6 +262,9 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(viewer.locator('.tool-image-viewer-count')).toHaveText('2 of 2');
     await expect(viewer.locator('[data-tool-image-action="reveal"]')).toBeHidden();
     await expect(viewer.locator('.tool-image-viewer-image')).toHaveAttribute('src', /^data:image\//);
+    // The clicked step button's press scale eases back: measure once it has settled.
+    await page.mouse.move(0, 0);
+    await viewer.evaluate(dialog => Promise.all(dialog.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => undefined))));
     expect(await boxes()).toEqual(first);
     expect(await plate()).toEqual(firstPlate);
     // The long name ellipsizes inside the header instead of widening it.

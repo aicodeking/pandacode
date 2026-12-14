@@ -34,18 +34,18 @@ test('Grok Build lists its models with context windows and reasoning efforts, an
   await newGrokTask(page);
   await modelTrigger(page).click();
   const picker = modelPicker(page);
-  await expect(picker.locator('.model-menu-group-heading', { hasText: 'Grok Build' })).toBeVisible();
+  await expect(picker.getByRole('tab', { name: 'Grok Build', selected: true })).toBeVisible();
   const flagship = picker.locator('.model-menu-option', { hasText: 'Grok 4.7' }).first();
   await expect(flagship).toContainText('500K');
   await flagship.click();
   await expect(modelTrigger(page)).toContainText('Grok 4.7');
-  // Efforts advertised by the agent drive the segmented control: harness default, then Low → Extra High.
+  // Efforts advertised by the agent drive the effort list: harness default, then Low → Extra High.
   await modelTrigger(page).click();
-  const efforts = picker.getByRole('radiogroup', { name: 'Effort', exact: true });
-  await expect(efforts).toBeVisible();
-  await expect(efforts.getByRole('radio', { name: 'Default', exact: true })).toHaveAttribute('aria-checked', 'true');
-  await efforts.getByRole('radio', { name: 'Extra High', exact: true }).click();
-  await expect(efforts.getByRole('radio', { name: 'Extra High', exact: true })).toHaveAttribute('aria-checked', 'true');
+  const effort = picker.getByRole('button', { name: /^Effort for Grok 4\.7,/ });
+  await effort.click();
+  await expect(picker.getByRole('option', { name: 'Default', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await picker.getByRole('option', { name: 'Extra High', exact: true }).click();
+  await expect(effort).toHaveAccessibleName('Effort for Grok 4.7, Extra High');
   await page.keyboard.press('Escape');
   expect((await calls(page, 'configure_session')).pop()?.args).toMatchObject({ provider: 'grok', model: 'grok-4.7' });
   // The control shows the choice as it is sent; the save itself lands a moment later.

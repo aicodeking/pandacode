@@ -39,7 +39,7 @@ button .icon{pointer-events:none}
 .support-spinner{width:15px;height:15px;flex-shrink:0;border:1.65px solid currentColor;border-right-color:transparent;border-radius:50%}
 /* A spinner waits 150 ms (like .history-loading), so work that ends sooner never flashes one. */
 .support-spinner{animation:support-appear 120ms ease-out 150ms backwards}@keyframes support-appear{from{opacity:0}}
-@media(prefers-reduced-motion:no-preference){.support-spinner{animation:support-appear 120ms ease-out 150ms backwards,support-spin .8s linear infinite}@keyframes support-spin{to{transform:rotate(360deg)}}}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .support-spinner{animation:support-appear 120ms ease-out 150ms backwards,support-spin .8s linear infinite}@keyframes support-spin{to{rotate:360deg}}}
 [hidden]{display:none!important}
 .muted{color:var(--muted)}
 .workspace{--sidebar-default-width:235px;--conversation-min-width:420px;display:grid;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,302px);height:100%;width:100%;transition:none}
@@ -72,6 +72,8 @@ button .icon{pointer-events:none}
 .project-filter>.icon{--icon-size:var(--icon-md);--icon-stroke:var(--icon-stroke-md);pointer-events:none}
 .project-filter>.icon:last-child{--icon-size:var(--icon-xs);--icon-stroke:var(--icon-stroke-xs);position:absolute;right:5px}
 .navigation{flex:1;min-height:0;overflow:auto;padding:0 10px 20px}
+/* Idle MEMORY_SHED (main.ts) parks #navigation at scrollTop === 0 so WebKit drops its overflow scrolling layer. */
+.navigation.nav-parked{overflow:hidden}
 .task-list{display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
 .task-item{width:100%;min-height:61px;border-radius:var(--ds-control-radius);justify-content:flex-start;text-align:left;padding:10px 11px;gap:12px;font-size:var(--type-body);color:var(--muted)}
 .task-text{min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}
@@ -83,7 +85,8 @@ button .icon{pointer-events:none}
 .task-item.selected{background:var(--accent-dim);color:var(--text)}
 .task-indicator{width:5px;height:5px;background:var(--faint);border-radius:50%;flex-shrink:0}
 .selected .task-indicator{background:var(--accent-ink)}
-.task-indicator.running{background:var(--focus);box-shadow:none;animation:state-pulse 1.6s ease-in-out infinite}
+.task-indicator.running{background:var(--focus);box-shadow:none}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-idle-shed])) .task-indicator.running{animation:state-pulse 1.6s ease-in-out infinite}}
 .task-indicator.attention{background:var(--accent-ink);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .3)}
 .provider-logo{width:20px;height:20px;display:inline-block;object-fit:contain;flex-shrink:0;vertical-align:middle;pointer-events:none}
 .provider-logo[data-provider="github-copilot"],.provider-logo[data-provider="cline"],.provider-logo[data-provider="devin"],.provider-logo[data-provider="kilo"]{color:var(--text)}
@@ -108,6 +111,7 @@ button .icon{pointer-events:none}
 .sidebar-bottom>button kbd{margin-left:auto}
 .status-dot{width:5px;height:5px;background:var(--success);border-radius:50%;display:inline-block;flex-shrink:0}
 .main-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--panel-surface,var(--bg))}
+.work-area{display:flex;flex:1;min-height:0;min-width:0;position:relative;overflow:hidden}
 .workspace-header{container-type:inline-size;container-name:workspace-header;height:var(--header-height,var(--titlebar-height));display:flex;align-items:center;justify-content:space-between;padding:0 19px 0 26px;gap:20px;flex-shrink:0;position:relative;z-index:6;background:transparent}
 /* The header is glass the thread scrolls under: a translucent --bg fill over a blur, running a
    short band past the bar's edge where a mask fades it out, so content dissolves instead of
@@ -142,7 +146,11 @@ html[data-theme="dark"]{--floating-bar-shadow:0 1px 3px rgb(0 0 0 / .4),0 8px 24
 .conversation-pane{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
 .provider-avatar{width:23px;height:23px;border-radius:var(--radius-chip);color:var(--text);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .provider-avatar .provider-logo{width:20px;height:20px}
-.transcript{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:28px 36px 25px;scroll-behavior:auto;scrollbar-gutter:stable}
+.transcript{--transcript-pad:36px;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:28px var(--transcript-pad) 25px;scroll-behavior:auto;scrollbar-gutter:stable}
+/* Layout containment: rows streaming into the open thread lay out inside it and never dirty the composer below (the
+ * prompt keeps its own box too), so a keystroke paints without waiting on the transcript. Menus, tooltips and the find
+ * bar are portaled outside both, so no fixed-position descendant is re-anchored. No paint containment: nothing clips. */
+.conversation-pane>.transcript{contain:layout style}
 .transcript:focus{outline:none}
 .transcript>*,#stream-region>*{max-width:var(--reading-width);margin-left:auto;margin-right:auto}
 .message{margin-bottom:20px}
@@ -173,6 +181,8 @@ html[data-theme="dark"]{--floating-bar-shadow:0 1px 3px rgb(0 0 0 / .4),0 8px 24
 .markdown li:has(>p:first-of-type:dir(rtl)){direction:rtl}
 .markdown li::marker{color:var(--muted)}
 .markdown pre{background:var(--surface-sunken);border-radius:var(--ds-inner-radius);padding:var(--space-3);overflow:auto;margin:15px 0 18px;font-family:var(--mono);line-height:var(--leading-code);color:var(--text);font-size:var(--mono-size);}
+.markdown pre:focus-visible,.thinking-text:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.markdown pre:focus-visible{outline-offset:-2px}
 .markdown pre :is(code,samp,tt){font-size:inherit;}
 .markdown :is(code,samp,tt){font-family:var(--mono);font-size:var(--code-inline-size);}
 .markdown :not(pre)>code{background:var(--fill-active);border-radius:var(--radius-chip);padding:2px 4px;color:var(--text)}
@@ -366,13 +376,31 @@ mark{background:color-mix(in srgb,var(--accent) 45%,transparent);color:inherit;b
 @media(prefers-reduced-motion:reduce){.error-row-button,.error-dismiss-all,.error-row-toggle>.icon{transition:none}}
 .composer-area{padding:0 30px 17px;margin:0 auto;width:100%;max-width:var(--composer-width);flex-shrink:0}
 .composer{border:1px solid transparent;border-radius:var(--ds-card-radius);background:var(--bg);box-shadow:0 2px 5px rgb(0 0 0 / .025), 0 8px 24px rgb(0 0 0 / .035);transition:border-color var(--ds-ease-in) ease-out,box-shadow var(--ds-ease-in) ease-out}
-.composer:focus-within{border-color:transparent;box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .12), 0 8px 24px rgb(0 0 0 / .035)}
+.composer:focus-within,.composer.is-native-focused,.composer-box.is-native-focused{border-color:var(--ds-border);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .12),var(--ds-shadow-card)}
 .composer textarea{width:100%;min-height:76px;max-height:180px;overflow:hidden;overflow-wrap:anywhere;padding:16px 17px 10px;display:block;border:0;background:none;font-size:var(--thread-font);line-height:var(--type-prose-leading);color:var(--text);border-radius:var(--ds-control-radius);box-shadow:none}
 .composer textarea::placeholder{color:var(--muted)}
+#prompt[data-native-input="1"]{color:transparent;caret-color:transparent}
+#prompt[data-native-input="1"]::placeholder{color:transparent}
+.conversation-pane .composer-area .composer-input:has(#prompt[data-native-input="1"]){border-color:var(--ds-border-strong);transition-duration:var(--ds-ease-in)}
+:root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt[data-native-input="1"]){border-color:var(--focus);box-shadow:0 0 0 1px var(--focus),var(--ds-shadow-card)}
+@media(forced-colors:active){
+  #prompt[data-native-input="1"]{color:CanvasText;caret-color:auto}
+  #prompt[data-native-input="1"]::placeholder{color:GrayText}
+}
 .composer-toolbar{display:flex;align-items:center;justify-content:space-between;padding:0 10px 10px;gap:var(--space-2)}
 .composer-tools{display:flex;align-items:center;gap:var(--space-2);min-width:0;flex:1}
 .composer-tools>.icon-button{width:var(--control);height:var(--control);color:var(--muted);flex-shrink:0}
 .composer-tools>.icon-button .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+/* The context ring (main.ts contextReadoutHtml): a 16px meter in a control-sized hit area; accent fill on the --ds-track-strong
+ * track, warn/danger by data-state-tone (design-system.css). The numbers live in its data-tip; it never animates. */
+#composer-context-usage{display:contents}
+.context-ring{display:inline-grid;place-items:center;flex-shrink:0;width:var(--control);height:var(--control);border-radius:var(--ds-control-radius);color:var(--accent)}
+.context-ring[hidden]{display:none}
+.context-ring>svg{width:16px;height:16px;fill:none;stroke-width:2}
+.context-ring-track{stroke:var(--ds-track-strong)}
+.context-ring-fill{stroke:currentColor}
+.context-ring:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+@media(forced-colors:active){.context-ring{color:CanvasText}.context-ring-track{stroke:GrayText}}
 .model-picker,.mode-picker{font-size:var(--type-body);color:var(--muted);gap:var(--space-1);white-space:nowrap;padding:5px 3px;border-radius:var(--ds-control-radius)}
 .model-picker{min-width:0}
 .model-picker>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -535,7 +563,7 @@ html[data-theme="dark"] .jj-log-row.current strong::before{color:var(--accent)}
 .working-indicator{display:flex;align-items:center;gap:9px;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted);margin-bottom:22px;padding-left:32px}
 .thinking-dots{display:flex;gap:3px}
 .thinking-dots i{width:3px;height:3px;background:var(--raised);border-radius:50%}
-@media(prefers-reduced-motion:no-preference){.thinking-dots i{animation:state-pulse 1.6s ease-in-out infinite}}
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .thinking-dots{animation:state-pulse 1.6s ease-in-out infinite}}
 .terminal-drawer{--terminal-height:245px;position:relative;height:var(--terminal-height);min-height:150px;flex-shrink:0;background:var(--bg);opacity:1;transform:none;animation:none}
 .drawer-heading{height:37px;display:flex;align-items:center;justify-content:space-between;padding:0 16px;font-size:var(--type-heading);font-weight:var(--type-heading-weight);color:var(--text);background:var(--panel);line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight)}
 .drawer-heading>span{display:flex;align-items:center;gap:8px}
@@ -626,12 +654,12 @@ dialog input::placeholder{color:var(--muted)}
 @media(min-width:1450px){
 .workspace{--sidebar-default-width:250px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,330px);transition:none}
 .workspace.inspector-closed{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}
-.transcript{padding-left:45px;padding-right:45px;scroll-behavior:auto}
+.transcript{--transcript-pad:45px;padding-left:45px;padding-right:45px;scroll-behavior:auto}
 .brand{padding-left:25px}}
 @media(max-width:1100px){
 .workspace{--sidebar-default-width:205px;--conversation-min-width:365px;grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr) var(--inspector-width,270px);transition:none}
 .workspace.inspector-closed{grid-template-columns:var(--sidebar-width,var(--sidebar-default-width)) minmax(var(--conversation-min-width),1fr)}
-.transcript{padding-left:24px;padding-right:24px;scroll-behavior:auto}
+.transcript{--transcript-pad:24px;padding-left:24px;padding-right:24px;scroll-behavior:auto}
 .composer-area{padding-left:20px;padding-right:20px}
 .brand{padding-left:18px}
 .task-item{font-size:var(--type-body);padding-left:18px}
@@ -655,7 +683,7 @@ dialog input::placeholder{color:var(--muted)}
 .sidebar-bottom{margin-top:auto;padding:7px}
 .sidebar-bottom>button{justify-content:center;padding:10px}
 .sidebar-bottom>button>span:not(.support-spinner),.sidebar-bottom kbd{display:none}
-.transcript{padding-left:17px;padding-right:17px;scroll-behavior:auto}
+.transcript{--transcript-pad:17px;padding-left:17px;padding-right:17px;scroll-behavior:auto}
 .composer-area{padding-left:12px;padding-right:12px}
 .composer-tools{gap:6px}
 .composer-separator{display:none}
@@ -711,16 +739,21 @@ button:not(:disabled):active{background-color:var(--accent-dim);transition:none}
 .project-menu-search>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
 .project-menu-list{display:flex;flex-direction:column;gap:2px;min-height:0;overflow:auto;overscroll-behavior:contain}
 .project-menu-row{position:relative;display:flex;align-items:center;flex-shrink:0;min-width:0}
-.project-menu-row:has(>.project-menu-remove):is(:hover,:focus-within)>.project-menu-option{padding-right:34px}
+.project-menu-row:has(>.project-menu-remove):is(:hover,:focus-within)>.project-menu-option,.project-menu-row:has(>.project-menu-change):is(:hover,:focus-within)>.project-menu-option{padding-right:34px}
+.project-menu-row:has(>.project-menu-change):has(>.project-menu-remove):is(:hover,:focus-within)>.project-menu-option{padding-right:62px}
 .project-menu-row:hover>.project-menu-option:not(:disabled):not([aria-selected="true"]){background:var(--ds-row-hover)}
 .project-menu-option{display:flex;flex-shrink:0;width:100%;align-items:center;justify-content:flex-start;gap:8px;min-height:28px;padding:4px 8px;text-align:left;color:var(--text)}
 .project-menu-remove{position:absolute;z-index:1;right:4px;display:grid;place-items:center;flex-shrink:0;width:var(--control-sm);height:var(--control-sm);padding:0;border-radius:var(--ds-control-radius);color:var(--muted);opacity:0;--press:.9;transition:opacity var(--ds-ease-out) ease-out,background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
-.project-menu-remove>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
-.project-menu-row:is(:hover,:focus-within)>.project-menu-remove,.project-menu-remove:focus-visible{opacity:1;transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
+.project-menu-remove>.icon,.project-menu-change>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
+.project-menu-row:is(:hover,:focus-within)>.project-menu-remove,.project-menu-remove:focus-visible,.project-menu-row:is(:hover,:focus-within)>.project-menu-change,.project-menu-change:focus-visible{opacity:1;transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
 .project-menu-remove:not(:disabled):hover{color:var(--ds-danger);background:var(--tone-danger-bg)}
 .project-menu-remove:not(:disabled):active{color:var(--ds-danger);background:color-mix(in srgb,var(--danger) 18%,transparent);scale:var(--ds-press)}
 .project-menu-remove:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;color:var(--ds-danger)}
-@media(hover:none){.project-menu-remove{opacity:1}.project-menu-row:has(>.project-menu-remove)>.project-menu-option{padding-right:34px}}
+@media(hover:none){.project-menu-remove,.project-menu-change{opacity:1}.project-menu-row:has(>.project-menu-remove)>.project-menu-option,.project-menu-row:has(>.project-menu-change)>.project-menu-option{padding-right:34px}.project-menu-row:has(>.project-menu-remove):has(>.project-menu-change)>.project-menu-option{padding-right:62px}}
+.project-menu-change{position:absolute;z-index:1;right:calc(var(--control-sm) + 6px);display:grid;place-items:center;flex-shrink:0;width:var(--control-sm);height:var(--control-sm);padding:0;border-radius:var(--ds-control-radius);color:var(--muted);opacity:0;--press:.9;transition:opacity var(--ds-ease-out) ease-out,background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
+.project-menu-change:not(:disabled):hover{color:var(--text);background:var(--ds-row-hover)}
+.project-menu-change:not(:disabled):active{background:var(--ds-row-press);scale:var(--ds-press)}
+.project-menu-change:focus-visible{outline:2px solid var(--focus);outline-offset:-2px;color:var(--text)}
 .project-menu-option>.icon{--icon-size:var(--icon-md);--icon-stroke:var(--icon-stroke-md);color:var(--muted)}
 .project-menu-option>.icon:last-child:not(:first-child){--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm);color:var(--accent-ink)}
 .project-menu-label{display:flex;align-items:baseline;gap:8px;min-width:0;flex:1}
@@ -850,7 +883,7 @@ html[data-theme="dark"] .provider-logo[data-provider="kimi"]{border-radius:50%;b
 html[data-theme="dark"] .provider-logo[data-provider="omp"]{border-radius:var(--radius-chip);box-shadow:0 0 0 1px rgb(255 255 255 / .18)}
 html[data-theme="dark"] .user-avatar{background:var(--raised)}
 html[data-theme="dark"] .composer{background:#262624;border-color:transparent;box-shadow:0 2px 5px rgb(0 0 0 / .1),0 8px 24px rgb(0 0 0 / .15)}
-html[data-theme="dark"] .composer:focus-within{border-color:transparent;box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .1),0 8px 24px rgb(0 0 0 / .15)}
+html[data-theme="dark"] :is(.composer:focus-within,.composer.is-native-focused,.composer-box.is-native-focused){border-color:var(--ds-border);box-shadow:0 0 0 3px rgb(var(--accent-rgb) / .1),var(--ds-shadow-card)}
 html[data-theme="dark"] .inspector-tabs{background:#191918}
 html[data-theme="dark"] .inspector-tabs button.selected{background:#3a3a35;box-shadow:0 1px 3px rgb(0 0 0 / .25)}
 html[data-theme="dark"] .file-status{color:var(--accent-ink)}
@@ -992,12 +1025,12 @@ html[data-solid-surfaces] :is(.project-board,.browser-home)::before{display:none
 .bot-avatar.bot-working-avatar{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:50%;background:var(--bot-color,color-mix(in srgb,var(--accent) 55%,var(--raised)));color:var(--on-accent);font-weight:var(--weight-medium)}
 .bot-working-label{color:var(--muted);font-size:var(--type-meta);}
 .bot-working-elapsed{color:var(--faint);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums}
-@media(prefers-reduced-motion:no-preference){.bot-working[data-shimmer] .bot-working-label{background:linear-gradient(90deg,var(--muted) 0%,var(--muted) 35%,var(--text) 50%,var(--muted) 65%,var(--muted) 100%) 0 0/250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:bot-shimmer 1.8s linear infinite}}
-@keyframes bot-shimmer{from{background-position:100% 0}to{background-position:-150% 0}}
 .bot-jump{position:relative;z-index:5;flex:none;align-self:center;margin:-44px 0 12px;padding:6px 14px;border-radius:var(--radius-full);background:var(--panel);box-shadow:0 6px 20px rgb(0 0 0 / .12);font-size:var(--type-body);font-weight:var(--weight-medium);color:var(--text)}
-.bot-reply-chip{display:flex;align-items:center;gap:6px;margin:8px 10px 0;padding:4px 6px 4px 10px;border-radius:var(--radius-chip);background:var(--raised);color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading);width:fit-content}
+.composer-input:has(>.bot-reply-chip){flex-wrap:wrap;row-gap:0}
+.bot-reply-chip{display:flex;align-items:center;gap:8px;flex:0 0 100%;min-width:0;min-height:36px;padding-inline-start:16px;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.bot-reply-chip span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:var(--weight-medium)}
 .bot-reply-chip .icon{--icon-size:var(--icon-sm)}
-.bot-reply-chip button{display:grid;place-items:center;width:20px;height:20px;border-radius:var(--radius-hair);color:var(--muted)}
+.bot-reply-chip button{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:var(--ds-control-radius);color:var(--muted)}
 .bot-reply-chip button:hover{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
 .bot-welcome>h1{margin:0;font-size:var(--type-title);font-weight:var(--type-title-weight);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight)}
 .bot-suggestions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;max-width:560px;margin:24px auto 0}
@@ -1108,8 +1141,8 @@ html[data-theme="dark"] body .dialog-plate{box-shadow:0 40px 100px -30px rgb(0 0
 /* A window drag would reflow and repaint every transcript row at each step. While the size changes
  * (main.ts), rows off screen skip that work at their remembered height; the thread lays out once
  * when it settles. Only then: permanently, an unanchored WKWebView jumps when scrolling up. */
-#transcript>*{contain-intrinsic-size:auto 300px}
-#transcript[data-window-resizing]>*{content-visibility:auto}
+#transcript>*:not(.transcript-tail-spacer){contain-intrinsic-size:auto 300px}
+#transcript[data-window-resizing]>*:not(.transcript-tail-spacer){content-visibility:auto}
 .toast{padding-right:40px}
 /* A long notice is clamped to 5 lines; with the pointer on it or focus in it (tabbing to its buttons) the whole text
    shows, a jump rather than an animation, scrolling past 60vh. Screen readers read the full text either way. */
@@ -1119,6 +1152,10 @@ html[data-theme="dark"] body .dialog-plate{box-shadow:0 40px 100px -30px rgb(0 0
 .toast-close:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .toast-close .icon{width:14px;height:14px}
 .toast-count{margin-left:.35em;color:var(--muted);font-variant-numeric:tabular-nums}
+/* Always-present shell hooks whose feature sheets (machine-orchestration.css) load lazily after first paint. */
+#machine-orchestration:empty{display:none}
+.toast-action{flex:none;margin-left:4px;padding:3px 9px;border-radius:var(--ds-control-radius);background:var(--accent);color:var(--on-accent);--press:1}
+.toast-action:hover{background:var(--accent-hover,var(--accent))}
 /* Error and warning toasts (notify tone 'danger' / 'warn'): an alert mark in that state tone (data-state-tone, design-system.css) takes the accent dot's place. */
 .toast:is([data-danger],[data-warn])::before{content:none}
 .toast-icon{position:absolute;left:9px;top:calc(10px + .725em - 7px);display:grid;width:14px;height:14px}

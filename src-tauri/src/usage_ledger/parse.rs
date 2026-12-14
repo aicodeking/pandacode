@@ -81,6 +81,11 @@ pub(crate) struct Record {
     #[serde(default)]
     pub cache_write_1h: u64,
     pub output: u64,
+    /// The cost the harness itself recorded for these tokens. Present for a
+    /// source that prices its own turns (OpenCode), absent when the ledger
+    /// prices the tokens from its own list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logged_cost: Option<f64>,
 }
 impl Record {
     pub(crate) fn tokens(&self) -> u64 {
@@ -187,6 +192,7 @@ pub(crate) fn claude_line(line: &str) -> Option<Record> {
         cache_write: written - hour_writes,
         cache_write_1h: hour_writes,
         output: count(&usage["output_tokens"]),
+        logged_cost: None,
     };
     (record.tokens() > 0).then_some(record)
 }
@@ -245,6 +251,7 @@ pub(crate) fn codex_line(line: &str, state: &mut CodexState) -> Option<Record> {
         cache_write,
         cache_write_1h: 0,
         output: count(&last["output_tokens"]),
+        logged_cost: None,
     };
     (record.tokens() > 0).then_some(record)
 }
@@ -295,6 +302,7 @@ pub(crate) fn pi_line(line: &str) -> Option<Record> {
         cache_write: cache_write - cache_write_1h,
         cache_write_1h,
         output,
+        logged_cost: None,
     };
     (record.tokens() > 0).then_some(record)
 }

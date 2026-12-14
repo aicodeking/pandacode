@@ -84,7 +84,8 @@ Ordinary automated tests do not invoke paid models.
 
 ## Native macOS glass
 
-macOS 26 uses `NSGlassEffectView` around the existing webview, with a native
+The window is solid by default; glass is opt-in through Settings → Appearance →
+Window glass. With it on, macOS 26 uses `NSGlassEffectView` around the existing webview, with a native
 behind-window Sidebar material underneath it to supply desktop colors. Opaque
 conversation and inspector surfaces reveal this material only in the sidebar.
 Earlier macOS uses vibrancy; other platforms and browser preview stay opaque.

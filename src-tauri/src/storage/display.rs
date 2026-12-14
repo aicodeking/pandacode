@@ -122,7 +122,8 @@ pub(super) fn project(row: &Row<'_>) -> Result<ListedProject> {
         id: display_id(row, &mut fields)?,
         name: fields.text(row, 1, "name", "Unavailable")?,
         path: fields.text(row, 2, "path", "Unavailable")?,
-        added_order: row.get(3)?,
+        display_name: fields.optional(row, 3, "display_name")?,
+        added_order: row.get(4)?,
     };
     Ok(ListedProject {
         project,

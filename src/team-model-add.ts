@@ -2,6 +2,7 @@
 import './team-model-add.css';
 import { escape, icon } from './dom';
 import { ADDED_MAX, addedTeamModels, dupModelNames, excludedTeamModels, recentTeamModelIds, setTeamModelOn, teamModels } from './team-catalog';
+import { modelEndpointLabels } from './model-catalog';
 import type { ProviderId, ProviderModel } from './types';
 
 export interface AddTeamModelsOptions {
@@ -33,11 +34,12 @@ export async function openAddTeamModels({ provider, name, loadModels, trigger }:
     const team = new Set(teamModels(provider, models).models.map(m => m.id)), recent = new Set(recentTeamModelIds(provider));
     const query = search.value.trim().toLowerCase();
     const full = added.size >= ADDED_MAX, dupes = dupModelNames(models);
-    const rows = models.filter(m => m.id !== 'default' && `${m.name} ${m.id}`.toLowerCase().includes(query)).map(m => {
+    const endpoints = modelEndpointLabels(provider, models);
+    const rows = models.filter(m => m.id !== 'default' && `${m.name} ${m.id} ${endpoints.get(m.id) ?? ''}`.toLowerCase().includes(query)).map(m => {
       const on = team.has(m.id);
-      // Two models can share a display name (endpoints of different providers): a duplicate's row shows its id.
+      const detail = endpoints.get(m.id) ?? (dupes.has(m.name) ? m.id : '');
       return `<label class="team-model-row" title="${escape(m.id)}"><input type="checkbox" data-model="${escape(m.id)}"${on ? ' checked' : ''}${full && !on && !excluded.has(m.id) ? ' disabled' : ''}>`
-        + `<span>${escape(m.name)}${dupes.has(m.name) ? ` <small class="team-model-id">${escape(m.id)}</small>` : ''}</span>${recent.has(m.id) ? ' <small>Recently used</small>' : ''}</label>`;
+        + `<span>${escape(m.name)}${detail ? ` <small class="team-model-id">${escape(detail)}</small>` : ''}</span>${recent.has(m.id) ? ' <small>Recently used</small>' : ''}</label>`;
     });
     list.innerHTML = rows.join('') || `<p class="team-model-empty">${models.length ? 'No matching models.' : 'No models listed.'}</p>`;
     count.textContent = `${added.size} added${full ? ' · limit reached' : ''}`;

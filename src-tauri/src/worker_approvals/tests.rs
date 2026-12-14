@@ -620,7 +620,9 @@ fn always_ask_tools_match_every_harness_approval_shape() {
     let host_tools = include_str!("../providers/host_tools.rs");
     assert!(host_tools.contains("\"Allow {}?\\n{}\",\n                call.tool,"));
     assert!(host_tools.contains(r#""method":"item/tool/call""#));
-    assert!(include_str!("../providers/cline.rs").contains(r#"title.strip_prefix("pandacode_architect__")?.split(':').next()"#));
+    let cline = include_str!("../providers/cline.rs");
+    assert!(cline.contains(r#"let rest = title.strip_prefix("pandacode_architect__")?;"#));
+    assert!(cline.contains(r#"match rest.split_once(": ")"#));
     let event = |text: String, data: Option<Value>| AgentEvent { session_id: "s".into(), kind: "approval".into(), text, request_id: Some("7".into()), data, tool: None };
     for name in crate::cloud::deploy::ALWAYS_ASK {
         let shapes = [

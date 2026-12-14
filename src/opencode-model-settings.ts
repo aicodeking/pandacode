@@ -1,7 +1,7 @@
 import './opencode-model-settings.css';
 import { call } from './bridge';
 import { icon } from './dom';
-import { tokenCount } from './model-catalog';
+import { modelEndpointLabel, modelEndpointLabels, tokenCount } from './model-catalog';
 import { errorText } from './error-text';
 import type { ProviderModel } from './types';
 
@@ -51,9 +51,11 @@ export function mountOpenCodeModels(host: HTMLElement, saved: () => void): () =>
     const available = new Map(models.filter(model => model.id !== 'default').map(model => [model.id, model]));
     const items = [...available.values()];
     for (const id of selected) if (!available.has(id)) items.push({id, name: id, description: ''});
-    items.sort((a, b) => a.id.split('/')[0].localeCompare(b.id.split('/')[0]) || a.name.localeCompare(b.name));
+    const endpoint = (model: ProviderModel) => modelEndpointLabel('opencode', model.id);
+    items.sort((a, b) => endpoint(a).localeCompare(endpoint(b)) || a.name.localeCompare(b.name));
+    const labels = modelEndpointLabels('opencode', items);
     const keep = new Set<string>();
-    const matching = items.filter(model => `${model.name} ${model.id}`.toLocaleLowerCase().includes(query));
+    const matching = items.filter(model => `${model.name} ${model.id} ${labels.get(model.id) ?? ''}`.toLocaleLowerCase().includes(query));
     const shown = Math.min(visibleLimit, matching.length);
     moreButton.hidden = shown === matching.length;
     moreButton.textContent = `Show more models · ${matching.length - shown} remaining`;
@@ -74,7 +76,7 @@ export function mountOpenCodeModels(host: HTMLElement, saved: () => void): () =>
       checkbox.checked = selected.has(model.id); checkbox.disabled = saving;
       checkbox.setAttribute('aria-label', model.name);
       row.querySelector('strong')!.textContent = model.name;
-      row.querySelector('small')!.textContent = available.has(model.id) ? model.id : `${model.id} · Currently unavailable`;
+      row.querySelector('small')!.textContent = [labels.get(model.id), model.id, !available.has(model.id) && 'Currently unavailable'].filter(Boolean).join(' · ');
       row.querySelector('.opencode-model-context')!.textContent = model.contextWindow ? `${tokenCount(model.contextWindow)} context` : '';
       row.classList.toggle('selected', checkbox.checked);
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);

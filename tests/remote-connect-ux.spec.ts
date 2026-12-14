@@ -16,6 +16,8 @@ async function chooseStudioOnNewTask(page: Page) {
   await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
   await page.getByRole('button', { name: /^back/i }).click();
   await page.locator('.new-task-button').click();
+  // New task paints a pending-draft placeholder first; its composer is redrawn when create_task answers.
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', /^(?!pending-draft:|session-1$).+/);
   const computer = page.locator('#composer-computer');
   await computer.click();
   await page.getByRole('menuitemradio', { name: 'Studio iMac' }).click();
@@ -151,8 +153,17 @@ test('mirror stop feedback is immediate for the button and Escape', async ({ pag
 });
 
 test('remote settings distinguish loading, empty, and retryable status/device failures', async ({ page }) => {
+  // Counts remote_status reads, so the failures below are armed only after startup's own read (initRemote, deferred
+  // until the first paint and a quiet input moment) has run and cannot take one of them.
+  await page.route('**/src/preview-remote.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const body = source.replace(/case\s*["']remote_status["']\s*:/, '$& window.__remoteStatusReads = (window.__remoteStatusReads ?? 0) + 1;');
+    if (body === source) throw new Error('preview-remote.ts no longer has a remote_status case');
+    await route.fulfill({ response, body });
+  });
   await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
+  await expect.poll(() => page.evaluate(() => (window as any).__remoteStatusReads ?? 0)).toBeGreaterThan(0);
   // Twice: Recommended, where Settings opens, asks first and shows no status when it can't tell.
   await page.evaluate(() => { (window as any).__remoteStatusFailures = 2; });
   const panel = await showRemoteSettings(page);

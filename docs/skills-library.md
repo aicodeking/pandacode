@@ -44,6 +44,8 @@ Everything is files under the app data folder. There is no schema migration.
 
 Each activation records the harness, scope, project checkout, surface, the library hash it wrote, the SHA-256 of every file or block it wrote, any `.git/info/exclude` lines it added, and the exclude list those lines are in.
 
+The entry metadata also has `created_by` (`user` by default; bot-library imports are marked `agent`; `agent` entries alone are curator-eligible; `bundled` is reserved), `use_count`, `last_used_at` (Unix milliseconds), `state` (`active`, `stale` or `archived`) and `pinned`. All five fields deserialize with defaults, so older `<id>.json` entries need no migration and the database remains at schema version 37. Re-importing an entry preserves these values. Each agent runtime turn that receives a library skill's prompt text, or successfully syncs it into a folder-based harness workspace, increments `use_count` and refreshes `last_used_at`. The curator moves an unpinned, used agent entry to `stale` at 30 days idle and `archived` at 90 days idle; never-used entries are left alone. Curating never deletes entries and does not rewrite unchanged metadata. `skills_set_pinned` exempts a pinned entry from every automatic transition.
+
 ## Adapters (`src-tauri/src/skills/adapter.rs`)
 
 | Harness | Skill, user | Skill, project | Rule, user | Rule, project |
@@ -145,7 +147,26 @@ there is one place to add skills.
 
 ## Commands
 
-`skills_list()`, `skills_import_folder({ path, kind })`, `skills_import_github({ repo, path, gitRef?, kind })`, `skills_activate({ id, harness, scope, projectId?, sessionId?, acknowledge? })`, `skills_deactivate({ id, harness, scope, projectId?, sessionId? })`, `skills_deactivate_all({ id })`, `skills_matrix({ projectId?, sessionId? })`, `skills_scan({ id })`, `skills_remove({ id })`. Here `kind` is `skill` or `rule`, and `scope` is `user` or `project`. Activate, deactivate and deactivate-all return `{ items, kept }`.
+`skills_list()`, `skills_import_folder({ path, kind })`, `skills_import_github({ repo, path, gitRef?, kind })`, `skills_activate({ id, harness, scope, projectId?, sessionId?, acknowledge? })`, `skills_deactivate({ id, harness, scope, projectId?, sessionId? })`, `skills_deactivate_all({ id })`, `skills_matrix({ projectId?, sessionId? })`, `skills_scan({ id })`, `skills_curate()`, `skills_set_pinned({ id, pinned })`, `skills_remove({ id })`. Here `kind` is `skill` or `rule`, and `scope` is `user` or `project`. Activate, deactivate and deactivate-all return `{ items, kept }`.
+
+## Provenance and the curator
+
+Each `<id>.json` also carries `createdBy`, `useCount`, `lastUsedAt`, `state` and `pinned`. They are
+`#[serde(default)]`, so an entry written by an older build loads unchanged and reads as a
+user-created, active, unpinned entry. This needs no schema migration: the metadata is the same JSON
+file the library already wrote.
+
+`skills_curate()` is the curator. It is deterministic and time-injected, and it saves only entries
+whose state actually changes, so a pass with nothing to do writes nothing.
+
+- **Only `createdBy: "agent"` entries are eligible.** Anything the user imported, and anything
+  bundled, is never demoted automatically.
+- **`pinned` entries are exempt** from every automatic transition.
+- An eligible entry stays `active` for the first `MIN_IDLE_HOURS` (24 h) of inactivity, becomes
+  `stale` after `STALE_AFTER_DAYS` (30) and `archived` after `ARCHIVE_AFTER_DAYS` (90). An entry
+  that was never used keeps its state, so a fresh import is not demoted on the first pass.
+- **The curator never deletes.** The most destructive transition is `archived`.
+
 
 ## Not yet
 

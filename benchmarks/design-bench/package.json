@@ -1,0 +1,7 @@
+{
+  "name": "pandacode-design-bench",
+  "private": true,
+  "type": "module",
+  "description": "Standalone dependency setup for isolated benchmark worktrees",
+  "devDependencies": { "@playwright/test": "1.58.2" }
+}

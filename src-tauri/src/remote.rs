@@ -1,6 +1,7 @@
 //! PandaCode Connect (docs/remote-access.md): sign-in, one end-to-end encrypted relay
 //! socket, host RPC for this computer's tasks, and mirrors: local tasks that run on
 //! another of the user's computers. Nothing touches the network until the user signs in.
+pub(crate) mod agent_login;
 mod attest;
 mod auth;
 mod bench;
@@ -198,6 +199,9 @@ impl Inner {
         if used.is_some_and(|used| self.token.as_deref() != Some(used)) {
             return false;
         }
+        // Every sign-out and account change comes through here (local, headless, a relay switch or
+        // reset): no device on the old account may follow a sign-in of this computer's agents.
+        methods::agents::stop_all(methods::agents::SIGNED_OUT);
         self.generation += 1;
         self.outbox = None;
         self.connected = false;
@@ -355,6 +359,11 @@ fn sign_out_local(app: &tauri::AppHandle, used: Option<&str>) {
     orchestrate::links::signed_out(app);
     emit_status(app);
     emit_presence(app);
+}
+
+/// PandaCode is quitting: agent sign-ins started from another computer end with their process groups.
+pub(crate) fn kill_agent_sign_ins() {
+    methods::agents::kill_all();
 }
 
 /// Hooked into every agent event: forwards it to devices mirroring that task.

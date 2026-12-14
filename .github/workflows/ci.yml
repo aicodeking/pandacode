@@ -155,6 +155,62 @@ jobs:
       - run: npm test
       - run: npm run test:selfhost
 
+  design-bench:
+    # The design benchmark's real-Chrome renders, full mock run and cargo-compiled Rust parity checks
+    # (Studio TypeScript vs native sanitizer, token compiler and comment admission), plus the
+    # request-intercepting sanitizer differential in Chrome and WebKit. `npm test` skips
+    # them; with DESIGN_BENCH_FULL=1 and CI=true a missing Chrome or uncached crate fails, never skips.
+    name: Design benchmark parity (Chrome + WebKit + Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+          # Only the crate registry: the tests build small scratch crates, never the app.
+          cache-targets: 'false'
+      - run: npm ci
+      # The parity crates build `--offline` from the registry cache (serde, serde_json, base64,
+      # flate2, regex at the app's locked versions); nothing here compiles or links Tauri.
+      - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      # The runner image's Google Chrome (a .deb with the setuid sandbox helper and Ubuntu's AppArmor
+      # profile for this path), so the benchmark's OS sandbox works without downloading a browser.
+      - name: Locate Google Chrome
+        run: |
+          chrome=/opt/google/chrome/chrome
+          if [ ! -x "$chrome" ]; then echo "::error::Google Chrome not found at $chrome"; exit 1; fi
+          "$chrome" --version
+          echo "PANDACODE_TEST_CHROME=$chrome" >> "$GITHUB_ENV"
+      # The sanitizer differential test also loads every sanitized hostile board in Playwright WebKit
+      # (the real target is WKWebView), so install that browser and its system libraries.
+      - name: Install Playwright WebKit
+        timeout-minutes: 10
+        run: npx playwright install --with-deps webkit
+      # Run the three suites sequentially with live spec output so Cargo builds, Chrome and WebKit
+      # never compete for the runner's 16 GB RAM and every test streams progress immediately.
+      - name: Design sanitizer parity
+        timeout-minutes: 5
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-parity.test.mjs
+      - name: Design benchmark & Rust parity
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-bench.test.mjs
+      - name: Design sanitizer differential (Chrome + WebKit + Rust)
+        timeout-minutes: 20
+        env:
+          DESIGN_BENCH_FULL: '1'
+        run: node --test --test-reporter=spec tests/design-sanitizer-differential.test.mjs
+
   rust:
     name: Rust check and tests (Linux)
     runs-on: ubuntu-22.04
@@ -167,8 +223,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -200,7 +258,7 @@ jobs:
       # smoke also checks that dictation on a saved `jack` falls back to this default.
       - name: Null ALSA default input
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
-      # The real audio smoke under the release profile, as in rust-platforms.
+      # The real audio smoke under the unmodified release profile (rust-platforms' darwin-aarch64 row splits the pandacode crate into 16 codegen units).
       - name: Real audio smoke (release profile)
         timeout-minutes: 55
         env:
@@ -224,7 +282,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: '1.100.1'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: src-tauri
@@ -274,16 +335,18 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Clippy plus the up-to-75-minute release smoke on the rows that run it.
-    timeout-minutes: 120
+    # Leave time for Clippy before the longer macOS release smoke; cold-cache Intel Mac took 134 of 150 minutes.
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 210 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -426,19 +489,32 @@ jobs:
       # crashed optimised builds, so debug tests passed while the released app segfaulted.
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
+      # Intel Mac, Windows x64 and Linux arm64 build the exact shipped profile. Trade-off on darwin-aarch64
+      # only (CGU_OVERRIDE): the pandacode test crate (the lib plus all its tests) is split into 16 codegen
+      # units instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic
+      # code monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
+      # where cpal 0.16's undefined behaviour lived, so that row does NOT test that path as shipped.
+      # Only non-generic dependency code builds exactly as shipped. As one unit, LLVM optimises the crate
+      # on a single core: about 29 minutes on a normal macos-latest arm64 runner, but over 120 on the slow
+      # ones that runner pool often hands out (their dev-profile clippy takes about 7 minutes instead of 2).
+      # The Apple silicon shipped-profile smoke is release-smoke.yml (weekly and on demand, see
+      # docs/releasing.md); scripts/release/release-smoke.test.mjs keeps the two commands in step.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # The release build alone took ~34 min on darwin-x86_64, and the whole step up to 43 min.
-        timeout-minutes: 75
+        # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.
+        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 180 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
           PANDACODE_REQUIRE_REAL_MIC: ${{ runner.os != 'Windows' && '1' || '' }}
+          # Unquoted in the command so it splits into two arguments, or into none on the other rows.
+          CGU_OVERRIDE: ${{ matrix.target == 'darwin-aarch64' && '--config profile.release.package.pandacode.codegen-units=16' || '' }}
         shell: bash
         # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run;
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
-          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          # shellcheck disable=SC2086 # CGU_OVERRIDE must split into its two arguments
+          cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi

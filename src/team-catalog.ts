@@ -92,13 +92,15 @@ const excludedKey = (id: ProviderId) => `pandacode.team-models.excluded.${id}`;
 export const addedTeamModels = (id: ProviderId): string[] => storedIds(addedKey(id)).slice(0, ADDED_MAX);
 /** Recently used models the user dropped from teams; they stay out until added again. */
 export const excludedTeamModels = (id: ProviderId): string[] => storedIds(excludedKey(id));
+/** A discovered model each harness keeps in its automatic pool even when it was never used recently. */
+const PREFERRED_TEAM_MODEL: Partial<Record<ProviderId, string>> = { devin: 'swe-2-1-medium', codex: 'gpt-6.3-astra' };
 function teamLimit(id: ProviderId): TeamLimit {
   return {
     recent: recentTeamModelIds(id),
     added: addedTeamModels(id),
     excluded: excludedTeamModels(id),
     unlimited: recency.unlimited(id),
-    preferred: id === 'devin' ? 'swe-2-1-medium' : undefined,
+    preferred: PREFERRED_TEAM_MODEL[id],
   };
 }
 

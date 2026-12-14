@@ -217,15 +217,43 @@ pub async fn list_importable_conversations(app: tauri::AppHandle, window: tauri:
     }
 }
 
-fn project_for(store: &crate::storage::Store, folder: &str) -> Result<String> {
+/// Resolve an imported conversation's folder before taking the Store lock for publication.
+fn import_project(
+    store: &Mutex<crate::storage::Store>,
+    folder: &str,
+) -> Result<(PathBuf, Option<crate::storage::Project>)> {
     if let Some(problem) = folder_problem(folder) {
         return Err(problem);
     }
-    let canonical = Path::new(folder).canonicalize().map_err(|e| format!("Cannot open its folder: {e}"))?;
-    if let Some(project) = store.projects()?.into_iter().find(|project| Path::new(&project.path).canonicalize().is_ok_and(|path| path == canonical)) {
-        return Ok(project.id);
+    let canonical = Path::new(folder)
+        .canonicalize()
+        .map_err(|error| format!("Cannot open its folder: {error}"))?;
+    let projects = store
+        .lock()
+        .map_err(|error| error.to_string())?
+        .projects()?;
+    let matching = projects.into_iter().find(|project| {
+        Path::new(&project.path)
+            .canonicalize()
+            .is_ok_and(|path| path == canonical)
+    });
+    Ok((canonical, matching))
+}
+
+fn project_for(
+    store: &crate::storage::Store,
+    canonical: &Path,
+    matching: Option<crate::storage::Project>,
+) -> Result<String> {
+    if let Some(project) = matching {
+        if store
+            .project(&project.id)
+            .is_ok_and(|current| current.path == project.path)
+        {
+            return Ok(project.id);
+        }
     }
-    Ok(store.add_project(&canonical)?.id)
+    Ok(store.add_canonical_project(canonical)?.id)
 }
 
 fn import_claude(state: &AppState, id: &str, fallback_model: &str) -> Result<Session> {
@@ -235,8 +263,9 @@ fn import_claude(state: &AppState, id: &str, fallback_model: &str) -> Result<Ses
         .ok_or("This Claude Code conversation was not found. Refresh the list.")?;
     let summary = cached_summary(&path).ok_or("This conversation has nothing to import.")?;
     let entries = claude::history(&path);
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    let project = project_for(&store, &summary.cwd)?;
+    let (folder, matching) = import_project(&state.store, &summary.cwd)?;
+    let store = crate::task_mode_gate::write_then_lock(&state.store)?;
+    let project = project_for(&store, &folder, matching)?;
     let model = summary.model.as_deref().unwrap_or(fallback_model);
     store.import_task(&project, "claude", model, &summary.title, id, None, summary.created_at, &entries)
 }
@@ -268,28 +297,36 @@ async fn import_codex(state: &AppState, id: &str, fallback_model: &str) -> Resul
     let title = command_operations::nonempty(&thread["name"], 160).or_else(|| command_operations::nonempty(&thread["preview"], 160)).unwrap_or_else(|| "Imported Codex conversation".into());
     let model = command_operations::nonempty(&thread["model"], 160).unwrap_or_else(|| fallback_model.to_owned());
     let effort = command_operations::nonempty(&thread["reasoningEffort"], 32);
-    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let (folder, matching) = import_project(&state.store, &folder)?;
+    let store = crate::task_mode_gate::write_then_lock(&state.store)?;
     if let Some(existing) = store.imported_task("codex", id)? {
         return store.session(&existing);
     }
-    let project = project_for(&store, &folder)?;
+    let project = project_for(&store, &folder, matching)?;
     store.import_task(&project, "codex", &model, &title, id, effort.as_deref(), created, &entries)
 }
 
 fn import_zcode(state: &AppState, id: &str, fallback_model: &str) -> Result<Session> {
     // The CLI's store is read before the app's store locks, like the Claude importer.
     let read = zcode::read(&zcode::db_path(), id)?.ok_or("This ZCode conversation was not found. Refresh the list.")?;
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    import_zcode_row(&store, id, fallback_model, read)
+    import_zcode_row(&state.store, id, fallback_model, read)
 }
 
-/// Dedupe, folder and task insert against an already-locked store, with the
-/// CLI store reads already gathered, so tests can drive it directly.
-fn import_zcode_row(store: &crate::storage::Store, id: &str, fallback_model: &str, read: zcode::Read) -> Result<Session> {
+/// Dedupe, folder resolution (off-lock) and task insert, with the CLI store reads
+/// already gathered, so tests can drive it directly.
+fn import_zcode_row(store: &Mutex<crate::storage::Store>, id: &str, fallback_model: &str, read: zcode::Read) -> Result<Session> {
+    {
+        let guard = store.lock().map_err(|e| e.to_string())?;
+        if let Some(existing) = guard.imported_task("zcode", id)? {
+            return guard.session(&existing);
+        }
+    }
+    let (folder, matching) = import_project(store, &read.conversation.directory)?;
+    let store = crate::task_mode_gate::write_then_lock(store)?;
     if let Some(existing) = store.imported_task("zcode", id)? {
         return store.session(&existing);
     }
-    let project = project_for(store, &read.conversation.directory)?;
+    let project = project_for(&store, &folder, matching)?;
     let title = zcode::bounded_title(read.conversation.title, "Imported ZCode conversation");
     let model = read.model.unwrap_or_else(|| fallback_model.to_owned());
     store.import_task(&project, "zcode", &model, &title, id, None, read.conversation.created_at, &read.entries)

@@ -7,7 +7,7 @@ import { icon, isImeKey } from './dom';
  * A long thread draws only its newest turns: the host searches the rest in memory (`older`) and
  * draws down to the next match when stepping past the oldest one drawn (`extend`). */
 
-const MESSAGE_TEXT = 'article.message :is(.message-content, .streaming-content), .tool-activity-body';
+const MESSAGE_TEXT = 'article.message :is(.message-content:not([data-deferred-markdown]), .streaming-content), .tool-activity-body';
 
 /** Markdown's punctuation: a query holding any of it is compared with the source as written (sourceText). */
 const MARKS = /[*_`~#>|\\]/;
@@ -24,21 +24,20 @@ export function sourceText(text: string, loose: boolean): string {
   const read = decodeEntities(text.replace(/\\([!-/:-@[-`{-~])/g, '$1'));
   return (loose ? read.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~#>|]/g, '') : read).toLocaleLowerCase();
 }
-/** What one reply's in-memory count reads, filled as it is needed: its formatted text once known, else its source. */
-export type ReplyText = { drawn?: string; exact?: string; loose?: string };
-/** How many times `query` occurs in a reply: in its formatted text when `formatted` knows it (drawnText), else in its
- *  source, compared as written when the query holds Markdown punctuation (`C#`, `a_b`) and loosely otherwise. */
-export function replyCount(known: ReplyText, source: string, formatted: string | undefined, query: string): number {
-  if (known.drawn === undefined && formatted !== undefined) known.drawn = drawnText(`<article class="message"><div class="message-content">${formatted}</div></article>`);
-  if (known.drawn !== undefined) return exactCount(known.drawn, query);
+/** The two source approximations used before Find knows a reply's rendered text. */
+export type ReplyText = { exact?: string; loose?: string };
+/** Compare the source as written when the query holds Markdown punctuation (`C#`, `a_b`), loosely otherwise. */
+export function replyCount(known: ReplyText, source: string, query: string): number {
   if (MARKS.test(query)) return exactCount(known.exact ??= sourceText(source, false), query);
   return exactCount(known.loose ??= sourceText(source, true), query);
 }
 /** How long Find waits after a keystroke before it searches. */
 const FIND_TYPING_MS = 60;
 const ALL = 'thread-find', CURRENT = 'thread-find-current';
-/** Dispatched on the bar's input by the host when what it counts changed: a refresh, never a fresh search that moves the current match. */
+/** Dispatched on the bar's input when what it counts changes, keeping any match already revealed. */
 export const FIND_REFRESH = 'find-refresh';
+/** Dispatched on the retired input so the transcript view can release the search's cache and pending work. */
+export const FIND_CLOSE = 'find-close';
 
 type Host = {
   /** The pane the bar floats over, and the scrolling transcript inside it. */
@@ -119,10 +118,11 @@ export function findRanges(root: ParentNode, query: string): Range[] {
 
 export function createThreadFind(host: Host) {
   let bar: HTMLElement | undefined, input: HTMLInputElement | undefined, count: HTMLElement | undefined;
-  let ranges: Range[] = [], current = -1, frame = 0, typing = 0;
+  let ranges: Range[] = [], current = -1, frame = 0, typing = 0, revealFrame = 0;
+  let searchedQuery = '', revealed = false;
   const highlights = typeof CSS !== 'undefined' && 'highlights' in CSS ? (CSS as unknown as { highlights: Map<string, unknown> }).highlights : undefined;
   const Highlight = (globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
-  const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; search(false); }); });
+  const observer = new MutationObserver(() => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (!typing) search('refresh'); }); });
   const FIND_BAR_HEIGHT = 32, FIND_BAR_WIDTH = 300; // .thread-find in thread-find.css (the width is a fallback before it lays out)
   const shown = (element: Element | null | undefined): element is HTMLElement => Boolean(element && element.getClientRects().length && element.getBoundingClientRect().width > 0);
   /** In the conversation view the bar rides in the empty header row (the transcript's first row rests
@@ -139,7 +139,7 @@ export function createThreadFind(host: Host) {
     // The leading box stretches across the row; only its visible items count.
     const leading = [...header.querySelectorAll<HTMLElement>('.header-leading>*')].filter(shown).map(item => item.getBoundingClientRect().right);
     const min = (leading.length ? Math.max(...leading) : box.left) + gap + half;
-    const widgets = [...header.querySelectorAll<HTMLElement>('.header-actions>*')].filter(shown).map(widget => widget.getBoundingClientRect().left);
+    const widgets = [...header.querySelectorAll<HTMLElement>('.header-actions>*, #local-monitor-hud-host')].filter(shown).map(widget => widget.getBoundingClientRect().left);
     const max = (widgets.length ? Math.min(...widgets) : box.right) - gap - half;
     if (min > max) return undefined;
     const pane_ = pane.getBoundingClientRect();
@@ -183,10 +183,9 @@ export function createThreadFind(host: Host) {
     return bar && !bar.hidden ? Math.max(padded, bar.getBoundingClientRect().bottom + 8) : padded;
   }
 
-  /** Bring the current match into view, opening any folded turn that hides it. */
-  function reveal(): void {
-    const range = ranges[current], transcript = host.transcript(input?.value);
-    if (!range || !transcript) return;
+  /** Open the folds around a laid-out match and bring its text into view. */
+  function revealRange(range: Range, transcript: HTMLElement): void {
+    revealed = true;
     let opened = false;
     for (let node = range.startContainer.parentElement; node && node !== transcript; node = node.parentElement) {
       if (node instanceof HTMLDetailsElement && !node.open) { node.open = true; opened = true; }
@@ -199,11 +198,46 @@ export function createThreadFind(host: Host) {
     if (outside) transcript.scrollTop += rect.top - top - (bottom - top) / 3;
   }
 
+  function stopReveal(): void {
+    cancelAnimationFrame(revealFrame);
+    revealFrame = 0;
+  }
+
+  function reveal(): void {
+    stopReveal();
+    const query = input?.value, range = ranges[current], transcript = host.transcript(query);
+    if (!query || !range || !transcript) return;
+    let row = range.startContainer.parentElement;
+    while (row && row.parentElement !== transcript) row = row.parentElement;
+    if (row?.style.contentVisibility !== 'auto' || !row.style.blockSize) {
+      revealRange(range, transcript);
+      return;
+    }
+    // skipFarRows holds a distant row at its previous height. Bring the row itself into view before
+    // opening it, so the anchor correction that releases the held height cannot undo the jump.
+    const held = row;
+    host.release();
+    transcript.scrollTop += held.getBoundingClientRect().top - clearTop(transcript);
+    const afterLayout = (): void => {
+      revealFrame = 0;
+      if (input?.value !== query) return;
+      const match = ranges[current];
+      if (!match) return;
+      if (!held.contains(match.startContainer)) { reveal(); return; }
+      if (!held.isConnected) return;
+      if (held.style.contentVisibility === 'auto') revealFrame = requestAnimationFrame(afterLayout);
+      else revealRange(match, transcript);
+    };
+    revealFrame = requestAnimationFrame(afterLayout);
+  }
+
   /** Re-run the query. A fresh query starts at the match nearest the reader; a refresh after
    *  the transcript changed keeps the current position. */
-  function search(fresh: boolean): void {
+  function search(mode: 'fresh' | 'refresh' | 'step'): void {
     const transcript = host.transcript(input?.value);
     if (!bar || !input || !transcript) return;
+    const fresh = mode === 'fresh';
+    if (searchedQuery !== input.value) { searchedQuery = input.value; revealed = false; }
     const previous = ranges[current];
     ranges = findRanges(transcript, input.value);
     if (!ranges.length) current = -1;
@@ -213,11 +247,12 @@ export function createThreadFind(host: Host) {
       current = visible === -1 ? ranges.length - 1 : visible;
     } else current = Math.min(Math.max(ranges.findIndex(range => range.compareBoundaryPoints(Range.START_TO_START, previous) >= 0), 0), ranges.length - 1);
     paint(); label();
-    if (fresh) reveal();
+    // A deferred reply may paint the query's first range after the fresh search has already finished.
+    if (ranges.length && (fresh || (mode === 'refresh' && !revealFrame && !revealed))) reveal();
   }
 
   function step(by: 1 | -1): void {
-    if (typing) { clearTimeout(typing); typing = 0; search(true); }
+    if (typing) { clearTimeout(typing); typing = 0; search('fresh'); }
     // Past the oldest drawn match (or wrapping round to the first), the next one may not be drawn yet: draw down to it,
     // then land on it. Going back lands just above where the reader was; wrapping lands on the very first.
     const query = input?.value ?? '';
@@ -226,7 +261,7 @@ export function createThreadFind(host: Host) {
       const all = by === 1, drawn = ranges.length > 0;
       const drawing = host.extend?.(query, all, () => {
         if (input?.value !== query) return;
-        search(false);
+        search('step');
         if (!ranges.length) return;
         current = all ? 0 : drawn ? Math.max(0, current - 1) : ranges.length - 1;
         paint(); label(); reveal();
@@ -248,11 +283,20 @@ export function createThreadFind(host: Host) {
       bar.innerHTML = `${icon('search')}<input type="search" aria-label="Find in thread" placeholder="Find in thread" autocomplete="off" spellcheck="false" maxlength="200"><span class="thread-find-count" aria-live="polite"></span><button type="button" class="icon-button thread-find-previous" data-find-step="-1" aria-label="Previous match" title="Previous match (⇧↩)">${icon('down')}</button><button type="button" class="icon-button" data-find-step="1" aria-label="Next match" title="Next match (↩)">${icon('down')}</button><button type="button" class="icon-button" data-find-close aria-label="Close find" title="Close (Esc)">${icon('close')}</button>`;
       input = bar.querySelector('input')!; count = bar.querySelector<HTMLElement>('.thread-find-count')!;
       // A keystroke's search waits for typing to pause: each one counts every turn not drawn yet.
-      input.addEventListener('input', () => { clearTimeout(typing); typing = window.setTimeout(() => { typing = 0; search(true); }, FIND_TYPING_MS); });
+      input.addEventListener('input', event => {
+        if (bar && bar.dataset.counted !== input?.value) delete bar.dataset.counted;
+        // When older rows finish drawing, the host dispatches input with the same query. Keep a match
+        // that a refresh already started to reveal while those rows were landing.
+        const refresh = !event.isTrusted && input?.value === searchedQuery && (revealed || revealFrame !== 0);
+        if (!refresh) stopReveal();
+        clearTimeout(typing);
+        typing = window.setTimeout(() => { typing = 0; search(refresh ? 'refresh' : 'fresh'); }, FIND_TYPING_MS);
+      });
       // The host's text changed under the bar (older replies formatted): count and search again, keeping the current match.
-      input.addEventListener(FIND_REFRESH, () => { if (!typing) search(false); });
+      input.addEventListener(FIND_REFRESH, () => { if (!typing) search('refresh'); });
       input.addEventListener('keydown', event => {
-        if (event.key === 'Enter' && !isImeKey(event)) { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
+        if (isImeKey(event)) return;
+        if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
       });
       bar.addEventListener('click', event => {
@@ -268,15 +312,18 @@ export function createThreadFind(host: Host) {
     }
     place();
     input!.focus(); input!.select();
-    if (input!.value) search(true); else label();
+    if (input!.value) search('fresh'); else label();
   }
 
   function close(): void {
     observer.disconnect(); resize?.disconnect();
+    stopReveal();
     window.removeEventListener('resize', place);
     cancelAnimationFrame(frame); frame = 0; clearTimeout(typing); typing = 0;
     highlights?.delete(ALL); highlights?.delete(CURRENT);
-    bar?.remove(); bar = undefined; input = undefined; count = undefined; ranges = []; current = -1;
+    const retired = input;
+    bar?.remove(); bar = undefined; input = undefined; count = undefined; ranges = []; current = -1; searchedQuery = ''; revealed = false;
+    retired?.dispatchEvent(new Event(FIND_CLOSE));
     host.restoreFocus();
   }
 

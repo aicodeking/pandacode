@@ -178,7 +178,8 @@ anyone can read it. Prerequisites, SSH key setup and every step are in [PandaOS 
 PandaOS](pandaos.md#connect-to-pandaos-your-servers-own-relay). One relay at a time: switching
 signs out of the old one and removes this computer from its device list. Frames stay end-to-end
 encrypted either way. Pairing signs a device in to the relay only: each host still starts it as
-pending ("Waiting for approval on <host>. Next: grant this device (ID …)") until it grants it a
+pending ("Waiting for approval on <host>. Next: grant this device (ID …) control access there", or
+`full` when the method it asked for needs Full, such as agent sign-in or starting tasks) until it grants it a
 scope: in its Settings → Remote access, or on a headless server with
 `pandacode serve --grant <device-id> <view|control|full>` (see
 [Headless → Device grants](headless.md#device-grants)). On a PandaOS server `pandacode` is not on
@@ -402,6 +403,13 @@ terminal.`, `… to run scripts.`, `… to run checks.`, `… to edit files.`), 
 `orchestration.respond` may not link another computer with `full` access. `host.hello` lists these
 methods as `fullAccessSwitch`, so a phone hides them and says why before calling.
 
+Agent sign-in (`agents.signIn.*`, [Agent sign-in](#agent-sign-in)) needs only the Full grant, not
+this switch: the switch limits what remote *tasks* may do without approvals, and a sign-in runs no
+agent or project code, only the harness's own login. The opt-in is the Full grant itself: it is
+given on the host (in its PandaCode, its desktop menu or `sudo panda-connect grant <id> full` in a
+terminal there), and on a PandaOS server it already takes root. A host that doesn't want devices to
+sign its agents in grants them Control instead of Full.
+
 **Round-3 gates** (what a phone below the needed grant, or with the switch off, sees):
 
 - **Terminals:** one phone may have at most 4 shells open on a computer (`MAX_PHONE_TERMINALS`);
@@ -547,8 +555,8 @@ methods as `fullAccessSwitch`, so a phone hides them and says why before calling
 - **Bots:** `bot.failoverDecide` with `send`, or with `wait` on a limit with a known reset (it
   resumes the turn then), and `bot.remember` (a memory goes into every turn) need the switch for a
   bot in `full` mode (`allow_bot_mode`). Dismissing a hold does not.
-- **`design.comment` on a task target** without a worktree of its own also checks the shared
-  checkout (`shared_checkout_allows`), as a project target does.
+- **Design comment writes** check shared checkouts for Full-access tasks, including when the
+  caller targets a task without its own worktree. [Design Studio phone access](design-canvas.md#phone-preview).
 - **Secret files** also include `id_ecdsa*`, `id_dsa*`, `*.pfx`, `terraform.tfstate*`,
   `.yarnrc.yml`, anything under a `.ssh/` folder and `gh/hosts.yml`.
 - **More once-methods:** `worktree.create`, `thread.fork` and `rewind.to` join
@@ -826,8 +834,10 @@ first reproduce the exploit with the desktop's own call):
 - **No hard-linked files.** `files.read`, `files.image` and `files.write` refuse a regular file with
   more than one hard link, for every device: `This file is hard-linked elsewhere, so PandaCode won't
   open it from your phone.` A hard link carries neither a secret name nor a symlink, so it could
-  otherwise expose `~/.ssh/id_rsa` from inside a project. Folders and missing files are left to the
-  readers (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
+  otherwise expose `~/.ssh/id_rsa` from inside a project. The confined reader checks the link
+  count on the open file. On Windows it pins each ancestor and opens the leaf with
+  `FILE_FLAG_OPEN_REPARSE_POINT`, then rejects reparse points and hard links on that handle
+  (`files::tests::hard_linked_files_are_refused_for_reads_and_writes`). Phone diffs
   (`Trust::Phone`) leave hard-linked files out too: `task.diff` skips them (tracked and untracked) and
   counts them in `hiddenSecrets`, a local `task.pullDiff` path answers an empty patch with
   `hiddenSecrets: 1`, and `turn.diff` refuses one (`workspace::tests::phone_diffs_leave_out_hard_linked_files`).
@@ -853,7 +863,16 @@ first reproduce the exploit with the desktop's own call):
   artboards (and `comments.json`) through `design::read_bounded`, which opens with `O_NOFOLLOW`
   and checks the handle: a symlink, a non-regular file or a file with more than one hard link is
   refused, with no gap between check and read. The desktop canvas shares the reader
-  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`).
+  (`design::tests::reads_refuse_symlinked_and_hard_linked_artboards`). The checkout recovery
+  probe also opens `.pandacode` and `design` component by component through the confined
+  directory opener; an intermediate link is never followed, and an unverifiable folder
+  conservatively takes the recovery lock.
+- **Protected project paths also check directory identity.** On Linux, Connect compares the
+  device and inode of pinned directories along the protected and checkout paths. A
+  bind mount of home or PandaCode's app data stays Full-only, including a project reached
+  through that mount. Text, image and grep reads also check every pinned directory they open
+  below the checkout. A nested alias of home, app data or the attachment directory is refused
+  below Full. Projects in ordinary subfolders of home are still available.
 
 Round 16:
 
@@ -866,7 +885,10 @@ Round 16:
 - **`projects.icons` never leaves the project.** `project_icon::find` (shared with the desktop
   sidebar) resolves each fixed candidate (`public/favicon.svg`, `logo.png`…) and skips it unless
   its canonical path stays inside the canonical project root, so a symlinked `public/` pointing
-  elsewhere is ignored. The file is opened with `O_NOFOLLOW` (a symlinked icon is skipped) and the
+  elsewhere is ignored. The same holds for the folders it lists (direct subfolders, Xcode asset
+  catalogs): a folder is listed only when it resolves inside the root, symlinks never count as
+  folders, and an `.appiconset`'s `Contents.json` may only name plain PNG files inside its own set
+  (`project_icon::tests::ignores_catalog_entries_that_point_outside_their_set`). The file is opened with `O_NOFOLLOW` (a symlinked icon is skipped) and the
   handle must be a regular file with one hard link whose device and inode match the resolved path;
   normal icons are unchanged (`project_icon::tests::never_reads_through_symlinks_or_hard_links`).
 - **Handle-checked reads.** `files.read`, `files.image` and `task.workspaceImage` no longer check
@@ -1146,7 +1168,7 @@ Round 24:
 | `task.startStatus` | `{ startId }` | `{ state: "running" \| "done" \| "failed" \| "unknown", sessionId?, error? }`. Finished starts are remembered for an hour. |
 | `task.cancelStart` | `{ startId }` | `{ cancelled: true }` once a running start was told to stop (its callers get `Start cancelled.` at once, the clone's process group is killed); `{ cancelled: false, sessionId }` when it had already made its task. |
 | `task.messages` | `{ sessionId, afterId?, tail?, beforeId?, limit?, budget? }` (`limit` is 1..400; defaults to 100 for `tail`/`beforeId`, 400 for `afterId`; `budget` is the page's JSON bytes, see [Message copies](#message-copies)) | `{ messages: [{ id, role, content, createdAt, turnDurationMs, attachments }], hasMore, hasOlder, title, lastId }`. `attachments` is always an array; saved images include `{ id, kind: "image", name, mime, bytes, width, height }`, while document and folder context markers carry `{ id, kind, name }`. `tail: true` returns the newest page; `beforeId` returns the page immediately before that message id. Both are oldest-first. Use only one of `afterId`, `tail: true` or `beforeId`; mixing them is refused. `hasMore` means newer rows follow this page, `hasOlder` means older rows precede its first message, and `lastId` is the newest message id (or `null` for an empty thread). |
-| `task.team` | `{ sessionId }` | `{ team: null \| TeamSnapshot }`. The snapshot includes `sessionId`, `status`, `error` (null, or why the team paused or failed or why its lead is quiet), `round`, `revision`, `summary`, `updatedAt`, `mode: "auto" \| "classic"`, `rounds: { used, max }` (`max` is always 0: rounds have no limit), and `workers` (every row; a reply over 180 KiB cuts text, then files, then all row detail, and only then drops rows, oldest settled first; team-level `truncated` and `workersTruncated` and a worker's `filesTruncated` say so, and the phone shows a note). Older hosts also send `messages`, which clients ignore. Each worker includes `{ id, name, provider, model, status, attempt, summary, checkpoint, files, dependsOn, startedAt, updatedAt, sessionId }` plus desktop fields `profileId`, `assignment`, `error`, `readOnly`, `abandoned`, and `createdAt`. `checkpoint` is null or `{ summary, nextSteps, blocker, updatedAt }`. Worker `waiting` is exposed as `running` to match the phone status set. A task with no team returns `{ team: null }`. |
+| `task.team` | `{ sessionId }` | `{ team: null \| TeamSnapshot }`. The snapshot includes `sessionId`, `status`, `error` (null, or why the team paused or failed or why its lead is quiet), `round`, `revision`, `summary`, `updatedAt`, `mode: "auto" \| "classic"`, `rounds: { used, max }` (`max` is always 0: rounds have no limit), and `workers` (every row; a reply over 180 KiB cuts text, then files, then all row detail, and only then drops rows, oldest settled first; team-level `truncated` and `workersTruncated` and a worker's `filesTruncated` say so, and the phone shows a note). `task.team` reads the saved team, not the lean event snapshot, so its text and files are whole unless this cut applies. Older hosts also send `messages`, which clients ignore. Each worker includes `{ id, name, provider, model, status, attempt, summary, checkpoint, files, dependsOn, startedAt, updatedAt, sessionId }` plus desktop fields `profileId`, `assignment`, `error`, `readOnly`, `abandoned`, and `createdAt`. `checkpoint` is null or `{ summary, nextSteps, blocker, updatedAt }`. Worker `waiting` is exposed as `running` to match the phone status set. A task with no team returns `{ team: null }`. |
 | `task.workerMessages` | `{ sessionId, workerId, afterId?, tail?, beforeId?, limit? }` (`afterId` defaults to 0; `limit` is 1..100 and defaults to 100) | `{ messages, hasMore, hasOlder, title, lastId, tail? }`. `sessionId` identifies the architect task; `workerId` must belong to that team's saved workers. Messages are the worker transcript page returned by the desktop worker-message API: `{ id, sessionId, role, content, createdAt, turnDurationMs, authorProvider?, turnChanges?, coordinationKind? }`, oldest first. `tail: true` returns the newest page and `beforeId` the page immediately before that message id; a page cut to fit keeps the rows next to the cursor, and these replies carry `tail: true`, which tells a viewer the host pages backward (older hosts ignore both params and answer as for `afterId` 0). `afterId` is an exclusive cursor; pass the last returned message id for the next page. `hasMore` reports newer rows after the page and `hasOlder` reports saved rows before it. The page fits within 180 KiB. |
 | `task.attachment` | `{ sessionId, id, variant: "thumb" | "full", offset? }` | `{ mime, total, offset, data, done }`, with `data` a base64 chunk. Image ids must be UUIDs linked to a message in that same local session. `thumb` is a JPEG with a long edge no larger than 480 px and fits one chunk. `full` returns original bytes unless the source exceeds 8 MiB, when the host makes a JPEG with a long edge no larger than 2048 px. Chunks contain at most 120 KiB of raw bytes. |
 | `task.workspaceImage` | `{ sessionId, path, variant: "thumb" | "full", offset? }` | The same chunk shape as `task.attachment`. Uses the local task's workspace image checks: relative paths only, no traversal or escaping symlinks, image types only, and a maximum source size of 8 MiB. Like `files.image`, it refuses paths into `.git`, secret files below Full and hard-linked files. Mirrors are refused. |
@@ -1309,7 +1331,7 @@ paged replies take `offset` and answer `next`.
 | `usage.resumeAtReset` / `usage.clearLimit` | control | O | `sessionId, on` / `sessionId`. Resuming (`on: true`) or clearing a team lead's limit needs Full access for remote tasks. |
 | `git.status` / `git.branches` / `worktree.status` | view | RO | `sessionId`. Staged renames and copies carry `origPath`. |
 | `git.stage` | control | O | `sessionId, paths \| all, unstage?` → `{ count, skipped? }` for `all`. Named paths: up to 5,000; `all`: up to 50,000 files, folder and submodule rows skipped and counted, run over pathspec chunks. Refused while a background git call holds the checkout (`Another git change is still running on this checkout.`). `unstage` of a staged rename or copy is `origPath`-aware: unstaging its `path` also restores its `origPath` in the index, so the old name does not stay staged as a deletion. |
-| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names; discarding a rename's new path also restores the old one; refused while any agent works in the checkout or another git change holds it; `allow_task_mode`; change gate; idempotent. |
+| `git.discard` | control | O | `sessionId, paths, skipFolders?` (1–500 files) → `{ count, skipped? }`. With `skipFolders` (Discard all) folder and submodule rows are left out and counted in `skipped`; without it a named folder is refused. Git runs over 8 KiB pathspec chunks. Restores tracked files from HEAD and deletes only the untracked files it names. Discarding a rename's new path also restores the old one. Devices below Full cannot discard from protected home or app-data roots. Paths inside `.pandacode/design/`, including staged rename sources, require Design write permission in each owning checkout, including nested projects and worktrees. Refused while any agent works in the checkout or another Git change holds it. Uses `allow_task_mode` and the Git change gate. Idempotent. |
 | `git.commit` | full | B | `sessionId, message, push?, sendId?`. Refused while the task's agent runs. Hooks run only with Full access for remote tasks on. |
 | `git.push` | full | B | `sessionId`. Hooks as `git.commit`. |
 | `git.switchBranch` | full | O | `sessionId, branch`. Refused while a background git call holds the checkout, as `git.stage`. |
@@ -1339,9 +1361,10 @@ paged replies take `offset` and answer `next`.
 | `chat.start` | full | S | `prompt, provider, model, mode?, effort?, imageIds?, startId` (`startId` required, as for `github.startTask`) |
 | `projects.clone` | full | O | `repo, name?` (clone runs on; poll `projects.cloneStatus`) |
 | `projects.cloneStatus` / `projects.recentRepos` | view / full | RO | `repo` / —. `recentRepos` lists private repositories, so it is Full, like the `projects.clone` it serves (Round 20). |
-| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?`. `preview` renders with QuickLook on a Mac after `sanitize_artboard` (`methods/design.rs`): comments, doctypes, `<script>`, `<link>`, `<iframe>`, `<frame>`, `<object>`, `<embed>`, `<base>` and `<meta>` are removed, then backslashes (CSS escapes), `<style>` blocks and non-text attributes holding character references, `@import`, non-`data:` `url(...)` and `image-set()`-style functions, and non-`data:`/`#` URL attributes; repeated until stable, and the CSP meta (`default-src 'none'; img-src data:; style-src 'unsafe-inline'`) is the first element. `qlmanage` cannot run under `sandbox-exec` (it sets up its own sandbox, which fails inside one, and renders in QuickLook's own services), so the sanitizer and CSP are the whole defence. |
-| `design.comments` | view | RO | `target, artboard?` |
-| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text` / `target, commentId, status?` |
+| `design.list` / `design.read` / `design.preview` | view | RO | `target` / `target, name, offset?` / `target, name, offset?, width?, theme?, key?`. Preview renders offline in headless Chrome or Chromium. The host checks fixed browser install locations first. Its `PATH` fallback searches only standard browser installation folders (`/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, system snap/flatpak exports, and Windows Program Files browser folders); relative entries, checkout-local tools folders and arbitrary absolute folders are ignored. Symlinks from those PATH folders must resolve within standard browser installation locations. No browser-path override is configured. [Design Studio phone preview](design-canvas.md#phone-preview); the first page's hit map is documented under [Design preview hit map](#design-preview-hit-map). |
+| `design.comments` | view | RO | `target, artboard?, afterIndex?, limit?, commentId?, beforeReply?, expectedCommentsModified?`. See [Design comment pages](#design-comment-pages). |
+| `design.comment` / `design.resolve` | control | O | `target, artboard, x, y, text, expectedCheckout, expectedRenderRevision` / `target, commentId, status?, expectedCheckout, expectedCommentsModified` |
+| `design.reply` | control | O | `target, commentId, text, expectedCheckout, expectedCommentsModified` → `{comment}`. Uses the same gates as `design.resolve`. Each reply carries its signed effective `connectAccess` (`control` or `full`). The per-device reply budget allows 10 back to back, then 10 per minute. Phone comment write attempts refund their budget token only on failures before attempting the checkout lock; the token is committed before lock acquisition and checkout validation, so stale `expectedCheckout` refusals and later failures stay charged. |
 | `progress.list` / `progress.thumb` / `progress.media` | view | RO | `sessionId` / `sessionId, id, offset?` |
 | `checks.plan` | view | RO | `sessionId` |
 | `checks.run` | full | B | `sessionId` (runs the repo's commands on the computer with no approval step, so it also needs Full access for remote tasks, like `runScript.start`) |
@@ -1373,6 +1396,264 @@ paged replies take `offset` and answer `next`.
 | `deploy.targets` | view | RO | — → `{ targets: [{ id, connected, note? }] }` with `id` one of the desktop Deploy menu's targets in its order (`vercel`, `cloudflare`, `railway`, `netlify`, `aws`, `gcloud`, from `src/deploy.ts`). `connected` is decided as `deployItems()` does (`cloud_connections` lists that provider connected); `note` is the menu's "Connect it in Settings → Agents → Cloud sandboxes" for one that is not. No tokens, accounts or project details. |
 | `team.start` | full | S | Needs Full access for remote tasks (team workers run with full access). `projectId`, the `task.start` fields (no `repo`, `worktree` or `branch`), `auto?` or `profileId` (not both); `startId` (required, as for `chat.start`) shared with `task.startStatus` |
 | `team.setCouncil` / `team.councilAccept` | control | O | `sessionId, council: { target, maxRounds, reviewers } \| null` / `sessionId` → the same `{ team }` snapshot `task.team` sends. Council is the reviewers that score a team's work until every one reaches the target (`docs/architect-workers.md`); these mirror `architect_set_council` / `architect_council_accept`, so native validates the setting and native's `councilStatus` stays authoritative. `team.start` never turns Council on by itself: a phone starts the team, then sets it. Without these a lead that tells the user to "press Accept and finish on the Council card" left the phone with no card. |
+| `agents.signIn.status` | full | RO | — → `{ agents: [{ provider: claude\|codex, name, installed, signedIn: bool\|null, signedInVia?: "environment", signIn: { state, url?, userCode?, message?, codeRejections?, run, settled } \| null }] }` (`settled`: the host's task has recorded how the run ended; a stop shows failed at once and may still end done. `run`: which start the sign-in belongs to; a host's run ids start at a random point in 1..2^52, so they don't repeat across its restarts). See [Agent sign-in](#agent-sign-in). |
+| `agents.signIn.start` / `agents.signIn.cancel` | full | O | `provider` (a cancel also `run?`: refused with `That sign-in already ended.`, changing nothing, when it isn't the current run) → the status reply; a start's also has `startedNow: bool`, true only for the call that started the CLI, and then `startedRun`, the run id that call started (not whatever the status read after it shows). A start while one runs (a retry) leaves it running; a cancel with none running answers the status. |
+| `agents.signIn.code` | full | O | `provider: claude, code` (one printable line, at most 4096 characters), `run?` → the status reply. Passes the code Claude Code's sign-in page shows to the running sign-in, only while it is in `needs-code` (else `Claude Code isn't waiting for a code on that computer yet. …`) and only to run `run` when given (else `That sign-in already ended.`). Refused for `codex`, which takes no pasted code. |
+
+### Agent sign-in
+
+To sign a server's Claude Code or Codex in from your own computer:
+
+1. On the server, remote control is on (a PandaOS server has it on by default) and your computer has
+   Full there (`sudo panda-connect grant <your device ID> full`; your ID is under Remote access).
+2. Here, open Settings → Connections → Remote access → **Agent sign-in** and press **Sign in on
+   <computer>** next to the agent.
+3. **Codex**: its one-time code shows and is copied, then its page opens in your browser. Enter the
+   code there; PandaCode shows **Signed in** when it finishes.
+4. **Claude Code**: its page opens in your browser. Sign in there, paste the code the page shows into
+   the field here and press **Submit**.
+5. **Cancel** stops it at any point.
+
+Signs the host's own Claude Code and Codex in from another computer (its Settings → Connections →
+Remote access → **Agent sign-in**), so a server never needs SSH or a terminal for it. The host runs
+the same login as a pool account's one-click sign-in (`account_sign_in.rs`), for the harness's own
+setup (the one tasks launch without a pool account) with the saved provider environment:
+
+- **Codex**: `codex login --device-auth`. Its default flow waits for the browser on a localhost
+  callback on the host, which the other computer's browser cannot reach; the device-code flow
+  prints a link (`https://auth.openai.com/codex/device`) and a one-time code instead, and the CLI
+  finishes by itself once the code is entered. ChatGPT accounts and workspaces must allow device
+  code sign-in. Codex's code is valid for 15 minutes, but PandaCode ends any sign-in after 10
+  (`Sign-in timed out after 10 minutes. Start it again.`), so enter it within 10.
+- **Claude Code**: `claude auth login --claudeai`. Its page shows a code; the user pastes it on
+  the other computer, which sends it with `agents.signIn.code` to the CLI's stdin. When the CLI
+  prints an error for the code and keeps waiting (a malformed code), the host stays in `needs-code`
+  with `Claude didn't accept that code. Paste the code again.` and counts it in `codeRejections`;
+  the other computer then brings the code field back with that reason. Only code-specific phrases
+count as a refusal (`Invalid code`, `wasn't accepted`, `invalid_grant`, `Couldn't log in` and the
+like, the same list a failed exit is read with), so a good code followed by an unrelated warning
+is not one. If 15 s of polls after a code bring no state change and no refused-code count, the other
+computer gives the field back with `No answer from Claude yet. Paste the code again, or Cancel.`;
+an empty Submit says `Paste the code first.` When the CLI gives up on the
+  code instead, the sign-in fails with `Claude didn't accept that code. Start again and paste the
+  new code.`
+
+PandaCode opens no browser on the host, and on macOS and Linux it runs the CLI with `BROWSER=true`
+so the CLI doesn't open one on the host's screen either. On Windows there is no such switch, so on a
+host with a desktop session Claude Code may still open its sign-in page there; that window can be
+ignored or closed, the sign-in finishes from the other computer either way. The host keeps the latest sign-in per harness
+(`starting`, `waiting`, `needs-code`, `done`, `failed`; a finished one keeps no link or code). The
+other computer polls `agents.signIn.status` every 2 s while any sign-in it has seen running there
+runs (one it started, or one another device started that showed up in a reply), and after a stop
+until the host reports that run `settled` (below). A call
+that surely didn't reach the computer (offline, not connected to the relay, rate limited and the like:
+this computer's own errors) keeps the last state on screen with a warning (a poll: `Couldn't reach
+<computer> (<reason>). Trying again…`; a start, code or cancel: what didn't get through and what to
+press again; a Cancel whose call timed out or lost the connection says `Cancel may not have reached
+<computer>. Checking…` and reads the status at once), puts an unsent code back in its field and polls again, backing off to 30 s, until a
+poll succeeds; a first read that fails does the same, with Retry. A start whose call timed out or lost
+the connection may still have started the sign-in: the warning says `The sign-in may have started on
+<computer>; checking…` (never to press Sign in again) and the status is read at once; its link then
+opens only by the visible link, since the start reply that would have named its run never came. A
+code whose call timed out or lost the connection may still have reached the sign-in, so it is not put back: the warning says `The
+connection dropped while sending the code to <computer>. Wait a moment; if the sign-in doesn't
+finish, enter the code again.`, the status is read again at once, and **Checking code…** stays until
+the host answers (or the 15 s no-answer rule gives the field back). A code being checked belongs to
+the run it was sent to: a new run (another device's start) drops **Checking code…** and shows its own
+code field. A reason the host answered a start
+or code with (still ending its last sign-in, not installed, couldn't start, isn't signing in any
+more) goes in that harness's alert and stays there, through later polls, until the user acts on that
+harness again; so does any other text this window doesn't know as its own, after `<harness> on
+<computer>:` (on a poll, the computer's warning, after `<computer>:`), so it never reads as this
+window's own words. Text between backticks in these messages (a command to run) shows as code; the
+window builds it from text nodes, never as markup. `remote_agent_sign_in` hands the window an error only as one line of at most 800
+characters, with control and direction-changing characters replaced; a longer one is cut in the
+middle, keeping its `Next:` steps (else its last line) whole, so a refusal's `sudo panda-connect
+grant <device-id> full` always shows in full. Only a refusal, a pending or blocked device or an old host stops polling and offers
+Refresh; that message is a live region, and a start refused this way moves focus to Refresh. Poll
+warnings are a status region. Each computer has its own block, kept while it is listed: its own row
+(offline, its error or loading), then its warning and error regions, then each harness's row with that
+harness's alert region right under it. Every region is there, empty, from the first render, is never
+re-inserted while the computer is listed (a computer added to or removed from the list moves no
+other computer's block), and changes only its text when that differs, so another
+computer's progress never repeats it. The error's Refresh or Retry is described by it
+(`aria-describedby`). Refresh and Retry keep keyboard focus in
+the section: on the computer's row while it is checked, then on the same control again, or (for an
+agent row's Refresh, say on an agent that wasn't installed) that agent's **Sign in**, else the
+computer's first control.
+**Sign in** and **Cancel** show `Starting the sign-in on <computer>…` / `Cancelling…` at once and
+hide Sign in (or disable Cancel) until the reply. It shows Codex's code first, copies it to the
+clipboard (the status then starts `Code copied.`; if the copy fails the page opens anyway), and only
+then opens the link once in its own browser, and only for a sign-in this window started: the start reply's
+`startedNow` is true (a start that found one already running, say another device's, opens nothing),
+the run id in later replies is the one that start reply carried (another device that cancels it and
+starts its own between two polls gets a new run id, whose link stays a visible link only), and the
+run is still going (Cancel, a failure or the end forgets it). If the run disappears while it was
+running (the computer restarted or PandaCode was updated there), the alert says `The sign-in on
+<computer> ended (the computer restarted or PandaCode was updated). Start it again.` Each new start may open the
+link again, even when it is the same URL. The visible **Open the sign-in page** link does the same
+where a browser blocks that pop-up; when the page can't open by itself, the status says `Couldn't
+open the sign-in page. Use Open the sign-in page.` and focus goes to that link. A code and a Cancel
+name the run this window shows, so one from a window still showing an older run (another device
+started a newer one) is refused and changes nothing. Each computer is a group labelled by its name
+(a heading), with a hairline between computers. Claude Code's code field shows as soon as its link does
+(`Sign in on the page, then paste the code it shows.`), even before the CLI's prompt is seen; the
+host takes the code once the CLI runs and has printed its link. After a pasted code it shows
+**Checking code…** until the host stops asking for one or counts a refused code. Only one code at a
+time: while the host waits up to 12 s for the CLI's answer to the last one (no refusal counted yet),
+another gets `Claude Code is still checking the last code.` If Codex prints its link but no code
+PandaCode can read, the status says `Open the page and enter the code Codex shows on <computer>'s
+terminal.` with the link (it doesn't open by itself). Focus follows the flow and never lands on Cancel by
+itself: Start or Cancel → the status line, then Codex's **Copy code** or Claude Code's code field.
+Codex's code is in the status line too (`Enter code <code> on the sign-in page, then come back
+here.`), so a screen reader announces it as it arrives;
+the end (done, failed or cancelled) → the **Sign in on** button, which names the computer (**Sign in
+again on** once signed in). A computer that leaves the list takes its regions with it. With no other
+computer, the empty state names this computer's own device ID in its `panda-connect grant` command
+(shown as code; while that ID is unknown, it says `this computer's ID (shown under Remote access)`
+instead of a placeholder). A harness that isn't installed says to install it on that computer (on
+PandaOS: `sudo panda-agents-install claude-code` or `… codex`; on T3 boxes, add it to
+`/etc/pandaos/agents.nix` instead, see the PandaOS guide, [Agent CLIs on T3 boxes](pandaos.md#agent-clis-on-t3-boxes))
+and press **Refresh**. The Claude Code and Codex cards in Settings → Agents → Providers link here and focus
+this section's heading; before Connect is signed in, that heading says to sign in first. If the
+section never shows within 10 s (Remote access couldn't load), the page says politely `Couldn't find
+the agent sign-in section. Open Settings → Remote access.` and focus goes to the page's heading.
+
+**Replacing a login.** Any device with Full on a host can sign the host's Claude Code and Codex into
+an account of its choosing, which changes the account the host's tasks use from then on; the host
+gets only a notice (below), not a prompt. Full is the only gate (a Full device can already run
+anything there), but a
+start asks first unless the harness is surely signed out. Signed in: **Sign in again on** (the
+computer's name) asks `This replaces the account <harness> is signed in with on <computer>.` with **Replace and sign
+in** and **Keep the current account**. Claude Code's login state follows the credentials its tasks
+use in the saved connection mode (claude_auth's `source`): an API key, auth token or OAuth token in its
+environment, which only the default mode keeps (Subscription strips them), else the saved Claude
+login. A base URL, custom headers or an organization id alone sign nothing in, and a cloud provider
+or profile can't be told (unknown). Signed in through such environment credentials
+(`signedInVia: "environment"`): it says so, and that while they are set, they keep taking precedence
+over the Claude login a sign-in saves. Login state unknown:
+`PandaCode can't tell whether <harness> is signed in on <computer>. If it is, signing in replaces
+that account.` The second button is focused and Escape picks it too; only the first sends the start.
+
+The device name in these notes is the relay's, flattened to one line (no control, line-separator or
+direction-changing characters) and cut to 64 characters, so it can't forge a log line. The host
+keeps a note of each sign-in started from another device: Remote access → Diagnostics
+(and its log) records `<device> started signing <harness> in on this computer.` (`… in again on this
+computer. If it finishes, it replaces the account <harness> is signed in with.` when it was signed
+in) and how it ended (`<harness> was signed in from <device>.`, `…, replacing the account it was
+signed in with.`, cancelled, `Device access on this computer changed, so signing <harness> in from
+<device> was stopped.`, `Remote control was turned off on this computer, …`, `This computer signed out of PandaCode Connect,
+…`, the same stops after the CLI finished (`… but it may already have been saved. …`), or didn't
+finish), and an open
+PandaCode window there shows the same as a notice (`remote://agent-sign-in`).
+
+A running sign-in watches the devices holding Full (each with its key fingerprint): those with Full
+when it starts, and every 3 s, and at once on every `agents.signIn.*` call before its reply carries
+the link or code, any device holding Full then (the caller among them) joins them, so one granted
+Full partway through is watched from then on. Each check uses the rule the grant check uses: every watched device
+must still hold Full under the same key, and hosting must be on. Any Full device can read the link
+and Codex's code, so once a watched device is revoked, blocked, lowered below Full or re-keyed, every
+running sign-in stops with `Device access on that computer changed, so the sign-in was stopped.
+Start it again if you still have Full access.`; with hosting turned off, `Remote control was turned
+off on that computer, so the sign-in was stopped.` A relay outage alone does not stop it. The check
+runs once more just before a finished sign-in is recorded as done, and a stop reason set until then
+(signed out, access changed, hosting off; not a user's Cancel, which a finished sign-in outruns),
+even after the CLI exited, wins. Because the CLI had already exited successfully, it is reported
+with its own message, for example `The sign-in on that computer was stopped because device access
+there changed, but it may already have been saved. Check that computer's sign-in state and sign out
+there if needed.`, and the host's notice and Diagnostics say the same (`Signing <harness> in from
+<device> was stopped because device access on this computer changed, but it may already have been
+saved. Check <harness>'s sign-in state here and sign out if needed.`). Limit: PandaCode keeps no copy
+of the credentials the sign-in replaced, so it can't put them back. Signing the host out of PandaCode Connect, switching or resetting its relay,
+stops every running sign-in with
+`That computer signed out of PandaCode Connect, so the sign-in was stopped.` (how: below). A stopped sign-in keeps
+its reason (not `cancelled`) even when a newer start replaced it before its CLI exited.
+
+`agents.signIn.start` while a sign-in runs leaves it alone (a retry). Cancel shows as cancelled at
+once, with `settled: false` until the host's task has recorded how the run ended (a Cancel that
+crosses the CLI finishing still ends `done`); the other computer keeps reading the status until the
+run is settled, and if it ended done shows **Signed in** and notifies as for any finished sign-in. A
+Cancel pressed in this window is said in the harness's status region (`Sign-in cancelled.`), not
+its alert; a start while the cancelled CLI is still exiting answers at once `… is still ending its last
+sign-in on that computer. Try again in a moment.` (it never waits: starts run on the device's
+ordered lane, which a wait would hold up). A CLI still running
+after 10 minutes is killed and the slot freed for a new start. A code that can't be written or a Cancel first waits up to 500 ms for the CLI to exit by
+itself: one that exits successfully meanwhile (it finished with the code before, say) counts as
+signed in, even after a Cancel; otherwise the sign-in ends cancelled or failed as before. Nothing a sign-in started is left running
+when it ends or PandaCode quits (how: below). A Codex too old for
+`--device-auth` (its error names an unexpected or unrecognized argument) fails with ``Update Codex on
+that computer (on PandaOS: `sudo panda-update run`; on T3 boxes, update it in `/etc/pandaos/agents.nix`
+instead, see the PandaOS guide), then try again.`` Writing a
+pasted code to the CLI may take at most 2 s: a CLI that stops reading its input fails with `Could not
+pass the code to the sign-in. Start it again.` instead of holding the sign-in past Cancel. An error
+after a code counts as Claude asking again only if it was printed after that code went in and the
+CLI is still running 300 ms later; one that exits has refused the sign-in. A failed exit is read the
+same way: once a code went in, only what the CLI printed after the last code it hadn't already
+answered can make it a refused code; once the CLI printed a refusal for the last code, a failed exit
+is that refusal however late it comes (counted once). A start while the
+last CLI has exited and its login is being checked starts afresh. `done` means the CLI exited
+successfully and the host's login check does not say signed out. Failure reasons are worded for the
+other computer and never ask for a terminal there.
+
+All four methods need the **Full grant** (a device below it gets `Signing agents in on <host> needs
+Full access.` and how to grant it), but not the host's Full access for remote tasks switch (they are
+not in `fullAccessSwitch`; why is under [App protocol](#app-protocol-encrypted-plaintext-json), **Full access for remote tasks**): a
+sign-in writes the credentials every agent on the host uses, and the status carries a running
+sign-in's link and one-time code. Replies carry only the login state, the sign-in state, an
+allowlisted link, a code made of letters, digits and `-`, and fixed reasons; the CLI's other output
+(after stripping colour codes, OSC 8 hyperlinks and other escape sequences) and the saved
+credentials never leave the host. The other computer's `remote_agent_sign_in` checks the reply
+again before the window sees it. A host without these methods answers `Unknown method.` to a device
+with Full; the window then asks to update PandaCode there. To a device below Full, such a host refuses
+in its older words for tasks (`This device can only view tasks on …`, `… starting new tasks needs
+Full.`); the window shows these as `Signing agents in on <host> needs Full access.` with the host's
+grant steps and Refresh, and once Full is granted, the update message.
+
+#### How it works
+
+The methods are `agents.signIn.status`, `.start`, `.code` and `.cancel` (`methods/agents/handlers.rs`).
+Each one is parsed (`parse_call`), checked against the caller's grant again and served (`serve`)
+through a small `Host` interface (grant check, the agent's command, its login state, the watch of
+Full devices, the notice), so the same code runs in the app and, with a fake host and a fake CLI, in
+a test that drives a whole sign-in through the relay path (start, status, code, cancel, a second
+start, a stale cancel and a refused Control device).
+
+Each request to a computer is numbered on the other computer. Any reply to a call sent before one
+whose answer was already applied (a start, code, cancel or a newer status read) is stale: a stale
+status is dropped (status reads use the read lane and can overtake), and a stale start, code or
+cancel keeps only what it alone knows (which run a start began), not its older snapshot. So a late
+answer never brings back a run that was since replaced, or takes a finished sign-in back to
+cancelled. Run ids can't order this: a restarted host starts them again at a random point.
+
+The other computer passes on only each agent's own sign-in page: Codex's
+`https://auth.openai.com/codex/device` exactly (no query), Claude's `https://claude.ai/oauth/authorize`
+or `https://claude.com/cai/oauth/authorize` with any query; any other link is dropped. A refusal's
+grant steps are shown only when they name this computer's own device ID, and a host name that is the
+one this computer knows for that device, else at most 40 characters with no backtick (so it never
+renders as code); any other refusal is replaced by a fixed message (`The computer couldn't report
+its sign-in state.` and the like).
+
+Codex's code is read from the line labelled with it, or else the first code-shaped token (letters
+and digits, `-`, letters and digits) after the device link. Before a pasted code is written, the
+output already read from the CLI is taken in first, so an error printed before the code isn't
+counted against it. Limit: output the CLI printed but PandaCode hasn't read yet when the code goes
+in can't be told apart; the 300 ms "still running" rule above keeps that from failing a good code.
+
+The CLI runs in its own process group
+(unix), and Cancel, the timeout, an unpassed code, a failed exit and (here) a successful exit kill
+the whole group, so nothing it started lingers. A pool account's one-click sign-in shares the driver
+but runs its CLI without a process group of its own and stops only the CLI, however it ends, as it
+did before: its CLI may have started this computer's browser. When
+PandaCode quits, every running sign-in's process group is killed (`kill_on_drop` alone stops only the
+CLI), and a sign-in whose task is dropped mid-run kills its group too. On Linux the CLI also gets
+`PR_SET_PDEATHSIG` (SIGKILL), so it dies if PandaCode is killed without its exit handler (and one
+whose parent already died doesn't start). The signal follows the thread that started the CLI, so
+the host starts it from a thread of its own (`agent-sign-in`) that stays until the sign-in ends,
+never from a runtime worker the runtime could retire. It reaches only the CLI, not what it started.
+macOS has no such switch. 
+
+Every sign-out and account change (Settings, headless, a relay switch or reset) goes through
+`Inner::clear_sign_in`, which stops every running sign-in.
 
 ### Updates
 
@@ -1385,6 +1666,83 @@ drop and re-subscribe when the computer is back — the host remembers subscript
 catch-up out on presence as it always does. Nothing is written to the chat's tasks by the restart
 itself; a running agent is stopped by the ordinary clean shutdown, and the update is applied the way
 the desktop's own updater applies it.
+
+### Design comment pages
+
+`design.comments` keeps the existing `comments`, `truncated`, `checkout`,
+`commentsModified`, `corrupt`, optional `warning`, and `archived` fields. New fields and
+parameters are additive, so requests from older phones still work. Comments remain open-first,
+then newest-first (ties keep file order); each `index` remains its zero-based position in the
+checkout's `comments.json`, including gaps left by skipped invalid or duplicate entries,
+even with an `artboard` filter.
+
+- **Comment pages:** request `{ target, artboard?, afterIndex?, limit?, expectedCommentsModified? }`.
+  `limit` is an integer from 1 to 500 (default 500); serialized bytes can shorten a page.
+  `afterIndex` is the previous page's `nextAfterIndex`: resume after that comment in the sorted,
+  filtered list, rather than comparing indices numerically. These nonnegative source-index
+  cursors can exceed 499 when file entries were skipped. The response adds `hasMore` and
+  `nextAfterIndex` (the last admitted comment's index when more comments remain, otherwise
+  `null`). A nonempty remaining list always returns at least one comment.
+- **Reply slices:** every returned comment adds `replyCount` (total stored replies),
+  `replyOffset` (zero-based position of the slice's first reply), `repliesTruncated` (any
+  replies omitted from this comment), and `nextBeforeReply` (the slice's start when older
+  replies remain, otherwise `null`). `replies` is always an array in stored order. Each comment
+  keeps the newest whole replies that fit its 48 KiB allowance; text and provenance fields
+  are preserved. A long discussion therefore leaves space for other pins.
+- **Older replies:** request `{ target, artboard?, commentId, beforeReply?, expectedCommentsModified? }`.
+  Omit `beforeReply` for the newest slice; echo `nextBeforeReply` to fetch the preceding slice.
+  `beforeReply` is an exclusive reply-array offset, an integer from 0 to 100. This mode returns
+  the same response shape with one comment, `hasMore: false` and `nextAfterIndex: null`.
+  It cannot be combined with `afterIndex` or `limit`; `beforeReply` requires `commentId`.
+- **Consistency:** send the initial response's `commentsModified` as
+  `expectedCommentsModified` (an unsigned integer) whenever sending `afterIndex` or
+  `beforeReply`. The revision covers the checkout identity and the file revision. A missing
+  continuation revision, a different checkout, or a changed file returns
+  `Comments changed during download. Refresh comments.` Restart the listing and discard the
+  old slices. Requests that start a list or a reply thread may omit the revision.
+  A missing/filtered-out comment cursor, missing comment id, or reply cursor past the current
+  reply count is refused. Keep the same target and board filter throughout pagination.
+
+`truncated` remains the legacy indication that either more comments remain or any returned
+comment omits replies. New clients use `hasMore` for comment pagination and each comment's
+`nextBeforeReply` for reply pagination; merge replies using `replyOffset` or their ids. The
+whole response stays below Connect's 180 KiB JSON budget, including metadata, and inside the
+256 KiB sealed-frame limit.
+
+`design.list`, `design.read` (each text page), `design.comments` (each comment/reply page),
+and `design.preview` snapshot loads share one per-device token bucket: 60 reads back to back,
+refilled at 60 per minute. Chrome rendering and comment writes keep their separate budgets. The refusal is
+`Reading designs too quickly from this device. Try again in N s.`. Admission precedes the
+Store lookup. For list, text and comment reads, failures before acquiring the in-process
+checkout read lock refund the token. Acquiring it commits the token before the cross-process
+recovery lock wait. A timeout or damaged journal still spends the token.
+
+`design.preview` checks the shared allowance before resolving the target on a cache miss or
+replay. Every first page spends a read token. A live pin gives the same device one free attempt
+at each next offset for the same target, artboard and cached key. Retries, replays, out-of-order
+offsets and loads for unknown or expired keys spend a token. Advancing to the next page renews
+the pin for 60 seconds, and finishing the download releases it.
+
+`design.reply` and `design.resolve` answer `{comment}` with the same bounding as a listing:
+the saved comment carries its checkout-wide `index`, the newest whole replies that fit its
+48 KiB allowance, and `replyCount`, `replyOffset`, `repliesTruncated` and `nextBeforeReply`,
+so a write to a long discussion commits and still fits one sealed frame. Older replies are
+fetched through the reply paging above.
+
+### Design preview hit map
+
+The first `design.preview` page carries the render's hit map as `elements`:
+`[{ tag, label, id?, classes?, bbox: { x, y, width, height } }]`, in the same CSS pixels as
+the page's `width` and `height`, so the phone can say what a pin lands on. `label` is the
+element's accessible text. `id` (a string) and `classes` (an array of strings, in attribute
+order, deduplicated) are the element's selector-matching names, so a pin anchored by CSS id
+or class can be matched back to its element; they are additive (an older phone ignores them)
+and are omitted when the element has none. Names arrive sanitized and bounded: hidden
+characters removed by the shared hidden-text rule, whitespace-free (a name still holding
+whitespace is not a valid selector token and is dropped), at most 200 characters per name
+and 100 classes per element (the phone's `MAX_SELECTOR_NAME` and `MAX_CLASSES`). The list is
+capped at 2000 elements and is budgeted together with the page's PNG chunk inside Connect's
+180 KiB JSON page budget, with `elementsTruncated: true` when it is cut.
 
 ### Starting a task on another computer
 
@@ -1515,7 +1873,7 @@ the kinds sent in `agent.events`:
 | `status` | Progress or state text. Plan updates and reasoning/thinking notices use this kind; any provider metadata is reduced to recognized scalar fields. |
 | `steer` | A steer was accepted, delivered, or failed; `data` includes its id, status and mode. |
 | `subagent` | A child-agent snapshot changed. `data` is a desktop `SubagentActivity` (`id`, `parentId`, `name`, `prompt`, `status`, `response`, `tools`, `startedAt`, `updatedAt`); ids are scoped to the parent run. |
-| `team` | A worker row changed in the task's architect team. `sessionId` is the architect task id and `data` is the changed worker row in `task.team` shape. If the team is removed, `data` is `{ "removed": true }`. The desktop emits full `architect-event` snapshots; Connect sends only changed rows through the same event buffer. |
+| `team` | A worker row changed in the task's architect team. `sessionId` is the architect task id and `data` is the changed worker row in `task.team` shape. If the team is removed, `data` is `{ "removed": true }`. The desktop emits lean `architect-event` snapshots (oversized text ends with `\n[Truncated]`, and file scopes past the row's share are left out); Connect sends only changed rows through the same event buffer, and a row whose scopes were left out carries `filesTruncated: true`. Read `task.team` for the saved row in full (subject to its 180 KiB cut). |
 | `task_settings` | Goal runtime task settings changed. |
 | `text` | Assistant text delta. `data.messageId` and optional phase associate it with its message. |
 | `tool` | A tool started or changed; the current `ToolActivity` is in `tool` (`id`, `name`, `status`, `input`, `output`, and optional `writePaths`). |
@@ -1768,6 +2126,7 @@ GitHub CLI work while the inspected task state is unchanged.
 | `list_providers` | `{ force?, deviceId? }` | as without `deviceId`, from that host (see Model lists) |
 | `list_provider_models` | `{ provider, force?, deviceId? }` | as without `deviceId`, from that host |
 | `remote_start_task` | `{ deviceId, projectId, prompt, provider, model, mode?, effort?, worktree?, branch?, sessionId? }` | the mirror `Session` plus `sessionId`. `branch` defaults to the checkout's. An empty New task draft without its own worktree passed as `sessionId` becomes the mirror; otherwise a new task is made. On failure nothing is left: a new row is deleted, a draft stays a draft. With `startId`, a timeout or a dropped socket keeps the row and returns it (see Starting a task). |
+| `remote_agent_sign_in` | `{ deviceId, action: "status" \| "start" \| "code" \| "cancel", provider?: "claude" \| "codex", code?, run? }` (`run`: sent with a code or cancel) | `{ agents: [{ provider, name, installed, signedIn, signIn }] }` from that host's `agents.signIn.*` ([Agent sign-in](#agent-sign-in)), with every field checked again here: known harnesses and states only, an allowlisted `https` link, a code-shaped `userCode`, a `message` only when it is one of the host's own fixed reasons (`agents::known_reason`; any other text is dropped and the window words the state itself), `settled` only as a boolean, `signedInVia` only as `"environment"`, `startedNow` only as a boolean, `run` and `startedRun` only as integers in 1..2^53−1 (`startedRun` only with `startedNow: true`). An error is passed on only when it is known: this computer's own transport errors, a grant refusal for an agents call (rebuilt from the host name and device id it names and compared whole) or one of the agents methods' own errors; an older host's task-worded refusal becomes `This device is not allowed to do that on that computer.`, and anything else a generic line for the action (`The computer couldn't start the sign-in.`, `… take the code.`, `… cancel the sign-in.`, `… report its sign-in state.`) without the host's text. It is one line of at most 800 characters with control and direction-changing characters replaced, cut in the middle if longer with its `Next:` steps kept whole. |
 | `remote_cancel_start` | `{ sessionId }` (the local row) | `{ cancelled }`. Cancels a start that has no host task yet and puts the row back (also when the host can't be reached); `cancelled: false` when the host had already made the task, which then runs as a mirror. |
 
 Window events: `remote://status` (status), `remote://presence` (devices), and for mirrors the

@@ -92,23 +92,36 @@ const savedPermission = (page: Page) => page.evaluate(async () => {
   const id = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? document.querySelector<HTMLElement>('.task-item.selected')?.dataset.id;
   return id ? (await invoke('get_task', { sessionId: id }).catch(() => null))?.mode : undefined;
 });
-/** The open New task draft: its composer is showing and it has no sidebar row until the first prompt. */
-const draftTaskId = async (page: Page): Promise<string> => {
+/** The open New task draft: its composer is showing and it has no sidebar row until the first prompt. New task first
+ * paints a `pending-draft:N` placeholder (src/pending-draft.ts) that create_session's draft then replaces, so this waits
+ * for the created id. Pass `clock` when the page clock is paused: the handoff waits a frame, so each try advances it. */
+const draftTaskId = async (page: Page, clock = false): Promise<string> => {
   let id = '';
-  await expect.poll(async () => (id = await page.evaluate(() => {
-    const current = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? '';
-    return current && !document.querySelector(`.task-item[data-id="${CSS.escape(current)}"]`) ? current : '';
-  }))).not.toBe('');
+  await expect.poll(async () => {
+    if (clock) await page.clock.runFor(20);
+    return id = await page.evaluate(() => {
+      const current = document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? '';
+      return current && !current.startsWith('pending-draft:') && !document.querySelector(`.task-item[data-id="${CSS.escape(current)}"]`) ? current : '';
+    });
+  }).not.toBe('');
   return id;
 };
-/** The open task's project: the composer names a draft's project; listed tasks show it on their row. */
-const openTaskProject = (page: Page) => page.locator('#welcome-project').or(page.locator('.task-item.selected .task-project'));
+/** The open task's project: the composer names a draft's project; listed tasks show it on their row. While New task's
+ * draft opens, the row still marked selected and the draft's project button can both be on screen for a moment, so the
+ * assertion takes the first match and retries until the state settles (a bare `.or()` fails strict mode there). */
+const openTaskProject = (page: Page) => page.locator('#welcome-project').or(page.locator('.task-item.selected .task-project')).first();
 const modelTrigger = (page: Page) => page.getByRole('button', { name: /^Model: / });
 const modelPicker = (page: Page) => page.getByRole('dialog', { name: 'Harness and model', exact: true });
-const reasoningGroup = (page: Page) => modelPicker(page).getByRole('radiogroup', { name: 'Effort', exact: true });
-const effortRadio = (page: Page, name: string) => reasoningGroup(page).getByRole('radio', { name, exact: true });
-/** The checked effort segment. */
-const reasoningLabel = (page: Page) => reasoningGroup(page).locator('[aria-checked="true"]');
+const effortButton = (page: Page) => modelPicker(page).locator('.model-menu-setting[data-setting="effort"]');
+const reasoningLabel = (page: Page) => effortButton(page).locator('strong');
+const effortChoices = (page: Page) => modelPicker(page).locator('.model-menu-choices[data-kind="effort"]');
+const effortOption = (page: Page, name: string) => effortChoices(page).getByRole('option', { name, exact: true });
+async function chooseEffortByKey(page: Page, key: 'Home' | 'End' | 'ArrowUp') {
+  await effortButton(page).press('Enter');
+  await expect(effortChoices(page).getByRole('option', { selected: true })).toBeFocused();
+  await page.keyboard.press(key);
+  await page.keyboard.press('Enter');
+}
 const savedEffort = (page: Page, sessionId?: string) => page.evaluate(async sessionId => {
   const { invoke } = await import((window as any).__pandacodePreviewUrl);
   const id = sessionId ?? document.querySelector<HTMLElement>('#prompt')?.dataset.sessionId ?? document.querySelector<HTMLElement>('.task-item.selected')?.dataset.id;
@@ -148,9 +161,9 @@ async function captureEffortPresentation(page: Page): Promise<void> {
   await expect(modelPicker(page)).toHaveAttribute('data-popover-state', 'open');
   // Let the menu's short entrance settle before recording what is on screen.
   await expect.poll(() => modelPicker(page).evaluate(element => element.getAnimations().length)).toBe(0);
-  await reasoningLabel(page).focus();
+  await effortButton(page).focus();
   await page.evaluate(() => {
-    const selectors = ['.model-menu', '.model-menu-list', '.model-menu-option[aria-current="true"]', '.model-menu-settings', '.model-menu-effort', '.model-menu-rail', '#prompt', '#model-picker-trigger', '#breadcrumb button'];
+    const selectors = ['.model-menu', '.model-menu-list', '.model-menu-option[aria-current="true"]', '.model-menu-settings', '.model-menu-setting[data-setting="effort"]', '.model-menu-rail', '#prompt', '#model-picker-trigger', '#breadcrumb button'];
     const nodes = selectors.map(selector => document.querySelector<HTMLElement>(selector)!);
     const list = document.querySelector<HTMLElement>('.model-menu-list')!;
     list.scrollTop = Math.min(40, list.scrollHeight - list.clientHeight);
@@ -343,7 +356,8 @@ for (const total of [100, 101, 251]) {
   test(`automatically prepends a ${total}-message conversation without history buttons`, async ({ page }) => {
     await installHistoryFixture(page, total);
     const content = page.locator('#transcript .message-content');
-    let loaded = Math.min(total, 100);
+    // A thread opens on its newest OPEN_PAGE_LIMIT (50) messages; each older page brings up to 100 more.
+    let loaded = Math.min(total, 50), asked = 0;
     expect(await olderRequests(page)).toHaveLength(0);
     do {
       const previous = loaded;
@@ -356,7 +370,7 @@ for (const total of [100, 101, 251]) {
       await scrollHistoryTop(page);
       const anchorY = await historyOffset(first);
       if (loaded < total) {
-        await expect.poll(async () => (await olderRequests(page)).length).toBe(Math.ceil(previous / 100));
+        await expect.poll(async () => (await olderRequests(page)).length).toBe(++asked);
         await page.evaluate(() => (window as any).__historyFixture.release());
         loaded = Math.min(total, loaded + 100);
         await expect.poll(() => content.count()).toBeGreaterThan(previous);
@@ -370,7 +384,7 @@ for (const total of [100, 101, 251]) {
     await scrollHistoryTop(page);
     await page.locator('#transcript').dispatchEvent('wheel', { deltaY: -200 });
     expect(await olderRequests(page)).toHaveLength(requestsAtEnd);
-    expect(requestsAtEnd).toBe(Math.ceil(total / 100) - 1);
+    expect(requestsAtEnd).toBe(Math.ceil((total - 50) / 100));
     await expect(page.getByRole('button', { name: 'Load earlier messages', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Return to latest messages', exact: true })).toHaveCount(0);
     await page.locator('#transcript').evaluate(element => { element.scrollTop = element.scrollHeight; });
@@ -381,29 +395,31 @@ for (const total of [100, 101, 251]) {
 
 test('retains existing formatted response nodes when earlier history is prepended', async ({ page }) => {
   await installHistoryFixture(page, 251, true);
-  const response = page.locator('#transcript [data-message-id="953"] .message-content');
+  // The oldest reply of the opening page (messages 202–251); the next page (102–201) lands above it.
+  const response = page.locator('#transcript [data-message-id="1103"] .message-content');
   await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 201);
   await expect(response.locator('pre code')).toContainText('const retained = true;');
   const originalResponse = await response.elementHandle();
   await scrollHistoryTop(page);
   await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
   const readingY = await historyOffset(response);
   await page.evaluate(() => (window as any).__historyFixture.release());
-  await expect.poll(() => page.locator('#transcript .message-content').count()).toBeGreaterThan(100);
+  await expect.poll(() => page.locator('#transcript .message-content').count()).toBeGreaterThan(50);
   await expect.poll(async () => Math.abs(await historyOffset(response) - readingY)).toBeLessThan(2);
-  await drawHistory(page, 51);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(200);
-  expect(await originalResponse!.evaluate(node => node === document.querySelector('#transcript [data-message-id="953"] .message-content'))).toBe(true);
-  await expect(page.locator('#transcript .message-content pre code')).toHaveCount(100);
+  await drawHistory(page, 101);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(150);
+  expect(await originalResponse!.evaluate(node => node === document.querySelector('#transcript [data-message-id="1103"] .message-content'))).toBe(true);
+  await expect(page.locator('#transcript .message-content pre code')).toHaveCount(75);
   await expect(response.locator('pre code')).toContainText('const retained = true;');
 });
 
 test('deduplicates pending history loads and ignores pages from a previously selected thread', async ({ page }) => {
-  // Three pages, so the second lands with the third still to come: the partly loaded thread draws 52–251.
-  await installHistoryFixture(page, 251);
+  // Three pages (the opening 50, then 100, then 1), so the second lands with the third still to come: the partly
+  // loaded thread draws 2–151.
+  await installHistoryFixture(page, 151);
   await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 101);
   await scrollHistoryTop(page);
   await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
   await scrollHistoryTop(page);
@@ -418,15 +434,15 @@ test('deduplicates pending history loads and ignores pages from a previously sel
   await chooseProjectFilter(page, 'pandacode');
   // The page from the other thread was dropped, so this one is asked for again. Still held for the page after it.
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.release = undefined; });
-  await drawHistory(page, 151);
+  await drawHistory(page, 101);
   await scrollHistoryTop(page);
   await expect.poll(() => page.evaluate(() => typeof (window as any).__historyFixture.release)).toBe('function');
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; const go = fixture.release; fixture.release = undefined; go(); });
   // Drawing to the top of the second page asks for the third, which stays held: the thread is partly loaded.
-  await drawHistory(page, 51);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(200);
-  await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 52');
-  await expect(page.locator('#transcript .message-content').last()).toHaveText('History message 251');
+  await drawHistory(page, 1);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(150);
+  await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 2');
+  await expect(page.locator('#transcript .message-content').last()).toHaveText('History message 151');
   // The dropped page and its retry asked for the same messages, then the third page once: nothing else was asked for.
   const asked = (await olderRequests(page)).map((call: { beforeId: number }) => call.beforeId);
   expect(asked).toHaveLength(3);
@@ -435,7 +451,7 @@ test('deduplicates pending history loads and ignores pages from a previously sel
   await expect.poll(() => page.evaluate(() => typeof (window as any).__historyFixture.release)).toBe('function');
   await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.hold = false; fixture.release(); });
   await drawHistory(page, 0);
-  await expect(page.locator('#transcript .message-content')).toHaveCount(251);
+  await expect(page.locator('#transcript .message-content')).toHaveCount(151);
   await expect(page.locator('#transcript .message-content').first()).toHaveText('History message 1');
   expect(await olderRequests(page)).toHaveLength(3);
 });
@@ -450,14 +466,15 @@ for (const view of ['conversation', 'board'] as const) {
     // The loaded page drawn, then the older one fetched: it lands above the reader, who still reads where they were.
     // Held, since drawing the last loaded turn already brings the reader within reach of the top and asks for it.
     await page.evaluate(() => { (window as any).__historyFixture.hold = true; });
-    await drawHistory(page, 51);
-    const anchor = page.locator('#transcript [data-message-id="653"]');
+    await drawHistory(page, 101);
+    // The oldest message of the opening page (messages 102–151).
+    const anchor = page.locator('#transcript [data-message-id="803"]');
     await scrollHistoryTop(page);
     await expect(anchor).toBeInViewport();
     await expect.poll(async () => (await olderRequests(page)).length).toBe(1);
     const heldY = await historyOffset(anchor);
     await page.evaluate(() => { const fixture = (window as any).__historyFixture; fixture.hold = false; fixture.release(); });
-    await expect(page.locator('#transcript [data-message-id="650"]')).toHaveCount(1);
+    await expect(page.locator('#transcript [data-message-id="800"]')).toHaveCount(1);
     await expect.poll(async () => Math.abs(await historyOffset(anchor) - heldY)).toBeLessThan(2);
     await expect(anchor).toBeInViewport();
     await drawHistory(page, 0);
@@ -491,7 +508,8 @@ for (const view of ['conversation', 'board'] as const) {
     await expect(page.locator('#transcript .agent-message .message-content')).toHaveText('A live reply continues smoothly.');
     await expect.poll(async () => Math.abs(await historyOffset(first) - firstY)).toBeLessThan(2);
     await expect(page.locator('#transcript .history-notice')).toHaveCount(0);
-    expect(await olderRequests(page)).toHaveLength(1);
+    // The page asked for while held (messages 2–101) and the one with message 1, nothing more.
+    expect(await olderRequests(page)).toHaveLength(2);
   });
 }
 
@@ -517,7 +535,11 @@ test('retains loaded history when a completed tool-heavy turn spans multiple pag
   const keys = await page.locator('#transcript [data-tool-key]').evaluateAll(elements => elements.map(element => element.getAttribute('data-tool-key')));
   expect(new Set(keys).size).toBe(125);
   await expect(page.locator('#stream-region .live-text')).toHaveCount(0);
-  expect(await olderRequests(page)).toHaveLength(2);
+  // Two pages above the opening 50 (messages 2–101, then 1), then one bridging the tool-heavy turn back to the loaded
+  // history (its page starts after the last history message, id 950).
+  const asked = (await olderRequests(page)).map((call: { beforeId: number }) => call.beforeId);
+  expect(asked).toHaveLength(3);
+  expect(asked[2]).toBeGreaterThan(950);
 });
 
 test('defaults to dark mode and remembers explicit light and dark preferences after reload', async ({ page }) => {
@@ -529,7 +551,7 @@ test('defaults to dark mode and remembers explicit light and dark preferences af
   await expect(page.locator('.provider-logo[data-provider="codex"]').first()).toHaveCSS('filter', 'invert(1)');
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  await expect(menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true })).toBeFocused();
+  await expect(menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true })).toBeFocused();
   await page.screenshot({ path: '/private/tmp/pandacode-dark-models.png', animations: 'disabled' });
   await page.keyboard.press('Escape');
   await toggle.focus();
@@ -634,7 +656,7 @@ test('loads full model names, searches names or IDs, and saves the harness invoc
   const trigger = page.getByRole('button', { name: /^Model: / });
   await trigger.click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await expect(picker.getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true })).toHaveAttribute('data-model', 'sonnet');
   await expect(trigger).toHaveText('Claude Sonnet 5');
   expect(await page.evaluate(() => (window as any).__catalogPrompt === document.querySelector('#prompt'))).toBe(true);
@@ -659,37 +681,38 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await modelTrigger(page).click();
   const settings = modelPicker(page).locator('.model-menu-settings');
   await expect(settings).toBeVisible();
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'Low', 'High']);
   await expect(reasoningLabel(page)).toHaveText('Default');
-  // A dot marks the model's reported default; the hint line explains the level.
-  await expect(reasoningGroup(page).locator('[data-model-default]')).toHaveText('Low');
-  await expect(settings.locator('.model-menu-effort-hint')).toHaveText("Use the harness's saved setting. Reported model default: Low.");
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'Low', 'High']);
+  await expect(effortChoices(page).locator('[data-model-default]')).toHaveText('Low');
+  await expect(effortOption(page, 'Default')).toHaveAccessibleDescription("Use the harness's saved setting. Reported model default: Low.");
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   await expect(settings).not.toContainText('Claude Sonnet');
   // The context window is shown under the composer and beside each model, not in the footer.
   await expect(settings).not.toContainText(/context/i);
   await expect(modelPicker(page).getByRole('option', { name: 'Claude Code · Claude Opus 5', exact: true })).toContainText(/1M/i);
   await page.setViewportSize({ width: 860, height: 600 });
-  await expect(effortRadio(page, 'High')).toBeInViewport();
+  await expect(effortOption(page, 'High')).toBeInViewport();
   const compactBounds = (await modelPicker(page).boundingBox())!;
   expect(compactBounds.x).toBeGreaterThanOrEqual(12);
   expect(compactBounds.y).toBeGreaterThanOrEqual(12);
   expect(compactBounds.x + compactBounds.width).toBeLessThanOrEqual(848);
   expect(compactBounds.y + compactBounds.height).toBeLessThanOrEqual(588);
   await page.setViewportSize({ width: 1440, height: 940 });
+  await expect(modelPicker(page)).toHaveCSS('width', '336px');
   await expect(modelPicker(page)).toHaveCSS('max-height', '440px');
-  await effortRadio(page, 'High').click();
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await expect(reasoningLabel(page)).toHaveText('High');
   await expect(modelPicker(page)).toBeVisible();
-  await expect(effortRadio(page, 'High')).toBeEnabled();
+  await expect(effortButton(page)).toBeEnabled();
   await expect(modelTrigger(page)).toContainText('High');
   await expect(prompt(page)).toHaveValue('Keep this draft while choosing reasoning effort');
-  await effortRadio(page, 'High').press('ArrowLeft');
+  await chooseEffortByKey(page, 'ArrowUp');
   await expect.poll(() => savedEffort(page)).toBe('low');
-  await expect(effortRadio(page, 'Low')).toBeFocused();
+  await expect(effortButton(page)).toBeFocused();
   await expect(modelPicker(page).locator('.model-menu-option:focus')).toHaveCount(0);
-  await effortRadio(page, 'Low').press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Dark mode', exact: true }).click();
@@ -703,7 +726,7 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await expect(modelTrigger(page)).toContainText('High');
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('High');
-  await reasoningLabel(page).press('Home');
+  await chooseEffortByKey(page, 'Home');
   await expect.poll(() => savedEffort(page)).toBeNull();
   await expect(reasoningLabel(page)).toHaveText('Default');
   await expect(modelPicker(page)).toBeVisible();
@@ -711,30 +734,30 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await expect(prompt(page)).toHaveValue('Keep this draft while choosing reasoning effort');
 });
 
-test('the effort thumb sits under the chosen segment in the raised thumb fill', async ({ page }) => {
+test('the effort disclosure reflects the choice and only the selected option carries a check', async ({ page }) => {
   await page.evaluate(async () => {
     const { openModelPicker } = await import('/src/model-picker.ts');
-    (window as any).__colorEffortSaves = [];
-    (window as any).__closeColorEffortPicker = openModelPicker({
+    (window as any).__checkedEffortSaves = [];
+    (window as any).__closeCheckedEffortPicker = openModelPicker({
       anchor: document.querySelector<HTMLElement>('#model-picker-trigger')!,
       providers: [{ id: 'claude', name: 'Claude Code', installed: true, path: '/sample/bin/claude', version: 'Sample', models: [{ id: 'sonnet', name: 'Claude Sonnet', description: '', defaultReasoningEffort: 'low', reasoningEfforts: ['Low', 'Medium', 'High', 'Max'].map(name => ({ id: name.toLowerCase(), name, description: '' })) }] }],
       current: { provider: 'claude', model: 'sonnet', reasoningEffort: null }, canSwitchProvider: false,
-      onSelect: async () => {}, onEffortSelect: async effort => { (window as any).__colorEffortSaves.push(effort); },
+      onSelect: async () => {}, onEffortSelect: async effort => { (window as any).__checkedEffortSaves.push(effort); },
     });
   });
-  const thumb = reasoningGroup(page).locator('.segment-thumb');
-  const fill = await thumb.evaluate(element => { const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--ds-thumb)'; element.append(probe); const color = getComputedStyle(probe).backgroundColor; probe.remove(); return color; });
-  await expect(thumb).toHaveCSS('background-color', fill);
+  await effortButton(page).click();
   for (const name of ['Medium', 'Max']) {
-    await effortRadio(page, name).click();
+    await effortOption(page, name).click();
     await expect(reasoningLabel(page)).toHaveText(name);
-    await expect.poll(async () => {
-      const [a, b] = [await thumb.boundingBox(), await effortRadio(page, name).boundingBox()];
-      return Math.round(Math.abs(a!.x - b!.x) + Math.abs(a!.width - b!.width));
-    }).toBeLessThanOrEqual(1);
+    await expect(effortButton(page)).toHaveAttribute('aria-expanded', 'false');
+    await effortButton(page).click();
+    const selected = effortChoices(page).getByRole('option', { selected: true });
+    await expect(selected).toHaveText(name);
+    await expect(selected.locator('svg')).toBeVisible();
+    await expect(effortChoices(page).getByRole('option', { selected: false }).locator('svg')).toHaveCount(0);
   }
-  expect(await page.evaluate(() => (window as any).__colorEffortSaves)).toEqual(['medium', 'max']);
-  await page.evaluate(() => (window as any).__closeColorEffortPicker());
+  expect(await page.evaluate(() => (window as any).__checkedEffortSaves)).toEqual(['medium', 'max']);
+  await page.evaluate(() => (window as any).__closeCheckedEffortPicker());
 });
 
 test('keeps the reasoning menu stationary during delayed effort saves', async ({ page }) => {
@@ -749,17 +772,17 @@ test('keeps the reasoning menu stationary during delayed effort saves', async ({
       (window as any).__pandacodeHoldEffort = true;
       delete (window as any).__pandacodeReleaseEffort;
     });
-    await reasoningLabel(page).press(key);
+    await chooseEffortByKey(page, key);
     await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
-    await expect(reasoningLabel(page)).toBeDisabled();
+    await expect(effortButton(page)).toBeDisabled();
     await expect(reasoningLabel(page)).toHaveText(name);
     await expect(modelPicker(page).locator('.model-menu-option:not(:disabled)')).toHaveCount(0);
     await expectEffortPresentationUnchanged(page);
     await page.evaluate(() => { (window as any).__pandacodeHoldEffort = false; (window as any).__pandacodeReleaseEffort(); });
     await expect.poll(() => savedEffort(page)).toBe(effort);
-    await expect(reasoningLabel(page)).toBeEnabled();
+    await expect(effortButton(page)).toBeEnabled();
     await expect(reasoningLabel(page)).toHaveText(name);
-    await expect(reasoningLabel(page)).toBeFocused();
+    await expect(effortButton(page)).toBeFocused();
     await expectEffortPresentationUnchanged(page);
   }
   await expect(prompt(page)).toHaveValue('Keep this draft while adjusting effort');
@@ -797,7 +820,8 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await modelPicker(page).getByRole('tab', { name: 'Claude Code', exact: true }).click();
   await modelPicker(page).getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true }).click();
   await modelTrigger(page).click();
-  await effortRadio(page, 'High').click();
+  await effortButton(page).click();
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.keyboard.press('Escape');
   await prompt(page).fill('Use this repository with the same reasoning preference');
@@ -811,8 +835,10 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await expect.poll(() => savedEffort(page)).toBeNull();
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('Default');
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'High', 'Max']);
-  await reasoningLabel(page).press('End');
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'High', 'Max']);
+  await page.keyboard.press('Escape');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('max');
   await modelPicker(page).getByRole('tab', { name: 'Codex', exact: true }).click();
   await modelPicker(page).getByRole('option', { name: 'Codex · GPT-6-Astra', exact: true }).click();
@@ -822,13 +848,14 @@ test('preserves reasoning effort when changing projects and resets it when chang
   await expect(prompt(page)).toHaveValue('Use this repository with the same reasoning preference');
   await modelTrigger(page).click();
   await expect(reasoningLabel(page)).toHaveText('Default');
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'Low', 'Medium', 'High']);
-  await effortRadio(page, 'High').click();
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'Low', 'Medium', 'High']);
+  await effortOption(page, 'High').click();
   await expect.poll(() => savedEffort(page)).toBe('high');
-  await effortRadio(page, 'High').press('ArrowLeft');
+  await chooseEffortByKey(page, 'ArrowUp');
   await expect.poll(() => savedEffort(page)).toBe('medium');
   await expect(reasoningLabel(page)).toHaveText('Medium');
-  await expect(effortRadio(page, 'Medium')).toBeFocused();
+  await expect(effortButton(page)).toBeFocused();
 });
 
 test('keeps task selection and drafts intact when a reasoning save finishes after navigation', async ({ page }) => {
@@ -836,9 +863,9 @@ test('keeps task selection and drafts intact when a reasoning save finishes afte
   await prompt(page).fill('Original task draft');
   await page.evaluate(() => { (window as any).__pandacodeHoldEffort = true; });
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
-  await expect(reasoningLabel(page)).toBeDisabled();
+  await expect(effortButton(page)).toBeDisabled();
   await expect(reasoningLabel(page)).toHaveText('High');
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-2');
@@ -857,7 +884,7 @@ test('preserves composer focus and selection when a reasoning save finishes afte
   await installReasoningPreview(page);
   await page.evaluate(() => { (window as any).__pandacodeHoldEffort = true; });
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => page.evaluate(() => typeof (window as any).__pandacodeReleaseEffort)).toBe('function');
   await page.locator('.task-item[data-id="session-2"]').click();
   await page.locator('.task-item[data-id="session-1"]').click();
@@ -874,13 +901,13 @@ test('preserves composer focus and selection when a reasoning save finishes afte
 test('keeps the previous reasoning choice when saving a new effort fails', async ({ page }) => {
   await installReasoningPreview(page);
   await modelTrigger(page).click();
-  await reasoningLabel(page).press('End');
+  await chooseEffortByKey(page, 'End');
   await expect.poll(() => savedEffort(page)).toBe('high');
   await page.evaluate(() => { (window as any).__pandacodeFailEffort = true; });
-  await reasoningLabel(page).press('Home');
+  await chooseEffortByKey(page, 'Home');
   await expect(modelPicker(page).getByRole('alert')).toContainText('could not save reasoning effort');
   await expect(reasoningLabel(page)).toHaveText('High');
-  await expect(reasoningLabel(page)).toBeEnabled();
+  await expect(effortButton(page)).toBeEnabled();
   await expect.poll(() => savedEffort(page)).toBe('high');
   await expect(modelTrigger(page)).toContainText('High');
   await page.keyboard.press('Escape');
@@ -895,7 +922,7 @@ test('hides unsupported reasoning and context metadata without inventing values'
   await modelPicker(page).getByRole('combobox').fill('K3');
   await modelPicker(page).getByRole('option', { name: 'Kimi Code · K3', exact: true }).click();
   await modelTrigger(page).click();
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).locator('.model-menu-settings')).toBeHidden();
   await page.keyboard.press('Escape');
   await page.locator('.task-item[data-id="session-1"]').click();
@@ -903,7 +930,7 @@ test('hides unsupported reasoning and context metadata without inventing values'
   await modelPicker(page).getByRole('combobox').fill('custom-without-metadata');
   await modelPicker(page).getByRole('option', { name: 'Use "custom-without-metadata" with Claude Code', exact: true }).click();
   await modelTrigger(page).click();
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).locator('.model-menu-settings')).toBeHidden();
   await page.keyboard.press('Escape');
   await page.evaluate(async () => {
@@ -918,9 +945,10 @@ test('hides unsupported reasoning and context metadata without inventing values'
     });
   });
   // A saved level the catalog no longer reports stays visible as chosen; nothing is invented beside it.
-  await expect(reasoningGroup(page).getByRole('radio')).toHaveText(['Default', 'retired-effort']);
   await expect(reasoningLabel(page)).toHaveText('retired-effort');
-  await reasoningLabel(page).click();
+  await effortButton(page).click();
+  await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'retired-effort']);
+  await effortChoices(page).getByRole('option', { selected: true }).click();
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__unsupportedEffortSaves)).toEqual([]);
   await expect(modelPicker(page)).toBeVisible();
@@ -949,7 +977,7 @@ test('disables a harness whose model catalog failed and explains why on hover', 
   await page.evaluate(() => { (window as any).__catalogAvailable = true; });
   await trigger.click();
   await expect(picker.getByRole('option', { name: 'Claude Code · Claude Sonnet 5', exact: true })).toBeEnabled();
-  await expect(picker.locator('[data-tip]')).toHaveCount(0);
+  await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toHaveAttribute('data-tip', 'Claude Code');
 });
 
 test('keeps the active option and search focus when refreshed metadata removes the active model', async ({ page }) => {
@@ -968,11 +996,13 @@ test('keeps the active option and search focus when refreshed metadata removes t
   await expect(search).toBeFocused();
   await page.keyboard.press('ArrowDown');
   const legacy = picker.getByRole('option', { name: 'Claude Code · Legacy model', exact: true });
-  await expect(legacy).toHaveAttribute('aria-selected', 'true');
+  await expect(legacy).toHaveAttribute('aria-selected', 'false');
   await expect(search).toHaveAttribute('aria-activedescendant', (await legacy.getAttribute('id'))!);
   await page.evaluate(() => (window as any).__resolveFocusCatalog([]));
   await expect(legacy).toHaveCount(0);
-  await expect(picker.getByRole('option', { name: 'Claude Code · Default', exact: true })).toHaveAttribute('aria-selected', 'true');
+  const fallback = picker.getByRole('option', { name: 'Claude Code · Default', exact: true });
+  await expect(fallback).toHaveAttribute('aria-selected', 'true');
+  await expect(search).toHaveAttribute('aria-activedescendant', (await fallback.getAttribute('id'))!);
   await expect(search).toBeFocused();
   await page.evaluate(() => (window as any).__closeFocusPicker());
 });
@@ -988,10 +1018,10 @@ test('restores search focus when refreshed metadata removes the focused reasonin
       loadModels: () => new Promise(resolve => { (window as any).__resolveEffortFocusCatalog = resolve; }),
     });
   });
-  await reasoningLabel(page).focus();
-  await expect(reasoningLabel(page)).toBeFocused();
+  await effortButton(page).focus();
+  await expect(effortButton(page)).toBeFocused();
   await page.evaluate(() => (window as any).__resolveEffortFocusCatalog([{ id: 'sonnet', name: 'Claude Sonnet', description: '' }]));
-  await expect(reasoningGroup(page)).toHaveCount(0);
+  await expect(effortButton(page)).toHaveCount(0);
   await expect(modelPicker(page).getByRole('combobox')).toBeFocused();
   await page.evaluate(() => (window as any).__closeEffortFocusPicker());
 });
@@ -1043,7 +1073,7 @@ for (const outcome of ['resolve', 'reject'] as const) {
     await expect(trigger).toHaveText('Current harness model');
     await expect(picker.getByRole('option', { name: 'Claude Code · Current harness model', exact: true })).toBeVisible();
     await expect(picker.getByRole('option', { name: 'Claude Code · Stale harness model', exact: true })).toHaveCount(0);
-    await expect(picker.locator('[data-tip]')).toHaveCount(0);
+    await expect(picker.getByRole('tab', { name: 'Claude Code', exact: true })).toHaveAttribute('data-tip', 'Claude Code');
     expect(await requestCount()).toBe(2);
   });
 }
@@ -1133,21 +1163,25 @@ test('chooses a project filter from its anchored menu using the keyboard', async
   await expect(page.locator('#navigation .task-item')).toHaveCount(4);
 });
 
-test('all projects: no folder headings; Finished rows are cards that lead with their project icon', async ({ page }) => {
+test('Finished rows lead with the agent and show the project icon in All projects', async ({ page }) => {
   const tasks = page.locator('#navigation [data-thread-group="review"]');
   await expect(page.locator('#navigation .folder-heading')).toHaveCount(0);
   await expect(page.locator('#navigation [data-thread-group="all"], #navigation [data-thread-group="chats"]')).toHaveCount(0);
-  await expect(tasks.locator('.task-item .task-head > .task-app-icon').first()).toBeVisible();
-  await expect(tasks.locator('.task-item .task-top .task-title').first()).toBeVisible();
-  await expect(tasks.locator('.task-item .task-top .task-provider').first()).toBeVisible();
-  // One project on its own is named by the filter, which shows its icon: one line per task too.
+  const first = tasks.locator('.task-item').first();
+  const line = first.locator(':scope > .task-line.task-top:only-child');
+  await expect(line.locator(':scope > .task-provider[data-provider="claude"]:first-child')).toBeVisible();
+  await expect(line.locator('.task-provider + .task-app-icon')).toBeVisible();
+  await expect(line.locator('.task-app-icon + .task-title')).toHaveText('Make search feel instant');
+  await expect(first).toHaveAccessibleName(/Make search feel instant.*orbit.*Claude Code/);
+  await expect(first).not.toHaveAccessibleDescription(/Make search feel instant/);
+  // A single project keeps its icon on the filter and its full name on each task.
   await chooseProjectFilter(page, 'pandacode');
   await expect(page.locator('#project-filter > .task-app-icon')).toHaveCount(1);
   await expect(page.locator('#project-filter')).toHaveText('pandacode');
-  await expect(page.locator('#navigation .task-item .task-checkout')).toHaveCount(0);
-  await expect(page.locator('#navigation .task-item .task-top .task-title')).toHaveText(['Explore the project']);
-  await expect(page.locator('#navigation .task-item .task-meta')).toHaveCount(0);
-  await expect(page.locator('#navigation .task-item .task-top .task-provider')).toHaveCount(1);
+  await expect(page.locator('#navigation .task-item .task-app-icon')).toHaveCount(0);
+  await expect(tasks.locator('.task-item')).toHaveCount(1);
+  await expect(line.locator(':scope > .task-provider[data-provider="codex"]:first-child + .task-title')).toHaveText('Explore the project');
+  await expect(first).toHaveAccessibleName(/Explore the project.*pandacode.*Codex/);
   for (const height of await page.locator('#navigation .task-item').evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))) expect(height).toBeLessThan(36);
   await chooseProjectFilter(page, 'All projects');
   await expect(page.locator('#project-filter > .task-app-icon')).toHaveCount(0);
@@ -1157,21 +1191,29 @@ test('finds and selects projects beyond the first hundred filter options', async
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch();
     const source = await response.text();
-    const marker = /let sessions\s*=/;
-    expect(source).toMatch(marker);
-    const body = source.replace(marker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); let sessions =`);
+    const projectsMarker = /let sessions\s*=/;
+    const historyMarker = /case ["']get_messages["']\s*:\s*\{/;
+    expect(source).toMatch(projectsMarker);
+    expect(source).toMatch(historyMarker);
+    const body = source
+      .replace(projectsMarker, `projects.push(...Array.from({ length: 120 }, (_, index) => ({ id: 'fixture-project-' + index, name: 'Fixture project ' + String(index).padStart(3, '0'), path: '/sample/project-' + index }))); $&`)
+      .replace(historyMarker, `$& if (args.sessionId === 'session-1' && !window.__releaseFilterHistory) await new Promise(resolve => { window.__releaseFilterHistory = resolve; });`);
     await route.fulfill({ response, body: previewBody(body) });
   });
   await page.reload();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseFilterHistory)).toBe('function');
   const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
   const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
-  // A redraw while the app starts cancels a menu just opened, so try again until one stays.
-  await expect(async () => {
-    if (!await menu.isVisible()) await projectFilter(page).click();
-    await expect(search).toBeFocused({ timeout: 1000 });
-  }).toPass();
+  await projectFilter(page).click();
+  await expect(search).toBeFocused();
   expect(await menu.getByRole('menuitemradio').count()).toBeLessThanOrEqual(100);
   await search.fill('Fixture project 119');
+  // Loading the restored transcript and composer must preserve the sidebar search and its focus.
+  await page.evaluate(() => (window as any).__releaseFilterHistory());
+  await expect(page.locator('.markdown pre code')).toContainText('createSearchIndex');
+  await expect(prompt(page)).toBeEnabled();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('Fixture project 119');
   await expect(menu.getByRole('menuitemradio')).toHaveCount(1);
   await expect(menu.getByRole('menuitemradio', { name: 'Fixture project 119', exact: true })).toBeVisible();
   await search.press('Enter');
@@ -1193,7 +1235,7 @@ test('finds and selects projects beyond the first hundred filter options', async
 test('menus open with a brief settle, close at once and stay usable', async ({ page }) => {
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await expect(menu).toHaveAttribute('data-popover-state', 'open');
   // Any entrance is short and never blocks input: the search takes focus right away.
   expect(await menu.evaluate(element => Math.max(0, ...element.getAnimations().map(animation => Number(animation.effect?.getComputedTiming().endTime ?? 0))))).toBeLessThan(300);
@@ -1213,7 +1255,7 @@ test('rapidly reopens menus without leaving interactive or retained closing pane
   for (let i = 0; i < 5; i++) {
     await trigger.click();
     await expect(menu).toHaveCount(1);
-    await expect(menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true })).toBeFocused();
+    await expect(menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(menu).toHaveCount(0);
     await expect(trigger).toBeFocused();
@@ -1349,12 +1391,16 @@ test('keeps the saved approval behaviour and draft when saving a different mode 
   await trigger.click();
   const menu = page.getByRole('dialog', { name: 'Permissions', exact: true });
   await menu.getByRole('menuitemradio', { name: 'Full access', exact: true }).click();
-  await expect(page.getByText('Approval preference could not be saved.', { exact: true })).toBeVisible();
+  await expect(menu.getByRole('alert')).toHaveText('Approval preference could not be saved.');
+  const standard = menu.getByRole('menuitemradio', { name: 'Standard', exact: true });
+  await expect(standard).toHaveAttribute('aria-checked', 'true');
   await expect(trigger).toHaveText('Standard');
   await expect.poll(() => savedPermission(page)).toBe('ask');
   await expect(prompt(page)).toHaveValue('Preserve the draft when permissions cannot be saved');
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
   await trigger.click();
-  await expect(menu.getByRole('menuitemradio', { name: 'Standard', exact: true })).toHaveAttribute('aria-checked', 'true');
+  await expect(standard).toHaveAttribute('aria-checked', 'true');
 });
 
 test('starts new tasks with Full access and preserves deliberate permissions across harness changes', async ({ page }) => {
@@ -1377,7 +1423,7 @@ test('starts new tasks with Full access and preserves deliberate permissions acr
     }
     await modelTrigger(page).click();
     await modelPicker(page).getByRole('tab', { name: selection.provider, exact: true }).click();
-    await modelPicker(page).getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('approval-preserved-model');
+    await modelPicker(page).getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('approval-preserved-model');
     await modelPicker(page).getByRole('option', { name: `Use "approval-preserved-model" with ${selection.provider}`, exact: true }).click();
     await expect.poll(() => savedSelection(page)).toEqual({ provider: selection.id, model: 'approval-preserved-model' });
     await expect(trigger).toHaveText(selection.label);
@@ -1421,7 +1467,7 @@ test('chooses the default agent inside Settings without closing the Settings pag
   await trigger.click();
   await expect(menu.getByRole('menuitemradio', { name: 'Claude Code', exact: true })).toBeFocused();
   await page.keyboard.press('End');
-  await expect(menu.getByRole('menuitemradio', { name: 'Hermes Agent', exact: true })).toBeFocused();
+  await expect(menu.getByRole('menuitemradio').last()).toBeFocused();
   await page.keyboard.press('Home');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
@@ -1451,13 +1497,18 @@ test('keeps the Settings agent menu clickable at the minimum desktop window size
   await expect(menu.getByRole('menuitemradio', { name: 'Claude Code', exact: true })).toBeFocused();
   await page.screenshot({ path: '/private/tmp/pandacode-settings-menu-narrow.png', animations: 'disabled' });
   // The list scrolls at this height; every agent must be reachable once scrolled to.
+  const providers = await page.evaluate(async () => {
+    const { invoke } = await import((window as any).__pandacodePreviewUrl);
+    return (await invoke('list_providers', {})).map((provider: { name: string }) => provider.name);
+  });
   const hitTargets = await menu.getByRole('menuitemradio').evaluateAll(elements => elements.map(element => {
     element.scrollIntoView({ block: 'nearest' });
     const rect = element.getBoundingClientRect();
-    return { inViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+    return { name: element.getAttribute('aria-label'),
+      inViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
       reachable: element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)) };
   }));
-  expect(hitTargets).toHaveLength(19);
+  expect(hitTargets.map(target => target.name)).toEqual(providers);
   expect(hitTargets.every(target => target.inViewport && target.reachable)).toBe(true);
   await menu.getByRole('menuitemradio', { name: 'Kimi Code', exact: true }).click();
   await expect(settings.getByRole('button', { name: 'Default agent for new tasks', exact: true })).toHaveText('Kimi Code');
@@ -1543,7 +1594,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   await prompt(page).fill('Keep my draft as the system appearance changes');
   await page.getByRole('button', { name: /^Model: / }).click();
   const menu = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  const search = menu.getByRole('combobox', { name: 'Search harnesses and models', exact: true });
+  const search = menu.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   await search.fill('opus');
   await page.evaluate(async () => {
     const { initializeNativeAppearance } = await import('/src/appearance.ts');
@@ -1594,7 +1645,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: true });
   expect((await calls()).length).toBe(gatedCallCount);
   await page.evaluate(() => (window as any).__pandacodeAppearance.pending.shift().reply({ platform: 'macos', material: 'liquidGlass' }));
-  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true, solidSurfaces: false }]);
+  await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.pending.map((request: any) => request.preferences))).toEqual([{ reducedTransparency: false, increasedContrast: true, darkMode: true, solidSurfaces: false, translucent: false }]);
   expect((await calls()).length).toBe(gatedCallCount + 1);
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'solid');
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.materials)).not.toContain('liquidGlass');
@@ -1611,7 +1662,7 @@ test('coalesces appearance preferences without restoring stale glass or losing t
   ] });
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeAppearance.observed)).toEqual({ reducedTransparency: false, increasedContrast: false });
   await expect(page.locator('html')).toHaveAttribute('data-native-material', 'vibrancy');
-  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true, solidSurfaces: false });
+  expect((await calls()).at(-1)).toEqual({ reducedTransparency: false, increasedContrast: false, darkMode: true, solidSurfaces: false, translucent: false });
   expect(await page.evaluate(() => (window as any).__pandacodeAppearance.maxActive)).toBe(1);
   await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
   await expect(prompt(page)).toHaveValue('Keep my draft as the system appearance changes');
@@ -1680,7 +1731,7 @@ test('coalesces live tool updates while preserving expansion and saves their det
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = await draftTaskId(page);
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Show the preview test command and its result');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   // The async preview bridge may start after click resolves. Wait for its tool
@@ -1824,7 +1875,7 @@ test('caps long live tool activity without dropping the output being read', asyn
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = await draftTaskId(page);
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Keep the first result readable throughout a long run');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect.poll(() => page.evaluate(async sessionId => {
@@ -1894,7 +1945,7 @@ test('collapses turn activity into one compact row while keeping the final answe
   const turn = page.locator('details.turn-activity');
   await expect(turn).toHaveCount(1);
   await expect(turn).not.toHaveAttribute('open', '');
-  // The card's header reads as the steps' summary; the time stands on its right (turn-card.spec.ts).
+  // The card's header reads as the steps' summary; the time stands on its right (turn-card/saved.spec.ts).
   await expect(turn.locator('.turn-activity-label')).toHaveText('Read 1 file and ran 1 command');
   await expect(turn.locator('.turn-card-time')).toHaveText('2m 30s');
   await expect(turn.locator('.turn-activity-body')).toBeHidden();
@@ -2132,7 +2183,7 @@ async function startControlledStatusStream(page: Page, withoutContextMetadata = 
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = (await prompt(page).getAttribute('data-session-id'))!;
+  const sessionId = await draftTaskId(page, true);
   await prompt(page).fill('Show the actual provider activity as it arrives');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).__pandacodeControlledStatusReady)).toBe(true);
@@ -2151,7 +2202,7 @@ async function emitStatusEvents(page: Page, sessionId: string, events: Array<Rec
   await page.clock.runFor(20);
 }
 
-/** /status names what the harness reported; the prompt box no longer shows it. */
+/** /status also names what the harness reported, with the full token count. */
 async function statusText(page: Page): Promise<string> {
   await prompt(page).fill('/status '); // The space leaves the command menu closed, so Enter sends.
   await page.keyboard.press('Enter');
@@ -2167,6 +2218,29 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#composer').getByRole('meter')).toHaveCount(0);
   await expect(modelTrigger(page)).toBeDisabled();
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
+  const counter = page.locator('#composer-context-usage');
+  // A ring, not text: the short reading is its name, the exact numbers its shared tip on hover and keyboard focus.
+  const ring = counter.getByRole('img', { name: 'Context usage: 24K / 200K context', exact: true });
+  await expect(ring).toBeVisible();
+  await expect(ring).toHaveAttribute('tabindex', '0');
+  await expect(ring).not.toHaveAttribute('title');
+  await expect(ring.locator('.context-ring-fill')).toHaveAttribute('stroke-dashoffset', '88');
+  await expect(ring).not.toHaveAttribute('data-state-tone');
+  await expect(counter.getByRole('status')).toHaveText(/24,000 of 200,000 context tokens/);
+  await ring.hover();
+  await expect(page.getByRole('tooltip')).toHaveText(/24,000 of 200,000 context tokens \(12%\)/);
+  await page.mouse.move(0, 0);
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+  // Keyboard focus (the shared tip shows on focus only in keyboard modality).
+  await page.keyboard.press('Shift');
+  await ring.focus();
+  await expect(page.getByRole('tooltip')).toHaveText(/24,000 of 200,000 context tokens/);
+  await prompt(page).focus();
+  // Nearly full: the warn, then danger tone.
+  await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 160000, contextWindow: 200000 } }]);
+  await expect(counter.locator('.context-ring')).toHaveAttribute('data-state-tone', 'warn');
+  await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: 200000 } }]);
+  await expect(counter.locator('.context-ring')).not.toHaveAttribute('data-state-tone');
   await emitStatusEvents(page, sessionId, [
     { kind: 'usage', text: '', data: { usedTokens: -10, contextWindow: 200000 } },
     { kind: 'usage', text: '', data: { usedTokens: 'fake', contextWindow: 200000 } },
@@ -2177,6 +2251,7 @@ test('keeps reported context usage for /status and late usage from creating a ph
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 25000, contextWindow: 200000 } }]);
   await emitStatusEvents(page, 'unknown-usage-task', [{ kind: 'usage', text: '', data: { usedTokens: 100000, contextWindow: 200000 } }]);
+  await expect(counter.getByRole('img')).toHaveAttribute('aria-label', 'Context usage: 25K / 200K context');
   expect(await statusText(page)).toMatch(/25,000.*200,000/);
   await expect(page.locator('#stream-region .turn-activity')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toHaveCount(0);
@@ -2189,6 +2264,10 @@ test('reports a token count in /status without inventing an unavailable context 
   await expect(prompt(page)).toBeEnabled();
   // After the stop: the preview's session list carries no usage, so a report from before it is refreshed away.
   await emitStatusEvents(page, sessionId, [{ kind: 'usage', text: '', data: { usedTokens: 24000, contextWindow: null } }]);
+  await expect(page.locator('#composer-context-usage').getByRole('img')).toHaveAttribute('aria-label', 'Context usage: 24K tokens in context');
+  // No window reported: the ring shows its track alone.
+  await expect(page.locator('#composer-context-usage .context-ring-fill')).toHaveAttribute('stroke-dashoffset', '100');
+  await expect(page.locator('#composer-context-usage').getByRole('status')).toHaveText(/24,000 context tokens.*capacity is unavailable/);
   const text = await statusText(page);
   expect(text).toContain('24,000');
   expect(text).not.toContain('%');
@@ -2310,7 +2389,15 @@ test('a very long command keeps the approval bar within its width', async ({ pag
   await expect(page.locator('.approval-bar')).toBeVisible();
   await expectApprovalInBounds(page);
   await emitStatusEvents(page, sessionId, [{ kind: 'approval', requestId: 'long-2', text: long }]);
-  await page.locator('.approval-bar').getByRole('button', { name: /2 approvals needed/ }).click();
+  const group = page.locator('.approval-bar').getByRole('button', { name: /2 approvals needed/ });
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.approval-row')).toHaveCount(2);
+  await expectApprovalInBounds(page);
+  await group.click();
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.approval-row')).toHaveCount(0);
+  await group.click();
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('.approval-row')).toHaveCount(2);
   await expectApprovalInBounds(page);
 });
@@ -2354,9 +2441,15 @@ test('approvals wait in one slim bar above the prompt and its context bar, one l
   await bar.locator('.approval-summary').click();
   await expect(bar.locator('.approval-full')).toContainText('in the project folder');
   await emitStatusEvents(page, sessionId, [{ kind: 'approval', requestId: 'two', text: 'Write src/main.ts' }]);
+  const group = bar.getByRole('button', { name: /2 approvals needed/ });
   await expect(bar.locator('.approval-group')).toContainText('2 approvals needed');
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
+  await expect(bar.locator('.approval-row')).toHaveCount(2);
+  await group.click();
+  await expect(group).toHaveAttribute('aria-expanded', 'false');
   await expect(bar.locator('.approval-row')).toHaveCount(0);
-  await bar.getByRole('button', { name: /2 approvals needed/ }).click();
+  await group.click();
+  await expect(group).toHaveAttribute('aria-expanded', 'true');
   await expect(bar.locator('.approval-row')).toHaveCount(2);
   expect((await lineHeights()).every(height => height <= 36)).toBe(true);
   await bar.locator('[data-approval="two"]').getByRole('button', { name: 'Deny', exact: true }).click();
@@ -2427,7 +2520,7 @@ test('a rejected first prompt leaves the new task unlisted and restores its text
   await page.reload();
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const sessionId = (await prompt(page).getAttribute('data-session-id'))!;
+  const sessionId = await draftTaskId(page);
   await prompt(page).fill('Preserve this rejected prompt');
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   await expect(taskRow(page, sessionId, 'active')).toBeVisible();
@@ -2473,7 +2566,7 @@ test('lists pending tasks of every project in Finished, which folds and stays fo
   const tasks = page.getByRole('region', { name: 'Finished tasks', exact: true });
   await expect(tasks.locator('.task-title')).toHaveText(['Make search feel instant', 'Refine the navigation', 'Add keyboard shortcuts', 'Explore the project']);
   await expect(activeRows(page).locator('.task-title')).toHaveText(['Make search feel instant']);
-  // The row names its project, visibly once the sidebar is wide enough and always for assistive technology.
+  // The project name stays available even when a narrow sidebar hides its tile.
   await expect(taskRow(page, 'session-4').locator('.task-project')).toHaveText('pandacode');
   const toggle = tasks.getByRole('button', { name: /^Finished/ });
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
@@ -2518,7 +2611,7 @@ test('renaming and changing a model do not make an old response active', async (
   await page.getByRole('button', { name: /^Model: / }).click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await picker.getByRole('tab', { name: 'Codex', exact: true }).click();
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('review-old-response');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('review-old-response');
   await picker.getByRole('option', { name: 'Use "review-old-response" with Codex', exact: true }).click();
   await expect(picker).not.toBeVisible();
   await expect(page.getByRole('button', { name: /^Model: / })).toHaveText('review-old-response');
@@ -2527,6 +2620,13 @@ test('renaming and changing a model do not make an old response active', async (
 });
 
 test('keeps an observed streaming response active when metadata reloads before persistence', async ({ page }) => {
+  // `__holdPreviewStream` keeps the preview's reply running while the paused clock is advanced below.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    const marker = /const next = output\.slice\(cursor, cursor \+ 13\);/;
+    expect(source).toMatch(marker);
+    await route.fulfill({ response, body: previewBody(source.replace(marker, 'if (window.__holdPreviewStream) { timers.set(s.id, window.setTimeout(tick, 24)); return; } $&')) });
+  });
   await page.clock.install();
   await page.reload();
   await page.locator('.new-task-button').click();
@@ -2535,6 +2635,7 @@ test('keeps an observed streaming response active when metadata reloads before p
   await page.getByRole('button', { name: 'Send message', exact: true }).click();
   // Assert the first chunk; the short preview can finish between phrase-length polls.
   await expect(page.locator('.streaming-content')).toContainText('This is');
+  await page.evaluate(() => { (window as any).__holdPreviewStream = true; });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
   await expect(page.locator('#navigation .task-item.selected[data-activity="active"]')).toBeVisible();
@@ -2559,6 +2660,9 @@ test('keeps an observed streaming response active when metadata reloads before p
   await dialog.getByRole('textbox', { name: 'Task name', exact: true }).fill('Renamed while streaming');
   await dialog.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(dialog).not.toBeVisible();
+  // Typing the name holds sidebar redraws for a quiet moment (stream-priority), which the paused clock only gives when
+  // advanced; the reply is held, so it is still streaming.
+  await page.clock.runFor(600);
   await expect(page.locator('#navigation .task-item.selected[data-activity="active"] .task-title')).toHaveText('Renamed while streaming');
   await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
 });
@@ -2635,7 +2739,7 @@ test('a new task is listed after its first prompt and an untouched one is discar
   const before = await listed();
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
-  const draftId = await prompt(page).getAttribute('data-session-id');
+  const draftId = await draftTaskId(page);
   expect(draftId).toBeTruthy();
   expect(await listed()).toEqual(before);
   await expect(page.locator(`#navigation .task-item[data-id="${draftId}"]`)).toHaveCount(0);
@@ -2647,7 +2751,7 @@ test('a new task is listed after its first prompt and an untouched one is discar
   await page.locator('.new-task-button').click();
   await expect(newTaskHeading(page)).toBeVisible();
   await expect(prompt(page)).not.toHaveAttribute('data-session-id', 'session-2');
-  const typedId = await prompt(page).getAttribute('data-session-id');
+  const typedId = await draftTaskId(page);
   await prompt(page).fill('Keep this idea');
   await page.locator('.task-item[data-id="session-2"]').click();
   await expect(page.locator(`#navigation .task-item[data-id="${typedId}"]`)).toHaveCount(0);
@@ -2712,7 +2816,7 @@ test('changes the empty task project while keeping its draft, harness, model, an
   await page.getByRole('button', { name: /^Model: / }).click();
   const modelPicker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await modelPicker.getByRole('tab', { name: 'Kimi Code', exact: true }).click();
-  await modelPicker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('project-switch-model');
+  await modelPicker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('project-switch-model');
   await modelPicker.getByRole('option', { name: 'Use \"project-switch-model" with Kimi Code', exact: true }).click();
   await expect.poll(() => savedSelection(page)).toEqual({ provider: 'kimi', model: 'project-switch-model' });
   await expect(page.getByRole('complementary', { name: 'Project inspector' })).toBeVisible();
@@ -2902,7 +3006,6 @@ for (const delayedCommand of ['add_project', 'list_projects']) {
 for (const config of [
   { module: 'model-picker', trigger: /^Model: / as string | RegExp, dialog: 'Harness and model' },
   { module: 'project-picker', trigger: 'Change task project', dialog: 'Choose project' },
-  { module: 'choice-menu', trigger: 'Filter projects', dialog: 'Filter projects' },
 ]) {
   for (const dismissal of ['Escape', 'outside pointer', 'same trigger']) {
     test(`dismisses the pending ${config.module} import with ${dismissal} without stealing focus`, async ({ page }) => {
@@ -2944,6 +3047,23 @@ for (const config of [
   }
 }
 
+for (const dismissal of ['Escape', 'outside pointer', 'same trigger']) {
+  test(`dismisses the project filter with ${dismissal} without stealing focus`, async ({ page }) => {
+    const trigger = projectFilter(page);
+    const menu = page.getByRole('dialog', { name: 'Filter projects', exact: true });
+    const search = menu.getByRole('searchbox', { name: 'Search projects', exact: true });
+    await trigger.click();
+    await expect(search).toBeFocused();
+    if (dismissal === 'outside pointer') await prompt(page).click();
+    else if (dismissal === 'same trigger') await trigger.click();
+    else await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await expect(dismissal === 'outside pointer' ? prompt(page) : trigger).toBeFocused();
+    await trigger.click();
+    await expect(search).toBeFocused();
+  });
+}
+
 test('restores the last active project and creates new conversations there', async ({ page }) => {
   await chooseProjectFilter(page, 'pandacode');
   await expect(page.locator('.task-item.selected .task-title')).toHaveText('Explore the project');
@@ -2967,7 +3087,7 @@ test('chooses a harness and custom model inline without losing the draft, stream
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   await expect(picker).toBeVisible();
   await picker.getByRole('tab', { name: 'Kimi Code', exact: true }).click();
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('kimi-test-model');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('kimi-test-model');
   await picker.getByRole('option', { name: 'Use "kimi-test-model" with Kimi Code', exact: true }).click();
   await expect(picker).not.toBeVisible();
   await expect(page.locator('#composer .provider-logo[data-provider="kimi"]')).toBeVisible();
@@ -3011,8 +3131,8 @@ test('retains a completed conversation and model when switching fixture tasks', 
   await prompt(page).fill('Remember this completed preview message');
   await page.getByRole('button', { name: /^Model: / }).click();
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).fill('review-model');
-  await picker.getByRole('combobox', { name: 'Search harnesses and models', exact: true }).press('Enter');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('review-model');
+  await picker.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).press('Enter');
   await expect(picker).not.toBeVisible();
   await expect(prompt(page)).toBeFocused();
   await expect(page.getByRole('button', { name: /^Model: / })).toHaveText('review-model');
@@ -3460,6 +3580,9 @@ test('the toast sits in the bottom-right corner and wraps long text', async ({ p
   // Through the real notify path (a bot notice), so the toast has its text, live region and close button.
   await page.evaluate(text => (window as any).__previewEmit('bot-notification', { botId: 'b', text }), text);
   await expect(toast.locator('.toast-text')).toHaveText(text);
+  // The toast arrives with a short spring (a scale from just under 1, anchored bottom right, src/motion.ts): measure where
+  // it lands, not a frame of its entrance, which reads a few pixels low and left.
+  await toast.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished.catch(() => undefined))));
   const box = (await toast.boundingBox())!, viewport = page.viewportSize()!;
   expect(box.width).toBeLessThanOrEqual(361);
   expect(viewport.width - (box.x + box.width)).toBeLessThan(40);
@@ -3724,6 +3847,13 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
     expect(now.overflow, `${label}: a scrollbar exactly when the text is taller than the box`).toBe(now.natural > now.cap + 1 ? 'auto' : 'hidden');
     return now;
   };
+  // The observer re-fits after the paint that follows the width change, so the box may be a frame behind the read; a
+  // stale fit never settles, and that is what fails.
+  const settled = async (label: string) => {
+    let now = await fit();
+    await expect(async () => { now = await fits(label); }).toPass({ timeout: 2000 });
+    return now;
+  };
   const wide = await fits('wide');
   // The precondition that makes a stale fit observable instead of merely scrolled: at this width the draft is under the
   // cap, so the height it was fitted to is the text's own. Derived from the measurement — a wider font or UI scale makes
@@ -3737,7 +3867,7 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
   await page.setViewportSize({ width: 1340, height: 900 });
   await expect.poll(async () => (await fit()).width, { message: 'the composer narrowed' }).toBeLessThan(wide.width - 20);
   await expect.poll(async () => (await fit()).natural, { message: 'the same draft re-wrapped' }).toBeGreaterThan(wide.natural);
-  const narrow = await fits('narrow');
+  const narrow = await settled('narrow');
   expect(narrow.natural, `the re-wrapped draft needs more than the fit at ${wide.width}px had (${wide.height}px)`).toBeGreaterThan(wide.height + 1);
   expect(narrow.width).toBeLessThan(wide.width - 20);
   // Narrower than the cap: the box stops at the cap and the text scrolls, never clipped in a box that would not grow. The
@@ -3748,7 +3878,7 @@ test('a draft re-wraps when the pane narrows, so the prompt never clips it', asy
     await page.setViewportSize({ width, height: 900 });
     await expect.poll(async () => (await fit()).width, { message: `the composer narrowed to ${width}px` }).toBeLessThan(tight.width - 20);
     await expect.poll(async () => (await fit()).natural, { message: `the draft re-wrapped at ${width}px` }).toBeGreaterThan(tight.natural);
-    tight = await fits(`tight at ${width}px`);
+    tight = await settled(`tight at ${width}px`);
   }
   expect(tight.natural, `the draft is taller than the ${tight.cap}px cap`).toBeGreaterThan(tight.cap + 1);
   expect(tight.height, `the box stops at the ${tight.cap}px cap (inline ${tight.inline})`).toBe(tight.cap);

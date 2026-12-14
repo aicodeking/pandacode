@@ -12,7 +12,7 @@ let previewPreferences = initial;
 try { previewPreferences = JSON.parse(localStorage.getItem('pandacode.overlay-preview') || 'null') || initial; } catch { /* Preview storage is optional. */ }
 function effectiveContext(): LaunchContext { return {...previewPreferences.context,...previewPreferences.modelSelection,mode:previewPreferences.context.mode ?? 'full'}; }
 // Preview fixtures only. Native catalogs come from the installed harnesses.
-const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
+const previewCatalogs: Record<Exclude<ProviderId, 'local'>, ProviderModel[]> = {
   kilo:[{id:'kilo/anthropic/claude-sonnet-4.6',name:'Kilo Gateway/Anthropic: Claude Sonnet 4.6',description:'Sample Kilo model.'}],
   goose:[{id:'anthropic/claude-sonnet-4',name:'Claude Sonnet 4',description:'Sample Goose model.'}],
   qwen:[{id:'qwen3.7-max(openai)',name:'qwen3.7-max(openai)',description:'Sample Qwen Code model.'}],
@@ -40,7 +40,7 @@ const previewCatalogs: Record<ProviderId, ProviderModel[]> = {
   cursor:[{id:'composer-2.5',name:'Composer 2.5',description:'Sample Cursor model.'}],
   vibe:[{id:'default',name:'Default',description:'Use the model configured in Mistral Vibe.'}],
 };
-const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',letta:'Letta Code',qwen:'Qwen Code',goose:'Goose',fx:'fx',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI',vibe:'Mistral Vibe'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id === 'vibe' ? 'vibe-acp' : id}`,version:'Sample provider',models:[]}));
+const previewProviders: Provider[] = (Object.entries({codex:'Codex',claude:'Claude Code',kimi:'Kimi Code',opencode:'OpenCode',glm:'GLM Coding Plan',antigravity:'Antigravity',grok:'Grok Build',mimo:'MiMo Token Plan',alibaba:'Alibaba Token Plan',pi:'Pi',deepseek:'DeepSeek',commandcode:'Command Code',cline:'Cline',kilo:'Kilo Code',letta:'Letta Code',qwen:'Qwen Code',goose:'Goose',fx:'fx',omp:'Oh My Pi','github-copilot':'GitHub Copilot CLI',muse:'Muse Code',devin:'Devin CLI',zcode:'ZCode',hermes:'Hermes Agent',cursor:'Cursor CLI',vibe:'Mistral Vibe',local:'Local Models'}) as [ProviderId,string][]).map(([id,name]) => ({id,name,installed:id !== 'antigravity',path:id === 'antigravity' || id === 'local' ? null : `/sample/bin/${id === 'github-copilot' ? 'copilot' : id === 'commandcode' ? 'command-code' : id === 'vibe' ? 'vibe-acp' : id}`,version:'Sample provider',models:[]}));
 const tasks: OverlayTask[] = [
   {id:'preview-active', sessionId:'preview-active', kind:'task', title:'Polish the new onboarding', projectId:'preview-project', projectName:'PandaCode', provider:'codex', status:'running', updatedAt:Date.now()},
   {id:'preview-approval', sessionId:'preview-approval', kind:'task', title:'Build a responsive gallery', projectId:'preview-project', projectName:'PandaCode', provider:'claude', status:'waiting', updatedAt:Date.now()},
@@ -80,7 +80,11 @@ export async function overlayCall<T>(command: string, args: Record<string, unkno
   }
   if (command === 'overlay_sync_context') { previewPreferences.context = args.context as LaunchContext; save(); return undefined as T; }
   if (command === 'list_providers') return structuredClone(previewProviders) as T;
-  if (command === 'list_provider_models') return structuredClone(args.provider === 'opencode' ? (await import('./preview-opencode')).previewOpenCodeChoices() : previewCatalogs[args.provider as ProviderId] || []) as T;
+  if (command === 'list_provider_models') {
+    if (args.provider === 'local') return (await import('./preview-local-models')).previewLocalProviderModels() as T;
+    if (args.provider === 'opencode') return (await import('./preview-opencode')).previewOpenCodeChoices() as T;
+    return structuredClone(previewCatalogs[args.provider as keyof typeof previewCatalogs] ?? []) as T;
+  }
   if (command === 'overlay_select_model') {
     if (!previewProviders.some(provider => provider.id === args.provider) || typeof args.model !== 'string' || !args.model.trim() || args.model.length > 256) throw new Error('Invalid harness or model.');
     previewPreferences.modelSelection = {provider:String(args.provider),model:args.model,reasoningEffort:args.reasoningEffort as string | null ?? null};

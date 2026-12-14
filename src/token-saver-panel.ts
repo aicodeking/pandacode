@@ -20,6 +20,8 @@ export type TokenSaverHost = {
   contextUsage?(sessionId: string): { usedTokens: number; contextWindow?: number | null } | null;
   /** The thread's provider and model, for a pack that depends on the model. */
   sessionModel?(sessionId: string): { provider: string; model: string } | null;
+  /** Models of eligible workers in this thread, for packs they can use. */
+  workerModels?(sessionId: string): { provider: string; model: string }[];
 };
 
 /** Rough age for a measured-usage line: one precision step is enough. */
@@ -46,7 +48,7 @@ export function createTokenSaver(host: TokenSaverHost) {
   let measured: TaskTokenUsage | null | undefined;
   let measuredToken = 0;
 
-  const available = (sessionId: string): PackContext => ({ level: threadSaver(sessionId).level, tools, model: host.sessionModel?.(sessionId) ?? null, prefs: savedPrefs() });
+  const available = (sessionId: string): PackContext => ({ level: threadSaver(sessionId).level, tools, model: host.sessionModel?.(sessionId) ?? null, workerModels: host.workerModels?.(sessionId) ?? null, prefs: savedPrefs() });
   function loadTools(force = false): Promise<void> {
     if (!loading || force) loading = host.call<Tools>('token_saver_tools').then(value => { tools = value; }).catch(() => { /* Optional tools stay off. */ });
     return loading;

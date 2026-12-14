@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advertisedModelsOnly, modelEndpointLabels } from '../src/model-catalog.ts';
+import { advertisedModelsOnly, contextFill, modelEndpointLabels, modelLimits, tokenCount } from '../src/model-catalog.ts';
 import { approvalMode, approvalModes } from '../src/approval-modes.ts';
 
 test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and Devin', () => {
@@ -9,6 +9,14 @@ test('advertisedModelsOnly restricts Antigravity along with GitHub Copilot and D
   assert.equal(advertisedModelsOnly('devin'), true);
   assert.equal(advertisedModelsOnly('claude'), false);
   assert.equal(advertisedModelsOnly('codex'), false);
+});
+
+test('modelLimits reads the reported context and output limits, and omits the ones missing', () => {
+  assert.equal(modelLimits({ contextWindow: 200000, maxOutputTokens: 131072 }), `${tokenCount(200000)} ctx · ${tokenCount(131072)} out`);
+  assert.equal(modelLimits({ contextWindow: 1000000 }), '1M ctx');
+  assert.equal(modelLimits({ maxOutputTokens: 64000 }), '64K out');
+  assert.equal(modelLimits({}), '');
+  assert.equal(modelLimits({ contextWindow: null, maxOutputTokens: null }), '');
 });
 
 test('approvalModes describes Antigravity native ACP modes instead of generic fallbacks', () => {
@@ -35,7 +43,7 @@ test('approvalModes describes Antigravity native ACP modes instead of generic fa
   }
 });
 
-test('OpenCode endpoint labels keep known names, literal prefixes and collision IDs', () => {
+test('OpenCode endpoint labels cover Native, Go, Zen and BYOK prefixes with collision IDs', () => {
   const models = [
     { id: 'opencode-go/argon', name: 'Argon' },
     { id: 'opencode/argon', name: 'Argon' },
@@ -51,6 +59,7 @@ test('OpenCode endpoint labels keep known names, literal prefixes and collision 
     ['opencode-zen/other', 'OpenCode Zen · opencode-zen/other'],
     ['zen/other', 'OpenCode Zen · zen/other'],
     ['Custom-Endpoint/argon/v2', 'Custom-Endpoint'],
+    ['unqualified', 'Native'],
   ]);
   assert.deepEqual([...modelEndpointLabels('codex', models)], []);
 });
@@ -65,4 +74,14 @@ test('Vibe approval modes map advertised policies without enabling unverified Pl
   const plan = approvalModes('vibe', 'plan').find(mode => mode.id === 'plan');
   assert.equal(plan.disabled, true);
   assert.match(plan.description, /does not advertise a verified read-only policy/i);
+});
+
+test('contextFill clamps the used share and tones the ring only when nearly full', () => {
+  assert.deepEqual(contextFill(null), { ratio: null, tone: null });
+  assert.deepEqual(contextFill({ usedTokens: 5000, contextWindow: null }), { ratio: null, tone: null });
+  assert.deepEqual(contextFill({ usedTokens: 24000, contextWindow: 200000 }), { ratio: 0.12, tone: null });
+  assert.equal(contextFill({ usedTokens: 149999, contextWindow: 200000 }).tone, null);
+  assert.equal(contextFill({ usedTokens: 150000, contextWindow: 200000 }).tone, 'warn');
+  assert.equal(contextFill({ usedTokens: 180000, contextWindow: 200000 }).tone, 'danger');
+  assert.deepEqual(contextFill({ usedTokens: 250000, contextWindow: 200000 }), { ratio: 1, tone: 'danger' });
 });

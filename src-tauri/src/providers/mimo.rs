@@ -121,6 +121,8 @@ pub(super) fn models() -> Vec<ModelInfo> {
     ]
     .into_iter()
     .map(|(id, name, description)| ModelInfo {
+        local: None,
+        max_output_tokens: None,
         speed_tiers: Vec::new(),
         id: id.into(),
         name: name.into(),

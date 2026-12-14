@@ -6,7 +6,7 @@ import { pageZoom } from './ui-size';
 import type { BrowserAttachment, BrowserBounds, BrowserElement, BrowserScreenshot, BrowserStatus, LocalServer } from './types';
 
 export interface BrowserPanel { close(): Promise<void>; refresh(): void; navigate(url: string): Promise<BrowserStatus>; watchJev(runId: string): Promise<void>; }
-type Options = { task(): string | undefined; session(): string | undefined; navigated?(url: string): void; attach(taskId: string, attachment: BrowserAttachment): void; close(): void; test?(url?: string, anchor?: HTMLElement): void; };
+type Options = { taskId?: string; task(): string | undefined; navigated?(url: string): void; attach(taskId: string, attachment: BrowserAttachment): void; close(): void; test?(url?: string, anchor?: HTMLElement): void; };
 // Tauri 2 packs a Linux child webview into the window's GtkBox below the app
 // instead of placing it at the given bounds (set_bounds is a no-op there), so
 // the guest lands in a bottom pane and window resizes fight over the split.
@@ -37,6 +37,7 @@ export function normalizeUrl(input: string): string {
 }
 
 export async function mountBrowser(host: HTMLElement, options: Options): Promise<BrowserPanel> {
+  const { taskId } = options;
   let disposed = false, status = emptyStatus(), home = true, busy = false, request = 0, frame = 0;
   let pickTask: string | undefined, servers: LocalServer[] = [], lastBounds = '';
   let watching = false, jevAvailable = false, live: JevLiveView | undefined;
@@ -130,7 +131,7 @@ export async function mountBrowser(host: HTMLElement, options: Options): Promise
     live?.leave();
     busy = true; tell(''); updateControls();
     try {
-      const next = await enqueue(() => guest<BrowserStatus>('browser_open', { url, bounds: bounds() }));
+      const next = await enqueue(() => guest<BrowserStatus>('browser_open', { url, bounds: bounds(), ...(taskId ? { taskId } : {}) }));
       if (disposed) return;
       status = next; home = false; pickTask = undefined; lastBounds = ''; options.navigated?.(status.url);
       address.blur();
@@ -156,7 +157,7 @@ export async function mountBrowser(host: HTMLElement, options: Options): Promise
     subscribe('browser-element', attachElement),
   ]);
   const liveHost = document.createElement('section'); viewport.append(liveHost);
-  live = await mountJevLive(liveHost, { session: options.session, returned() { button('watch-jev').focus({ preventScroll: true }); }, changed(next, available) {
+  live = await mountJevLive(liveHost, { session: () => taskId, returned() { button('watch-jev').focus({ preventScroll: true }); }, changed(next, available) {
     if (disposed) return;
     watching = next; jevAvailable = available;
     if (watching && status.picking) {

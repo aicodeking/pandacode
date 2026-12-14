@@ -117,8 +117,8 @@ html:not([data-theme="dark"]){
  * mid tone, so muted and faint text take a further step toward the text and still clear 4.5:1 on the
  * brightest dark scene and the darkest light one. Imported themes set theirs inline and keep them. */
 @media not (prefers-contrast:more){
-  :root:not([data-theme="dark"]):has(.workspace[data-wallpaper]){--muted:#4b4b47;--faint:#50504c}
-  :root[data-theme="dark"]:has(.workspace[data-wallpaper]){--muted:#b8b8b8;--faint:#b0b0b0;--ds-info:color-mix(in srgb,var(--info) 70%,white);--ds-danger:color-mix(in srgb,var(--danger) 65%,white);--ds-success:color-mix(in srgb,var(--success) 80%,white)}
+  :root[data-workspace-wallpaper]:not([data-theme="dark"]){--muted:#4b4b47;--faint:#50504c}
+  :root[data-workspace-wallpaper][data-theme="dark"]{--muted:#b8b8b8;--faint:#b0b0b0;--ds-info:color-mix(in srgb,var(--info) 70%,white);--ds-danger:color-mix(in srgb,var(--danger) 65%,white);--ds-success:color-mix(in srgb,var(--success) 80%,white)}
 }
 /* Dark: the reference's values on the #151515 page — outer card +2% text, inner +2.5% over it, hairlines
  * white 7% / 12%, a toggle track darker than its card, and shadows that darken the page below an edge. */
@@ -160,8 +160,8 @@ html[data-vsix]{--ds-raised:var(--raised);--ds-thumb:var(--raised);--ds-border:c
 html[data-vsix]{--ds-info:color-mix(in srgb,var(--info) 70%,var(--text))}
 /* State tones take the same kind of step: over a wallpaper's frost, and toward an imported theme's own text. */
 @media not (prefers-contrast:more){
-  :root[data-theme="dark"]:not([data-vsix]):has(.workspace[data-wallpaper]){--ds-tone-keep:70%;--ds-tone-toward:white}
-  :root:not([data-theme="dark"],[data-vsix]):has(.workspace[data-wallpaper]){--ds-tone-keep:90%}
+  :root[data-workspace-wallpaper][data-theme="dark"]:not([data-vsix]){--ds-tone-keep:70%;--ds-tone-toward:white}
+  :root[data-workspace-wallpaper]:not([data-theme="dark"],[data-vsix]){--ds-tone-keep:90%}
 }
 html[data-vsix]{--ds-tone-keep:62%;--ds-tone-fill-amount:8%}
 @media(prefers-reduced-transparency:reduce){
@@ -473,7 +473,7 @@ select:where(:not([multiple]):not([size]),:not([multiple])[size="1"]):dir(rtl){b
 :where(select),:where(dialog,.settings-content) :where(input:not([type=checkbox],[type=radio],[type=range],[type=color]),textarea){background-color:var(--ds-card-inner);box-shadow:inset 0 0 0 1px var(--ds-border)}
 /* A field framed by its wrapper: focus set by script (a panel opening, ⌘F) is a hairline; the wrapper's own --focus ring needs the keyboard. */
 html[data-theme]:not([data-keyboard-focus]) :is(#inspector .search-field,.browser-address,.btw-composer,.team-model-search,.import-search,dialog .command-search):focus-within,
-html[data-theme]:not([data-keyboard-focus]) .sidebar-search:has(:focus-visible){box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
+html[data-theme]:not([data-keyboard-focus]) .sidebar-search:has(>:focus-visible){box-shadow:inset 0 0 0 1px var(--ds-border-strong)}
 /* Zero-specificity hover, so fields a component frames itself (menu and search boxes) keep their own look. */
 :where(input:not([type=checkbox],[type=radio],[type=range]),select,textarea):hover{background-color:var(--ds-fill)}
 input[type=checkbox]:not([role=switch],[class*=switch]),input[type=radio]{accent-color:var(--ds-primary-bg)}
@@ -511,7 +511,7 @@ html[data-theme="dark"] .choice-menu-option[aria-checked="true"]>.icon:last-chil
 .toast.toast-dismissible{display:block;-webkit-line-clamp:none;right:var(--toast-right,max(16px,env(safe-area-inset-right)));bottom:max(16px,env(safe-area-inset-bottom),var(--toast-lift,0px));max-width:min(360px,var(--toast-max,calc(100vw - 32px)))}
 /* Settings covers the workspace and has controls down its right side: the notice steps aside
  * while it is open and is back as it was after (toast-clearance.ts). Not animated. */
-.workspace:has(>#settings-page:not([hidden]))~.toast.toast-dismissible{visibility:hidden}
+.workspace.settings-open~.toast.toast-dismissible{visibility:hidden}
 /* Too little room beside an inspector drawn over the pane (toast-clearance.ts): never over the drawer. */
 .toast.toast-dismissible[data-crowded]{visibility:hidden}
 /* The board's and GitHub's scrollers get room at their end while the notice sits over them. */

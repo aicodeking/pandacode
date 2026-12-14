@@ -827,15 +827,15 @@ const manualTimer = () => {
   };
 };
 
-test('with a write timer, the first change of a burst is written at once and the rest at most every DRAFT_WRITE_DELAY', async () => {
+test('with a write timer, every keystroke updates memory and each burst coalesces into one write per draft', async () => {
   const { DRAFT_WRITE_DELAY } = await import('../src/launch-restore.ts');
   const store = memory(), timer = manualTimer();
   const drafts = new PersistedDrafts(store, () => NOW, timer);
   drafts.set('a', 'h');
-  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'h', 'a crash right after the first keystroke loses nothing');
+  assert.equal(store.getItem(DRAFT_PREFIX + 'a'), null, 'the first keystroke waits for the timer too');
+  assert.equal(drafts.get('a'), 'h');
   assert.deepEqual(timer.delays, [DRAFT_WRITE_DELAY]);
   assert.equal(DRAFT_WRITE_DELAY, 300);
-  store.writes.length = 0;
   for (const text of ['ha', 'hal', 'half']) drafts.set('a', text);
   drafts.set('b', 'other thread');
   assert.deepEqual(store.writes, [], 'later keystrokes wait for the timer');
@@ -843,16 +843,47 @@ test('with a write timer, the first change of a burst is written at once and the
   timer.tick();
   assert.deepEqual(store.writes.sort(), [DRAFT_PREFIX + 'a', DRAFT_PREFIX + 'b'], 'one write per draft for the whole burst');
   assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'half');
-  // The window that wrote stays open one more delay; one that wrote nothing closes, and the next change is written at once.
+  assert.equal(timer.due.size, 0, 'a completed write does not schedule an idle timer');
   store.writes.length = 0;
   drafts.set('a', 'half a');
   assert.deepEqual(store.writes, []);
   timer.tick();
   assert.deepEqual(store.writes, [DRAFT_PREFIX + 'a']);
-  timer.tick();
-  assert.equal(timer.due.size, 0, 'an idle window closes');
   drafts.set('a', 'half a thought');
+  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'half a');
+  timer.tick();
   assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'half a thought');
+});
+
+test('a New task defers draft-key lookup and writes to the current project at handoff', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = new PersistedDrafts(store, () => NOW, timer);
+  let project = 'p', lookups = 0;
+  drafts.newTaskKey = id => {
+    lookups++;
+    return id === 'n1' ? NEW_TASK_DRAFT + project : undefined;
+  };
+  drafts.set('n1', 'h');
+  drafts.set('n1', 'handoff');
+  assert.equal(drafts.get('n1'), 'handoff');
+  assert.equal(lookups, 0, 'input never consults the task list for the storage key');
+  assert.deepEqual([...store.data.keys()], []);
+  project = 'q';
+  drafts.flush();
+  assert.equal(timer.due.size, 0);
+  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'new:q')).text, 'handoff');
+  assert.equal(store.getItem(DRAFT_PREFIX + 'new:p'), null);
+});
+
+test('coalesced New tasks in the same project leave the latest edit under the project key', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+  drafts.set('n1', 'first');
+  drafts.set('n2', 'second');
+  drafts.set('n1', 'last');
+  drafts.flush();
+  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'new:p')).text, 'last');
+  assert.equal(drafts.get('n2'), 'second');
 });
 
 test('flush writes waiting drafts at once; removing a draft is never delayed and drops its waiting write', () => {
@@ -867,7 +898,9 @@ test('flush writes waiting drafts at once; removing a draft is never delayed and
   assert.equal(store.getItem(DRAFT_PREFIX + 'a'), null, 'sent: removed at once');
   timer.tick();
   assert.equal(store.getItem(DRAFT_PREFIX + 'a'), null, 'and its waiting write does not bring it back');
-  drafts.set('b', 'x'); drafts.set('b', 'xy'); drafts.set('b', '   ');
+  drafts.set('b', 'x');
+  drafts.flush();
+  drafts.set('b', 'xy'); drafts.set('b', '   ');
   assert.equal(store.getItem(DRAFT_PREFIX + 'b'), null, 'clearing the field removes it at once');
   timer.tick();
   assert.equal(store.getItem(DRAFT_PREFIX + 'b'), null);
@@ -942,21 +975,30 @@ test('evicting a New task drops its coalesced pending write so timer tick and fl
   }
 });
 
-test('drafts are flushed when the window is hidden and on pagehide; main.ts flushes on app-quitting and before a thread switch', async () => {
+test('window hide and pagehide persist text synchronously before a pending draft timer', async () => {
   const { flushDraftsOnLeave } = await import('../src/launch-restore.ts');
   const docListeners = {}, winListeners = {}, doc = { visibilityState: 'visible', addEventListener: (name, run) => { docListeners[name] = run; } };
-  let flushed = 0;
-  flushDraftsOnLeave({ flush: () => { flushed++; } }, doc, { addEventListener: (name, run) => { winListeners[name] = run; } });
+  const store = memory(), timer = manualTimer();
+  const drafts = new PersistedDrafts(store, () => NOW, timer);
+  flushDraftsOnLeave(drafts, doc, { addEventListener: (name, run) => { winListeners[name] = run; } });
+  drafts.set('a', 'before hide');
   docListeners.visibilitychange();
-  assert.equal(flushed, 0, 'not when shown');
+  assert.equal(store.getItem(DRAFT_PREFIX + 'a'), null, 'showing the window does not flush');
   doc.visibilityState = 'hidden'; docListeners.visibilitychange();
-  assert.equal(flushed, 1);
+  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'before hide');
+  drafts.set('a', 'before pagehide');
   winListeners.pagehide();
-  assert.equal(flushed, 2);
+  assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'a')).text, 'before pagehide');
+  assert.equal(timer.due.size, 0);
+});
+
+test('main.ts wires the deferred draft map to focus loss, shutdown and thread handoff', async () => {
   const { readFile } = await import('node:fs/promises');
   const main = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8');
   assert.match(main, /new PersistedDrafts\(localStorage, Date\.now, browserDraftTimer\)/, 'the app coalesces its writes');
   assert.match(main, /flushDraftsOnLeave\(state\.drafts\)/);
+  assert.match(main, /flushDraft: \(\) => state\.drafts\.flush\(\)/, 'composer focus loss writes waiting drafts');
+  assert.match(main, /addEventListener\('beforeunload', \(\) => state\.drafts\.flush\(\)\)/, 'beforeunload writes waiting drafts');
   assert.match(main, /const leave = \(\) => \{ state\.drafts\.flush\(\);/, 'app-quitting and pagehide write waiting drafts');
   assert.match(main, /function selectSession\([^)]*\)[^{]*\{\n  state\.drafts\.flush\(\);/, 'a thread switch writes waiting drafts first');
 });

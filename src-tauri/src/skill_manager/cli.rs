@@ -165,6 +165,7 @@ pub(super) fn agent_id(harness: &str) -> Option<&'static str> {
         "hermes" => "hermes-agent",
         "zcode" => "zcode",
         "cursor" => "cursor",
+        "local" => return None,
         _ => return None,
     })
 }
@@ -790,6 +791,10 @@ mod live_tests {
             .map(str::trim)
             .collect();
         for (id, _) in crate::providers::PROVIDERS {
+            if id == "local" {
+                assert_eq!(agent_id(id), None);
+                continue;
+            }
             let agent = agent_id(id).unwrap_or_else(|| panic!("{id} has no CLI agent"));
             assert!(valid.contains(agent), "{id} maps to unknown agent {agent}");
         }

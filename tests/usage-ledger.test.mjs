@@ -6,7 +6,7 @@ import { niceTicks, smoothPath } from '../src/usage-cost-chart.ts';
 const today = new Date(2026, 8, 26, 15);
 const hourOn = (daysBack, hour = 14) => Math.floor(new Date(2026, 8, 26 - daysBack, hour).getTime() / 3_600_000);
 const ledger = {
-  scannedAt: 0, pricing: { source: 'bundled', fetchedAt: null }, sources: [{ provider: 'claude', files: 2 }, { provider: 'codex', files: 1 }],
+  scannedAt: 0, pricing: { source: 'bundled', fetchedAt: null }, sources: ['claude', 'codex'],
   models: [{ provider: 'claude', name: 'claude-opus-5-5', priced: true }, { provider: 'codex', name: 'gpt-6-astra', priced: true }, { provider: 'codex', name: 'fugu', priced: false }],
   rows: [
     [hourOn(0), 0, 10, 900, 50, 40, 3, 1],
@@ -71,4 +71,21 @@ test('axis ticks are round and the smoothed line never dips below the baseline',
   const path = smoothPath([[0, 180], [100, 20], [200, 180], [300, 180], [400, 60]]);
   const ys = [...path.matchAll(/-?\d+(?:\.\d+)?,(-?\d+(?:\.\d+)?)/g)].map(match => Number(match[1]));
   assert.ok(ys.every(y => y <= 180 && y >= 20), `control points stay within the data: ${ys}`);
+});
+
+test('OpenCode cost availability distinguishes explicit zero from absent prices in each range', () => {
+  const open = {
+    ...ledger, sources: ['opencode'], sessions: [],
+    models: [{ provider: 'opencode', name: 'unreported', priced: false }, { provider: 'opencode', name: 'reported', priced: true }],
+    rows: [[hourOn(0), 0, 20, 0, 0, 0, 0, 0], [hourOn(1), 1, 10, 0, 0, 0, null, 0], [hourOn(20), 1, 10, 0, 0, 0, 0, 0]],
+  };
+  const week = summarize(open, 'week', today);
+  assert.equal(week.agents[0].hasPricedCost, false);
+  assert.equal(week.totals.unpricedTokens, 30);
+  assert.equal(week.dailyCost.at(-1).hasPricedCost, false);
+  assert.deepEqual(week.series, []);
+  const month = summarize(open, 'month', today);
+  assert.equal(month.agents[0].hasPricedCost, true);
+  assert.equal(month.agents[0].cost, 0);
+  assert.equal(month.models.find(model => model.model === 'reported').priced, true);
 });

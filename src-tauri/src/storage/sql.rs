@@ -58,6 +58,7 @@ macro_rules! empty_draft {
 }
 pub(super) const IS_EMPTY_DRAFT_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", empty_draft!(), ")");
 /// Through the `sessions_draft` partial index.
+#[cfg(test)]
 pub(super) const DISCARD_EMPTY_DRAFTS_SQL: &str = concat!("DELETE FROM sessions WHERE ", empty_draft!(), "
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE parent_session_id IN (sessions.id,CAST(sessions.id AS BLOB)))");

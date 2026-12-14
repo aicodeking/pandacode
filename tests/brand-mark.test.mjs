@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { stripTypeScriptTypes } from 'node:module';
+import { extname } from 'node:path';
 
 // The production module owns its stylesheet; exercise its pure geometry without a browser loader.
 const url = new URL('../src/brand-mark.ts', import.meta.url);
-const source = (await readFile(url, 'utf8')).replace("import './brand-mark.css';", '').replace(/from '(\.\.?\/[^']+)'/g, (_, path) => `from '${new URL(path, url)}'`);
+const source = (await readFile(url, 'utf8'))
+  .replace("import './brand-mark.css';", '')
+  .replace(/from '(\.\.?\/[^']+)'/g, (_, path) => `from '${new URL(extname(path) ? path : `${path}.ts`, url)}'`);
 const { desktopBrandLayout, desktopBrandFlight, desktopBrandFit } = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString('base64')}`);
 
 test('desktop perches and crossings follow unequal measured letter widths', () => {

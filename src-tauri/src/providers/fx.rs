@@ -93,6 +93,55 @@ mod tests {
         }
     }
 
+    // The session and update envelopes match the fx ACP recording above.
+    fn message_chunk(id: &str, text: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_fx_test","update":{
+            "sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":text}
+        }}})
+    }
+
+    #[test]
+    fn fx_console_updates_do_not_become_assistant_text() {
+        let (mut protocol, _) = ready("ask");
+        protocol.receive(json!({"jsonrpc":"2.0","id":4,"result":{}})).unwrap();
+        let id = "long-diagnostic-id".repeat(24);
+        for (id, text) in [
+            (id.as_str(), "[context] Loading project"),
+            (id.as_str(), "\nDiagnostic continuation"),
+            ("warning", "skill discovery warning: directory unavailable"),
+        ] {
+            assert!(protocol.receive(message_chunk(id, text)).unwrap().events.is_empty());
+        }
+        let answer = "HTTP error handling is documented in the guide.";
+        let step = protocol.receive(message_chunk("answer", answer)).unwrap();
+        assert!(step.events.iter().any(|event| event.text == answer));
+        let end = protocol.receive(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}})).unwrap();
+        assert!(end.done && end.failure.is_none() && end.events.is_empty());
+    }
+
+    #[test]
+    fn fx_prompt_failures_survive_console_filtering() {
+        let (mut protocol, _) = ready("ask");
+        protocol.receive(json!({"jsonrpc":"2.0","id":4,"result":{}})).unwrap();
+        assert!(protocol.receive(message_chunk("diagnostic", "[context] Loading project")).unwrap().events.is_empty());
+        let end = protocol.receive(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}})).unwrap();
+        assert!(end.events.iter().any(|event| event.kind == "note" && event.text.contains("refused")));
+
+        for stop_reason in ["end_turn", "cancelled"] {
+            let (mut protocol, _) = ready("ask");
+            protocol.receive(json!({"jsonrpc":"2.0","id":4,"result":{}})).unwrap();
+            let diagnostic = protocol.receive(message_chunk("failure", "HTTP error: 401")).unwrap();
+            assert!(diagnostic.events.is_empty());
+            let end = protocol.receive(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":stop_reason}})).unwrap();
+            assert!(end.failure.as_deref().is_some_and(|error| error.contains("HTTP error")));
+        }
+
+        let (mut protocol, _) = ready("ask");
+        protocol.receive(json!({"jsonrpc":"2.0","id":4,"result":{}})).unwrap();
+        let error = protocol.receive(json!({"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Gateway unavailable"}})).err().unwrap();
+        assert!(error.contains("Gateway unavailable"), "{error}");
+    }
+
     #[test]
     fn recorded_models_come_from_the_model_option_not_the_provider_option() {
         let models = acp::parse_models_for("fx", &session());

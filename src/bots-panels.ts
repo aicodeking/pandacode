@@ -20,15 +20,44 @@ export interface PanelContext {
 
 const ACTIVITY_ICONS: Record<string, string> = { inbound: 'chat', reply: 'arrow', notify: 'spark', scheduled: 'refresh', approval: 'unlock', memory: 'leaf', schedule: 'refresh', channel: 'globe', pairing: 'check', rule: 'select', error: 'alert', stopped: 'stop', created: 'plus', updated: 'edit', reset: 'reset' };
 
+const RELATIVE_TIME = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' });
+/** Half-minute ticks aligned to `:00` and `:30`, so minute-rounded ages never lag past 30 s. */
+const AGE_STEP_MS = 30_000;
+
+function validAgeTimestamp(at: number | null | undefined): at is number {
+  if (typeof at !== 'number' || !Number.isFinite(at) || at <= 0) return false;
+  return new Date(at).getTime() > 0;
+}
+
 /** "5 min. ago", "in 2 hr.": short relative times for lists. */
 export function age(at: number | null, now = Date.now()): string {
-  if (!at) return '';
+  if (!validAgeTimestamp(at)) return '';
   const minutes = Math.round((at - now) / 60000);
-  const format = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' });
   if (Math.abs(minutes) < 1) return at > now ? 'in a moment' : 'just now';
-  if (Math.abs(minutes) < 60) return format.format(minutes, 'minute');
-  if (Math.abs(minutes) < 1440) return format.format(Math.round(minutes / 60), 'hour');
-  return format.format(Math.round(minutes / 1440), 'day');
+  if (Math.abs(minutes) < 60) return RELATIVE_TIME.format(minutes, 'minute');
+  if (Math.abs(minutes) < 1440) return RELATIVE_TIME.format(Math.round(minutes / 60), 'hour');
+  return RELATIVE_TIME.format(Math.round(minutes / 1440), 'day');
+}
+
+/** Relative time marked so the open Bots view can update its text in place without re-rendering. */
+export function ageHtml(at: number, now = Date.now()): string {
+  if (!validAgeTimestamp(at)) return '';
+  return `<time data-bot-age="${at}" aria-live="off" datetime="${new Date(at).toISOString()}">${escape(age(at, now))}</time>`;
+}
+
+/** Updates only changed relative-time text nodes under `root`. */
+export function refreshAges(root: ParentNode, now = Date.now()): void {
+  for (const node of root.querySelectorAll<HTMLElement>('[data-bot-age]')) {
+    const at = Number(node.dataset.botAge);
+    if (!validAgeTimestamp(at)) continue;
+    const text = age(at, now);
+    if (node.textContent !== text) node.textContent = text;
+  }
+}
+
+/** Delay to the next `:00` or `:30` minute-aligned tick, always in `(0, AGE_STEP_MS]`. */
+export function nextAgeDelay(now = Date.now()): number {
+  return AGE_STEP_MS - (((now % AGE_STEP_MS) + AGE_STEP_MS) % AGE_STEP_MS);
 }
 
 let scheduleKind: Schedule['kind'] = 'daily';
@@ -47,7 +76,7 @@ function threadLabel(detail: BotDetail, channelId: string, externalId: string): 
 function conversationsPanel(detail: BotDetail, context: PanelContext): string {
   const threads = [...detail.threads].sort((a, b) => Number(b.channelId === 'desktop') - Number(a.channelId === 'desktop') || b.updatedAt - a.updatedAt);
   const web = detail.channels.find(item => item.kind === 'web' && item.enabled);
-  const row = (thread: BotDetail['threads'][number]) => `<li><span class="bots-item-main"><b>${escape(threadLabel(detail, thread.channelId, thread.externalId))}</b><small>${context.running(thread.sessionId) ? 'Working…' : escape(age(thread.updatedAt))}</small></span><button type="button" class="secondary-button" data-open-task="${escape(thread.sessionId)}">Open</button></li>`;
+  const row = (thread: BotDetail['threads'][number]) => `<li><span class="bots-item-main"><b>${escape(threadLabel(detail, thread.channelId, thread.externalId))}</b><small>${context.running(thread.sessionId) ? 'Working…' : ageHtml(thread.updatedAt)}</small></span><button type="button" class="secondary-button" data-open-task="${escape(thread.sessionId)}">Open</button></li>`;
   return `${threads.length ? `<ul class="bots-items">${threads.map(row).join('')}</ul>` : '<p class="bots-empty-note">No conversations yet. Open chat to start one.</p>'}
     ${web ? `<div class="bots-callout">${icon('globe')}<span>Also chat from any browser on this computer.</span><button type="button" class="secondary-button" data-web-open="${escape(web.id)}">Open web chat</button></div>` : ''}`;
 }
@@ -55,7 +84,7 @@ function conversationsPanel(detail: BotDetail, context: PanelContext): string {
 function memoryPanel(detail: BotDetail): string {
   const items = [...detail.memories].reverse();
   return `<form class="bots-inline-form bots-memory"><input name="content" maxlength="2000" placeholder="Add a memory" aria-label="New memory" autocomplete="off"><button type="submit" class="secondary-button">Remember</button></form>
-    ${items.length ? `<ul class="bots-items">${items.map(memory => `<li><span class="bots-item-main"><span>${escape(memory.content)}</span><small>${memory.source === 'bot' ? 'Learned' : 'Added by you'} · ${escape(age(memory.createdAt))}</small></span><button type="button" class="icon-button" data-forget="${escape(memory.id)}" aria-label="Forget this memory" title="Forget">${icon('trash')}</button></li>`).join('')}</ul>` : '<p class="bots-empty-note">No memories yet.</p>'}`;
+    ${items.length ? `<ul class="bots-items">${items.map(memory => { const when = ageHtml(memory.createdAt); return `<li><span class="bots-item-main"><span>${escape(memory.content)}</span><small>${memory.source === 'bot' ? 'Learned' : 'Added by you'}${when ? ` · ${when}` : ''}</small></span><button type="button" class="icon-button" data-forget="${escape(memory.id)}" aria-label="Forget this memory" title="Forget">${icon('trash')}</button></li>`; }).join('')}</ul>` : '<p class="bots-empty-note">No memories yet.</p>'}`;
 }
 
 export function describeSchedule(schedule: Pick<Schedule, 'kind' | 'intervalMinutes' | 'timeOfDay' | 'nextRunAt'>): string {
@@ -63,7 +92,7 @@ export function describeSchedule(schedule: Pick<Schedule, 'kind' | 'intervalMinu
     case 'interval': { const minutes = schedule.intervalMinutes ?? 0; return minutes % 60 === 0 ? `Every ${minutes / 60 === 1 ? 'hour' : `${minutes / 60} hours`}` : `Every ${minutes} minutes`; }
     case 'daily': return `Daily at ${schedule.timeOfDay}`;
     case 'weekdays': return `Weekdays at ${schedule.timeOfDay}`;
-    default: return schedule.nextRunAt ? `Once, ${new Date(schedule.nextRunAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Once';
+    default: return validAgeTimestamp(schedule.nextRunAt) ? `Once, ${new Date(schedule.nextRunAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Once';
   }
 }
 
@@ -79,10 +108,10 @@ function schedulesPanel(detail: BotDetail): string {
       ${field(['interval'], '<label class="bots-field"><span>Every (minutes)</span><input type="number" name="intervalMinutes" min="5" max="10080" step="5" value="60"></label>')}
       ${field(['once'], `<label class="bots-field"><span>At</span><input type="datetime-local" name="runAt" value="${local}"></label>`)}</div>
       <div class="dialog-footer"><button type="submit" class="secondary-button">${icon('plus')}Add schedule</button></div></form>
-    ${detail.schedules.length ? `<ul class="bots-items">${detail.schedules.map(schedule => `<li class="${schedule.enabled ? '' : 'off'}"><span class="bots-item-main"><b>${escape(schedule.title)}${schedule.createdBy === 'bot' ? ' <span class="bots-chip">Set by bot</span>' : ''}</b><small>${escape(describeSchedule(schedule))}${schedule.enabled && schedule.nextRunAt ? ` · next ${escape(age(schedule.nextRunAt))}` : schedule.enabled ? '' : ' · off'}</small></span>
+    ${detail.schedules.length ? `<ul class="bots-items">${detail.schedules.map(schedule => { const nextAge = schedule.enabled && schedule.nextRunAt ? ageHtml(schedule.nextRunAt) : ''; return `<li class="${schedule.enabled ? '' : 'off'}"><span class="bots-item-main"><b>${escape(schedule.title)}${schedule.createdBy === 'bot' ? ' <span class="bots-chip">Set by bot</span>' : ''}</b><small>${escape(describeSchedule(schedule))}${nextAge ? ` · next ${nextAge}` : schedule.enabled ? '' : ' · off'}</small></span>
       <input type="checkbox" class="bots-switch" data-schedule-toggle="${escape(schedule.id)}" ${schedule.enabled ? 'checked' : ''} aria-label="${escape(schedule.title)} on">
       <button type="button" class="icon-button" data-run-schedule="${escape(schedule.id)}" aria-label="Run ${escape(schedule.title)} now" title="Run now">${icon('play')}</button>
-      <button type="button" class="icon-button" data-delete-schedule="${escape(schedule.id)}" aria-label="Delete ${escape(schedule.title)}" title="Delete">${icon('trash')}</button></li>`).join('')}</ul>` : '<p class="bots-empty-note">No schedules yet. The bot can also schedule work for itself.</p>'}`;
+      <button type="button" class="icon-button" data-delete-schedule="${escape(schedule.id)}" aria-label="Delete ${escape(schedule.title)}" title="Delete">${icon('trash')}</button></li>`; }).join('')}</ul>` : '<p class="bots-empty-note">No schedules yet. The bot can also schedule work for itself.</p>'}`;
 }
 
 function channelCard(detail: BotDetail, channel: Channel): string {
@@ -118,7 +147,7 @@ function rulesPanel(detail: BotDetail): string {
 function activityPanel(detail: BotDetail, context: PanelContext): string {
   if (activity.botId !== detail.bot.id) { activity = { botId: detail.bot.id, items: [], done: false, loading: false }; void loadActivity(context, false); }
   if (!activity.items.length) return (activity.loading || !activity.done ? '<p class="dialog-loading" role="status">Loading activity…</p>' : '<p class="bots-empty-note">Nothing yet.</p>');
-  return `<ul class="bots-activity">${activity.items.map(item => `<li data-kind="${escape(item.kind)}">${icon(ACTIVITY_ICONS[item.kind] ?? 'info')}<span>${escape(item.summary)}</span><time datetime="${new Date(item.at).toISOString()}">${escape(age(item.at))}</time></li>`).join('')}</ul>
+  return `<ul class="bots-activity">${activity.items.map(item => `<li data-kind="${escape(item.kind)}">${icon(ACTIVITY_ICONS[item.kind] ?? 'info')}<span>${escape(item.summary)}</span>${ageHtml(item.at)}</li>`).join('')}</ul>
     ${activity.done ? '' : '<div class="dialog-footer"><button type="button" class="secondary-button" data-more-activity>Show older</button></div>'}`;
 }
 

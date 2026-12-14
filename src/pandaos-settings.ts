@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 /* Settings → Connections → PandaOS: a live status hero, the fleet (Connect devices and saved setups), and a
  * four-step wizard that configures a box or boat server, walks through the exact commands, and launches a setup
  * agent. This module owns the DOM container, painting, focus preservation, in-place field errors and events;
@@ -275,8 +276,8 @@ export function mountPandaOsSettings(root: HTMLElement, host: PandaOsHost): Pand
   const copyTimers = new Map<string, number>();
   /** Copies with in-button "Copied" feedback, shared by code blocks and the sign-in code. */
   async function copyText(text: string, button: HTMLButtonElement, id: string, restore: string, done: string): Promise<void> {
-    try { await navigator.clipboard.writeText(text); }
-    catch { (host.notifyError ?? host.notify)('Couldn’t copy; select the text instead'); return; }
+    try { await copyToClipboard(text); }
+    catch (error) { (host.notifyError ?? host.notify)(`Couldn’t copy; ${error instanceof Error ? error.message : String(error)}`); return; }
     const label = button.querySelector('span');
     const copied = restore.replace(/^Copy/, 'Copied');
     const name = button.getAttribute('aria-label')?.replace(/^Copied/, 'Copy');

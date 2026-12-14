@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dupModelNames, installedCatalog, limitTeamModels, setTeamRecency, TEAM_LIMIT, toggleTeamModel } from '../src/team-catalog.ts';
+import { dupModelNames, installedCatalog, limitTeamModels, setTeamModelOn, setTeamRecency, TEAM_LIMIT, toggleTeamModel } from '../src/team-catalog.ts';
 
 const models = n => [{ id: 'default' }, ...Array.from({ length: n }, (_, i) => ({ id: `m${i}` }))];
 const ids = result => result.models.map(m => m.id);
@@ -37,6 +37,31 @@ test('team discovery keeps advertised Devin Medium within the cap without recent
   assert.deepEqual(await pool(advertised), ['default', ...recent.slice(0, TEAM_LIMIT - 1), medium]);
   assert.deepEqual(await pool(advertised.filter(m => m.id !== medium)), ['default', ...recent.slice(0, TEAM_LIMIT)]);
   assert.deepEqual((await installedCatalog(providers, async () => { throw new Error('discovery unavailable'); })).catalog.map(p => p.model), ['default']);
+});
+
+test('discovered Codex GPT-6.3 Astra stays in a long automatic pool and can be turned off and back on', async t => {
+  const astra = 'gpt-6.3-astra';
+  const providers = [{ id: 'codex', name: 'Codex', installed: true, models: [{ id: 'default', name: 'Default' }] }];
+  const recent = Array.from({ length: 12 }, (_, i) => `m${i}`);
+  const store = new Map();
+  globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+  globalThis.window = new EventTarget();
+  setTeamRecency({ used: () => recent, unlimited: () => false });
+  t.after(() => { setTeamRecency({ used: () => [], unlimited: () => false }); delete globalThis.localStorage; delete globalThis.window; });
+  const long = [...models(12), { id: astra }].map(({ id }) => ({ id, name: id }));
+  const short = [{ id: 'default', name: 'Default' }, { id: 'm0', name: 'm0' }, { id: astra, name: astra }];
+  const pool = async catalog => (await installedCatalog(providers, async () => catalog)).catalog.map(p => p.model);
+  assert.deepEqual(await pool(long), ['default', ...recent.slice(0, TEAM_LIMIT - 1), astra]);
+  assert.deepEqual(await pool(long.filter(m => m.id !== astra)), ['default', ...recent.slice(0, TEAM_LIMIT)]);
+  for (const catalog of [long, short]) {
+    setTeamModelOn('codex', catalog, astra, false);
+    assert.equal((await pool(catalog)).includes(astra), false);
+    assert.deepEqual(JSON.parse(store.get('pandacode.team-models.added.codex')), []);
+    setTeamModelOn('codex', catalog, astra, true);
+    assert.equal((await pool(catalog)).includes(astra), true);
+    assert.deepEqual(JSON.parse(store.get('pandacode.team-models.excluded.codex')), []);
+  }
+  assert.deepEqual(await pool(short), ['default', 'm0', astra]);
 });
 
 test('the preferred team model can be turned off and restored without using an added slot', () => {

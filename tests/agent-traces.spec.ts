@@ -36,6 +36,33 @@ async function advanceUntil(page: Page, ready: () => Promise<boolean>) {
 const statuses = (page: Page) => page.locator(STEP).evaluateAll(list => list.map(step => (step as HTMLElement).dataset.toolStatus));
 const finished = (page: Page, count: number) => async () => (await statuses(page)).filter(status => status === 'completed').length >= count;
 
+test('Reduce animations settles a live result card and opens subsequent cards immediately', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await open(page, 'Morning brief');
+  await page.evaluate(() => {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      const animation = animate.apply(this, args);
+      if (this.matches('#stream-region .tool-activity-body')) {
+        ((window as any).__resultAnimations ??= []).push(animation);
+        animation.pause();
+      }
+      return animation;
+    };
+  });
+  await send(page, 'Brief me with reduced motion');
+  await advanceUntil(page, () => page.evaluate(() => Boolean((window as any).__resultAnimations?.length)));
+  const before = await page.evaluate(() => (window as any).__resultAnimations.length as number);
+  await page.evaluate(async () => {
+    const { setReducedMotionEnabled } = await import('/src/reduced-motion.ts');
+    setReducedMotionEnabled(true);
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__resultAnimations.every((animation: Animation) => animation.playState === 'idle'))).toBe(true);
+  await advanceUntil(page, finished(page, 3));
+  await expect.poll(() => keptSteps(page)).toEqual([1, 2]);
+  expect(await page.evaluate(() => (window as any).__resultAnimations.length)).toBe(before);
+});
+
 test('Morning brief replays the reference: header mirrors the step, two newest cards open, folds to one summary', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));

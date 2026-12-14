@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 /** The header panda (src/brand-mark.ts) sleeps between its rest blinks. It also stops entirely while the window is
- * blurred or hidden, and after ~2 minutes with no pointer or keyboard input; the next input or focus brings it back.
+ * blurred or hidden, and after 3 seconds with no pointer or keyboard input; the next input or focus brings it back.
  * `__brand` (preview only) counts the mark's animation frames and shortens the no-input stretch via `idleAfterMs`. */
 type Brand = { frames: number; dormant: boolean; idleAfterMs: number };
 const brand = (page: Page) => page.getByRole('button', { name: 'Replay PandaCode animation', exact: true });
@@ -12,19 +12,32 @@ const read = (page: Page) => page.evaluate(() => {
 const setIdleAfter = (page: Page, ms: number) => page.evaluate(value => { (window as any).__brand.idleAfterMs = value; }, ms);
 const frames = async (page: Page) => (await read(page)).frames;
 
-/** Counts requestAnimationFrame calls made from brand-mark.ts and every eye transform the mark writes. */
+/** Counts animation frames and timeouts scheduled by brand-mark.ts, plus its fired timeouts. */
 async function instrument(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const w = window as any;
-    w.__brandRaf = 0; w.__allRaf = 0; w.__eyes = [] as string[];
+    w.__brandRaf = 0; w.__allRaf = 0; w.__brandTimers = 0; w.__brandTimeoutsFired = 0; w.__eyes = [] as string[];
     const raf = window.requestAnimationFrame.bind(window);
+    const timeout = window.setTimeout.bind(window);
     window.requestAnimationFrame = (callback: FrameRequestCallback) => {
       w.__allRaf++;
       if (new Error().stack?.includes('brand-mark')) w.__brandRaf++;
       return raf(callback);
     };
+    window.setTimeout = (callback, delay, ...args) => {
+      if (typeof callback !== 'function' || !new Error().stack?.includes('brand-mark')) return timeout(callback, delay, ...args);
+      w.__brandTimers++;
+      return timeout(() => { w.__brandTimeoutsFired++; callback(...args); }, delay);
+    };
   });
 }
+const callbacks = (page: Page) => page.evaluate(() => {
+  const w = window as any;
+  return {
+    frames: w.__brand.frames as number, raf: w.__brandRaf as number,
+    timers: w.__brandTimers as number, timeoutsFired: w.__brandTimeoutsFired as number,
+  };
+});
 const watchEyes = (page: Page) => page.evaluate(() => {
   const w = window as any, eye = document.querySelector('.brand-name [data-part="eyeL"]')!;
   w.__eyes = [];
@@ -45,17 +58,28 @@ const focusInBrowser = (page: Page) => page.evaluate(() => {
 const OPEN_EYES ='translate(0 10.3) scale(1 1) translate(0 -10.3)';
 const eyeScale = (value: string) => Number(/scale\(1 ([\d.e-]+)\)/.exec(value)?.[1] ?? NaN);
 
-async function open(page: Page): Promise<void> {
+async function open(page: Page, waitForHandoff = true): Promise<void> {
   await instrument(page);
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled({ timeout: 20_000 });
   await expect(page.locator('html')).toHaveAttribute('data-ready', '');
   await expect(brand(page)).toHaveAttribute('data-brand-ready', '');
-  await expect(brand(page)).not.toHaveAttribute('data-brand-launch', { timeout: 15_000 });
+  if (waitForHandoff) await expect(brand(page)).not.toHaveAttribute('data-brand-launch', { timeout: 15_000 });
   await page.waitForFunction(() => (window as any).__brand !== undefined);
 }
 
-/** The startup show and its breaths run continuously; past them only rest blinks remain (slower under load). */
+async function openWithPausedClock(page: Page): Promise<void> {
+  const start = new Date('2026-11-08T12:00:00Z').getTime();
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 1000);
+  await instrument(page);
+  await page.goto('/', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByRole('textbox', { name: 'Message your coding agent' })).toBeEnabled({ timeout: 20_000 });
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await page.clock.runFor(100);
+}
+
+/** After the launch handoff, only rest blinks remain. */
 const untilRestBlinks = (page: Page) => expect.poll(() => page.evaluate(() => {
   const b = (window as any).__brand; return b.time >= b.restFrom;
 }), { timeout: 90_000 }).toBe(true);
@@ -64,7 +88,7 @@ test.describe('brand mark at idle', () => {
   test.describe.configure({ timeout: 120_000 });
 
   for (const phase of ['startup show', 'rest blinks'] as const) test(`no animation frames while the window is blurred during the ${phase}; focus resumes them`, async ({ page }) => {
-    await open(page);
+    await open(page, phase === 'rest blinks');
     await setIdleAfter(page, 1e9);
     if (phase === 'rest blinks') await untilRestBlinks(page);
     await blurApp(page);
@@ -93,7 +117,7 @@ test.describe('brand mark at idle', () => {
     await expect.poll(() => brand(page).locator('[data-part="eyeL"]').getAttribute('transform')).toBe(OPEN_EYES);
   });
 
-  test('keeps blinking past the no-input threshold while the in-app browser holds focus (the window is focused, the page is not)', async ({ page }) => {
+  test('parks after inactivity while the in-app browser holds focus and wakes when focus returns', async ({ page }) => {
     await open(page);
     await setIdleAfter(page, 1e9);
     await page.getByRole('button', { name: 'Open browser', exact: true }).click();
@@ -103,14 +127,17 @@ test.describe('brand mark at idle', () => {
     await focusInBrowser(page);
     expect(await page.evaluate(() => document.hasFocus())).toBe(false);
     await setIdleAfter(page, 2000);
-    // Well past the threshold with no input reaching the page.
-    await page.waitForTimeout(4000);
-    expect((await read(page)).dormant, 'dormant while the in-app browser is in use').toBe(false);
-    await watchEyes(page);
-    // Rest blinks come about every 5 s.
-    await expect.poll(() => page.evaluate(() => ((window as any).__eyes as string[]).map(v => Number(/scale\(1 ([\d.e-]+)\)/.exec(v)?.[1])).some(n => n < .4)), { timeout: 20_000 }).toBe(true);
-    await expect.poll(() => brand(page).locator('[data-part="eyeL"]').getAttribute('transform')).toBe(OPEN_EYES);
-    expect((await read(page)).dormant).toBe(false);
+    await expect.poll(() => read(page), { timeout: 8_000 }).toMatchObject({ dormant: true });
+    await expect(brand(page).locator('[data-part="eyeL"]')).toHaveAttribute('transform', OPEN_EYES);
+    const parked = await callbacks(page);
+    // Stay parked through the next roughly 5-second blink interval.
+    await page.waitForTimeout(5500);
+    expect(await callbacks(page)).toEqual(parked);
+    expect(await page.evaluate(() => document.hasFocus())).toBe(false);
+
+    await focusApp(page);
+    await expect.poll(() => read(page)).toMatchObject({ dormant: false });
+    await expect.poll(() => frames(page)).toBeGreaterThan(parked.frames);
   });
 
   test('with the in-app browser open, a window that truly loses focus still stops and resumes on focus', async ({ page }) => {
@@ -185,41 +212,73 @@ test.describe('brand mark at idle', () => {
     await expect.poll(() => frames(page), { timeout: 10_000 }).toBeGreaterThan(from);
   });
 
-  test('stops after the no-input threshold and resumes on the next input', async ({ page }) => {
-    await open(page);
-    await setIdleAfter(page, 0);
-    await expect.poll(async () => (await read(page)).dormant, { timeout: 20_000 }).toBe(true);
-    const from = await frames(page), raf = await page.evaluate(() => (window as any).__brandRaf as number);
-    await page.waitForTimeout(7000);
-    expect(await frames(page), 'brand frames when dormant').toBe(from);
-    expect(await page.evaluate(() => (window as any).__brandRaf as number), 'brand rAF when dormant').toBe(raf);
-    // The eyes rest open while the mark sleeps.
+  test('startup settles by the default three-second idle deadline and keyboard input wakes it', async ({ page }) => {
+    await openWithPausedClock(page);
+    await expect(brand(page)).toHaveAttribute('data-brand-launch', '');
+    expect(await page.evaluate(() => ((window as any).__brand as Brand).idleAfterMs)).toBe(3000);
+    await page.clock.runFor(2990);
+    expect((await read(page)).dormant).toBe(true);
+    await expect(page.locator('.desktop-brand-launch')).toHaveCount(0);
     expect(await brand(page).locator('[data-part="eyeL"]').getAttribute('transform')).toBe(OPEN_EYES);
-    await setIdleAfter(page, 1e9);
+    expect(await brand(page).locator('[data-part="feet"]').getAttribute('transform')).toBe('translate(0 0)');
+    const parked = await callbacks(page);
+    expect(parked.raf).toBeGreaterThan(0);
+    expect(parked.timeoutsFired).toBeGreaterThan(0);
+    await page.clock.runFor(7000);
+    expect(await callbacks(page)).toEqual(parked);
+
     await page.keyboard.press('Shift');
-    await expect.poll(async () => (await read(page)).dormant).toBe(false);
-    await expect.poll(() => frames(page)).toBeGreaterThan(from);
+    expect((await read(page)).dormant).toBe(false);
+    await page.clock.runFor(100);
+    expect(await frames(page)).toBeGreaterThan(parked.frames);
+    await page.clock.runFor(2900);
+    expect((await read(page)).dormant).toBe(true);
+    const parkedAgain = await callbacks(page);
+    await page.clock.runFor(7000);
+    expect(await callbacks(page)).toEqual(parkedAgain);
   });
 
   test('pointer movement also counts as input', async ({ page }) => {
     await open(page);
-    await setIdleAfter(page, 0);
-    await expect.poll(async () => (await read(page)).dormant, { timeout: 20_000 }).toBe(true);
-    await setIdleAfter(page, 1e9);
+    await expect.poll(async () => (await read(page)).dormant).toBe(true);
+    const from = await frames(page);
     await page.mouse.move(400, 300);
     await page.mouse.move(420, 320);
     await expect.poll(async () => (await read(page)).dormant).toBe(false);
+    await expect.poll(() => frames(page)).toBeGreaterThan(from);
   });
 
-  test('rest blinks keep their frames while the user is active', async ({ page }) => {
+  test('idle during a blink lets the eyes reopen before parking', async ({ page }) => {
     await open(page);
     await setIdleAfter(page, 1e9);
-    // The startup show and its breaths run continuously; wait for the first quiet stretch between rest blinks.
     await untilRestBlinks(page);
+    await page.evaluate(() => {
+      const w = window as any;
+      const eye = document.querySelector('.brand-name [data-part="eyeL"]')!;
+      const observer = new MutationObserver(() => {
+        const scale = Number(/scale\(1 ([\d.e-]+)\)/.exec(eye.getAttribute('transform') ?? '')?.[1]);
+        if (!(scale < .9)) return;
+        observer.disconnect();
+        w.__brand.idleAfterMs = 0;
+      });
+      observer.observe(eye, { attributes: true, attributeFilter: ['transform'] });
+    });
+    await expect.poll(async () => (await read(page)).dormant, { timeout: 10_000 }).toBe(true);
+    expect(await brand(page).locator('[data-part="eyeL"]').getAttribute('transform')).toBe(OPEN_EYES);
+    const parked = await callbacks(page);
+    await page.waitForTimeout(6000);
+    expect(await callbacks(page)).toEqual(parked);
+  });
+
+  test('raising the idle timeout wakes a parked mark and resumes rest blinks', async ({ page }) => {
+    await openWithPausedClock(page);
+    await page.clock.runFor(2990);
+    const parked = await read(page);
+    expect(parked.dormant).toBe(true);
     await watchEyes(page);
-    // Rest blinks come about every 5 s; a double blink every third.
-    await expect.poll(() => page.evaluate(() => ((window as any).__eyes as string[]).length), { timeout: 20_000 }).toBeGreaterThan(4);
-    await page.waitForTimeout(1000);
+    await setIdleAfter(page, 1e9);
+    expect((await read(page)).dormant).toBe(false);
+    await page.clock.runFor(10_000);
     const eyes = await page.evaluate(() => (window as any).__eyes as string[]);
     const scales = eyes.map(eyeScale);
     expect(scales.every(Number.isFinite)).toBe(true);
@@ -228,9 +287,7 @@ test.describe('brand mark at idle', () => {
     // Only changes are written: no two consecutive writes repeat the same value.
     expect(eyes.some((value, i) => i > 0 && value === eyes[i - 1]), 'repeated eye writes').toBe(false);
     // Between blinks the loop sleeps on a timer: frames come in short bursts, not continuously.
-    const from = await frames(page);
-    await page.waitForTimeout(10_000);
-    const per10s = (await frames(page)) - from;
+    const per10s = (await frames(page)) - parked.frames;
     expect(per10s).toBeGreaterThan(0);
     expect(per10s, 'frames over 10 s at rest').toBeLessThan(200);
   });
@@ -242,7 +299,7 @@ test.describe('brand mark at idle', () => {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('html')).toHaveAttribute('data-ready', '');
     await expect(brand(page)).not.toHaveAttribute('data-brand-launch', { timeout: 15_000 });
-    await page.waitForTimeout(30_000); // well past the startup show and its breaths, even under load
+    await page.waitForTimeout(4000); // past the startup flight and the default idle deadline
     if (process.env.BRAND_IDLE_AFTER_MS) {
       await setIdleAfter(page, Number(process.env.BRAND_IDLE_AFTER_MS));
       await expect.poll(async () => (await read(page)).dormant, { timeout: 20_000 }).toBe(true);

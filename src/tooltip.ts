@@ -6,7 +6,7 @@ import { escape, icon } from './dom';
 let bubble: HTMLElement | undefined, anchor: Element | undefined, frame = 0, pinned = false;
 /** The bubble's id, which a pinned toggle mark names in `aria-controls`. */
 const BUBBLE_ID = 'tip-bubble';
-/** Watches the page only while a tip is pinned: a repaint that detaches or hides its mark takes the tip with it. */
+/** Watches the open task's tip text or, for a pinned mark, its container's visibility. */
 let watcher: MutationObserver | undefined;
 /** Containers a pinned mark's watcher may narrow to. */
 const TIP_ROOTS = 'dialog, [role=dialog], .agents-flyout, .action-flyout, .architect-panel';
@@ -74,6 +74,18 @@ function show(mark: Element): void {
   (mark.closest('dialog[open]') ?? document.body).append(bubble);
   place();
   bubble.classList.add('tip-visible');
+  // A sidebar row keeps its button as the clock ticks or a run starts waiting for input.
+  if (mark.matches('.task-item:not([data-tip-toggle])')) {
+    watcher = new MutationObserver(() => {
+      if (anchor !== mark || !bubble) return;
+      const next = mark.getAttribute('data-tip');
+      if (!next) { hide(); return; }
+      if (next === bubble.textContent) return;
+      bubble.textContent = next;
+      place();
+    });
+    watcher.observe(mark, { attributeFilter: ['data-tip'] });
+  }
 }
 
 function pin(mark: Element): void {

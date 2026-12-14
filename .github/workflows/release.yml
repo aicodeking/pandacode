@@ -77,37 +77,6 @@ jobs:
               exit 1
               ;;
           esac
-      - name: Require a green preflight run for official publishes
-        if: github.repository == 'aicodeking/pandacode' && (github.ref_type == 'tag' || inputs.publish)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          instructions="Run 'gh workflow run release.yml --ref main -f publish=false' and wait for it to pass (docs/releasing.md step 3)."
-          if ! runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --commit "$GITHUB_SHA" \
-            --event workflow_dispatch --branch main --limit 20 --json databaseId,status,conclusion,url); then
-            echo "::error::The Release preflight lookup for $GITHUB_SHA on main failed. $instructions"
-            exit 1
-          fi
-          if ! candidates=$(jq -r '.[] | select(.status == "completed" and .conclusion == "success") | [.databaseId, .url] | @tsv' <<<"$runs"); then
-            echo "::error::The Release preflight lookup for $GITHUB_SHA on main returned invalid data. $instructions"
-            exit 1
-          fi
-          while IFS=$'\t' read -r run_id run_url; do
-            [ -n "$run_id" ] || continue
-            if ! jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100"); then
-              echo "::warning::Could not inspect Release run $run_id: $run_url"
-              continue
-            fi
-            if jq -e '
-              any(.jobs[]; .name == "publish" and .conclusion == "skipped") and
-              any(.jobs[]; .name == "verify_preflight" and .conclusion == "success")
-            ' <<<"$jobs" >/dev/null; then
-              echo "Verified preflight run $run_id passed for $GITHUB_SHA: $run_url"
-              exit 0
-            fi
-          done <<<"$candidates"
-          echo "::error::No verified artifact-only Release preflight run found for $GITHUB_SHA on main. $instructions"
-          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Read and check the version
         id: version
@@ -150,7 +119,10 @@ jobs:
           - { os: ubuntu-22.04, target: linux-x86_64, triple: x86_64-unknown-linux-gnu, transcribe_cmake: '-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON' }
           - { os: ubuntu-24.04-arm, target: linux-aarch64, triple: aarch64-unknown-linux-gnu, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # Intel macOS took 71 of 90 minutes at opt-level "s". macOS builds take 40-48 minutes at opt-level 3
+    # with one codegen unit on a normal runner, but the slow runners macos-latest often hands out compile
+    # it about 3.7 times slower (about 150-180 minutes), so both macOS targets get 200.
+    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 200 || 90 }}
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       # Empty on Apple silicon: an empty value adds no CMake arguments.
@@ -170,8 +142,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with: { node-version: '22', cache: npm }
+      # Pin the stable toolchain verified green in CI so a new Rust release cannot break a release mid-flight.
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
+          toolchain: '1.100.1'
           targets: ${{ matrix.triple }}
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'

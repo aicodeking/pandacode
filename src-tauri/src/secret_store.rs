@@ -254,7 +254,62 @@ pub(crate) fn update<T: Serialize + DeserializeOwned + Default + PartialEq>(dir:
     saved
 }
 
-fn write_atomic(dir: &Path, path: &Path, file: &str, bytes: &[u8]) -> std::io::Result<()> {
+/// Removes temp files that writes interrupted by a crash left beside the credentials file.
+pub(crate) fn sweep_abandoned_credentials() -> crate::Result<()> {
+    let Some(dir) = dir() else { return Ok(()) };
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _guard = WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_path = dir.join(format!("{}.lock", FILE.trim_end_matches(".json")));
+    let lock = crate::pandaos::lock_file(&lock_path, &lock_path, std::time::Duration::from_secs(3))
+        .map_err(|e| format!("Could not lock {LABEL}: {e}"))?;
+    let swept = sweep_temps(dir, FILE).map_err(|e| format!("Could not remove abandoned {LABEL} writes: {e}"));
+    drop(lock);
+    swept
+}
+
+/// Deletes `file`'s abandoned temp files (`<file>.<uuid>.tmp` or `<file>.tmp-*`) in `dir`.
+fn sweep_temps(dir: &Path, file: &str) -> std::io::Result<()> {
+    let mut removed = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(file)) else {
+            continue;
+        };
+        let legacy = suffix.strip_prefix('.').and_then(|suffix| suffix.strip_suffix(".tmp"))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if suffix.starts_with(".tmp-") || legacy {
+            let kind = entry.file_type()?;
+            if kind.is_file() || kind.is_symlink() {
+                std::fs::remove_file(entry.path())?;
+                removed = true;
+            }
+        }
+    }
+    if removed {
+        sync_parent_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Writes `dir/file` atomically inside a unique staging directory that is later published by
+/// rename, so no lock file is left in it; the rename reaches disk before this returns.
+pub(crate) fn write_staged_atomic(dir: &Path, file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(dir, &dir.join(file), file, bytes)?;
+    sync_parent_dir(dir)
+}
+
+pub(crate) fn write_atomic(dir: &Path, path: &Path, file: &str, bytes: &[u8]) -> std::io::Result<()> {
     let temp = dir.join(format!("{file}.{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

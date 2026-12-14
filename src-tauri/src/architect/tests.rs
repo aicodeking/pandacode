@@ -928,6 +928,7 @@ fn config() -> TeamConfig {
         summary_limit: 2000,
         lead_guidance: None,
         council: None,
+        design_mode: None,
     }
 }
 fn fixture() -> (Store, TeamSnapshot) {
@@ -969,6 +970,20 @@ fn fixture() -> (Store, TeamSnapshot) {
         council_status: None,
         council_accepted: None,
         council_reopened: None,
+        design_since: 0,
+        design_status: None,
+        design_accepted: None,
+        design_skip_to_implement: None,
+        design_skip_to_implement_at: None,
+        design_doc_baseline_rev: None,
+        design_doc_baseline_hash: None,
+        design_doc_refined_hash: None,
+        design_doc_refined_at: None,
+        design_artboards_baseline: None,
+        design_checkout_token: None,
+        design_implemented_at: 0,
+        design_pending_wake: None,
+        design_held: false,
     };
     (store, team)
 }
@@ -990,6 +1005,7 @@ fn worker(id: &str, status: &str, files: &[&str], depends: &[&str]) -> Worker {
         error: None,
         depends_on: depends.iter().map(|x| x.to_string()).collect(),
         files: files.iter().map(|x| x.to_string()).collect(),
+        files_truncated: false,
         read_only: false,
         attempt: 1,
         created_at: 1,
@@ -1006,8 +1022,12 @@ fn worker(id: &str, status: &str, files: &[&str], depends: &[&str]) -> Worker {
         reported: false,
         parent_worker: None,
         council: None,
+        design: None,
+        admitted_checkout_token: None,
         score_nudged: false,
         wrote_at: 0,
+        queue_reason: None,
+        queued_since: None,
     }
 }
 #[test]
@@ -1038,6 +1058,84 @@ fn worker_summaries_explain_queue_reservations_and_access() {
     assert_eq!(summaries(&team, 0, None)["workers"][3]["queueReason"], "Waiting for an available worker slot");
     team.workers[0].status = "completed".into();
     assert_eq!(summaries(&team, 0, None)["workers"][1]["queueReason"], Value::Null);
+}
+#[test]
+fn save_persists_queue_reason_and_queued_since_for_blocked_workers() {
+    let (store, mut team) = fixture();
+    team.workers = vec![
+        worker("editor", "running", &["src"], &[]),
+        worker("blocked", "queued", &["src/main.rs"], &[]),
+        worker("dependent", "queued", &["tests"], &["editor"]),
+        worker("free", "queued", &["docs"], &[]),
+    ];
+    save(&store, &mut team).unwrap();
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&team.session_id],
+        |r| r.get(0),
+    ).unwrap();
+    let saved: Value = serde_json::from_str(&content).unwrap();
+    let workers = saved["workers"].as_array().unwrap();
+    assert_eq!(workers[1]["queueReason"], "Waiting for editor to finish editing shared files");
+    assert!(workers[1]["queuedSince"].as_i64().unwrap() > 0);
+    assert_eq!(workers[2]["queueReason"], "Waiting for a dependency");
+    assert!(workers[2]["queuedSince"].as_i64().unwrap() > 0);
+    assert_eq!(workers[3].get("queueReason"), None);
+    assert_eq!(workers[3].get("queuedSince"), None);
+    // The stamp is on the in-memory team too, and it survives a reload (additive decode).
+    assert_eq!(
+        team.workers[1].queue_reason.as_deref(),
+        Some("Waiting for editor to finish editing shared files")
+    );
+    let reloaded = load(&store, &team.session_id).unwrap().unwrap();
+    assert_eq!(
+        reloaded.workers[1].queue_reason.as_deref(),
+        Some("Waiting for editor to finish editing shared files")
+    );
+    assert!(reloaded.workers[1].queued_since.unwrap() > 0);
+}
+#[test]
+fn save_clears_the_persisted_queue_reason_once_the_worker_is_admitted() {
+    let (store, mut team) = fixture();
+    team.workers = vec![
+        worker("editor", "running", &["src"], &[]),
+        worker("blocked", "queued", &["src/main.rs"], &[]),
+    ];
+    save(&store, &mut team).unwrap();
+    let first = team.workers[1].queued_since;
+    assert!(first.is_some());
+    // Re-saving an unchanged block keeps the same timestamp.
+    save(&store, &mut team).unwrap();
+    assert_eq!(team.workers[1].queued_since, first);
+    // Admitting the worker clears both fields from the snapshot JSON.
+    team.workers[0].status = "completed".into();
+    team.workers[1].status = "running".into();
+    save(&store, &mut team).unwrap();
+    assert_eq!(team.workers[1].queue_reason, None);
+    assert_eq!(team.workers[1].queued_since, None);
+    let content: String = store.db.query_row(
+        "SELECT content FROM architect_teams WHERE session_id=?1",
+        [&team.session_id],
+        |r| r.get(0),
+    ).unwrap();
+    let saved: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(saved["workers"][1].get("queueReason"), None);
+    assert_eq!(saved["workers"][1].get("queuedSince"), None);
+}
+#[test]
+fn worker_summaries_never_show_a_stale_persisted_queue_reason() {
+    let (_, mut team) = fixture();
+    team.workers = vec![worker("stale", "queued", &[], &[])];
+    team.workers[0].queue_reason = Some("Waiting for a dependency".into());
+    // #702: the live computation sees no gate, so the stale saved reason is not shown.
+    assert_eq!(summaries(&team, 0, None)["workers"][0]["queueReason"], Value::Null);
+    // A live reason is reported.
+    team.workers.push(worker("editor", "running", &["src"], &[]));
+    team.workers[0].files = vec!["src/main.rs".into()];
+    assert_eq!(
+        summaries(&team, 0, None)["workers"][0]["queueReason"],
+        "Waiting for editor to finish editing shared files"
+    );
 }
 #[test]
 fn independent_workers_are_eligible_but_dependencies_and_overlaps_wait() {
@@ -1209,6 +1307,34 @@ fn state_fixture() -> (AppState, String) {
         sid,
     )
 }
+/// A legacy worker saved in Ask mode which the next admitted run must promote.
+pub(crate) fn comment_gate_worker_fixture(store: &Store, project: &str) -> (String, Admission) {
+    let parent = store
+        .create_session(project, "codex", "default", "ask")
+        .unwrap();
+    let child = store
+        .create_session(project, "codex", "default", "ask")
+        .unwrap();
+    let mut team = new_team(parent.id.clone(), config());
+    team.status = "running".into();
+    team.generation = 1;
+    let mut child_worker = worker("worker", "running", &["src"], &[]);
+    child_worker.session_id = child.id.clone();
+    team.workers.push(child_worker);
+    save(store, &mut team).unwrap();
+    store.db.execute(
+        "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'worker',?2)",
+        params![parent.id, child.id],
+    ).unwrap();
+    (
+        child.id,
+        Admission {
+            parent: parent.id,
+            generation: team.generation,
+        },
+    )
+}
+
 fn call(state: &AppState, sid: &str, name: &str, args: Value) -> Result<Value> {
     let gen = load(&state.store.lock().unwrap(), sid)?.unwrap().generation;
     dispatch_state(state, sid, gen, name, args, &AtomicBool::new(false)).map(|x| x.0)
@@ -1241,7 +1367,8 @@ fn claim(
 }
 fn finish(state: &AppState, prepared: &crate::PreparedRun, answer: &str, success: bool) {
     let sid = &prepared.config.session_id;
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, prepared.team.is_some()).unwrap();
     {
         let store = state.store.lock().unwrap();
         store.message(sid, "assistant", answer).unwrap();
@@ -1251,6 +1378,7 @@ fn finish(state: &AppState, prepared: &crate::PreparedRun, answer: &str, success
     completed_with_agents(
         state,
         &agents,
+        mode_gate.as_ref(),
         sid,
         prepared.team.as_ref(),
         success,
@@ -1272,7 +1400,10 @@ fn switching_live_team_keeps_current_turn_and_worker_snapshots_until_boundary() 
         sid: sid.clone(), prompt: "Build the feature".into(), images: None,
         admission: Admission { parent: sid.clone(), generation: 1 },
     });
-    let (worker, _) = running_worker(&state, &sid, "original", "src");
+    let mut original = assignment("original", "fast", "src");
+    original["readOnly"] = json!(true);
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[original]})).unwrap();
+    let (worker, _) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let before = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap();
     let mut changed = before.config.clone();
     changed.workers[0].id = "replacement".into();
@@ -2308,12 +2439,13 @@ fn a_failed_follow_up_never_reports_the_previous_attempts_success() {
     finish(&state, &review, "follow", true);
     let (retried, _x) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, retried.team.is_some()).unwrap();
         let store = state.store.lock().unwrap();
         store.finish_task_turn(&retried.config.session_id, false, false).unwrap();
         agents.remove(&retried.config.session_id);
         drop(store);
-        completed_with_agents(&state, &agents, &retried.config.session_id, retried.team.as_ref(), false, false, None, &mut |_| {});
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &retried.config.session_id, retried.team.as_ref(), false, false, None, &mut |_| {});
     }
     let review = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
     assert!(!review.prompt.contains("Attempt one"));
@@ -2423,6 +2555,30 @@ fn a_worker_that_cannot_start_fails_alone() {
     assert!(team.workers.iter().any(|w| w.session_id != first.sid && w.status != "failed"));
     drop(parent);
 }
+/// #697: a panic that poisoned the registry and store locks must not stop a launch failure from
+/// being recorded, or the worker reads as running forever.
+#[test]
+fn a_launch_failure_is_recorded_through_poisoned_locks() {
+    let (state, sid) = state_fixture();
+    let action = Launch { sid: sid.clone(), prompt: "Objective".into(), images: None, admission: Admission { parent: sid.clone(), generation: 1 } };
+    let (parent, _rx) = claim(&state, action);
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[assignment("one","fast","src/a")]})).unwrap();
+    let first = next_action_state(&state, &mut |_| {}).unwrap().unwrap();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _agents = state.agents.lock().unwrap();
+        let _store = state.store.lock().unwrap();
+        panic!("poison both locks");
+    }));
+    assert!(poisoned.is_err() && state.agents.is_poisoned() && state.store.is_poisoned());
+    fail_launch_state(&state, &first.admission, &first.sid, "Could not prepare the checkout", &mut |_| {});
+    let store = state.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let team = load(&store, &sid).unwrap().unwrap();
+    let failed = team.workers.iter().find(|w| w.session_id == first.sid).unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed.error.as_deref().unwrap().contains("Could not prepare the checkout"));
+    drop(store);
+    drop(parent);
+}
 fn objective_turn(state: &AppState, sid: &str) -> crate::PreparedRun {
     let action = Launch { sid: sid.into(), prompt: "Objective".into(), images: None, admission: Admission { parent: sid.into(), generation: 1 } };
     claim(state, action).0
@@ -2433,10 +2589,11 @@ fn settle(state: &AppState, run: &crate::PreparedRun, successful: bool, stopped:
     if !successful && !stopped {
         crate::model_health::record_failure(&run.config.provider, &run.config.model, "provider exploded");
     }
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, run.team.is_some()).unwrap();
     state.store.lock().unwrap().finish_task_turn(sid, successful, stopped).unwrap();
     agents.remove(sid);
-    completed_with_agents(state, &agents, sid, run.team.as_ref(), successful, stopped, (!successful && !stopped).then_some("provider exploded"), &mut |_| {});
+    completed_with_agents(state, &agents, mode_gate.as_ref(), sid, run.team.as_ref(), successful, stopped, (!successful && !stopped).then_some("provider exploded"), &mut |_| {});
 }
 const SILENT: i64 = (watchdog::SILENCE_MINUTES + 1) * 60 * 1000;
 #[test]
@@ -2590,6 +2747,29 @@ fn lead_guidance_joins_the_team_rules_and_is_reminded() {
 }
 
 #[test]
+fn architect_rules_require_hypotheses_verification_reports_and_explain_back() {
+    let (state, sid) = state_fixture();
+    let store = state.store.lock().unwrap();
+    store.db.execute("UPDATE sessions SET resume_id='native-1' WHERE id=?1", [&sid]).unwrap();
+    let admission = Admission { parent: sid.clone(), generation: 1 };
+    let rules = prompt(&store, &sid, "Build the parser", Some(&admission)).unwrap();
+    for required in [
+        "observed symptom (not inference)",
+        "your own guess at the cause written before dispatch",
+        "the exact command or test that must pass",
+        "controls timing and order without sleeps",
+        "full output including pass/fail counts and exit status",
+        "which tests ran or were skipped/filtered",
+        "material gaps you cannot resolve from the request or checkout",
+        "Judge filtered or partial runs against the acceptance criteria",
+        "A filtered run can satisfy a criterion that names that exact test",
+        "what the change does—its mechanism, not a file list—as if from memory",
+    ] {
+        assert!(rules.contains(required), "missing architect rule: {required}");
+    }
+}
+
+#[test]
 fn empty_guidance_leaves_the_built_in_rules_alone() {
     let (state, sid) = state_fixture();
     let store = state.store.lock().unwrap();
@@ -2657,7 +2837,7 @@ fn routing_catalog() -> Vec<WorkerProfile> {
 }
 fn heuristic_routes(store: &Store, team: &TeamSnapshot, args: &Value, enabled: bool, mode: Mode) -> routing::AutoRoutes {
     let config = &team.config;
-    let (keys, jobs) = routing::auto_jobs(args, &["rust".to_string()], &routing::chains(store, team, args).unwrap(), enabled);
+    let (keys, jobs) = routing::auto_jobs(args, &["rust".to_string()], &routing::chains(store, team, args).unwrap(), enabled, &routing::reviewers(team, args).design_work);
     let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
     let routes = enabled.then(|| crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &routing::pool(config), jobs));
     routing::auto_from(keys, routes, mode)
@@ -2979,7 +3159,7 @@ fn a_fresh_auto_worker_opens_on_the_ladder_in_cheap_and_balanced_modes() {
         let config = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().config;
         assert_eq!(crate::model_routing::rated_count(&routing::pool(&config)), parity.len());
         // `files: []` (the whole checkout) leaves the files in scope unknown, as in the dispatch below.
-        let ctx = crate::panda_router::TaskContext { repo_languages: vec!["rust".into()], files_in_scope: None, requires_tools: true };
+        let ctx = crate::panda_router::TaskContext { repo_languages: vec!["rust".into()], files_in_scope: None, requires_tools: true, ..Default::default() };
         let job = crate::model_routing::Job { text: text.into(), ctx, failed: vec![] };
         let prefs = crate::panda_router::Preferences { mode, ..Default::default() };
         let route = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &routing::pool(&config), vec![job]).unwrap().remove(0);
@@ -3058,6 +3238,121 @@ fn medium_work_dispatches_to_an_available_devin_medium() {
     assert!((4..=6).contains(&route.difficulty));
     assert!(!route.decided_by.contains("medium_preferred") && route.pick.unwrap().provider != "devin");
 }
+/// Visual and 3D work staffs eligible GPT-6.3 Astra in every mode, else Opus, else the ordinary policy;
+/// a visual assignment name counts even when the prompt says nothing visual.
+#[test]
+fn astra_routing_staffs_visual_work_in_every_mode() {
+    let astra = profile("codex-astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex");
+    let with_astra = || {
+        let mut catalog = routing_catalog();
+        catalog.push(astra.clone());
+        catalog
+    };
+    let staffed = |catalog: Vec<WorkerProfile>, mode: Mode, extra: Value| {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = catalog;
+            save(&store, &mut team).unwrap();
+        }
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("v", extra)]}), true, mode).unwrap();
+        let note = result["routing"][0].as_str().unwrap().to_string();
+        let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
+        (format!("{}/{}", worker.provider, worker.model), note)
+    };
+    let three_d = json!({"profileId":"auto","prompt":"Build a three.js 3D product configurator scene with orbit camera, lighting and PBR materials."});
+    let named = json!({"profileId":"auto","name":"Landing page visual design","prompt":"Continue the work from the brief and verify it."});
+    let bare_3d = json!({"profileId":"auto","prompt":"3D"});
+    let bare_design = json!({"profileId":"auto","prompt":"Design"});
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        for extra in [&three_d, &named, &bare_3d, &bare_design] {
+            let (model, note) = staffed(with_astra(), mode, extra.clone());
+            assert_eq!(model, "codex/gpt-6.3-astra", "{mode:?} {extra}: {note}");
+        }
+        // Without Astra, Opus (either Claude entry on the Opus card) takes visual work.
+        let (model, note) = staffed(routing_catalog(), mode, three_d.clone());
+        assert!(model == "claude/opus" || model == "claude/default", "{mode:?}: {note}");
+        // Neither: the ordinary policy staffs it.
+        let neither: Vec<_> = routing_catalog().into_iter().filter(|p| !matches!(p.model.as_str(), "opus" | "default")).collect();
+        let (model, note) = staffed(neither, mode, three_d.clone());
+        assert!(note.contains("routed: ") && !model.contains("astra") && !model.contains("opus"), "{mode:?}: {note}");
+    }
+}
+/// route_models reports the enforced visual pick first, with Opus as the next rung.
+#[test]
+fn astra_route_summary_puts_the_visual_pick_first() {
+    let mut config = config();
+    config.auto = true;
+    config.catalog = routing_catalog();
+    let astra = profile("codex-astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex");
+    config.catalog.push(astra.clone());
+    config.workers.push(astra);
+    let (pool, jobs, _) = routing::route_request(&config, &["rust".to_string()], json!({"tasks":[{"text":"Design the landing page hero with a WebGL 3D scene and new typography."}]})).unwrap();
+    let prefs = crate::panda_router::Preferences { mode: Mode::Cheapest, ..Default::default() };
+    let routes = crate::model_routing::route_with(&crate::panda_router::Router::heuristic(), &prefs, &pool, jobs).unwrap();
+    assert!(routes[0].visual_preference);
+    let summary = routing::route_summary(&config, &routes);
+    let task = &summary["tasks"][0];
+    assert_eq!(task["pick"]["model"], "gpt-6.3-astra", "{summary}");
+    assert_eq!(task["pick"]["profileId"], "codex-astra", "{summary}");
+    assert_eq!(task["ladder"][0]["model"], "gpt-6.3-astra", "{summary}");
+    assert_eq!(task["ladder"][1]["provider"], "claude", "{summary}");
+}
+
+#[test]
+fn astra_staffs_ordinary_work_with_opus_ranked_s_and_rejected_visual_work_falls_back_to_opus() {
+    use crate::panda_router::{Preferences, Router, Tier, Tiers};
+
+    let tiers = Tiers::from([("claude-opus-5.5".into(), Tier::S)]);
+    let router = Router::heuristic();
+    for mode in [Mode::Balanced, Mode::Cheapest, Mode::Quality] {
+        let (state, sid) = auto_state();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            team.config.catalog = vec![
+                profile("opus", "claude", "opus", "Opus · Claude Code"),
+                profile("astra", "codex", "gpt-6.3-astra", "GPT-6.3 Astra · Codex"),
+            ];
+            save(&store, &mut team).unwrap();
+        }
+        let args = json!({"assignments":[auto_assignment("ordinary", json!({
+            "profileId":"auto", "prompt":"Design an API for reading records by ID."
+        }))]});
+        let (team, routes) = {
+            let store = state.store.lock().unwrap();
+            let team = load(&store, &sid).unwrap().unwrap();
+            let (keys, jobs) = routing::auto_jobs(&args, &[], &routing::Chains::new(), true, &routing::reviewers(&team, &args).design_work);
+            let pool = routing::pool(&team.config);
+            let prefs = Preferences { mode, min_p: crate::model_routing::min_p() };
+            let job = &jobs[0];
+            let route = router.route(&job.text, &job.ctx, &pool, &prefs, &job.failed, &tiers).unwrap();
+            assert!(!route.visual_preference, "{mode:?}: API design uses ordinary routing");
+            (team, routing::auto_from(keys, Some(Ok(vec![route])), mode))
+        };
+        dispatch_state_routed(&state, &sid, team.generation, "pandacode_dispatch_workers", args, &AtomicBool::new(false), &routes).unwrap();
+        let visual = json!({"profileId":"auto", "prompt":"Build a 3D product viewer with orbit controls."});
+        let first = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("visual", visual.clone())]}), true, mode).unwrap();
+        let mut replacement = visual;
+        replacement["replaces"] = first["workerIds"][0].clone();
+        {
+            let store = state.store.lock().unwrap();
+            let mut team = load(&store, &sid).unwrap().unwrap();
+            for worker in &team.workers {
+                assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("codex", "gpt-6.3-astra"), "{mode:?}");
+            }
+            team.workers[1].status = "completed".into();
+            save(&store, &mut team).unwrap();
+        }
+        let result = routed_call_in(&state, &sid, json!({"assignments":[auto_assignment("retry", replacement)]}), true, mode).unwrap();
+        let store = state.store.lock().unwrap();
+        let team = load(&store, &sid).unwrap().unwrap();
+        let worker = &team.workers[2];
+        assert_eq!((worker.provider.as_str(), worker.model.as_str()), ("claude", "opus"), "{mode:?}: {result}");
+    }
+}
+
 #[test]
 fn auto_profile_uses_the_lead_when_routing_is_off() {
     let (state, sid) = auto_state();
@@ -3692,6 +3987,27 @@ fn a_fresh_worker_still_waits_for_another_teams_parked_files() {
 }
 
 #[test]
+fn dispatch_accepts_objects_and_json_strings_and_validates_the_decoded_assignment() {
+    let (state, sid) = state_fixture();
+    let object = assignment("object", "fast", "src/object");
+    let encoded = assignment("encoded", "fast", "src/encoded");
+    let dispatch = |items: Value| call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":items}));
+    let result = dispatch(json!([object, encoded.to_string()])).unwrap();
+    assert_eq!(result["workerIds"].as_array().unwrap().len(), 2);
+    let retry = dispatch(json!([object.to_string(), encoded])).unwrap();
+    assert_eq!(retry["workerIds"], result["workerIds"]);
+
+    for (wire, message) in [
+        ("{", "invalid JSON"),
+        ("[]", "JSON object"),
+        (r#"{"key":"no-files","profileId":"fast","name":"No files","prompt":"Review"}"#, "explicit files array"),
+    ] {
+        let error = dispatch(json!([wire])).unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
 fn team_turn_overhead_stays_within_budget() {
     // What a harness receives (mcp_host sends name, description and inputSchema).
     let size = |tools: Vec<Value>| serde_json::to_string(&tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"inputSchema":t["inputSchema"]})).collect::<Vec<_>>()).unwrap().len();
@@ -4104,9 +4420,10 @@ fn a_failed_save_when_a_worker_settles_is_recovered_by_the_watchdog() {
     }
     let mut notified = 0;
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
         agents.remove(&run.config.session_id);
-        completed_with_agents(&state, &agents, &run.config.session_id, run.team.as_ref(), true, false, None, &mut |_| notified += 1);
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &run.config.session_id, run.team.as_ref(), true, false, None, &mut |_| notified += 1);
     }
     assert_eq!(notified, 0, "nothing was saved, so nothing is announced");
     assert_eq!(team_of(&state, &sid).workers[0].status, "running");
@@ -4275,13 +4592,14 @@ fn internal_turns_body() -> &'static str {
 /// Ends a run cleanly without any assistant reply, as a harness can.
 fn finish_silent(state: &AppState, prepared: &crate::PreparedRun) {
     let sid = &prepared.config.session_id;
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, prepared.team.is_some()).unwrap();
     {
         let store = state.store.lock().unwrap();
         store.finish_task_turn(sid, true, false).unwrap();
         agents.remove(sid);
     }
-    completed_with_agents(state, &agents, sid, prepared.team.as_ref(), true, false, None, &mut |_| {});
+    completed_with_agents(state, &agents, mode_gate.as_ref(), sid, prepared.team.as_ref(), true, false, None, &mut |_| {});
 }
 
 /// Rows as a harness's events save them: `save_agent_activity` flushes text at a new tool.
@@ -4808,6 +5126,62 @@ fn events_leave_out_the_objective_pending_prompt_and_catalogs() {
     assert_eq!(team.objective.len(), 1024, "the saved team is untouched");
 }
 #[test]
+fn event_worker_files_report_omitted_or_shortened_paths() {
+    let (_, mut team) = fixture();
+    let long = "a".repeat(1_200);
+    let oversized = "b".repeat(FILES_BRIEF * 2);
+    team.workers = vec![
+        worker("many", "queued", &[&long, &long], &[]),
+        worker("big", "queued", &[&oversized], &[]),
+        worker("small", "queued", &["src/main.rs"], &[]),
+    ];
+    let lean = event_payload(&team);
+    assert_eq!(lean.workers[0].files.len(), 1);
+    assert!(lean.workers[1].files[0].len() < oversized.len());
+    assert!(lean.workers[0].files_truncated && lean.workers[1].files_truncated);
+    assert!(!lean.workers[2].files_truncated);
+    let event = serde_json::to_value(&lean).unwrap();
+    assert_eq!(event["workers"][0]["filesTruncated"], true);
+    assert_eq!(event["workers"][1]["filesTruncated"], true);
+    assert!(event["workers"][2].get("filesTruncated").is_none());
+    assert_eq!(team.workers[0].files.len(), 2, "the saved paths stay intact");
+}
+
+#[test]
+fn scheduler_launches_an_active_team_among_historical_teams() {
+    let (state, sid) = state_fixture();
+    call(&state, &sid, "pandacode_dispatch_workers", json!({
+        "assignments": [assignment("active", "fast", "src/a")]
+    })).unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid).unwrap().project_id;
+        let tx = store.db.unchecked_transaction().unwrap();
+        for i in 0..1_000 {
+            let id = format!("historical-{i}");
+            tx.execute(
+                "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                 VALUES(?1,?2,'Historical','codex','default','ask','idle',0,0)",
+                params![id, project],
+            ).unwrap();
+            store.save_team(&id, r#"{"status":"completed"}"#, "completed").unwrap();
+        }
+        // A write outside save_team must be considered on the next pass and repaired once.
+        tx.execute("UPDATE architect_teams SET content=content WHERE session_id IN (?1,'historical-0')", [&sid]).unwrap();
+        tx.commit().unwrap();
+    }
+    let mut notified = Vec::new();
+    let launch = next_action_state(&state, &mut |team| notified.push(team.session_id.clone())).unwrap().unwrap();
+    assert_eq!(launch.admission.parent, sid);
+    assert_eq!(notified, std::slice::from_ref(&sid));
+    let store = state.store.lock().unwrap();
+    let mut query = store.db.prepare(&format!("SELECT session_id FROM architect_teams WHERE {SCHEDULER_TEAMS_WHERE}")).unwrap();
+    let candidates: Vec<String> = query.query_map([], |row| row.get(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(candidates, [sid]);
+}
+
+#[test]
 fn an_oversized_routed_name_is_cut_in_the_routing_note() {
     let (state, sid) = auto_state();
     with_catalog(&state, &sid);
@@ -5034,10 +5408,11 @@ fn read_worker_gives_the_whole_error_on_the_first_page_only() {
 /// A lead turn the harness failed, as the run's end reports it (not charged to the model here).
 fn lead_fails(state: &AppState, run: &crate::PreparedRun) {
     let sid = &run.config.session_id;
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, run.team.is_some()).unwrap();
     state.store.lock().unwrap().finish_task_turn(sid, false, false).unwrap();
     agents.remove(sid);
-    completed_with_agents(state, &agents, sid, run.team.as_ref(), false, false, Some("Overloaded."), &mut |_| {});
+    completed_with_agents(state, &agents, mode_gate.as_ref(), sid, run.team.as_ref(), false, false, Some("Overloaded."), &mut |_| {});
 }
 /// The retry's minimum gap has passed.
 fn retry_gap_passes(state: &AppState, sid: &str) {
@@ -5357,6 +5732,40 @@ fn a_silent_workers_run_end_note_is_no_reply() {
 }
 
 #[test]
+fn plan_lead_runs_dispatched_and_followed_up_workers_read_only() {
+    let (state, sid) = state_fixture();
+    let set_mode = |session: &str, mode: &str| {
+        state.store.lock().unwrap().db.execute(
+            "UPDATE sessions SET mode=?2 WHERE id=?1", params![session, mode],
+        ).unwrap();
+    };
+    set_mode(&sid, "plan");
+    // #712: a writable assignment is not refused; Plan mode forces it read-only.
+    let work = assignment("engine", "fast", "src");
+    call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[work]})).unwrap();
+    let worker = team_of(&state, &sid).workers[0].clone();
+    assert!(worker.read_only);
+    assert_eq!(state.store.lock().unwrap().session(&worker.session_id).unwrap().mode, "plan");
+
+    set_mode(&worker.session_id, "full");
+    let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
+    assert_eq!(run.config.mode, "plan");
+    finish(&state, &run, "Inspection complete.", true);
+
+    call(
+        &state, &sid, "pandacode_followup_worker",
+        json!({"workerId":worker.id,"key":"follow","prompt":"Edit","readOnly":false}),
+    ).unwrap();
+    assert!(team_of(&state, &sid).workers[0].read_only, "a writable follow-up stays read-only in Plan mode");
+}
+
+#[test]
+fn plan_lead_prompt_says_workers_run_read_only() {
+    assert!(lead_worker_access("plan").contains("read-only"));
+    assert_eq!(lead_worker_access("full"), "Workers run with full access.");
+}
+
+#[test]
 fn workers_run_with_full_access_under_an_ask_lead() {
     let (state, sid) = state_fixture();
     assert_eq!(state.store.lock().unwrap().session(&sid).unwrap().mode, "ask");
@@ -5507,7 +5916,8 @@ const CODEX_REFUSAL: &str = "The selected Codex model does not support this reas
 fn run_and_fail(state: &AppState, error: &str, reply: Option<&str>, model: &str) -> bool {
     let (run, _rx) = claim(state, next_action_state(state, &mut |_| {}).unwrap().unwrap());
     let sid = run.config.session_id.clone();
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, run.team.is_some()).unwrap();
     let counts = {
         let store = state.store.lock().unwrap();
         if let Some(reply) = reply {
@@ -5521,7 +5931,7 @@ fn run_and_fail(state: &AppState, error: &str, reply: Option<&str>, model: &str)
         counts
     };
     agents.remove(&sid);
-    completed_with_agents(state, &agents, &sid, run.team.as_ref(), false, false, Some(error), &mut |_| {});
+    completed_with_agents(state, &agents, mode_gate.as_ref(), &sid, run.team.as_ref(), false, false, Some(error), &mut |_| {});
     counts
 }
 #[test]
@@ -5583,10 +5993,11 @@ fn a_team_stop_wins_over_an_unresolved_request() {
         save(&store, &mut team).unwrap();
     }
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
         state.store.lock().unwrap().finish_task_turn(&worker_sid, false, true).unwrap();
         agents.remove(&worker_sid);
-        completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, RunEnd::Unresolved("Stopped: an approval could not be resolved automatically (x); reassign the work or do it yourself."), &mut |_| {});
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, RunEnd::Unresolved("Stopped: an approval could not be resolved automatically (x); reassign the work or do it yourself."), &mut |_| {});
     }
     let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
     assert_eq!((worker.status.as_str(), worker.error.as_deref()), ("stopped", Some("Worker stopped.")));
@@ -5640,6 +6051,8 @@ fn a_completed_worker_keeps_its_effort_note_and_no_error() {
 }
 fn effort_model(id: &str, levels: &[&str]) -> crate::providers::ModelInfo {
     crate::providers::ModelInfo {
+        local: None,
+        max_output_tokens: None,
         id: id.into(),
         name: id.into(),
         description: String::new(),
@@ -5796,10 +6209,11 @@ fn an_unresolved_request_stop_fails_the_worker_without_failover_or_health() {
     let reason = crate::worker_approvals::take_unresolved(&run_id).unwrap();
     // As the run's end in lib.rs reports it.
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
         state.store.lock().unwrap().finish_task_turn(&worker_sid, false, false).unwrap();
         agents.remove(&worker_sid);
-        completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, RunEnd::Unresolved(&reason), &mut |_| {});
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, RunEnd::Unresolved(&reason), &mut |_| {});
     }
     let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
     assert_eq!((worker.status.as_str(), worker.provider.as_str(), worker.failovers), ("failed", "codex", 0), "no failover to cline");
@@ -5899,7 +6313,8 @@ fn an_effort_relaunch_keeps_change_records_and_notes() {
     let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let worker_sid = run.config.session_id.clone();
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
         let store = state.store.lock().unwrap();
         store.message(&worker_sid, "system", "Approved automatically for a team worker: Run `ls`").unwrap();
         store.message(&worker_sid, "changes", "{}").unwrap();
@@ -5907,7 +6322,7 @@ fn an_effort_relaunch_keeps_change_records_and_notes() {
         store.finish_task_turn(&worker_sid, false, false).unwrap();
         drop(store);
         agents.remove(&worker_sid);
-        completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
     }
     let store = state.store.lock().unwrap();
     assert_eq!(load(&store, &sid).unwrap().unwrap().workers[0].status, "queued");
@@ -5937,7 +6352,8 @@ fn an_effort_relaunch_drops_only_the_prompt_that_launch_saved() {
     let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let worker_sid = run.config.session_id.clone();
     {
-        let mut agents = state.agents.lock().unwrap();
+        let (mut agents, mode_gate) =
+            lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
         let store = state.store.lock().unwrap();
         // A later coordination row lands after the launch's prompt (it must survive the relaunch).
         store.message(&worker_sid, "coordination", "Team note: keep the parser API stable.").unwrap();
@@ -5945,7 +6361,7 @@ fn an_effort_relaunch_drops_only_the_prompt_that_launch_saved() {
         store.finish_task_turn(&worker_sid, false, false).unwrap();
         drop(store);
         agents.remove(&worker_sid);
-        completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
+        completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
     }
     let store = state.store.lock().unwrap();
     let worker = load(&store, &sid).unwrap().unwrap().workers[0].clone();
@@ -6007,7 +6423,8 @@ fn a_blank_follow_up_effort_never_hides_the_earlier_request() {
 fn refuse_after(state: &AppState, rows: &[(&str, &str)], before: impl FnOnce(&Store, &str)) -> String {
     let (run, _rx) = claim(state, next_action_state(state, &mut |_| {}).unwrap().unwrap());
     let worker_sid = run.config.session_id.clone();
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(state, run.team.is_some()).unwrap();
     {
         let store = state.store.lock().unwrap();
         for (role, text) in rows {
@@ -6017,7 +6434,7 @@ fn refuse_after(state: &AppState, rows: &[(&str, &str)], before: impl FnOnce(&St
         store.finish_task_turn(&worker_sid, false, false).unwrap();
     }
     agents.remove(&worker_sid);
-    completed_with_agents(state, &agents, &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
+    completed_with_agents(state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
     worker_sid
 }
 #[test]
@@ -6087,7 +6504,8 @@ fn an_effort_refusal_on_a_worker_its_team_stopped_still_counts_against_the_model
     call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[auto_assignment("ts", json!({"provider":"codex","model":model,"reasoningEffort":"max"}))]})).unwrap();
     let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let worker_sid = run.config.session_id.clone();
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
     {
         let store = state.store.lock().unwrap();
         // The team stopped this worker in the same generation (as when its parent settles).
@@ -6099,7 +6517,8 @@ fn an_effort_refusal_on_a_worker_its_team_stopped_still_counts_against_the_model
         store.finish_task_turn(&worker_sid, false, false).unwrap();
     }
     agents.remove(&worker_sid);
-    completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
+    completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, Some(CODEX_REFUSAL), &mut |_| {});
+    drop(mode_gate);
     drop(agents);
     let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
     assert_eq!((worker.status.as_str(), worker.effort_retried), ("stopped", false), "not relaunched");
@@ -6115,7 +6534,8 @@ fn a_worker_abandoned_after_the_run_end_decided_still_has_its_refusal_recorded()
     call(&state, &sid, "pandacode_dispatch_workers", json!({"assignments":[auto_assignment("ab", json!({"provider":"codex","model":model,"reasoningEffort":"max"}))]})).unwrap();
     let (run, _rx) = claim(&state, next_action_state(&state, &mut |_| {}).unwrap().unwrap());
     let worker_sid = run.config.session_id.clone();
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
     let decided = {
         let store = state.store.lock().unwrap();
         // The run's end decides once: a relaunch, so lib.rs skips the health failure.
@@ -6130,7 +6550,8 @@ fn a_worker_abandoned_after_the_run_end_decided_still_has_its_refusal_recorded()
         decided
     };
     agents.remove(&worker_sid);
-    completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, RunEnd::Harness { error: CODEX_REFUSAL, effort_relaunch: Some(decided) }, &mut |_| {});
+    completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, RunEnd::Harness { error: CODEX_REFUSAL, effort_relaunch: Some(decided) }, &mut |_| {});
+    drop(mode_gate);
     drop(agents);
     let worker = load(&state.store.lock().unwrap(), &sid).unwrap().unwrap().workers[0].clone();
     assert_eq!((worker.status.as_str(), worker.effort_retried), ("stopped", false), "not relaunched");
@@ -6241,10 +6662,12 @@ fn a_relaunch_decided_before_the_team_moved_on_still_records_health() {
     assert!(decided);
     // The team is paused (a new generation) before the run settles.
     control_state(&state, &sid, "pause").unwrap();
-    let mut agents = state.agents.lock().unwrap();
+    let (mut agents, mode_gate) =
+        lock_agents_with_optional_mode_gate(&state, run.team.is_some()).unwrap();
     state.store.lock().unwrap().finish_task_turn(&worker_sid, false, false).unwrap();
     agents.remove(&worker_sid);
-    completed_with_agents(&state, &agents, &worker_sid, run.team.as_ref(), false, false, RunEnd::Harness { error: CODEX_REFUSAL, effort_relaunch: Some(decided) }, &mut |_| {});
+    completed_with_agents(&state, &agents, mode_gate.as_ref(), &worker_sid, run.team.as_ref(), false, false, RunEnd::Harness { error: CODEX_REFUSAL, effort_relaunch: Some(decided) }, &mut |_| {});
+    drop(mode_gate);
     drop(agents);
     assert!(!crate::model_health::is_healthy("codex", model), "recorded although the team did not settle the run");
     crate::model_health::record_success("codex", model);
@@ -6434,4 +6857,373 @@ fn a_thread_without_a_team_cannot_dispatch_full_access_workers_mid_turn() {
     assert!(!leads_team(&store, &plain).unwrap(), "no team was created");
     let workers: i64 = store.db.query_row("SELECT COUNT(*) FROM architect_workers WHERE parent_session_id=?1", [&plain], |r| r.get(0)).unwrap();
     assert_eq!(workers, 0, "no worker was started");
+}
+
+#[test]
+fn architect_worker_messages_include_the_live_cursor_only_on_the_latest_page() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let parent = state.store.lock().unwrap().create_session(&project, "claude", "default", "ask").unwrap();
+    let config = serde_json::from_value(json!({
+        "workers": [{"id":"fast","name":"Builder","provider":"claude","model":"default"}],
+        "maxParallel":1,"maxRounds":1,"maxAssignments":1,"workspace":"shared","summaryLimit":1000
+    })).unwrap();
+    let mut team = new_team(parent.id.clone(), config);
+    team.status = "running".into();
+    save(&state.store.lock().unwrap(), &mut team).unwrap();
+    let (_, team) = dispatch_state(&state, &parent.id, team.generation, "pandacode_dispatch_workers", json!({
+        "assignments":[{"key":"build","profileId":"fast","name":"Builder","prompt":"Implement the feature.","files":[]}]
+    }), &AtomicBool::new(false)).unwrap();
+    let mut team = team.unwrap();
+    team.workers[0].status = "running".into();
+    save(&state.store.lock().unwrap(), &mut team).unwrap();
+    let worker = &team.workers[0];
+    let saved_id = state.store.lock().unwrap().insert_message(&worker.session_id, "assistant", "Previous reply").unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+    let tail = "a".repeat(512 * 1024);
+    let delta = agent.live_cursor.append(&mut agent.assistant.lock().unwrap(), &format!("🐼{tail}"));
+    state.agents.lock().unwrap().insert(worker.session_id.clone(), agent);
+
+    let latest = serde_json::to_value(worker_message_page(&state, &parent.id, &worker.id, None).unwrap()).unwrap();
+    assert_eq!(latest["messages"][0]["content"], "Previous reply");
+    assert_eq!(latest["liveText"].as_str(), Some(tail.as_str()));
+    assert_eq!(latest["liveMsgSeq"], delta.msg_seq);
+    assert_eq!(latest["liveOffset"], 2);
+
+    let older = serde_json::to_value(worker_message_page(&state, &parent.id, &worker.id, Some(saved_id + 1)).unwrap()).unwrap();
+    assert_eq!(older["messages"], latest["messages"]);
+    for key in ["liveText", "liveMsgSeq", "liveOffset"] {
+        assert!(older.get(key).is_none(), "{key} appeared on an older page");
+    }
+}
+
+#[test]
+fn next_action_state_resolves_workspace_roots_off_lock_and_reprobes_stale_paths() {
+    let (state, sid) = state_fixture();
+    call(
+        &state,
+        &sid,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("w1","fast","src/a.rs")]}),
+    )
+    .unwrap();
+
+    // 1. Stale/empty root probe on attempt 0 triggers bounded off-lock reprobe and succeeds on attempt 1,
+    //    with store, agents, and task_mode_gate all unlocked while resolving workspace paths.
+    let mut attempts = 0usize;
+    let action = next_action_state_with(
+        &state,
+        |s| {
+            attempts += 1;
+            assert!(
+                s.store.try_lock().is_ok(),
+                "store must not be locked during off-lock workspace root resolution"
+            );
+            assert!(
+                s.agents.try_lock().is_ok(),
+                "agents must not be locked during off-lock workspace root resolution"
+            );
+            let _reader = crate::task_mode_gate::read();
+            if attempts == 1 {
+                ResolvedRoots::new()
+            } else {
+                read_scheduler_workspace_roots(s)
+            }
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(attempts, 2, "must reprobe off-lock when pre-resolved root is stale");
+    assert!(action.is_some(), "must launch queued worker after reprobe");
+
+    // 2. Persistent path churn terminates at MAX_SCHEDULER_PROBES without failing the team.
+    let (state2, sid2) = state_fixture();
+    call(
+        &state2,
+        &sid2,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("w2","fast","src/b.rs")]}),
+    )
+    .unwrap();
+    let mut churn_attempts = 0usize;
+    let none = next_action_state_with(
+        &state2,
+        |_| {
+            churn_attempts += 1;
+            ResolvedRoots::new()
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(none.is_none());
+    assert_eq!(churn_attempts, MAX_SCHEDULER_PROBES);
+    let team2 = load(&state2.store.lock().unwrap(), &sid2).unwrap().unwrap();
+    assert_eq!(team2.status, "running", "bounded reprobe must not fail the team");
+    assert_eq!(team2.workers[0].status, "queued");
+}
+
+#[test]
+fn cross_team_conflict_conservatively_reprobes_when_other_root_is_stale() {
+    let (state, sid_b) = state_fixture();
+    // Team B runs a worker on src/shared.rs first (before Team A is created).
+    let (_run_b, _actor_b) = running_worker(&state, &sid_b, "wb", "src/shared.rs");
+    // Create Team A on the same project and queue a conflicting worker on src/shared.rs.
+    let sid_a = {
+        let store = state.store.lock().unwrap();
+        let project = store.session(&sid_b).unwrap().project_id;
+        let a = store.create_session(&project, "codex", "default", "full").unwrap().id;
+        let mut cfg = load(&store, &sid_b).unwrap().unwrap().config;
+        cfg.max_parallel = 2;
+        let mut team_a = new_team(a.clone(), cfg);
+        team_a.status = "running".into();
+        team_a.generation = 1;
+        team_a.objective = "Team A".into();
+        save(&store, &mut team_a).unwrap();
+        a
+    };
+    call(
+        &state,
+        &sid_a,
+        "pandacode_dispatch_workers",
+        json!({"assignments":[assignment("wa","fast","src/shared.rs")]}),
+    )
+    .unwrap();
+    // Create a symlink alias to the same checkout so Team A and Team B have distinct raw
+    // WorkspacePaths in SQLite that canonicalize to the same root.
+    let (project_path, symlink_path) = {
+        let store = state.store.lock().unwrap();
+        let sa = store.session(&sid_a).unwrap();
+        let proj = store.project(&sa.project_id).unwrap();
+        let alias = std::env::temp_dir().join(format!("pandacode-root-alias-{}", storage::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&proj.path, &alias).unwrap();
+        let alias_project_id = storage::id();
+        store
+            .db
+            .execute(
+                "INSERT INTO projects(id,name,path) VALUES (?1,'Alias',?2)",
+                params![alias_project_id, alias.to_string_lossy()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET project_id=?2 WHERE id=?1",
+                params![sid_b, alias_project_id],
+            )
+            .unwrap();
+        (proj.path, alias)
+    };
+    let mut attempts = 0usize;
+    let action = next_action_state_with(
+        &state,
+        |s| {
+            attempts += 1;
+            let mut roots = read_scheduler_workspace_roots(s);
+            if attempts == 1 {
+                // Keep Team A's paths, drop Team B's alias paths so Team B is stale on attempt 1.
+                roots.retain(|(p, _), _| *p == project_path);
+            }
+            roots
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&symlink_path);
+    assert!(
+        action.is_none(),
+        "conflicting worker on same canonical checkout must not launch"
+    );
+    assert_eq!(
+        attempts, 2,
+        "stale other-team root must trigger conservative off-lock reprobe before confirming conflict"
+    );
+}
+
+#[test]
+fn routing_team_context_resolves_workspace_paths_off_lock() {
+    let dir = std::env::temp_dir().join(format!("pandacode-routing-ctx-{}", storage::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let add = std::process::Command::new("git")
+        .args(["add", "src/main.rs"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+    assert!(add.success());
+
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let project = store.add_project(&dir).unwrap();
+    let lead = store
+        .create_session(&project.id, "codex", "default", "full")
+        .unwrap();
+    let mut team = new_team(lead.id.clone(), config());
+    team.status = "running".into();
+    team.generation = 1;
+    save(&store, &mut team).unwrap();
+    let state = AppState {
+        store: Arc::new(std::sync::Mutex::new(store)),
+        agents: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        terminals: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        shutdown: std::sync::atomic::AtomicU8::new(0),
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (cfg, langs, chains, _reviewers) = rt
+        .block_on(routing::team_context_state(
+            &state,
+            &lead.id,
+            1,
+            &json!({"assignments":[]}),
+        ))
+        .unwrap();
+    assert_eq!(cfg.workers.len(), team.config.workers.len());
+    assert!(chains.is_empty());
+    assert!(
+        langs.iter().any(|l| l.eq_ignore_ascii_case("rust")),
+        "expected Rust language from off-lock resolved checkout, got {langs:?}"
+    );
+
+    // Missing folder on disk must also degrade cleanly to empty langs without failing team_context_state.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (_cfg2, langs2, _, _) = rt
+        .block_on(routing::team_context_state(
+            &state,
+            &lead.id,
+            1,
+            &json!({"assignments":[]}),
+        ))
+        .unwrap();
+    assert!(langs2.is_empty());
+}
+
+#[test]
+fn completed_state_does_not_hold_agents_while_waiting_on_task_mode_gate() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (state, sid) = state_fixture();
+    let state = Arc::new(state);
+    let (run, _actor) = running_worker(&state, &sid, "engine", "src");
+    let worker_sid = run.config.session_id.clone();
+    let admission = run.team.clone().unwrap();
+    {
+        let store = state.store.lock().unwrap();
+        store.message(&worker_sid, "assistant", "Engine done.").unwrap();
+        store.finish_task_turn(&worker_sid, true, false).unwrap();
+    }
+    state.agents.lock().unwrap().remove(&worker_sid);
+
+    let (reader_ready_tx, reader_ready_rx) = mpsc::channel();
+    let (reader_release_tx, reader_release_rx) = mpsc::channel();
+    let reader_handle = std::thread::spawn(move || {
+        let _reader = crate::task_mode_gate::read();
+        reader_ready_tx.send(()).unwrap();
+        reader_release_rx.recv().unwrap();
+    });
+    reader_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let state_clone = Arc::clone(&state);
+    let worker_sid_clone = worker_sid.clone();
+    let completion_handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        completed_state(
+            &state_clone,
+            &worker_sid_clone,
+            Some(&admission),
+            true,
+            false,
+            &mut |_| {},
+        );
+        done_tx.send(()).unwrap();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "completed_state must wait while a task_mode_gate::read() guard is held"
+    );
+    {
+        let guard = state
+            .agents
+            .try_lock()
+            .expect("completed_state must not hold state.agents while waiting on task_mode_gate");
+        assert!(!guard.contains_key(&worker_sid));
+    }
+
+    reader_release_tx.send(()).unwrap();
+    reader_handle.join().unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("completed_state must finish once task_mode_gate::read() drops");
+    completion_handle.join().unwrap();
+
+    assert_eq!(team_of(&state, &sid).workers[0].status, "completed");
+}
+
+#[test]
+fn watchdog_reconcile_does_not_hold_agents_while_waiting_on_task_mode_gate() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (state, sid) = state_fixture();
+    let state = Arc::new(state);
+    let (run, _actor) = running_worker(&state, &sid, "engine", "src");
+    let worker_sid = run.config.session_id.clone();
+    // Drop the agent entry without settling so watchdog::reconcile reaps it as orphaned.
+    state.agents.lock().unwrap().remove(&worker_sid);
+    let future_now = storage::now() + watchdog::ORPHAN_AFTER_MS + 1000;
+
+    let (reader_ready_tx, reader_ready_rx) = mpsc::channel();
+    let (reader_release_tx, reader_release_rx) = mpsc::channel();
+    let reader_handle = std::thread::spawn(move || {
+        let _reader = crate::task_mode_gate::read();
+        reader_ready_tx.send(()).unwrap();
+        reader_release_rx.recv().unwrap();
+    });
+    reader_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let state_clone = Arc::clone(&state);
+    let reconcile_handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let res = watchdog::reconcile(&state_clone, future_now, &mut |_| {});
+        done_tx.send(res).unwrap();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "watchdog::reconcile must wait while a task_mode_gate::read() guard is held"
+    );
+    {
+        let guard = state
+            .agents
+            .try_lock()
+            .expect("watchdog::reconcile must not hold state.agents while waiting on task_mode_gate");
+        assert!(!guard.contains_key(&worker_sid));
+    }
+
+    reader_release_tx.send(()).unwrap();
+    reader_handle.join().unwrap();
+    let reconciled = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watchdog::reconcile must finish once task_mode_gate::read() drops")
+        .expect("watchdog::reconcile must succeed");
+    reconcile_handle.join().unwrap();
+
+    assert!(reconciled);
+    assert_eq!(team_of(&state, &sid).workers[0].status, "failed");
 }

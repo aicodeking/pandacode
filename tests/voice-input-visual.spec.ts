@@ -1,9 +1,15 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { prompt, pill, open, start, release, watchWaveFrames, waveFrameState, canvasPixels, matchesCanvasColor, mockVoiceSend } from './voice-test-helpers';
+
+// The composer's wake-up strip loads after the first paint (the delayed scenario's thread has wake-ups); a bounds
+// baseline taken before it lands measures boot, not dictation.
+async function openSettled(page: Page) {
+  await open(page, 'delayed'); await expect(page.locator('#wake-strip')).toBeVisible();
+}
 
 test.describe('voice input', () => {
   for (const width of [320, 1440]) test(`canvas preserves exact composer bounds and draft selection through recording, Stop and Cancel at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 940 }); await watchWaveFrames(page); await open(page, 'delayed');
+    await page.setViewportSize({ width, height: 940 }); await watchWaveFrames(page); await openSettled(page);
     await prompt(page).fill('Keep this draft and selection.');
     await prompt(page).evaluate(el => { (window as any).__originalPrompt = el; (el as HTMLTextAreaElement).setSelectionRange(5, 9); });
     await page.evaluate(() => document.fonts.ready);
@@ -252,9 +258,13 @@ test.describe('voice input', () => {
   });
 
   test('wide composer retains wallpaper frost during dictation', async ({ page }) => {
-    await page.setViewportSize({ width: 1440, height: 940 }); await open(page, 'delayed');
+    await page.setViewportSize({ width: 1440, height: 940 });
+    // A wallpaper scene: its composer carries the frost (the default sky has none).
+    await page.addInitScript(() => localStorage.setItem('pandacode.wallpaperPreferences',
+      JSON.stringify({ version: 3, enabled: true, visibility: 20, blur: 0, set: 'automatic', pinned: 'mon-morning' })));
+    await open(page, 'delayed'); await expect(page.locator('#composer')).toHaveCSS('backdrop-filter', /blur/);
     const before = await page.locator('#composer').evaluate(el => getComputedStyle(el).backdropFilter);
-    expect(before).toMatch(/blur/); await start(page);
+    await start(page);
     await expect(page.locator('#composer')).toHaveCSS('backdrop-filter', before);
   });
 
@@ -279,6 +289,8 @@ test.describe('voice input', () => {
     await expect(pill(page)).toHaveAttribute('data-phase', 'review');
     await expect(pill(page).locator('.voice-label')).toHaveText('Transcript ready to insert.');
     await expect(page.locator('#composer')).toHaveCSS('backdrop-filter', before);
+    // The send streams a reply, and a visible stream flattens every glass to its solid fill: compare at rest.
+    await expect(page.locator('html')).not.toHaveAttribute('data-streaming');
     const material = await pill(page).evaluate(el => {
       const reference = document.createElement('div'); reference.className = 'dialog-plate'; document.body.append(reference);
       const selector = document.documentElement.dataset.theme === 'dark'
@@ -403,7 +415,7 @@ test.describe('voice input', () => {
     await page.setViewportSize({ width: 860, height: 940 });
     if (mode === 'reduced') await page.emulateMedia({ reducedMotion: 'reduce' });
     if (mode === 'forced') await page.emulateMedia({ forcedColors: 'active' });
-    await open(page, 'delayed');
+    await openSettled(page);
     await page.evaluate(() => { (window as any).__voiceManualLevels = true; });
     const composerBefore = await page.locator('#composer').boundingBox();
     await start(page);

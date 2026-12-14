@@ -1,7 +1,11 @@
 //! Menu bar item: a popover (`?view=tray`) with running tasks, finished tasks not yet
 //! viewed, and plan usage. Usage is checked only when the popover opens or on Refresh.
 
-use crate::{agent_usage::Usage, storage::Session, AppState};
+use crate::{
+    agent_usage::Usage,
+    storage::{ListedProject, Session},
+    AppState,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,6 +38,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Registers the tray icon before the main window's close handler is installed.
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
@@ -57,7 +62,6 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    refresh(app);
     Ok(())
 }
 
@@ -288,14 +292,11 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
     crate::blocking(move || {
         let state = app.state::<AppState>();
         let sessions = crate::listed_sessions(&state)?;
-        let projects: HashMap<String, String> = state
+        let projects = state
             .store
             .lock()
             .map_err(|e| e.to_string())?
-            .listed_projects()?
-            .into_iter()
-            .map(|listed| (listed.project.id, listed.project.name))
-            .collect();
+            .listed_projects()?;
         let unseen = lock(&UNSEEN).clone();
         let usage: Vec<Usage> = lock(&USAGE).values().cloned().collect();
         Ok(snapshot(&sessions, &projects, &unseen, usage))
@@ -303,11 +304,21 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
     .await
 }
 
-fn snapshot(sessions: &[Session], projects: &HashMap<String, String>, unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+fn snapshot(sessions: &[Session], projects: &[ListedProject], unseen: &BTreeMap<String, bool>, usage: Vec<Usage>) -> TraySnapshot {
+    let projects: HashMap<&str, &str> = projects.iter()
+        .map(|listed| {
+            let project = &listed.project;
+            let name = project.display_name.as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(project.name.as_str());
+            (project.id.as_str(), name)
+        })
+        .collect();
     let task = |s: &Session, at: i64| TrayTask {
         id: s.id.clone(),
         title: s.title.clone(),
-        project: projects.get(&s.project_id).cloned().unwrap_or_default(),
+        project: projects.get(s.project_id.as_str()).copied().unwrap_or_default().to_owned(),
         provider: s.provider.clone(),
         at,
         failed: unseen.get(&s.id).copied().unwrap_or(false),
@@ -480,6 +491,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_snapshot_uses_the_project_display_name_or_folder_name() {
+        let store = crate::storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        session.status = "running".into();
+        let mut projects = store.listed_projects().unwrap();
+        for (display_name, expected) in [
+            (None, project.name.as_str()),
+            (Some(" \t "), project.name.as_str()),
+            (Some("  Workbench HQ  "), "Workbench HQ"),
+        ] {
+            projects[0].project.display_name = display_name.map(str::to_owned);
+            let result = snapshot(std::slice::from_ref(&session), &projects, &BTreeMap::new(), vec![]);
+            assert_eq!(result.running[0].project, expected);
+        }
+    }
+
+    #[test]
     fn a_claude_result_without_windows_keeps_its_row_with_its_state() {
         use crate::agent_usage::Usage;
         let mut limited = Usage::empty("claude", "error", "Claude's usage service is rate limited.");
@@ -527,6 +556,29 @@ mod tests {
         assert!(close_quits(true, false));
         assert!(close_quits(false, false), "nothing could reopen the window");
         assert!(!close_quits(false, true), "macOS and Windows with a menu bar item only hide");
+    }
+
+    #[test]
+    fn desktop_startup_builds_the_tray_after_the_first_frame_then_defers_its_refresh() {
+        // Native tray creation requires the GUI event loop on the main thread, and it waits for the
+        // window's first usable frame (`boot_painted`), with a fallback for a window that never reports.
+        let lib = include_str!("lib.rs");
+        let start = lib.split_once("fn start_tray(").expect("one place builds the menu bar item").1;
+        let start = start.split_once("\n}\n").unwrap().0;
+        assert!(start.contains("run_on_main_thread"));
+        let setup = start.find("tray::setup(&handle)").expect("start_tray builds the tray");
+        let refresh = start.find("defer_startup(&handle, \"menu-bar-item\", |app| tray::refresh(&app))").expect("the first task-list refresh is deferred");
+        assert!(setup < refresh);
+        let painted = include_str!("early_startup.rs").split_once("fn boot_painted(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(painted.contains("start_tray(&app)"), "the first frame builds the tray");
+        let startup = lib.split_once(".setup(|app| {").unwrap().1;
+        assert!(startup.contains("start_tray(&fallback)"), "a window that never reports still gets the tray");
+        assert!(!startup.contains("tray::setup(app.handle())"), "setup no longer builds the tray before the first frame");
+
+        let tray_setup = include_str!("tray.rs").split_once("pub(crate) fn setup(").unwrap().1;
+        let tray_setup = tray_setup.split_once("pub(crate) fn refresh(").unwrap().0;
+        assert!(tray_setup.contains(".build(app)?"));
+        assert!(!tray_setup.contains("refresh(app)"));
     }
 
     #[test]

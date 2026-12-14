@@ -10,9 +10,9 @@ export function launchRestoreTests(): void {
       await ready(page);
       await page.locator('.task-item', { hasText: 'Refine the navigation' }).click();
       await expect(selected(page)).toContainText('Refine the navigation');
-      // The first keystroke of a burst is written at once: a crash right after it loses nothing.
+      // A single keystroke is persisted even if the user keeps the prompt focused.
       await page.locator('#prompt').press('h');
-      expect(await stored(page, 'pandacode.draft:session-2')).toContain('"text":"h"');
+      await expect.poll(() => stored(page, 'pandacode.draft:session-2')).toContain('"text":"h"');
       await page.locator('#prompt').fill('half-written prompt');
       // The rest is written on its own timer, so an abrupt exit (no pagehide) still keeps it.
       await expect.poll(() => stored(page, 'pandacode.draft:session-2')).toContain('half-written prompt');

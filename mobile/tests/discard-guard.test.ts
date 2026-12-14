@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
 
@@ -82,4 +83,39 @@ test('the pull request Review card asks before Cancel drops typed text', () => {
   assert.match(source, /if \(!body\.trim\(\)\) return onCancel\(\);\n\s+Alert\.alert\(DISCARD_TITLE,/);
   assert.match(source, /\{ text: 'Discard', style: 'destructive', onPress: onCancel \}/);
   assert.match(source, /<Button label="Cancel"[^>]*onPress=\{cancel\} \/>/);
+});
+
+test('Design Cancel confirms typed comments, discards empty drafts, and stays locked while saving', () => {
+  const source = read('app/design.tsx');
+  const cancel = source.match(/const cancel = \(\) => \{[\s\S]*?\n  \};/)?.[0];
+  assert.ok(cancel, 'inline Cancel handler');
+
+  for (const [text, saving] of [['Keep this comment', false], [' \t ', false], ['Saving this comment', true]] as const) {
+    const changes: unknown[] = [];
+    const alerts: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = [];
+    runInNewContext(`${cancel}\ncancel();`, {
+      saving, text, DISCARD_TITLE: 'Discard changes?',
+      setDraft: (value: unknown) => changes.push(value),
+      setText: (value: unknown) => changes.push(value),
+      setError: (value: unknown) => changes.push(value),
+      Alert: { alert: (title: string, _message: string, buttons: (typeof alerts)[number]['buttons']) => alerts.push({ title, buttons }) },
+    });
+
+    if (saving || text.trim()) assert.deepEqual(changes, []);
+    if (saving || !text.trim()) assert.deepEqual(alerts, []);
+    if (saving) continue;
+    if (text.trim()) {
+      assert.equal(alerts.length, 1);
+      const [{ title, buttons }] = alerts;
+      assert.equal(title, 'Discard changes?');
+      assert.equal(buttons.length, 2);
+      assert.equal(buttons[0].text, 'Keep Editing');
+      buttons[0].onPress?.();
+      assert.deepEqual(changes, []);
+      assert.equal(buttons[1].text, 'Discard');
+      buttons[1].onPress?.();
+    }
+    assert.deepEqual(changes, [null, '', '']);
+  }
+  assert.match(source, /import \{[^}]*DISCARD_TITLE[^}]*\} from '\.\.\/ui\/useDiscardGuard\.ts'/);
 });

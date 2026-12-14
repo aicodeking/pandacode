@@ -4,12 +4,18 @@
 
 .turn-card{position:relative;display:flex;flex-direction:column;gap:2px;min-width:0;margin:6px auto 22px;padding:var(--ds-card-pad);
   border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card);color:var(--text)}
+/* The live card carries no `contain`. Paint containment clips, and in WebKit a layer that clips a composited descendant (the
+ * skeleton's or a row's opacity pulse) is composited itself, with a backing store as tall as the card, kept for the whole
+ * stream. Layout containment alone buys nothing: WebKit takes an element as a relayout boundary only with size containment
+ * too, and the live card's height follows its reply. */
 html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.turn-activity{margin:0;padding:0}
+/* The live card's margins collapse through #stream-region. Skipped during a window resize (styles.css), the region would
+ * hold them inside it, and WebKit keeps that layout until the next paint of the reply, which then moves the reader. */
+#transcript[data-window-resizing]>#stream-region{content-visibility:visible}
 
-/* Blank room under the last card after its trace folds (main.ts `tailRoom`), so the thread above holds still. */
-/* Plus the room a toast takes over the end of the thread: `--toast-clear` for an ordinary toast over the live errors
-   (main.ts makeToastRoom), `--toast-room` for a lasting notice (toast-clearance.ts). Only one is ever set. */
-#transcript::after{content:"";display:block;flex:none;height:calc(var(--tail-room,0px) + var(--toast-clear,0px) + var(--toast-room,0px))}
+/* Blank room under the last card after a fold, plus clearance for an ordinary toast or a lasting notice.
+   main.ts and toast-clearance.ts write only this leaf's height, avoiding inherited style invalidations on every row. */
+#transcript>.transcript-tail-spacer{display:block;flex:none;height:0;pointer-events:none}
 
 /* ---------- Header ---------- */
 .turn-card>.turn-activity>.turn-activity-summary,.turn-card-head{display:flex;align-items:center;gap:8px;width:auto;max-width:none;min-height:38px;padding:2px var(--ds-row-pad-x);
@@ -48,6 +54,12 @@ html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.
 /* ---------- Reply (inner card) ---------- */
 .turn-card>.turn-card-reply{gap:0;padding:12px 14px 4px}
 .turn-card-reply-body{font-size:var(--thread-font);line-height:var(--type-prose-leading)}
+/* The live body clips its block axis during short reply growth (turn-card.ts startGrowth), so a constant
+ * clip means no overflow toggle (no scroll container made and dropped) per streamed chunk. The inline axis stays visible, so
+ * the action row's -6px end margin is never cut, and `clip` starts no formatting context, so the layout is unchanged. */
+.turn-card-reply.is-live>.turn-card-reply-body{overflow-y:clip}
+.turn-card-reply.is-live>.turn-card-reply-body:has(.stream-head-spacer){overflow-y:visible}
+.stream-head-spacer{pointer-events:none;overflow-anchor:none}
 .turn-card-reply .message{margin:0}
 .turn-card-reply .message-content{padding-left:0}
 .turn-card-reply .markdown>:first-child{margin-top:0}
@@ -57,6 +69,7 @@ html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.
 /* --reply-more-gap: what a shown Read more adds above the row; turn-card.ts measureReplies reads it to hold the scroll. */
 .turn-card-reply{--reply-more-gap:2px;--gu-surface-radius:var(--ds-control-radius)}
 .turn-card-reply .markdown :is(pre,blockquote,.md-admonition){border-radius:var(--ds-control-radius)}
+.turn-card-reply.is-live .live-text.markdown pre:not([tabindex]){overflow:clip}
 .turn-card-reply :is(blockquote,.md-admonition){--code-copy-radius:var(--radius-hair)}
 .turn-card-reply :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition),.turn-card-reply .markdown :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition){border-radius:var(--radius-chip);--code-copy-radius:var(--radius-hair)}
 .turn-card-reply :is(blockquote,.md-admonition) :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition),.turn-card-reply .markdown :is(blockquote,.md-admonition) :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition){border-radius:var(--radius-hair);--code-copy-radius:var(--radius-hair)}
@@ -75,15 +88,14 @@ html[data-theme="dark"] .turn-card-more{color:color-mix(in srgb,var(--accent) 70
 .turn-card-skeleton{display:flex;flex-direction:column;gap:10px;padding:4px 0 12px}
 .turn-card-skeleton>i{display:block;height:10px;border-radius:var(--radius-full);background:var(--ds-track-strong)}
 .turn-card-skeleton>i:nth-child(1){width:88%}.turn-card-skeleton>i:nth-child(2){width:72%}.turn-card-skeleton>i:nth-child(3){width:46%}
-@media(prefers-reduced-motion:no-preference){.turn-card-skeleton>i{animation:state-pulse 1.6s ease-in-out infinite}}
+/* The three lines breathe as one: a single pulse on the group, not one animated layer per line. */
+@media(prefers-reduced-motion:no-preference){:where(html:not([data-streaming])) .turn-card-skeleton{animation:state-pulse 1.6s ease-in-out infinite}}
 /* The live reply holds the skeleton's height (4 + 3×10 + 2×10 + 12 px), so the first token never shrinks the card. */
 .turn-card-reply.is-live .turn-card-reply-content{min-height:66px}
 .turn-card-reply-content:has(>.live-message:not([hidden]))>.turn-card-skeleton,.turn-card[data-done] .turn-card-skeleton{display:none}
 .turn-card[data-done]>.turn-card-reply:not(:has(.live-message:not([hidden]))){display:none}
-/* Streaming: the newest line rests a little dim and comes up as the reply grows past it (no re-animation of older text). */
-@media(prefers-reduced-motion:no-preference){
-  .turn-card:not([data-done])>.turn-card-reply .live-text{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 1.6em),rgb(0 0 0 / .4));mask-image:linear-gradient(to bottom,#000 calc(100% - 1.6em),rgb(0 0 0 / .4))}
-}
+/* Streaming text carries no mask: a gradient over the whole growing reply made WebKit keep (and re-render on every
+ * chunk) a mask backing as tall as the reply, so the newest line simply lands at full ink. */
 
 /* ---------- Errors and footer ---------- */
 .turn-card-errors:empty{display:none}
@@ -139,7 +151,7 @@ html[data-theme] .workspace[data-scene] .conversation-pane .turn-card .turn-acti
   .turn-card-time{color:var(--muted)}
 }
 @media(forced-colors:active){.turn-card,.turn-card>.turn-card-reply{border:1px solid CanvasText}.turn-card-skeleton>i{background:GrayText}.turn-card-more{color:LinkText}
-  /* System colours carry no fade: the clamped reply's last line and the streaming line stay at full ink. */
-  .turn-card-reply-body,.turn-card-reply .live-text{-webkit-mask-image:none!important;mask-image:none!important}}
+  /* System colours carry no fade: the clamped reply's last line stays at full ink. */
+  .turn-card-reply-body{-webkit-mask-image:none!important;mask-image:none!important}}
 @media(prefers-reduced-motion:reduce){.turn-card :is(.turn-activity-summary,.turn-card-more,.turn-card-foot-open){transition:none}}
 @media(max-width:650px){.turn-card>.turn-card-reply{padding:10px 12px 4px}}

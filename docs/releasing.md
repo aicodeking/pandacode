@@ -161,12 +161,45 @@ npx playwright test    # or a focused subset; see AGENTS.md
 
 Local checks are not enough. Push the release commit to `main` first and wait
 for CI to pass on it before tagging (step 3): every row, including the per-platform
-clippy rows. CI installs the floating stable Rust toolchain, so a new clippy lint can
-appear on any push, even one that changes no Rust, and fail a row your local toolchain
-passes. The Release workflow installs floating stable Rust too, so a release built
-later can use a newer `rustc` than the CI run that passed: if a new stable Rust
-lands between CI passing and tagging, re-run CI on the commit first. The Release
+clippy rows. CI, Release, Release smoke and the Prices workflow all pin Rust `1.100.1` through
+the same `dtolnay/rust-toolchain` commit, so a new stable Rust cannot change a run
+between CI passing and the tag building. To move to a newer Rust, change the
+`toolchain:` of every pinned step in `.github/workflows/` together (and the action
+commit, if it moves) in one commit, then let CI pass on it;
+`scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
+step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
+
+`ci.yml`'s real-audio smoke builds pandacode with 16 codegen units on the darwin-aarch64
+row only (slow Apple silicon runners took over 120 minutes for one unit), so that row does
+not test cpal's callback code as shipped; Intel Mac, Windows x64 and both Linux rows use
+the exact shipped profile. `release-smoke.yml` runs the same smoke on the unmodified
+release profile on macOS arm64 every week, with dependencies restored from the
+darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+release commit, run it on that exact commit before tagging. `main` can move while you
+wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
+
+```sh
+SHA=<full 40-character commit to tag>
+git push origin "$SHA:refs/heads/release-smoke-$SHA"
+gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
+# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
+RUN=
+for _ in $(seq 24); do
+  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
+    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
+  [ -n "$RUN" ] && break
+  sleep 5
+done
+if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
+else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
+git push origin --delete "release-smoke-$SHA"   # after the run finishes
+```
+
+Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
+counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
+`scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
+its command drifts from `ci.yml`'s smoke or the override reaches another row.
 
 ### The database-evidence pin gate
 
@@ -191,7 +224,7 @@ is pushed to `main` and tagged. Run the strict check locally first:
 PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 ```
 
-## 3. Commit, wait for CI, preflight, then tag
+## 3. Commit, wait for CI, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -209,36 +242,8 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-For an **official release**, freeze this final commit on `main`. Before creating
-or pushing any tag, inspect the newest exact-SHA `ci.yml` main-push run and require
-success across all jobs. Then run the existing artifact-only workflow:
-
-```sh
-# Stop if remote main differs from the frozen release commit.
-test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
-  gh workflow run release.yml --ref main -f publish=false
-gh run list --workflow release.yml --event workflow_dispatch --commit "$release_commit" --limit 5
-# Set preflight_run to this dispatch's run ID; do not reuse an older run.
-gh run watch --exit-status "$preflight_run"
-gh run view "$preflight_run" --json headSha,status,conclusion,jobs
-```
-
-Require the run's `headSha` to equal `$release_commit` and `main` to remain at
-that SHA. The `verify_preflight` job downloads all six platform artifacts and
-the SBOM artifact and checks all six installer SHA-256 checksums. Official
-preflights and forks with an updater signing key also require all six updater
-minisign signatures to verify against the app's configured public key and
-validate the generated `latest.json`. Both official macOS build jobs must pass
-Developer ID signing, notarization, stapling and Gatekeeper assessment.
-
-For official `aicodeking/pandacode` publishes, `prepare` requires a successful
-manual Release run on `main` for the exact commit, with `publish` skipped and
-`verify_preflight` successful. It logs the accepted run ID and URL. The
-`publish` job verifies the rebuilt assets before creating the GitHub Release.
-
-If `main` drifts or the release commit changes, repeat CI and this preflight for
-the new final commit. Once all gates pass, recheck remote `main` immediately
-before tagging the frozen commit (the tag workflow rebuilds and publishes):
+Tag only the commit CI passed on. Recheck remote `main` immediately before
+tagging it (the tag workflow builds and publishes):
 
 ```sh
 test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$release_commit" &&
@@ -275,9 +280,14 @@ version.
 
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow) and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Checking
-**publish** on a manual run requires green CI and, for the official repository,
-green preflight for that commit. The workflow then creates the release and the
+as workflow artifacts for 14 days, and the CI check is skipped. Its
+`verify_preflight` job downloads all six platform artifacts and the SBOM artifact
+and checks the installer checksums and, when an updater signing key is set, the
+updater signatures and `latest.json`. This dry run is optional: a release does
+not need one, because the tag run builds, signs, notarizes and verifies the same
+way before `publish` creates the GitHub Release. Checking
+**publish** on a manual run requires green CI for that commit. The workflow then
+creates the release and the
 `vX.Y.Z` tag at the selected commit.
 
 ## 4. Watch and verify
@@ -306,7 +316,7 @@ Actions page; the build artifacts are reused.
 If a build job failed for an external infrastructure reason (for example Apple's
 codesign timestamp service, or a runner that never started) before anything was
 published (no GitHub Release, no npm package, no `latest.json`), and the commit
-already passed CI and preflight, re-run only the failed jobs with
+already passed CI, re-run only the failed jobs with
 `gh run rerun RUN_ID --failed` instead of bumping the version. A real code or
 config failure still needs a fix and a higher version.
 

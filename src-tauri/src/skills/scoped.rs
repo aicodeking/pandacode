@@ -1,6 +1,8 @@
 //! Bot-scoped skills (#114): a bot references library skills by id. Its own workspace gets
 //! them through the ordinary adapter at project scope; a project task with a bot gets the
 //! bot's skills in its brief instead, so nothing is written into a checkout other tasks share.
+//! `use_count` counts turns in which a skill was supplied to the agent.
+
 use std::path::Path;
 
 use super::{adapter, frontmatter, Kind, Library, Scope};
@@ -49,6 +51,7 @@ impl Library {
         let project = Some(root.to_string_lossy().into_owned());
         let Ok(items) = self.list() else { return vec!["The skills library could not be read.".into()] };
         let mut errors = Vec::new();
+        let mut used = Vec::new();
         for item in &items {
             let active = super::active_in(&item.meta, harness, Scope::Project, &project);
             let wanted = item.meta.kind == Kind::Skill && ids.contains(&item.meta.id);
@@ -60,10 +63,15 @@ impl Library {
             };
             if let Err(error) = result {
                 errors.push(error);
+            } else if has_skill_folder(harness) && wanted {
+                used.push(item.meta.id.clone());
             }
         }
         for id in ids.iter().filter(|id| !items.iter().any(|i| i.meta.id == **id)) {
             errors.push(format!("{id} is no longer in the skills library."));
+        }
+        if let Err(error) = self.record_use(&used) {
+            eprintln!("[skills] Could not record workspace use: {error}");
         }
         errors
     }
@@ -127,6 +135,7 @@ impl Library {
     ) -> (String, Vec<String>) {
         let mut text = String::new();
         let mut skipped = Vec::new();
+        let mut used = Vec::new();
         for id in ids {
             let item = match self.load(id).and_then(|meta| self.item(meta)) {
                 Ok(item) if item.meta.kind == Kind::Skill => item,
@@ -164,6 +173,10 @@ impl Library {
                 continue;
             }
             text.push_str(&section);
+            used.push(item.meta.id);
+        }
+        if let Err(error) = self.record_use(&used) {
+            eprintln!("[skills] Could not record prompt use: {error}");
         }
         (text, skipped)
     }
@@ -216,6 +229,46 @@ mod tests {
             )]
         );
         assert!(!skipped[0].contains('\n'), "{skipped:?}");
+    }
+
+    #[test]
+    fn prompt_injection_updates_use_count_and_last_used_at() {
+        let base = std::env::temp_dir().join(format!("pandacode-scoped-use-{}", uuid::Uuid::new_v4()));
+        let source = base.join("source/release");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "---\nname: Release\ndescription: d\n---\nBody\n").unwrap();
+        let library = Library::new(base.join("library"), base.join("home"));
+        let item = library
+            .import(
+                Kind::Skill,
+                super::super::read_local(&source).unwrap(),
+                "release",
+                super::super::Source {
+                    kind: "folder".into(),
+                    location: source.to_string_lossy().into_owned(),
+                    git_ref: None,
+                    commit: None,
+                },
+            )
+            .unwrap();
+        let ids = std::slice::from_ref(&item.meta.id);
+        let off = std::collections::BTreeSet::from([item.meta.name.clone()]);
+        assert!(library.prompt_text_filtered(ids, &off).0.is_empty());
+        assert_eq!(library.load(&item.meta.id).unwrap().use_count, 0);
+
+        let (text, skipped) = library.prompt_text_filtered(ids, &Default::default());
+        assert!(text.contains("Body"));
+        assert!(skipped.is_empty());
+        let used = library.load(&item.meta.id).unwrap();
+        assert_eq!(used.use_count, 1);
+        let first_used_at = used.last_used_at.expect("Unix-ms use timestamp");
+        assert!(first_used_at > 0);
+
+        library.prompt_text_filtered(ids, &Default::default());
+        let used_again = library.load(&item.meta.id).unwrap();
+        assert_eq!(used_again.use_count, 2);
+        assert!(used_again.last_used_at.unwrap() >= first_used_at);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

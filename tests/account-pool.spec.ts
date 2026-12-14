@@ -1031,7 +1031,14 @@ test('account switch keeps its exact live node open and focused when an older pa
   await page.locator('#navigation .task-item[data-id="session-2"]').click();
   await page.locator(`#navigation .task-item[data-id="${id}"]`).click();
   const saved = page.locator(`details[data-account-switch="${id}:101"]`);
-  await expect(saved).toHaveCount(1); await expect(saved).not.toHaveAttribute('open');
+  // The saved switch is in the opening page but in its oldest turn, which the transcript draws only as the reader
+  // nears the top (transcript-rows OPEN_BUDGET). Scrolling there may already ask for the older page, which stays held.
+  await expect(async () => {
+    const drawn = await saved.count();
+    if (!drawn) await page.locator('#transcript').evaluate(element => { element.scrollTop = 0; element.dispatchEvent(new Event('scroll')); });
+    expect(drawn).toBe(1);
+  }).toPass({ intervals: [50] });
+  await expect(saved).not.toHaveAttribute('open');
   await page.evaluate(({ id, content }) => (window as any).__poolRuns[id].note(content), { id, content: switchContent });
   const live = page.locator('#stream-region details.account-switch-note[data-account-switch]');
   await expect(live).toHaveCount(1);

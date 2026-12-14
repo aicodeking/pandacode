@@ -1,3 +1,5 @@
+import { prefersReducedMotion } from './reduced-motion.ts';
+
 /** Movement smaller than this (px) is rounding, not the reader. */
 const SCROLL_EPSILON = 0.5;
 
@@ -187,6 +189,8 @@ const WHEEL_DELIBERATE_DELTA = 24;
 const WHEEL_INTENT_ACCUM = 12;
 /** ...or a single delta this large (px). */
 const WHEEL_INTENT_DELTA = 6;
+/** Small deltas at the end need a longer pause after an upward gesture to count as new input. */
+const WHEEL_SMALL_DELTA_QUIET_MS = 500;
 /** Below this raw gap (px) the scroller is in elastic overscroll past the end: a bounce, not a place to follow from. */
 const WHEEL_OVERSCROLL_GAP = -0.5;
 
@@ -202,9 +206,11 @@ export function shouldWheelRestick(input: WheelRestickInput): WheelRestickResult
   const { deltaY, now, lastUpwardWheelAt, downAccum, gap, stickToBottom } = input;
   if (!(deltaY > 0)) return { restick: false, deliberate: false, nextDownAccum: 0 };
   const nextDownAccum = downAccum + deltaY;
-  const cooledDown = now - lastUpwardWheelAt >= WHEEL_RESTICK_COOLDOWN_MS;
-  const deliberate = deltaY >= WHEEL_DELIBERATE_DELTA || (cooledDown && (nextDownAccum >= WHEEL_INTENT_ACCUM || deltaY >= WHEEL_INTENT_DELTA));
+  const sinceUpward = lastUpwardWheelAt === 0 ? Infinity : now - lastUpwardWheelAt;
+  const cooledDown = sinceUpward >= WHEEL_RESTICK_COOLDOWN_MS;
   const atEnd = gap >= WHEEL_OVERSCROLL_GAP && gap <= RESTICK_GAP;
+  const smallReturn = atEnd && !stickToBottom && deltaY >= 1 && sinceUpward >= WHEEL_SMALL_DELTA_QUIET_MS;
+  const deliberate = smallReturn || deltaY >= WHEEL_DELIBERATE_DELTA || (cooledDown && (nextDownAccum >= WHEEL_INTENT_ACCUM || deltaY >= WHEEL_INTENT_DELTA));
   return { restick: deliberate && atEnd && !stickToBottom, deliberate, nextDownAccum };
 }
 
@@ -239,7 +245,6 @@ const BRIDGE_APPROACH_MS = 220;
 /** An external scroll moved the scroller this far (px) from where the animation left it: the reader took over. */
 const DRIFT_PX = 3;
 
-const reducedMotion = (): boolean => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 const easeOut = (t: number): number => 1 - (1 - t) ** 3;
 
 /** Time-based eased scrolling of `scroller`. A target may be a function, asked again every frame (a target that moves
@@ -281,7 +286,7 @@ export function createSmoothScroller(scroller: HTMLElement, options: { onStep?: 
     const goal = current.resolve();
     if (goal === null || !Number.isFinite(goal)) { end(false); return; }
     const target = clamp(goal);
-    const t = Math.min(1, (performance.now() - current.start) / current.duration);
+    const t = prefersReducedMotion() ? 1 : Math.min(1, (performance.now() - current.start) / current.duration);
     current.expectedTop = write(t >= 1 ? target : current.from + (target - current.from) * easeOut(t));
     current.lastScrollHeight = scroller.scrollHeight;
     if (t >= 1) { end(true); return; }
@@ -295,7 +300,7 @@ export function createSmoothScroller(scroller: HTMLElement, options: { onStep?: 
       const goal = resolve();
       if (goal === null || !Number.isFinite(goal)) { if (wasActive) options.onActiveChange?.(false); opts.onDone?.(false); return; }
       const destination = clamp(goal), here = scroller.scrollTop, distance = Math.abs(destination - here);
-      if (opts.instant || distance <= 1 || reducedMotion() || typeof requestAnimationFrame !== 'function') {
+      if (opts.instant || distance <= 1 || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
         write(destination);
         if (wasActive) options.onActiveChange?.(false);
         opts.onDone?.(true);

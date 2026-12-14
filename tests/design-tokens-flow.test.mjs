@@ -27,24 +27,24 @@ test('shared base sheet flow is traced through the AST, not variable names', () 
   assert.deepEqual(baseSheetFlowProblems(gu, rich), []);
   const rename = (source, from, to) => source.replace(new RegExp(`\\b${from}\\b`, 'g'), to);
   assert.deepEqual(baseSheetFlowProblems(rename(rename(gu, 'typeBase', 'sharedType'), 'shadowBase', 'sharedShadow'), rename(rename(rich, 'typeBase', 'resetCss'), 'shadowBase', 'hostCss')), [], 'renamed locals still pass');
-  const staged = gu.replace('sheet.replaceSync(`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}`)', 'const all = `${typeBase}\\n${shadowBase}`; sheet.replaceSync(`${all}\\n${richCss}\\n${css}`)');
+  const staged = gu.replace('sheet.replaceSync(`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}\\n${boardCss}`)', 'const all = `${typeBase}\\n${shadowBase}`; sheet.replaceSync(`${all}\\n${richCss}\\n${css}\\n${boardCss}`)');
   assert.notEqual(staged, gu, 'staging sample changes the source');
   assert.deepEqual(baseSheetFlowProblems(staged, rich), [], 'a local const carrying both sheets still passes');
   for (const [label, guSource, richSource] of [
     ['sheet without shadow-base', gu.replace('${typeBase}\\n${shadowBase}\\n', '${typeBase}\\n'), rich],
     ['sheet without type-base', gu.replace('${typeBase}\\n${shadowBase}\\n', '${shadowBase}\\n'), rich],
-    ['sheet with the shared reset after generative CSS', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}`', '`${richCss}\\n${css}\\n${typeBase}\\n${shadowBase}`'), rich],
+    ['sheet with the shared reset after generative CSS', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}\\n${boardCss}`', '`${richCss}\\n${css}\\n${boardCss}\\n${typeBase}\\n${shadowBase}`'), rich],
     ['renderBlock without shadow-base', gu.replace('renderBlock(kind, source, typeBase + shadowBase)', 'renderBlock(kind, source, typeBase)'), rich],
     ['renderBlock without type-base', gu.replace('renderBlock(kind, source, typeBase + shadowBase)', 'renderBlock(kind, source, shadowBase)'), rich],
     ['shadow-base import removed', gu.replace("import shadowBase from './shadow-base.css?inline';", "const shadowBase = '';"), rich],
     ['rich-html without type-base', gu, rich.replace('base.textContent = typeBase + shadowBase +', 'base.textContent = shadowBase +')],
     ['rich-html without shadow-base', gu, rich.replace('base.textContent = typeBase + shadowBase +', 'base.textContent = typeBase +')],
-    ['rich-html style not appended to the shadow root', gu, rich.replace('root.append(base, clean)', 'root.append(clean)')],
-    ['rich CSS precedes shared resets', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}`', '`${richCss}\\n${typeBase}\\n${shadowBase}\\n${css}`'), rich],
+    ['rich-html style not appended to the shadow root', gu, rich.replace('root.append(base, clean, guard)', 'root.append(clean, guard)')],
+    ['rich CSS precedes shared resets', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}\\n${boardCss}`', '`${richCss}\\n${typeBase}\\n${shadowBase}\\n${css}\\n${boardCss}`'), rich],
     ['conditional operand is not a shared prefix', gu.replace('typeBase + shadowBase)', 'typeBase ? shadowBase : "")'), rich],
     ['false branch drops both resets', gu.replace('typeBase + shadowBase)', 'false ? typeBase + shadowBase : "")'), rich],
-    ['array slice discards shared resets', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}`', '[typeBase, shadowBase, richCss, css].slice(2)'), rich],
-    ['style overwritten before append', gu, rich.replace('root.append(base, clean)', 'base.textContent = ""; root.append(base, clean)')],
+    ['array slice discards shared resets', gu.replace('`${typeBase}\\n${shadowBase}\\n${richCss}\\n${css}\\n${boardCss}`', '[typeBase, shadowBase, richCss, css, boardCss].slice(2)'), rich],
+    ['style overwritten before append', gu, rich.replace('root.append(base, clean, guard)', 'base.textContent = ""; root.append(base, clean, guard)')],
     ['sheet lengths are not sheet contents', gu.replace('typeBase + shadowBase)', 'String(typeBase.length + shadowBase.length))'), rich],
 
   ]) {
@@ -61,8 +61,8 @@ test('base sheet flow resolves lexical bindings and covers every shadow root and
   assert.deepEqual(unusedShadowExemptions(gu), [], 'every shadow exemption matches a real attachShadow class');
   const guMarker = 'export function generativeSheet(): CSSStyleSheet {';
   const drawMarker = "const root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });";
-  const richMarker = "const root = figure.attachShadow({ mode: 'open' });";
-  const appendMarker = 'root.append(base, clean);';
+  const richMarker = "const root = host.attachShadow({ mode: 'open' });";
+  const appendMarker = 'root.append(base, clean, guard);';
   for (const marker of [guMarker, drawMarker]) assert.ok(gu.includes(marker), marker);
   for (const marker of [richMarker, appendMarker]) assert.ok(rich.includes(marker), marker);
   const extraView = `\nclass Extra extends HTMLElement { connectedCallback(): void { const root = this.attachShadow({ mode: 'open' }); root.append(document.createElement('p')); } }\n`;

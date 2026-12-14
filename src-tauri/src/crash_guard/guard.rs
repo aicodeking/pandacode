@@ -104,25 +104,72 @@ pub fn watch_pipe(lines: impl IntoIterator<Item = String>, initial: Watch, clock
     watch
 }
 
-/// How often the guard checks the app by pid while its pipe stays open.
+/// How often the guard checks the app by pid while its pipe stays open, only where the OS
+/// cannot report the app's exit (`exit_watch`); elsewhere the guard has no timer at all.
 const ALIVE_POLL: Duration = Duration::from_millis(500);
 /// After the app is seen gone, how long a line already in the pipe may take to arrive.
 const DRAIN: Duration = Duration::from_millis(200);
 
-/// The pipe's lines (read on their own thread) until EOF, or until `gone` says the app died
-/// while a write end still exists elsewhere: a child another thread spawned in the moment
-/// between std's `pipe()` and its close-on-exec (macOS has no `pipe2`) keeps one open.
-pub fn pipe_lines(lines: std::sync::mpsc::Receiver<String>, poll: Duration, gone: impl Fn() -> bool) -> impl Iterator<Item = String> {
+/// What the guard's main thread waits for: a pipe line, the pipe's end, or word that the app
+/// exited (from `exit_watch`, or `Poll` when that watch failed and the pid must be polled).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub enum Piped {
+    Line(String),
+    Eof,
+    Gone,
+    Poll,
+}
+
+/// The pipe's lines (read on their own thread) until EOF, or until the app is gone while a
+/// write end still exists elsewhere: a child another thread spawned in the moment between
+/// std's `pipe()` and its close-on-exec (macOS has no `pipe2`) keeps one open. With `poll`
+/// None the wait blocks with no timer, and `Piped::Gone` from the exit watch ends it; with a
+/// poll interval, `gone` is asked each time nothing arrived.
+pub fn pipe_lines(events: std::sync::mpsc::Receiver<Piped>, poll: Option<Duration>, gone: impl Fn() -> bool) -> impl Iterator<Item = String> {
     use std::sync::mpsc::RecvTimeoutError;
     let mut draining = false;
+    let mut poll = poll;
     std::iter::from_fn(move || loop {
-        match lines.recv_timeout(if draining { DRAIN } else { poll }) {
-            Ok(line) => return Some(line),
-            Err(RecvTimeoutError::Disconnected) => return None,
+        let next = match (draining, poll) {
+            (true, _) => events.recv_timeout(DRAIN),
+            (false, Some(interval)) => events.recv_timeout(interval),
+            (false, None) => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(Piped::Line(line)) => return Some(line),
+            Ok(Piped::Eof) | Err(RecvTimeoutError::Disconnected) => return None,
+            Ok(Piped::Gone) => draining = true,
+            Ok(Piped::Poll) => poll = poll.or(Some(ALIVE_POLL)),
             Err(RecvTimeoutError::Timeout) if draining => return None,
             Err(RecvTimeoutError::Timeout) => draining = gone(),
         }
     })
+}
+
+/// Starts the kernel watch on the app's exit, which sends `Piped::Gone` (registered before
+/// the pid is checked once, so a pid reused before the guard began still ends the watch).
+/// Returns the poll interval the main thread needs: None when the watch is running.
+fn watch_exit(pid: u32, app: &Process, events: std::sync::mpsc::Sender<Piped>) -> Option<Duration> {
+    #[cfg(unix)]
+    if let Some(watch) = super::exit_watch::ExitWatch::register(pid) {
+        if app.gone() {
+            let _ = events.send(Piped::Gone);
+            return None;
+        }
+        let waiter = std::thread::Builder::new().name("crash-guard-exit".into()).spawn(move || {
+            let _ = events.send(if watch.wait() { Piped::Gone } else { Piped::Poll });
+        });
+        return match waiter {
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("Crash guard watches the app by polling: {error}");
+                Some(ALIVE_POLL)
+            }
+        };
+    }
+    let _ = (pid, app, events);
+    Some(ALIVE_POLL)
 }
 
 /// Longest pipe line kept, in bytes; every line the app sends is under PIPE_BUF (512 on macOS).
@@ -150,20 +197,19 @@ pub fn bounded_lines<R: BufRead>(mut reader: R, max: usize) -> impl Iterator<Ite
     })
 }
 
-/// Stdin's lines on a channel; the channel closes at EOF or a read error.
-fn read_stdin() -> std::sync::mpsc::Receiver<String> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+/// Stdin's lines on `events`, then `Piped::Eof` at EOF or a read error.
+fn read_stdin(events: std::sync::mpsc::Sender<Piped>) {
     let reader = std::thread::Builder::new().name("crash-guard-pipe".into()).spawn(move || {
         for line in bounded_lines(std::io::stdin().lock(), MAX_LINE) {
-            if sender.send(line).is_err() {
-                break;
+            if events.send(Piped::Line(line)).is_err() {
+                return;
             }
         }
+        let _ = events.send(Piped::Eof);
     });
     if let Err(error) = reader {
         eprintln!("Crash guard could not read its pipe: {error}");
     }
-    receiver
 }
 
 /// What the guard did about one death, for logs and tests.
@@ -378,7 +424,10 @@ fn run(config: Config) {
         keep_log_fresh();
     }
     let app = Process::open(config.pid);
-    let watch = watch_pipe(pipe_lines(read_stdin(), ALIVE_POLL, || app.gone()), Watch::new(config.armed), now_ms, LEAVE_AT_EXIT);
+    let (events, received) = std::sync::mpsc::channel();
+    read_stdin(events.clone());
+    let poll = watch_exit(config.pid, &app, events);
+    let watch = watch_pipe(pipe_lines(received, poll, || app.gone()), Watch::new(config.armed), now_ms, LEAVE_AT_EXIT);
     if LEAVE_AT_EXIT && watch.exiting {
         return;
     }
@@ -516,19 +565,61 @@ mod tests {
     #[test]
     fn lines_end_when_the_app_is_gone_even_if_a_stray_write_end_keeps_the_pipe_open() {
         let (sender, receiver) = std::sync::mpsc::channel();
-        sender.send("signal 11".to_string()).unwrap();
+        sender.send(Piped::Line("signal 11".to_string())).unwrap();
         let checks = std::cell::Cell::new(0);
         let gone = || {
             checks.set(checks.get() + 1);
             checks.get() >= 2
         };
         // `sender` stays alive: no EOF ever comes.
-        let lines: Vec<String> = pipe_lines(receiver, Duration::from_millis(10), gone).collect();
+        let lines: Vec<String> = pipe_lines(receiver, Some(Duration::from_millis(10)), gone).collect();
         assert_eq!((lines, checks.get()), (vec!["signal 11".to_string()], 2));
         drop(sender);
-        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Piped>();
         drop(sender);
-        assert_eq!(pipe_lines(receiver, Duration::from_secs(60), || panic!("EOF needs no check")).count(), 0);
+        assert_eq!(pipe_lines(receiver, Some(Duration::from_secs(60)), || panic!("EOF needs no check")).count(), 0);
+    }
+
+    #[test]
+    fn with_an_exit_watch_the_wait_has_no_timer_and_gone_ends_it_after_a_drain() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let feeder = sender.clone();
+        let fed = std::thread::spawn(move || {
+            feeder.send(Piped::Line("child 5 1".into())).unwrap();
+            // Well past any poll interval: nothing may be asked while the app lives.
+            std::thread::sleep(Duration::from_millis(80));
+            feeder.send(Piped::Gone).unwrap();
+            feeder.send(Piped::Line("signal 11".into())).unwrap();
+        });
+        let lines: Vec<String> = pipe_lines(receiver, None, || panic!("the exit watch replaces pid polling")).collect();
+        fed.join().unwrap();
+        // `sender` is still alive: the drain after `Gone` ended the lines, not a disconnect.
+        assert_eq!(lines, ["child 5 1", "signal 11"]);
+        drop(sender);
+    }
+
+    #[test]
+    fn eof_ends_the_lines_even_while_the_exit_watch_holds_its_sender() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let watcher = sender.clone();
+        sender.send(Piped::Line("exit".into())).unwrap();
+        sender.send(Piped::Eof).unwrap();
+        assert_eq!(pipe_lines(receiver, None, || panic!("EOF needs no check")).collect::<Vec<_>>(), ["exit"]);
+        drop(watcher);
+    }
+
+    #[test]
+    fn a_failed_exit_watch_falls_back_to_polling_the_pid() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Piped::Poll).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let gone = || {
+            checks.set(checks.get() + 1);
+            true
+        };
+        assert_eq!(pipe_lines(receiver, None, gone).count(), 0);
+        assert_eq!(checks.get(), 1);
+        drop(sender);
     }
 
     #[test]

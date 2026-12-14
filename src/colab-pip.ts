@@ -1,7 +1,7 @@
 import './colab-pip.css';
 import { escape, icon, isImeKey } from './dom';
 import { errorText } from './error-text';
-import { materializeIn, reducedMotion } from './motion';
+import { materializeIn, reducedMotion, releaseOnEnd } from './motion';
 
 /* The open thread's Google Colab runtimes, floating at the conversation's top right beside the
  * action dock. Collapsed it is one pill (what is running, for how long); expanded, a card with a
@@ -467,11 +467,11 @@ export function mountColabPip(root: HTMLElement, host: ColabPipHost): ColabPip {
     shell.append(el); root.after(shell);
     ghost = shell;
     const gone = () => { shell.remove(); if (ghost === shell) ghost = null; };
-    shell.animate([{ opacity: 1 }, { opacity: 0 }], { duration: EXIT_MS, easing: 'ease-in', fill: 'forwards' }).finished.then(gone, gone);
+    releaseOnEnd(shell.animate([{ opacity: 1 }, { opacity: 0 }], { duration: EXIT_MS, easing: 'ease-in', fill: 'forwards' })).finished.then(gone, gone);
   }
   /** A soft arrival: opacity only (120 ms under reduced motion too, a cross-fade). */
   function arrive(el: HTMLElement): void {
-    if (typeof el.animate === 'function') el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: reducedMotion() ? 120 : 160, easing: 'ease-out' });
+    if (typeof el.animate === 'function') releaseOnEnd(el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: reducedMotion() ? 120 : 160, easing: 'ease-out' }));
   }
   function expand(): void { if (expanded) return; expanded = true; listen(true); render('collapse'); }
   /** `focus`: its own control or Escape asked, so the pill takes focus back. A click elsewhere keeps its target. */

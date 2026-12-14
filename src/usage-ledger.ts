@@ -2,11 +2,12 @@
 import type { ProviderId } from './types';
 
 /** `[unixHour, modelIndex, input, cacheRead, cacheWrite, output, costUsd, savingsUsd]` */
-export type LedgerRow = [number, number, number, number, number, number, number, number];
+export type LedgerRow = [number, number, number, number, number, number, number | null, number];
 export interface Ledger {
   scannedAt: number;
   pricing: { source: 'live' | 'saved' | 'bundled'; fetchedAt: number | null };
-  sources: { provider: ProviderId; files: number }[];
+  /** Providers whose tokens the estimate covers, each once. */
+  sources: ProviderId[];
   models: { provider: ProviderId; name: string; priced: boolean }[];
   rows: LedgerRow[];
   sessions: { provider: ProviderId; first: number; last: number }[];
@@ -18,7 +19,7 @@ export type Range = 'week' | 'month' | 'year';
 export const RANGE_DAYS: Record<Range, number> = { week: 7, month: 30, year: 365 };
 export const RANGE_LABEL: Record<Range, string> = { week: 'Past 7 days', month: 'Past 30 days', year: 'Past year' };
 
-export interface Totals { input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; savings: number; tokens: number; unpricedTokens: number; }
+export interface Totals { input: number; cacheRead: number; cacheWrite: number; output: number; cost: number; savings: number; tokens: number; unpricedTokens: number; hasPricedCost: boolean; }
 export interface AgentCost extends Totals { provider: ProviderId; sessions: number; }
 export interface ModelCost { provider: ProviderId; model: string; priced: boolean; cost: number; tokens: number; }
 export interface Summary {
@@ -31,7 +32,7 @@ export interface Summary {
   /** Cost per agent for each entry in `days` (or each week for a year). */
   series: { provider: ProviderId; values: number[] }[];
   buckets: { start: string; end: string }[];
-  dailyCost: { date: string; cost: number; tokens: number }[];
+  dailyCost: { date: string; cost: number; tokens: number; hasPricedCost: boolean }[];
 }
 
 const HOUR_MS = 3_600_000;
@@ -39,12 +40,12 @@ export function dayKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 export function hourDay(hour: number): string { return dayKey(new Date(hour * HOUR_MS)); }
-function emptyTotals(): Totals { return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, savings: 0, tokens: 0, unpricedTokens: 0 }; }
+function emptyTotals(): Totals { return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0, savings: 0, tokens: 0, unpricedTokens: 0, hasPricedCost: false }; }
 function addRow(totals: Totals, row: LedgerRow, priced: boolean): Totals {
   const tokens = row[2] + row[3] + row[4] + row[5];
   return {
     input: totals.input + row[2], cacheRead: totals.cacheRead + row[3], cacheWrite: totals.cacheWrite + row[4], output: totals.output + row[5],
-    cost: totals.cost + row[6], savings: totals.savings + row[7], tokens: totals.tokens + tokens, unpricedTokens: totals.unpricedTokens + (priced ? 0 : tokens),
+    cost: totals.cost + (priced ? row[6] ?? 0 : 0), savings: totals.savings + row[7], tokens: totals.tokens + tokens, unpricedTokens: totals.unpricedTokens + (priced ? 0 : tokens), hasPricedCost: totals.hasPricedCost || priced,
   };
 }
 
@@ -62,26 +63,32 @@ export function summarize(ledger: Ledger, range: Range, today = new Date()): Sum
   const bucketCount = Math.ceil(days.length / bucketSize);
   const bucketOf = (index: number) => Math.max(0, bucketCount - 1 - Math.floor((days.length - 1 - index) / bucketSize));
   const agentTotals = new Map<ProviderId, Totals>();
-  const modelTotals = new Map<number, { cost: number; tokens: number }>();
+  const modelTotals = new Map<number, { cost: number; tokens: number; priced: boolean }>();
   const series = new Map<ProviderId, number[]>();
-  const daily = days.map(date => ({ date, cost: 0, tokens: 0 }));
+  const daily = days.map(date => ({ date, cost: 0, tokens: 0, hasPricedCost: false }));
   let totals = emptyTotals();
   for (const row of ledger.rows) {
     const index = dayIndex.get(hourDay(row[0]));
     const model = ledger.models[row[1]];
     if (index === undefined || !model) continue;
-    totals = addRow(totals, row, model.priced);
-    agentTotals.set(model.provider, addRow(agentTotals.get(model.provider) ?? emptyTotals(), row, model.priced));
-    const previous = modelTotals.get(row[1]) ?? { cost: 0, tokens: 0 };
-    modelTotals.set(row[1], { cost: previous.cost + row[6], tokens: previous.tokens + row[2] + row[3] + row[4] + row[5] });
-    const values = series.get(model.provider) ?? Array<number>(bucketCount).fill(0);
-    values[bucketOf(index)] += row[6]; series.set(model.provider, values);
-    daily[index] = { ...daily[index], cost: daily[index].cost + row[6], tokens: daily[index].tokens + row[2] + row[3] + row[4] + row[5] };
+    const priced = model.priced && typeof row[6] === 'number' && Number.isFinite(row[6]);
+    const cost = priced ? row[6] ?? 0 : 0;
+    const tokens = row[2] + row[3] + row[4] + row[5];
+    totals = addRow(totals, row, priced);
+    agentTotals.set(model.provider, addRow(agentTotals.get(model.provider) ?? emptyTotals(), row, priced));
+    const previous = modelTotals.get(row[1]) ?? { cost: 0, tokens: 0, priced: false };
+    modelTotals.set(row[1], { cost: previous.cost + cost, tokens: previous.tokens + tokens, priced: previous.priced || priced });
+    if (priced) {
+      const values = series.get(model.provider) ?? Array<number>(bucketCount).fill(0);
+      values[bucketOf(index)] += cost; series.set(model.provider, values);
+    }
+    const day = daily[index];
+    daily[index] = { ...day, cost: day.cost + cost, tokens: day.tokens + tokens, hasPricedCost: day.hasPricedCost || priced };
   }
   const inRange = ledger.sessions.filter(session => session.last >= start);
   const agents = [...agentTotals].map(([provider, value]) => ({ ...value, provider, sessions: inRange.filter(session => session.provider === provider).length }))
     .sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
-  const models = [...modelTotals].map(([index, value]) => ({ ...value, provider: ledger.models[index].provider, model: ledger.models[index].name, priced: ledger.models[index].priced }))
+  const models = [...modelTotals].map(([index, value]) => ({ ...value, provider: ledger.models[index].provider, model: ledger.models[index].name }))
     .sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
   const buckets = Array.from({ length: bucketCount }, (_, bucket) => {
     const last = Math.min(days.length - 1, days.length - 1 - (bucketCount - 1 - bucket) * bucketSize);

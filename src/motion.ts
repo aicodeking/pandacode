@@ -2,10 +2,12 @@
  * on-screen value, can be interrupted, and never gates interaction. Reduced
  * motion keeps a short cross-fade so state changes stay legible. */
 
+import { animateMotion, prefersReducedMotion, reducedMotionEnabled } from './reduced-motion';
+
 /** Apple's designer-facing spring: damping ratio (1 = no overshoot) and response in seconds. */
 export type Spring = { damping?: number; response?: number; velocity?: number };
 
-export const reducedMotion = (): boolean => matchMedia('(prefers-reduced-motion: reduce)').matches;
+export const reducedMotion = prefersReducedMotion;
 /** Motion is on but restrained: short critically damped springs (~120–220 ms of visible
  *  travel), a few pixels of movement, never gating input. Every caller has an instant path,
  *  so setting this to false makes the whole interface instant again. */
@@ -84,6 +86,31 @@ export function publishSpringEasings(root: HTMLElement = document.documentElemen
   }
 }
 
+/** WebKit keeps every Web Animation, and its target element, alive until the animation's timeline is cleared, even
+ *  long after it finished or was cancelled. Releases `animation` once it ends: a finished `fill: 'forwards'`/`'both'`
+ *  animation first commits its end state inline and is cancelled (so it looks the same), then the timeline is dropped.
+ *  Only for animations nobody replays afterwards (a timeline-less animation never plays again). */
+export function releaseOnEnd<T extends Animation | undefined>(animation: T): T {
+  if (!animation) return animation;
+  const target: Animation = animation;
+  let released = false;
+  const release = (event: Event): void => {
+    if (released) return;
+    released = true;
+    target.removeEventListener('finish', release);
+    target.removeEventListener('cancel', release);
+    const fill = (target.effect as KeyframeEffect | null)?.getTiming?.().fill;
+    if (event.type === 'finish' && (fill === 'forwards' || fill === 'both')) {
+      try { target.commitStyles(); } catch { /* Not rendered: nothing to keep. */ }
+      target.cancel();
+    }
+    try { target.timeline = null; } catch { /* Read-only timeline: nothing more to drop. */ }
+  };
+  target.addEventListener('finish', release);
+  target.addEventListener('cancel', release);
+  return animation;
+}
+
 const opacityLead = (progress: number): number => Math.max(0, Math.min(1, progress * 1.6));
 const px = (value: number): string => `${Math.round(value * 100) / 100}px`;
 const fixed = (value: number): string => value.toFixed(4);
@@ -103,10 +130,10 @@ const inFlight = new Set<Animation>();
 // deadline, and hiding the document settles them all onto their underlying styles.
 document.addEventListener('visibilitychange', () => { if (document.hidden) for (const animation of [...inFlight]) animation.cancel(); });
 function play(element: HTMLElement, keyframes: Keyframe[], duration: number, easing = 'linear', delay = 0): Animation | undefined {
-  if (!MOTION) return undefined;
+  if (!MOTION || reducedMotionEnabled()) return undefined;
   running.get(element)?.cancel();
   let animation: Animation;
-  try { animation = element.animate(keyframes, { duration, easing, delay, fill: delay ? 'backwards' : 'none' }); }
+  try { animation = releaseOnEnd(animateMotion(element, keyframes, { duration, easing, delay, fill: delay ? 'backwards' : 'none' })); }
   catch { return undefined; }
   running.set(element, animation);
   inFlight.add(animation);
@@ -245,23 +272,19 @@ function opacityRate(animation: Animation): number {
   return a === undefined || b === undefined ? 0 : ((Number(b) - Number(a)) / FRAME) * 1000;
 }
 
-/** The previous thread's rows, held while a first-visit page loads: inert, dimmed to 0.7 from what is
- *  on screen (~120 ms), so a fast load never blinks through an empty pane. False when motion is off
- *  (the caller then clears the pane as before). */
+/** The previous thread's rows, held while a first-visit page loads: inert but fully opaque, so a fast load never blinks
+ *  through an empty pane and text is never left translucent (a thread switch draws crisply on its first frame, with no
+ *  dim and no cross-fade). False when motion is off (the caller then clears the pane as before). */
 export function holdDim(element: HTMLElement): boolean {
   if (!canAnimate(element)) return false;
-  const from = Number(getComputedStyle(element).opacity);
-  element.inert = true; element.style.opacity = String(SETTLE_FROM);
-  play(element, [{ opacity: from }, { opacity: SETTLE_FROM }], 120, 'ease-out');
+  running.get(element)?.cancel();
+  element.inert = true;
   return true;
 }
-/** Ends a hold: the new content settles in from the live opacity, or the dim simply ends. */
-export function releaseHold(element: HTMLElement, settle: boolean): void {
+/** Ends a hold: the new content is simply there (`settle` is kept for callers; a switch plays nothing). */
+export function releaseHold(element: HTMLElement, _settle: boolean): void {
   element.inert = false;
-  // A fast page lands before the dim shows: nothing to settle from, so it gets a soft fade of its own instead of a hard cut.
-  const current = running.get(element);
-  if (settle && current && presentation(element).opacity > 0.9) { current.cancel(); settleIn(element, 0, undefined, 0.85); }
-  else if (settle) settleIn(element); else current?.cancel();
+  running.get(element)?.cancel();
   element.style.removeProperty('opacity');
 }
 
@@ -440,7 +463,7 @@ function contentArrives(dialog: HTMLDialogElement, x: number, delay: number): vo
 }
 
 /** Observes the shared dialog: materialize on open, morph on reuse, dissolve on close. */
-export function installDialogMotion(dialog: HTMLDialogElement): () => void {
+export function installDialogMotion(dialog: HTMLDialogElement): { closeInstantly(): void; dispose(): void } {
   const scrim = sibling(dialog, 'dialog-scrim'), plate = sibling(dialog, 'dialog-plate');
   const nativeClose = dialog.close;
   let rect: Rect | undefined, departed = false;
@@ -473,10 +496,17 @@ export function installDialogMotion(dialog: HTMLDialogElement): () => void {
   }
   function refit(): void { if (dialog.open && !departed) rect = fitPlate(plate, dialog, rect); }
 
+  function closeInstantly(): void {
+    if (!dialog.open) return;
+    departed = true; rect = undefined;
+    running.get(scrim)?.cancel(); running.get(plate)?.cancel();
+    scrim.hidden = true; plate.hidden = true;
+    nativeClose.call(dialog);
+  }
   dialog.close = function close(this: HTMLDialogElement, returnValue?: string): void { depart(); nativeClose.call(this, returnValue); };
   // Escape closes natively; cancel is the last moment the dialog is still on screen.
   const onCancel = (event: Event): void => { if (!event.defaultPrevented) depart(); };
-  const onClose = (): void => { if (!running.has(scrim)) { scrim.hidden = true; plate.hidden = true; } };
+  const onClose = (): void => { if (!dialog.open && !running.has(scrim)) { scrim.hidden = true; plate.hidden = true; } };
   dialog.addEventListener('cancel', onCancel);
   dialog.addEventListener('close', onClose);
   window.addEventListener('resize', refit);
@@ -491,7 +521,7 @@ export function installDialogMotion(dialog: HTMLDialogElement): () => void {
     if (dialog.open && !departed && records.some(contentChanged)) { refit(); contentArrives(dialog, 8, 0); }
   });
   observer.observe(dialog, { attributes: true, attributeFilter: ['open'], childList: true });
-  return () => {
+  function dispose(): void {
     observer.disconnect(); resize?.disconnect();
     window.removeEventListener('resize', refit);
     dialog.removeEventListener('cancel', onCancel);
@@ -499,7 +529,8 @@ export function installDialogMotion(dialog: HTMLDialogElement): () => void {
     dialog.close = nativeClose;
     scrim.remove(); plate.remove();
     ghostStage?.host.remove(); ghostStage = undefined;
-  };
+  }
+  return { closeInstantly, dispose };
 }
 
 /* Segmented controls: one pill slides between the selected options. */

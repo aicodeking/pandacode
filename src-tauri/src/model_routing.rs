@@ -1328,7 +1328,7 @@ mod tests {
         let langs = vec!["typescript".to_string(), "rust".to_string()];
         let short = |m: &panda_router::Routed| format!("{}:{}", m.provider, m.model);
         for (text, files) in tasks {
-            let ctx = TaskContext { files_in_scope: (files > 0).then_some(files), repo_languages: langs.clone(), requires_tools: true };
+            let ctx = TaskContext { files_in_scope: (files > 0).then_some(files), repo_languages: langs.clone(), requires_tools: true, ..TaskContext::default() };
             let r = router.route(text, &ctx, &pool, &prefs, &[], &Tiers::new()).unwrap();
             let pick = r.pick.as_ref().map_or("none".into(), |p| format!("{} P{:.2}/{:.2} ${:.4}", short(p), p.p_success, p.p_success_lower, p.est_cost_usd));
             let ladder: Vec<_> = r.ladder.iter().map(short).collect();

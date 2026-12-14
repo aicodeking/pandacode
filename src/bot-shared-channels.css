@@ -5,6 +5,8 @@
 .bot-create-menu button { display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 5px 8px; border: 0; border-radius: var(--ds-control-radius); background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .bot-create-menu button:hover, .bot-create-menu button:focus-visible { background: rgb(var(--accent-rgb) / .14); outline: none; }
 .bot-create-menu .icon { width: 16px; height: 16px; color: var(--muted); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) { .bot-create-menu { background: var(--panel); backdrop-filter: none; -webkit-backdrop-filter: none; } }
+@media (prefers-contrast: more) { .bot-create-menu { border: 1px solid var(--text); } }
 .bot-shared-dialog:has(.bc-channel) { width: min(760px, calc(100vw - 32px)); }
 .conversation-pane.channel-thread #transcript { display: flex; flex-direction: column; padding: 0; }
 .conversation-pane.channel-thread .transcript { overflow: hidden; }

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { openInspectorTab } from './inspector-tab-helper';
+import { scrollTopUntil, settled } from './transcript-fixtures';
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
 const separator = (page: Page) => page.getByRole('separator', { name: 'Resize sidebar', exact: true });
@@ -820,6 +821,8 @@ for (const wallpaper of [false, true]) {
         overflow: main.overflow,
       };
     });
+    // The scene (sky or wallpaper) lands after boot; until then the main pane keeps its solid fill.
+    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     const open_ = await shell();
     expect(open_).toMatchObject({ mainRadius: '16px', mainBorder: '0px', inspectorRadius: '16px', mainTop: 8, mainBottom: 8, mainLeft: 0, inspectorTop: 8, inspectorRight: 8, inspectorBottom: 8, overflow: 'hidden' });
     // The inspector is its own inset panel, a gap to the right of the main pane.
@@ -832,7 +835,6 @@ for (const wallpaper of [false, true]) {
     // The thread is a window: the main pane is clear over its scene (the sky, or the wallpaper); the inspector stays solid.
     expect(open_.main).toBe('rgba(0, 0, 0, 0)');
     expect(open_.inspector).not.toBe('rgba(0, 0, 0, 0)');
-    await expect(page.locator('.workspace')).toHaveAttribute('data-scene', wallpaper ? 'wallpaper' : 'sky');
     if (wallpaper) await expect(page.locator('.workspace')).toHaveAttribute('data-wallpaper');
 
     // Closed, the inspector fades out where it stood (out of the grid at once) and the pane takes the right inset.
@@ -896,8 +898,119 @@ test('layout preferences hand focus to the inspector toggle when the inspector i
   await expect(page.locator('#inspector-toggle')).toBeFocused();
 });
 
-// A window drag restyles and reflows every transcript row per step; rows off screen skip that
-// work only while the size changes, then the thread lays out once at the settled width.
+/** Horizontal overflow of the page and the shell grid (0 when everything fits the window). */
+const overflow = (page: Page) => page.evaluate(() => Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, (document.querySelector('.workspace') as HTMLElement).scrollWidth - (document.querySelector('.workspace') as HTMLElement).clientWidth));
+/** Thread rows whose box reaches into the floating action dock's column (it floats from 651px up). */
+const rowsUnderDock = (page: Page) => page.evaluate(() => {
+  const dock = document.querySelector('#action-dock')!.getBoundingClientRect();
+  return [...document.querySelectorAll<HTMLElement>('#transcript > *')].filter(row => {
+    const box = row.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && !['absolute', 'fixed'].includes(getComputedStyle(row).position) && box.right > dock.left;
+  }).map(row => row.className);
+});
+
+test('layout preferences never overflow the window or slide thread rows under the floating dock at narrow widths', async ({ page }) => {
+  await open(page);
+  await openInspector(page);
+  // A docked inspector narrows the thread: rows keep clear of the dock's lane.
+  for (const width of [1440, 1100, 1000]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(page.locator('#inspector')).toBeVisible();
+    await expect.poll(() => overflow(page)).toBe(0);
+    await expect.poll(() => rowsUnderDock(page)).toEqual([]);
+  }
+  // The browser view stays docked down to the shell's 920px overlay breakpoint, so it never covers the composer.
+  await openInspectorTab(page, 'Browser');
+  await page.getByRole('tab', { name: 'Browser', exact: true }).click();
+  await expect(page.locator('.workspace')).toHaveClass(/browser-open/);
+  await expect(page.locator('#inspector')).toHaveCSS('position', 'relative');
+  await expect.poll(() => overflow(page)).toBe(0);
+  const composer = (await page.locator('#composer').boundingBox())!, inspector = (await page.locator('#inspector').boundingBox())!;
+  expect(composer.x + composer.width).toBeLessThanOrEqual(inspector.x);
+  for (const width of [920, 800, 700, 500]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(() => overflow(page)).toBe(0);
+    if (width > 650) await expect.poll(() => rowsUnderDock(page)).toEqual([]);
+  }
+  // The overlay inspector of a narrow window floats inside it too.
+  await page.locator('#inspector-toggle').click();
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect.poll(() => overflow(page)).toBe(0);
+});
+
+test('layout preferences close the thread pane so the inspector fills the main area, and bring it back', async ({ page }) => {
+  await open(page);
+  await openInspector(page);
+  await prompt(page).fill('Draft kept while the thread is closed');
+  const workspace = page.locator('.workspace'), thread = page.locator('#main-pane');
+  // Hide thread sits in the dock beside the inspector toggle; Show thread in the inspector strip, only while it is closed.
+  const toggle = page.getByRole('toolbar', { name: 'Workspace actions' }).getByRole('button', { name: 'Hide thread', exact: true });
+  const show = page.locator('#inspector').getByRole('button', { name: 'Show thread', exact: true });
+  await expect(show).toBeHidden();
+  await expect(toggle).toHaveAttribute('aria-controls', 'main-pane');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toHaveAttribute('aria-keyshortcuts', 'Meta+\\ Control+\\');
+  await expect(toggle).toHaveAttribute('data-dock-tip', 'Hide thread (⌘ \\)');
+  await expect(page.locator('#action-dock [data-action]').nth(1)).toHaveId('thread-pane-toggle');
+  const sidebarBefore = await sidebarWidth(page);
+  await toggle.click();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(thread).toBeHidden();
+  await expect(show).toBeVisible();
+  await expect(show).toHaveAttribute('aria-controls', 'main-pane');
+  await expect(show).toHaveAttribute('aria-expanded', 'false');
+  await expect(show).toHaveAttribute('title', 'Show thread (⌘ \\)');
+  await expect(show).toBeFocused();
+  await expect(inspectorSeparator(page)).toBeHidden();
+  // The inspector spans the whole main area: from the sidebar's edge to the window's, past the 8px frame gaps.
+  const fills = async () => {
+    const sidebar = (await page.locator('.sidebar').boundingBox())!, inspector = (await page.locator('#inspector').boundingBox())!;
+    return [Math.round(inspector.x - sidebar.x - sidebar.width), Math.round(page.viewportSize()!.width - inspector.x - inspector.width)];
+  };
+  await expect.poll(fills).toEqual([8, 8]);
+  // The sidebar keeps its width: the wide inspector never squeezes it to its minimum.
+  expect(await sidebarWidth(page)).toBe(sidebarBefore);
+  // Kept across launches.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.task-item.selected')).toBeVisible();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(thread).toBeHidden();
+  // Show thread brings it back as it was, handing focus to the dock's toggle.
+  await show.click();
+  await expect(workspace).not.toHaveClass(/thread-closed/);
+  await expect(thread).toBeVisible();
+  await expect(show).toBeHidden();
+  await expect(page.locator('#thread-pane-toggle')).toBeFocused();
+  await expect(prompt(page)).toHaveValue('Draft kept while the thread is closed');
+  await expect(page.locator('#inspector')).toBeVisible();
+  // Hiding the inspector never leaves an empty window: the thread comes back and stays.
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await page.locator('#inspector .inspector-hide').click();
+  await expect(page.locator('#inspector')).toBeHidden();
+  await expect(workspace).not.toHaveClass(/thread-closed/);
+  await expect(thread).toBeVisible();
+  await page.keyboard.press('Meta+Shift+B');
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect(thread).toBeVisible();
+  // Closing the thread while the inspector is hidden opens the inspector to fill the area.
+  await page.keyboard.press('Meta+Shift+B');
+  await expect(page.locator('#inspector')).toBeHidden();
+  await page.keyboard.press('Meta+Backslash');
+  await expect(page.locator('#inspector')).toBeVisible();
+  await expect(workspace).toHaveClass(/thread-closed/);
+  // A narrow window: the inspector fills the area in flow, never the floating overlay.
+  await page.setViewportSize({ width: 700, height: 800 });
+  await expect(page.locator('#inspector')).toBeHidden();
+  await expect(thread).toBeVisible();
+  await page.keyboard.press('Meta+Backslash');
+  await expect(workspace).toHaveClass(/thread-closed/);
+  await expect(page.locator('#inspector')).toHaveCSS('position', 'relative');
+  await expect.poll(fills).toEqual([8, 8]);
+  await expect.poll(() => overflow(page)).toBe(0);
+});
+
+// Far rows can skip layout even at rest. Watch a turn in the viewport through the resize instead.
 test.describe('window resize in a long thread', () => {
   const rows = Array.from({ length: 80 }, (_, index) => [
     { id: 5000 + index * 2, sessionId: 'session-1', role: 'user', content: `Question ${index}`, createdAt: index },
@@ -911,20 +1024,28 @@ test.describe('window resize in a long thread', () => {
     });
     await open(page);
     await expect(page.locator('#transcript [data-message-id="5159"]')).toBeAttached();
+    await settled(page);
   }
-  const skipped = (page: Page) => page.locator('#transcript').evaluate(node => getComputedStyle(node.firstElementChild!).contentVisibility);
-  const settled = (page: Page) => expect(page.locator('#transcript')).not.toHaveAttribute('data-window-resizing');
+  async function resize(page: Page, replyId: number, widths: number[], height: number): Promise<void> {
+    const card = page.locator(`#transcript > .turn-card:has([data-message-id="${replyId}"])`);
+    await expect(card).toBeInViewport();
+    await expect(card).toHaveCSS('content-visibility', 'visible');
+    // A negative attribute check alone can pass before the browser delivers the first resize event.
+    const states = await card.evaluateHandle(node => {
+      const seen: string[] = [];
+      new MutationObserver(() => seen.push(getComputedStyle(node).contentVisibility))
+        .observe(node.parentElement!, { attributes: true, attributeFilter: ['data-window-resizing'] });
+      return seen;
+    });
+    for (const width of widths) await page.setViewportSize({ width, height });
+    await expect.poll(() => states.jsonValue()).toEqual(['auto', 'visible']);
+    await expect(page.locator('#transcript')).not.toHaveAttribute('data-window-resizing');
+    await settled(page);
+  }
 
   test('rows skip work only while the size changes, and a following thread stays pinned', async ({ page }) => {
     await openLong(page);
-    expect(await skipped(page)).toBe('visible');
-    await page.locator('#transcript').evaluate(node => {
-      const seen: string[] = (window as any).__rowStates = [];
-      new MutationObserver(() => seen.push(getComputedStyle(node.firstElementChild!).contentVisibility)).observe(node, { attributes: true, attributeFilter: ['data-window-resizing'] });
-    });
-    await page.setViewportSize({ width: 1200, height: 900 });
-    await expect.poll(() => page.evaluate(() => (window as any).__rowStates)).toEqual(['auto', 'visible']);
-    await settled(page);
+    await resize(page, 5157, [1200], 900);
     const gap = await page.locator('#transcript').evaluate(node => node.scrollHeight - node.scrollTop - node.clientHeight);
     expect(gap).toBeLessThanOrEqual(2);
     // A resize event with no size change (the sidebar's layout notification) is not a window drag.
@@ -934,13 +1055,19 @@ test.describe('window resize in a long thread', () => {
 
   test('a reader scrolled up keeps their place when the width settles', async ({ page }) => {
     await openLong(page);
+    // Opening draws just the tail. Bring the middle turn into the window before placing the reader.
+    await scrollTopUntil(page, '#transcript', 'Question 40');
+    await settled(page);
     const row = page.locator('#transcript [data-message-id="5081"]');
     await row.evaluate(node => { const scroller = document.querySelector('#transcript')!; scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 120; });
     await page.locator('#transcript').dispatchEvent('wheel', { deltaY: -10 });
-    const before = await row.evaluate(node => node.getBoundingClientRect().top);
-    for (const width of [1300, 1100, 1000]) await page.setViewportSize({ width, height: 940 });
     await settled(page);
-    const after = await row.evaluate(node => node.getBoundingClientRect().top);
-    expect(Math.abs(after - before)).toBeLessThanOrEqual(2);
+    const before = (await row.boundingBox())!;
+    const top = (await page.locator('#transcript').boundingBox())!.y;
+    expect(Math.abs(before.y - top - 120)).toBeLessThanOrEqual(2);
+    await resize(page, 5081, [1300, 1100, 1000], 940);
+    const after = (await row.boundingBox())!;
+    expect(after.height).toBeGreaterThan(before.height);
+    expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(2);
   });
 });

@@ -180,8 +180,7 @@ export const HARNESS_PREVIEW = 8;
 export const LOCKED_HINT = 'Pick a setup type first to continue.';
 export const OS_INSTALL_MODE_DISABLED = 'Disabled for OS installs so you approve the exact target disk before wiping.';
 export const REMOTE_DEVICE_ID_CMD = "sudo awk -F'\"' '$2 == \"deviceId\" { print $4; exit }' /var/lib/agent/.local/share/ai.pandacode.desktop/remote.json";
-export const PANDAOS_INSTALL_TEAM_LOCKED = 'PandaOS OS-install chats cannot use Agent Teams or background full-access workers so every disk-writing command stays behind Ask first approval.';
-export const PANDAOS_INSTALL_MODE_LOCKED = 'PandaOS OS-install chats stay locked in Ask first mode so every disk-writing command requires your approval.';
+export { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-locks';
 export const OS_INSTALL_HARNESS_REQUIRED = 'OS installs require a harness that prompts before commands. Choose a prompting harness or copy the prompt below.';
 export const NO_SAFE_MODE = 'This harness offers neither Ask first nor Auto, so Launch stays off. Pick another harness.';
 export const STEPS = [
@@ -251,6 +250,8 @@ export const STANDARD_POLICY = {
   // Newer ACP harnesses: their Standard text promises prompts, but none is yet verified to prompt before an OS-level
   // PandaOS run, so they launch one only behind the warning (and the Rust install lock in pandaos.rs refuses them).
   goose: 'unprompted', qwen: 'unprompted', letta: 'unprompted', fx: 'unprompted',
+  // Local Models asks before edits and commands, but is not yet verified to prompt before a PandaOS install.
+  local: 'unprompted',
   kimi: 'unprompted', opencode: 'unprompted', commandcode: 'unprompted', // the generic "normal rules" text, server-defined.
 } as const satisfies Partial<Record<ProviderId, 'prompts' | 'unprompted'>>;
 /** Harnesses whose Standard mode prompts before commands and edits, derived from STANDARD_POLICY. An allowlist, so it

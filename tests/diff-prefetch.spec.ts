@@ -1,9 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
 
-// The diff engine (@pierre/diffs worker pool and Shiki) loads at idle only while the inspector is open:
-// with it closed, a project with git changes must not spawn diff workers on its own.
+// The diff engine (@pierre/diffs worker pool and Shiki) starts only on real intent: a diff target hovered or focused,
+// or a diff or code view mounting. It never starts on a timer, and it retires (its worker terminated) once no diff or
+// code view has been mounted for a while; the next intent starts it again.
 
-const DIFF_IDLE_AFTER = 15_000;
+const LONG_IDLE = 60_000;
+// RETIRE_AFTER_MS in src/diff-viewer.ts and HIDDEN_RELEASE_MS in src/changes-view.ts.
+const RETIRE_AFTER_MS = 30_000;
+const HIDDEN_RELEASE_MS = 10_000;
 
 // At 920px or narrower a thread opens with the inspector closed, as when the user has closed it.
 async function boot(page: Page, width = 900): Promise<void> {
@@ -12,9 +16,11 @@ async function boot(page: Page, width = 900): Promise<void> {
   await page.addInitScript(() => {
     const urls: string[] = [];
     (window as any).__workers = urls;
+    (window as any).__terminated = 0;
     const Native = window.Worker;
     (window as any).Worker = class extends Native {
       constructor(url: string | URL, options?: WorkerOptions) { super(url, options); urls.push(String(url)); }
+      terminate() { (window as any).__terminated++; super.terminate(); }
     };
   });
   await page.goto('/');
@@ -23,27 +29,68 @@ async function boot(page: Page, width = 900): Promise<void> {
 }
 
 const diffWorkers = (page: Page) => page.evaluate(() => ((window as any).__workers as string[]).filter(url => /diffs|worker\.js|worker-/i.test(url)).length);
+const terminated = (page: Page) => page.evaluate(() => (window as any).__terminated as number);
+/** Points at a change card, as hovering a turn's changes does. */
+const hoverChanges = (page: Page) => page.evaluate(() => {
+  const card = document.createElement('section');
+  card.className = 'turn-changes';
+  document.body.append(card);
+  card.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+  card.remove();
+});
 
-test('with the inspector closed, no diff worker starts after the idle delay', async ({ page }) => {
+test('with the inspector closed, no diff worker starts however long the app idles', async ({ page }) => {
   await boot(page);
   await expect(page.locator('#inspector')).toBeHidden();
-  // Let git_status land (the preview checkout has changes), then pass the idle moment twice over.
+  // Let git_status land (the preview checkout has changes), then idle for a long while.
   await page.clock.runFor(2_000);
-  await page.clock.runFor(DIFF_IDLE_AFTER * 2);
+  await page.clock.runFor(LONG_IDLE);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await page.waitForTimeout(500);
   expect(await diffWorkers(page)).toBe(0);
 });
 
-test('opening the inspector warms the diff engine', async ({ page }) => {
+test('hovering a change starts one worker, which retires when no diff mounts and restarts on the next hover', async ({ page }) => {
+  test.slow();
+  const engines: string[] = [];
+  page.on('console', message => { if (message.text().startsWith('PandaCode diff engine:')) engines.push(message.text()); });
+  await boot(page);
+  await page.clock.runFor(2_000);
+  expect(await diffWorkers(page)).toBe(0);
+  await hoverChanges(page);
+  await expect.poll(() => engines.length, { timeout: 15_000 }).toBe(1);
+  // One worker in the pool, not one per core.
+  expect(await diffWorkers(page)).toBe(1);
+  expect(await terminated(page)).toBe(0);
+  await page.clock.runFor(RETIRE_AFTER_MS + 1_000);
+  await expect.poll(() => terminated(page)).toBe(1);
+  await hoverChanges(page);
+  await expect.poll(() => engines.length, { timeout: 15_000 }).toBe(2);
+  expect(await diffWorkers(page)).toBe(2);
+});
+
+test('opening the inspector mounts diffs on one worker; closing it lets the engine retire', async ({ page }) => {
   test.slow();
   await boot(page);
-  await page.clock.runFor(DIFF_IDLE_AFTER * 2);
+  await page.clock.runFor(LONG_IDLE);
   expect(await diffWorkers(page)).toBe(0);
   await page.locator('#inspector-toggle').click();
   await expect(page.locator('#inspector')).toBeVisible();
-  await expect.poll(() => diffWorkers(page), { timeout: 15_000 }).toBeGreaterThan(0);
+  await expect.poll(() => diffWorkers(page), { timeout: 15_000 }).toBe(1);
   await expect(page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]').first()).toBeVisible({ timeout: 15_000 });
+  // Mounted diffs hold the engine.
+  await page.clock.runFor(RETIRE_AFTER_MS + 1_000);
+  expect(await terminated(page)).toBe(0);
+  await page.locator('#inspector-toggle').click();
+  await expect(page.locator('#inspector')).toBeHidden();
+  await page.clock.runFor(HIDDEN_RELEASE_MS + 1_000);
+  await expect(page.locator('#inspector-content .diff-viewer')).toHaveCount(0);
+  await page.clock.runFor(RETIRE_AFTER_MS + 1_000);
+  await expect.poll(() => terminated(page)).toBe(1);
+  // Opening it again mounts the diffs on a fresh engine.
+  await page.locator('#inspector-toggle').click();
+  await expect(page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]').first()).toBeVisible({ timeout: 15_000 });
+  expect(await diffWorkers(page)).toBe(2);
 });
 
 test('a clean repo with Changes visible starts no diff workers after idle', async ({ page }) => {
@@ -59,7 +106,7 @@ test('a clean repo with Changes visible starts no diff workers after idle', asyn
   await expect(page.locator('#inspector')).toBeVisible();
   await expect(page.locator('#inspector [role="tab"][aria-selected="true"]')).toHaveText('Changes');
   await expect(page.locator('#inspector-content')).toContainText('Working tree clean');
-  await page.clock.runFor(DIFF_IDLE_AFTER * 2);
+  await page.clock.runFor(LONG_IDLE);
   await page.waitForTimeout(500);
   expect(await diffWorkers(page)).toBe(0);
   expect(viewerRequests).toHaveLength(0);

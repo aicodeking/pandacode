@@ -123,6 +123,10 @@ pub(crate) fn skill_roots(
     project: Option<&Path>,
     homes: &Homes,
 ) -> Vec<(PathBuf, String)> {
+    // The native local runner has no external skill loader or per-runtime skill folders.
+    if harness == "local" {
+        return Vec::new();
+    }
     let mut roots = Vec::new();
     let mut ancestors = Vec::new();
     match harness {

@@ -261,7 +261,7 @@ pub(crate) fn run_import(app: &tauri::AppHandle, path: &Path) {
     };
     let state = app.state::<crate::AppState>();
     let report = {
-        let Ok(store) = state.store.lock() else {
+        let Ok(store) = crate::task_mode_gate::write_then_lock(&state.store) else {
             eprintln!("Could not open the task store for the bot import.");
             std::process::exit(1)
         };

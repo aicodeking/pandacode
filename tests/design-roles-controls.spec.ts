@@ -535,19 +535,23 @@ test('design role: multi-line selects grow past the control height and keep symm
   }
 });
 
-test('design role: a narrow sidebar keeps the unread dot and folds read indicators away', async ({ page }) => {
+test('design role: a narrow sidebar keeps the unread dot and reserves its space on read rows', async ({ page }) => {
   await page.goto('/?sections', { waitUntil: 'domcontentloaded' });
   await expect(page.locator('#navigation .task-item.unread').first()).toBeVisible({ timeout: 30_000 });
-  // 200px is inside `@container sidebar (max-width:219px)`.
-  await page.locator('.workspace > .sidebar').evaluate(el => {
-    (el as HTMLElement).style.cssText += ';width:200px;min-width:200px;max-width:200px;flex:none';
-  });
-  await expect.poll(() => page.locator('.workspace > .sidebar').evaluate(el => el.getBoundingClientRect().width)).toBeLessThanOrEqual(219);
-  const unread = page.locator('#navigation .task-item.unread:not(.task-oneline) > .task-head > .task-indicator.unread').first();
+  await page.getByRole('separator', { name: 'Resize sidebar', exact: true }).press('Home');
+  await expect(page.locator('.workspace > .sidebar')).toHaveCSS('width', '190px');
+  const unread = page.locator('#task-row-sections-review-1 .task-item.unread > .task-top > .task-indicator.unread');
+  await expect(unread).toBeVisible();
   await expect(unread).toHaveCSS('width', '6px');
+  await expect(unread).toHaveCSS('height', '6px');
   expect(await unread.evaluate(el => getComputedStyle(el).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
-  const read = page.locator('#navigation .task-item:not(.task-oneline):not(.unread) > .task-head > .task-indicator:not(.unread)').first();
-  await expect(read).toHaveCSS('width', '0px');
+  // Compare against a plain task. Session 1 has a trailing wake-up clock.
+  const read = page.locator('#task-row-session-2 .task-top > .task-indicator[aria-hidden="true"]');
+  await expect(read).toHaveCSS('width', '6px');
+  await expect(read).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  expect((await read.boundingBox())!.x).toBeCloseTo((await unread.boundingBox())!.x, 1);
+  await expect(page.locator('#task-row-sections-review-1 .task-age')).toBeHidden();
+  await expect(page.locator('#task-row-sections-running .task-runtime')).toBeVisible();
 });
 
 /** Body size, regular weight and body leading, resolved from the tokens. */

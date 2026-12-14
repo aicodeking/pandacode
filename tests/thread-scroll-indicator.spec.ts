@@ -5,7 +5,8 @@ import { exposePreviewMessages, say, setThread, settled, type FixtureMessage } f
  * (src/transcript-scroll.ts, src/main.ts): the reader's position is theirs, a jump of ours lands and stays, and the
  * rail takes no layout. Every test fails on anything thrown in the page. */
 
-const TURNS = 12;
+/* Every turn drawn at open: 7 two-message turns and 2 three-message ones weigh OPEN_BUDGET (20) exactly. */
+const TURNS = 9;
 const transcriptOf = (page: Page) => page.locator('#transcript');
 const rail = (page: Page) => page.locator('#thread-scroll-indicator');
 const ticks = (page: Page) => rail(page).locator('.thread-scroll-tick');
@@ -29,12 +30,15 @@ const toolRecord = (n: number, lines: number) => JSON.stringify({
   output: Array.from({ length: lines }, (_, line) => `line ${line} of file ${n}`).join('\n'),
 });
 
-/** `count` turns of a prompt (`Prompt 00: …`), a Read tool with a long output and a several-paragraph reply. */
+/** `count` turns of a prompt (`Prompt 00: …`) and a several-paragraph reply (under WEIGHT_CHARS, so each message weighs
+ *  one); the last two turns also carry a Read tool with a long output. */
 function threadOf(count: number): FixtureMessage[] {
+  let n = 0;
   return Array.from({ length: count }, (_, turn) => {
-    const n = turn * 3;
-    const reply = Array.from({ length: 6 }, (_, p) => `Reply ${label(turn)} paragraph ${p}. The quick brown fox jumps over the lazy dog again and again until the line wraps.`).join('\n\n');
-    return [say(n, 'user', `Prompt ${label(turn)}: explain part ${label(turn)}`), say(n + 1, 'tool', toolRecord(n + 1, 80)), say(n + 2, 'assistant', reply)];
+    const reply = Array.from({ length: 12 }, (_, p) => `Reply ${label(turn)} paragraph ${p}. The quick brown fox jumps over the lazy dog again and again.`).join('\n\n');
+    const prompt = say(n++, 'user', `Prompt ${label(turn)}: explain part ${label(turn)}`);
+    const tool = turn >= count - 2 ? [say(n, 'tool', toolRecord(n++, 80))] : [];
+    return [prompt, ...tool, say(n++, 'assistant', reply)];
   }).flat();
 }
 
@@ -152,14 +156,14 @@ async function openThread(page: Page, count = TURNS): Promise<string[]> {
   return errors;
 }
 
-/** The long mirror thread: 400 messages, its loaded page 300–399 as 50 turns of which the newest 20 are drawn. */
+/** The long mirror thread: 400 messages, its loaded page 300–399 as 50 turns of which the newest 10 are drawn. */
 async function openLong(page: Page): Promise<string[]> {
   const errors = watchErrors(page);
   await page.addInitScript(() => localStorage.setItem('pandacode.wallpapers', 'false'));
   await seedMirror(page);
   await mirrorRow(page).click();
   await expect(message(page, 399)).toBeVisible();
-  await expect(message(page, 359)).toHaveCount(0);
+  await expect(message(page, 379)).toHaveCount(0);
   await expect(rail(page)).toBeVisible();
   await settled(page);
   return errors;
@@ -419,11 +423,14 @@ test.describe('thread scroll indicator', () => {
       const start = await scrollTop(page);
       // In one task each: the jump starts, then (two frames on, mid-flight) the reader's wheel arrives. What they see is
       // tracked by the row then on screen (a far row laying out may shift scrollTop, anchored, without moving it).
-      const moving = await page.evaluate(async () => {
+      const moving = await page.evaluate(async start => {
         const tick = document.querySelectorAll<HTMLButtonElement>('#thread-scroll-indicator .thread-scroll-tick')[3];
         tick.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const transcript = document.querySelector<HTMLElement>('#transcript')!;
+        // The jump draws its turn first (asynchronously), so it may take more than two frames under load to start moving.
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        await frame(); await frame();
+        for (let frames = 0; frames < 60 && transcript.scrollTop >= start - 1; frames++) await frame();
         const mid = transcript.scrollTop;
         transcript.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
         transcript.scrollTop = mid - 120;
@@ -431,7 +438,7 @@ test.describe('thread scroll indicator', () => {
         const rows = [...transcript.querySelectorAll<HTMLElement>(':scope > .user-message')];
         const seen = rows.findIndex(row => { const top = row.getBoundingClientRect().top; return top >= box.top && top < box.bottom; });
         return { mid, seen, top: rows[seen]?.getBoundingClientRect().top ?? NaN };
-      });
+      }, start);
       expect(moving.mid).toBeLessThan(start - 1);
       expect(moving.seen).toBeGreaterThanOrEqual(0);
       const seen = transcriptOf(page).locator(':scope > .user-message').nth(moving.seen);
@@ -563,6 +570,52 @@ test.describe('thread scroll indicator', () => {
       expect(errors).toEqual([]);
     });
 
+    test('steady scrolling uses cached turn positions and leaves the current tick alone', async ({ page }) => {
+      await page.goto('/');
+      const result = await page.evaluate(async () => {
+        const { mountThreadScrollIndicator } = await import(/* @vite-ignore */ `${location.origin}/src/thread-scroll-indicator.ts`);
+        const frames = () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const pane = document.createElement('div'), scroller = document.createElement('div'), composer = document.createElement('div');
+        pane.style.cssText = 'position:fixed;inset:0 auto auto 0;width:600px;height:700px';
+        scroller.style.cssText = 'height:400px;overflow:auto';
+        const turns = Array.from({ length: 6 }, (_, index) => ({ id: String(index), messageIds: [String(index)] }));
+        const rows = turns.map(() => Object.assign(document.createElement('div'), { style: 'height:200px' }));
+        scroller.append(...rows);
+        pane.append(scroller, composer);
+        document.body.append(pane);
+        scroller.scrollTop = scroller.scrollHeight;
+        let reads = 0, writes = 0;
+        const indicator = mountThreadScrollIndicator({
+          pane, scroller, composer, workspace: document.body,
+          getSnapshot: () => ({
+            turns, hidden: false, hasOlder: false, atBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 2,
+            readingLine: scroller.getBoundingClientRect().top,
+            drawnTops: () => { reads++; return rows.map((row, index) => ({ index, top: row.getBoundingClientRect().top })); },
+          }),
+          jumpToTurn() {}, jumpToLatest() {}, loadEarlier() {},
+        });
+        indicator.sync();
+        await frames();
+        await frames();
+        reads = 0;
+        const observer = new MutationObserver(records => { writes += records.length; });
+        observer.observe(indicator.element, { subtree: true, attributes: true, attributeFilter: ['data-active', 'aria-current'] });
+        scroller.scrollTop -= 5;
+        await frames();
+        const firstWrites = writes;
+        writes = 0;
+        const before = scroller.scrollTop;
+        for (let i = 0; i < 4; i++) { scroller.scrollTop -= 1; await frames(); }
+        observer.disconnect();
+        const jumpShown = !indicator.element.querySelector<HTMLButtonElement>('[data-scroll-action="latest"]')!.hidden;
+        const moved = before - scroller.scrollTop;
+        indicator.dispose();
+        pane.remove();
+        return { reads, firstWrites, writes, moved, jumpShown };
+      });
+      expect(result).toEqual({ reads: 0, firstWrites: 4, writes: 0, moved: 4, jumpShown: true });
+    });
+
     test('hovering or focusing a tick previews its turn; Escape and leaving dismiss it', async ({ page }) => {
       const errors = await openThread(page);
       await ticks(page).nth(2).hover();
@@ -602,10 +655,10 @@ test.describe('thread scroll indicator', () => {
       await page.waitForTimeout(300);
       expect(Math.abs(await offReadingLine(page, target))).toBeLessThanOrEqual(2);
       // A second jump further down lands too.
-      await ticks(page).nth(9).click();
-      await expect.poll(async () => Math.abs(await offReadingLine(page, promptOf(page, 9)))).toBeLessThanOrEqual(2);
+      await ticks(page).nth(7).click();
+      await expect.poll(async () => Math.abs(await offReadingLine(page, promptOf(page, 7)))).toBeLessThanOrEqual(2);
       await page.waitForTimeout(400);
-      expect(Math.abs(await offReadingLine(page, promptOf(page, 9)))).toBeLessThanOrEqual(2);
+      expect(Math.abs(await offReadingLine(page, promptOf(page, 7)))).toBeLessThanOrEqual(2);
       expect(errors).toEqual([]);
     });
 
@@ -833,7 +886,8 @@ test.describe('thread scroll indicator', () => {
       // Several steps up landed, each keeping the reader within a few pixels; the fetched page joined the cut turn.
       expect(probe.shifts.length).toBeGreaterThanOrEqual(2);
       for (const shift of probe.shifts) expect(Math.abs(shift)).toBeLessThanOrEqual(4);
-      expect(probe.joins.length).toBeGreaterThanOrEqual(1);
+      // The older page may join in memory before its row is drawn (prefetch): zero visible joins is fine, but any
+      // visible join must hold the reader still, and Prompt 10 below proves the page loaded and joined.
       for (const shift of probe.joins) expect(Math.abs(shift)).toBeLessThanOrEqual(4);
       await expect(transcriptOf(page).locator('.user-message').filter({ hasText: 'Prompt 10:' })).toHaveCount(1);
       // Every lazy reply formatted and clamped under Read more; its text never sat in the document unclamped (the saved

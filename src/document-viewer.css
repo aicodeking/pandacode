@@ -21,6 +21,7 @@
 .doc-plain{font-size:var(--type-body);line-height:var(--type-body-leading)}
 .doc-plain p{margin:0 0 14px;white-space:pre-wrap}
 .doc-raw{margin:0;padding:9px 15px 20px;overflow:auto;font-family:var(--mono);font-size:var(--mono-size);line-height:var(--leading-code);white-space:pre;tab-size:4}
+.doc-raw:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .document-viewer[data-wrap] .doc-raw{white-space:pre-wrap;overflow-wrap:anywhere}
 .document-viewer[data-wrap] .code-line{min-width:0}
 .document-viewer[data-wrap] .code-line code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}

@@ -1,4 +1,8 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test as base, type Page } from '@playwright/test';
+
+const test = base.extend<{ appearance: { theme: string; scale: number } | null }>({
+  appearance: [null, { option: true }],
+});
 
 const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent', exact: true });
 const panel = (page: Page) => page.getByRole('region', { name: 'Queued messages', exact: true });
@@ -10,7 +14,11 @@ const emit = (page: Page, event: Record<string, unknown>) => page.evaluate(event
   (window as any).__queueEmit('agent-event', event);
 }, event);
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, appearance }) => {
+  if (appearance) await page.addInitScript(({ theme, scale }) => {
+    localStorage.setItem('pandacode.theme', theme);
+    localStorage.setItem('pandacode.uiScale', String(scale));
+  }, appearance);
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const marker = /switch\s*\(command\)\s*\{/;
@@ -92,6 +100,78 @@ test('queues a steer the running turn rejects', async ({ page }) => {
   await prompt(page).press('ControlOrMeta+Enter');
   await expect(page.locator('#toast')).toContainText('Queued instead');
   await expect(rows(page).locator('.queue-text')).toHaveText(['Steer attempt']);
+});
+
+for (const theme of ['light', 'dark']) for (const scale of [1, 1.6]) test.describe(`${theme}, ${scale * 100}%`, () => {
+  test.use({ appearance: { theme, scale }, viewport: { width: 1700, height: 540 }, reducedMotion: 'reduce' });
+
+  test('rejected steer stays readable and independent of the draft', async ({ page, browserName }) => {
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    test.slow();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    expect(await prompt(page).evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(16 * scale, 2);
+    await startRun(page);
+    await page.evaluate(() => { (window as any).__rejectSteer = true; });
+    const rejected = 'Check the narrow layout.', draft = 'Keep the sidebar open.';
+    await prompt(page).fill(rejected);
+    await prompt(page).press('ControlOrMeta+Enter');
+    const message = rows(page).locator('.queue-text');
+    await expect(message).toHaveText([rejected]);
+    await prompt(page).fill(draft);
+
+    const form = page.locator('#composer');
+    const badge = rows(page).getByText('Not steered', { exact: true });
+    const reason = rows(page).getByText('No live run to steer.', { exact: true });
+    const actions = [`Steer now: ${rejected}`, `Send now: ${rejected}`, 'Edit queued message 1', 'Remove queued message 1'];
+    for (const width of [420, 419, 421, 360, 890, 298]) await test.step(`${width}px form`, async () => {
+      // The desktop composer has two 30px gutters outside the form.
+      await page.locator('#composer-area').evaluate((area, px) => { area.style.width = `${px + 60}px`; }, width);
+      await expect(form).toHaveCSS('width', `${width}px`);
+      await expect(message).toBeInViewport({ ratio: 1 });
+      // Text content survives ellipsis even when sibling actions squeeze the preview to a few pixels.
+      const size = await message.evaluate(el => ({
+        width: el.clientWidth, height: el.clientHeight, textWidth: el.scrollWidth, textHeight: el.scrollHeight,
+      }));
+      if (width <= 421) expect(size.width).toBeGreaterThanOrEqual(width - 60);
+      expect(size.width).toBeGreaterThanOrEqual(size.textWidth);
+      expect(size.height).toBeGreaterThanOrEqual(size.textHeight);
+      await expect(reason).toBeInViewport({ ratio: 1 });
+      await rows(page).focus();
+      await page.keyboard.press(tab);
+      await expect(badge).toBeFocused();
+      for (const name of actions) {
+        const button = rows(page).getByRole('button', { name, exact: true });
+        await page.keyboard.press(tab);
+        await expect(button).toBeFocused();
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      await expect(prompt(page)).toHaveValue(draft);
+      await expect(prompt(page)).toBeInViewport({ ratio: 1 });
+      for (const name of ['Edit draft', 'Steer the running turn', 'Clear draft', 'Stop task']) {
+        const button = form.getByRole('button', { name, exact: true });
+        await expect(button).toBeInViewport({ ratio: 1 });
+        await expect(button).toBeEnabled();
+      }
+      for (const selector of ['#model-picker-trigger', '#mode-picker-trigger']) {
+        await expect(form.locator(selector)).toBeDisabled();
+      }
+    });
+
+    // From Remove, go back to Edit and discard a change to the queued text only.
+    await page.keyboard.press(`Shift+${tab}`);
+    await page.keyboard.press('Enter');
+    const editor = panel(page).getByRole('textbox', { name: 'Edit queued message' });
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue(rejected);
+    await editor.fill('Temporary change');
+    await expect(prompt(page)).toHaveValue(draft);
+    await panel(page).getByRole('button', { name: 'Cancel edit' }).press('Enter');
+    await expect(message).toHaveText([rejected]);
+    await expect(prompt(page)).toHaveValue(draft);
+    expect((await calls(page, 'steer_task')).map(c => c.args.text)).toEqual([rejected]);
+    expect(await calls(page, 'stop_session')).toEqual([]);
+  });
 });
 
 test('keeps every message when typing quickly while the queue is being saved', async ({ page }) => {

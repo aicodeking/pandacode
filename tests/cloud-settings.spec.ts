@@ -3,8 +3,8 @@ import { expect, test, type Page } from '@playwright/test';
 /* Settings → Agents → Cloud sandboxes on the preview's mock providers: connected cards lead
  * alphabetically, and the environment checkbox keeps its label beside it (it once stretched
  * full-width under the global input rule). Titles start with "cloud sandboxes" for the WebKit grep. */
-async function openCloud(page: Page) {
-  await page.goto('/');
+async function openCloud(page: Page, url = '/') {
+  await page.goto(url);
   await page.locator('#navigation .task-item').first().waitFor();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('tab', { name: 'Connections' }).click();
@@ -370,7 +370,7 @@ test('cloud sandboxes: a Google Colab sign-in can be cancelled, fail, or use gcl
   await more.click();
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   await expect(card.locator('.cloud-note')).toContainText('names the Colab CLI');
-  await expect(card.locator('.cloud-note')).toContainText('~/.config/gcloud');
+  await expect(card.locator('.cloud-note')).toContainText('gcloud config directory');
   const file = card.getByLabel('Google Colab OAuth client file');
   await expect(file).toBeVisible();
 
@@ -426,4 +426,18 @@ test('cloud sandboxes: reopened Settings picks up a running Google Colab sign-in
   await completeColabSignIn(page);
   await expect(card.getByRole('button', { name: 'Disconnect Google Colab', exact: true })).toBeVisible();
   await expect(card.locator('.cloud-colab-signin')).toBeHidden();
+});
+
+test('cloud sandboxes: Colab shows the uv prerequisite and pinned CLI setup before sign-in', async ({ page }) => {
+  await openCloud(page, '/?uv=missing');
+  const colab = page.locator('[data-provider="colab"]');
+  await expect(colab.getByRole('button', { name: SIGN_IN })).toBeVisible();
+  await expect(colab.getByText('brew install uv', { exact: true })).toBeVisible();
+  await expect(colab.getByText('uv tool install google-colab-cli==0.8.0', { exact: true })).toBeVisible();
+  await expect(colab.getByLabel('Google Colab default hardware')).toBeHidden();
+  await colab.getByRole('button', { name: 'Install uv', exact: true }).click();
+  await expect(colab.getByText('uv installed.', { exact: true })).toBeVisible();
+  await expect(colab.getByText('brew install uv', { exact: true })).toBeHidden();
+  await colab.getByRole('button', { name: 'Install Colab CLI', exact: true }).click();
+  await expect(colab.getByText('Colab CLI ready', { exact: true })).toBeVisible();
 });

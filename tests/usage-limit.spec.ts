@@ -6,7 +6,7 @@ const queue = (page: Page) => page.getByRole('region', { name: 'Queued messages'
 const sent = (page: Page): Promise<string[]> => page.evaluate(() => ((window as any).__limitCalls ?? []).filter((c: any) => c.command === 'send_message').map((c: any) => c.args.text));
 const calls = (page: Page, name: string): Promise<any[]> => page.evaluate(name => ((window as any).__limitCalls ?? []).filter((c: any) => c.command === name), name);
 
-async function open(page: Page, seed = ''): Promise<void> {
+async function open(page: Page, seed = '', afterLoad = ''): Promise<void> {
   await page.route('**/src/preview.ts*', async route => {
     const response = await route.fetch(), source = await response.text();
     const body = source.replace(/const providers\s*=/, `${seed}\nconst providers =`).replace(/switch\s*\(command\)\s*\{/, `(window.__limitCalls ??= []).push({ command, args: structuredClone(args) });
@@ -15,7 +15,7 @@ async function open(page: Page, seed = ''): Promise<void> {
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 400));
       if (command === 'list_sessions' && window.__failList) throw new Error('preview: listing failed');
       switch (command) {`);
-    await route.fulfill({ response, body: body + '\nwindow.__limitEmit = emit; window.__limitSession = session;\n' });
+    await route.fulfill({ response, body: body + '\n' + afterLoad + '\nwindow.__limitEmit = emit; window.__limitSession = session;\n' });
   });
   await page.addInitScript(() => { (window as any).__holdAgent = true; });
   await page.goto('/');
@@ -238,4 +238,70 @@ test('a message saved as the run hits a limit stays held instead of being sent',
   await expect(queue(page)).toContainText('Paused until the usage limit resets');
   await page.waitForTimeout(800);
   expect(await sent(page)).toEqual(['Build the feature']);
+});
+
+test.describe('Usage recovery in a narrow composer', () => {
+  test.use({ locale: 'en-US', timezoneId: 'UTC', viewport: { width: 1920, height: 540 } });
+
+  for (const theme of ['light', 'dark']) {
+    test(`keeps reset time and connection choices readable in ${theme} mode`, async ({ page, browserName }) => {
+      const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+      test.setTimeout(60_000);
+      await page.addInitScript(theme => {
+        localStorage.setItem('pandacode.theme', theme);
+        localStorage.setItem('pandacode.wallpapers', 'false');
+      }, theme);
+      const connections = ['work', 'personal'].map(id => ({
+        id, name: id === 'work' ? 'Claude Work' : 'Claude Personal', provider: 'claude',
+        args: [], env: {}, secretEnv: [], configDir: null, revision: 1,
+      }));
+      await open(page, '', `previewConnections = ${JSON.stringify({ connections, tasks: { 'session-1': 'work' } })};`);
+      await expect.poll(async () => (await calls(page, 'connections_list')).length, { timeout: 15_000 }).toBeGreaterThan(0);
+      await page.clock.setFixedTime(new Date('2026-11-29T12:00:00Z'));
+      await startRunWithQueue(page);
+      await hitLimit(page, Date.parse('2026-11-29T14:35:00Z'));
+      await expect(queue(page)).toContainText('Paused until the usage limit resets');
+      await prompt(page).fill('Separate draft');
+      const region = banner(page);
+      await expect(region.getByRole('status')).toHaveText('Usage limit reached · Resets 2:35 PM');
+      await expect(region.getByRole('button')).toHaveText(['Continue now', 'Continue on Claude Personal', '']);
+      await expect(region.getByRole('button', { name: 'Dismiss usage limit' })).toBeVisible();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+
+      for (const scale of [1, 1.6]) {
+        await page.evaluate(async scale => (await import('/src/ui-size.ts')).setUiScale(scale), scale);
+        for (const width of [890, 420, 360, 298]) {
+          // Constrain the pane independently of the viewport, as when the inspector is open.
+          await page.locator('#composer-area').evaluate((area, width) => {
+            const style = getComputedStyle(area);
+            area.style.maxWidth = width + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 'px';
+          }, width);
+          await expect(region).toHaveCSS('width', width + 'px');
+          await expect(region).toBeInViewport({ ratio: 1 });
+          await expect(region.locator('.limit-resume span')).toBeVisible();
+          const clipped = await region.evaluate(el => {
+            const box = el.getBoundingClientRect();
+            return [...el.querySelectorAll<HTMLElement>('.limit-status, label, input, button')].filter(child => {
+              const rect = child.getBoundingClientRect();
+              return !rect.width || rect.left < box.left || rect.right > box.right ||
+                rect.top < box.top || rect.bottom > box.bottom || child.scrollWidth > child.clientWidth + 1;
+            }).map(child => child.className);
+          });
+          expect(clipped, `${width}px at ${scale}×`).toEqual([]);
+          const resume = region.getByRole('checkbox', { name: 'Resume at reset' });
+          await resume.focus();
+          for (const button of await region.getByRole('button').all()) {
+            await page.keyboard.press(tab);
+            await expect(button).toBeFocused();
+            await expect(button).toBeInViewport({ ratio: 1 });
+          }
+          await expect(prompt(page)).toBeInViewport({ ratio: 1 });
+        }
+      }
+      await expect(prompt(page)).toHaveValue('Separate draft');
+      await expect(queue(page).locator('.queue-text')).toHaveText('After the limit');
+      await expect(queue(page).getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0);
+      expect(await sent(page)).toEqual(['Build the feature']);
+    });
+  }
 });

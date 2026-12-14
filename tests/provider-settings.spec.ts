@@ -1,20 +1,20 @@
 import { pickModel, showHarness } from './model-picker-helper';
 import { expect, test, type Page } from '@playwright/test';
 
-test('global and per-provider environment variables are added, toggled, removed, and never echoed', async ({ page }) => {
+test('global and per-provider environment variables are added, shown, replaced, toggled, and removed', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await page.goto('/');
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   const settings = page.getByRole('region', { name: 'Settings', exact: true });
   await settings.getByRole('tab', { name: 'Agents', exact: true }).click(); await settings.getByRole('tab', { name: 'Providers', exact: true }).click(); await page.locator('#settings-panel-providers details.connection-card').first().waitFor(); for (const s of await page.locator('#settings-panel-providers details.connection-card>summary').all()) await s.click();
 
-  // The global set applies to every harness and its values are never shown again.
+  // The global set applies to every harness and a plain value stays visible.
   const global = page.locator('#global-environment');
   await global.getByLabel('Variable name').fill('HTTPS_PROXY');
   await global.getByLabel('Variable value').fill('http://127.0.0.1:7890');
   await global.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(global.locator('.connection-env-var code')).toHaveText('HTTPS_PROXY');
-  await expect(global).not.toContainText('127.0.0.1:7890');
+  await expect(global.locator('.connection-env-var code').first()).toHaveText('HTTPS_PROXY');
+  await expect(global.locator('.connection-env-var .connection-env-value')).toHaveText('http://127.0.0.1:7890');
   await expect(global.getByLabel('Variable name')).toHaveValue('');
 
   // A second variable on the same set; an invalid name is refused with the reason.
@@ -34,7 +34,16 @@ test('global and per-provider environment variables are added, toggled, removed,
   await claude.getByLabel('Variable value').fill('1');
   await claude.locator('form[data-env-provider="claude"]').getByRole('button', { name: 'Add', exact: true }).click();
   await expect(claude.locator('.connection-env-var')).toHaveCount(1);
-  await expect(claude.locator('.connection-env-var code')).toHaveText('CLAUDE_CODE_EXTRA');
+  await expect(claude.locator('.connection-env-var code').first()).toHaveText('CLAUDE_CODE_EXTRA');
+  await expect(claude.locator('.connection-env-var .connection-env-value')).toHaveText('1');
+
+  // Replace edits a plain value in place and never pre-fills the saved one.
+  await claude.getByRole('button', { name: 'Replace CLAUDE_CODE_EXTRA' }).click();
+  const replacement = claude.locator('.connection-env-replace input');
+  await expect(replacement).toHaveValue('');
+  await replacement.fill('2');
+  await replacement.press('Enter');
+  await expect(claude.locator('.connection-env-var .connection-env-value')).toHaveText('2');
 
   // Toggling the global set off for one provider leaves the others alone.
   await claude.getByRole('checkbox', { name: 'Use global environment variables' }).uncheck();
@@ -74,7 +83,7 @@ test('every harness has environment settings, and all but GLM, MiMo and Alibaba 
   await expect(vibe.locator('h3 svg[data-provider="vibe"]')).toHaveAttribute('viewBox', '0 0 28 28');
   await expect(vibe).toContainText('signing in to its Mistral account or supplying an API key');
 
-  // A generated card works like a hand-written one, and never echoes a value.
+  // A generated card works like a hand-written one, and a plain value stays visible.
   const codex = page.locator('.connection-card', { has: page.locator('form[data-env-provider="codex"]') });
   await expect(codex.locator('h3')).toContainText('Codex');
   await expect(codex.locator('.connection-state')).toHaveText(/Installed/);
@@ -82,12 +91,64 @@ test('every harness has environment settings, and all but GLM, MiMo and Alibaba 
   await codex.locator('details.connection-env > summary').click();
   await expect(codex.getByRole('checkbox', { name: 'Use global environment variables' })).toBeChecked();
   await codex.getByLabel('Variable name').fill('CODEX_EXTRA');
-  await codex.getByLabel('Variable value').fill('proxy-secret-value');
+  await codex.getByLabel('Variable value').fill('plain-value');
   await codex.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(codex.locator('.connection-env-var code')).toHaveText('CODEX_EXTRA');
-  await expect(codex).not.toContainText('proxy-secret-value');
+  await expect(codex.locator('.connection-env-var code').first()).toHaveText('CODEX_EXTRA');
+  await expect(codex.locator('.connection-env-var .connection-env-value')).toHaveText('plain-value');
   await codex.getByRole('button', { name: 'Remove CODEX_EXTRA' }).click();
   await expect(codex.locator('.connection-env-var')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('a secret variable is masked, replaceable, never echoed, and offered on both lists', async ({ page }) => {
+  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+  // A secure store is what a secret needs; the browser preview cannot offer one,
+  // so this test answers the configuration itself with one saved secret and one
+  // saved plain variable.
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace(/switch\s*\(command\)\s*\{/, `
+      if (command === 'provider_configuration') return Promise.resolve({ executablePaths: {}, providers: [['claude', 'Claude Code'], ['codex', 'Codex']], secureStorageAvailable: true, mimoEndpoints: [], globalEnvironment: [{ name: 'SHARED_TOKEN', secret: true }, { name: 'PLAIN_ONE', secret: false, value: 'visible-value' }], environment: {}, useGlobalEnvironment: {}, glmKeySaved: false, glmKeyFromEnvironment: false, mimoKeySaved: false, mimoKeyFromEnvironment: false, deepseekKeySaved: false, deepseekKeyFromEnvironment: false, commandcodeKeySaved: false, commandcodeKeyFromEnvironment: false, alibabaKeySaved: false, alibabaKeyFromEnvironment: false, mimoEndpoint: null, claudeConnectionMode: 'inherit', claudeCliRefresh: true });
+      switch (command) {
+    `) });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.getByRole('region', { name: 'Settings', exact: true });
+  await settings.getByRole('tab', { name: 'Agents', exact: true }).click(); await settings.getByRole('tab', { name: 'Providers', exact: true }).click(); await page.locator('#settings-panel-providers details.connection-card').first().waitFor();
+
+  // A plain variable shows its value; a secret shows a mask and never the value.
+  const global = page.locator('#global-environment');
+  await global.locator('summary').first().click();
+  const plainRow = global.locator('.connection-env-var').filter({ hasText: 'PLAIN_ONE' });
+  await expect(plainRow.locator('.connection-env-value')).toHaveText('visible-value');
+  const secretRow = global.locator('.connection-env-var').filter({ hasText: 'SHARED_TOKEN' });
+  await expect(secretRow.locator('.connection-env-masked')).toContainText('••••••••');
+  await expect(secretRow.locator('.connection-env-value')).toHaveCount(0);
+  await expect(secretRow).not.toContainText('visible-value');
+
+  // Replacing a secret asks for a new value without ever pre-filling the old one.
+  await global.getByRole('button', { name: 'Replace SHARED_TOKEN' }).click();
+  const replacement = global.locator('.connection-env-replace input');
+  await expect(replacement).toHaveValue('');
+  await expect(replacement).toHaveAttribute('type', 'password');
+  await replacement.press('Escape');
+  await expect(global.locator('.connection-env-replace')).toHaveCount(0);
+
+  // Both lists offer the Secret tickbox, and ticking it hides the typed value.
+  const codexCard = page.locator('.connection-card', { has: page.locator('form[data-env-provider="codex"]') });
+  await codexCard.locator('summary').first().click();
+  await codexCard.locator('details.connection-env > summary').click();
+  for (const form of [global.locator('form[data-env-provider="*"]'), codexCard.locator('form[data-env-provider="codex"]')]) {
+    const tick = form.getByRole('checkbox', { name: 'Secret' });
+    await expect(tick).toBeEnabled();
+    const value = form.getByLabel('Variable value');
+    await expect(value).toHaveJSProperty('type', 'text');
+    await tick.check();
+    await expect(value).toHaveJSProperty('type', 'password');
+    await tick.uncheck();
+    await expect(value).toHaveJSProperty('type', 'text');
+  }
   expect(errors).toEqual([]);
 });
 
@@ -384,13 +445,14 @@ test('provider connections expose all harnesses and real GLM model names', async
   await page.goto('/');
   await expect(page.locator('.task-item.selected .task-title')).toHaveText('Make search feel instant');
   await page.getByRole('button', { name: /^Model: / }).click();
-  await expect(page.getByText('OpenCode', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('GLM Coding Plan', { exact: true }).first()).toBeVisible();
-  await expect(page.getByRole('dialog', { name: 'Harness and model', exact: true })).not.toContainText('Antigravity'); // not installed in the preview
-  await expect(page.getByText('Grok Build', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('MiMo Token Plan', { exact: true }).first()).toBeVisible();
-  await expect(page.getByText('GitHub Copilot CLI', { exact: true }).first()).toBeVisible();
-  await page.getByText('GLM Coding Plan', { exact: true }).first().click();
+  const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+  for (const name of ['OpenCode', 'GLM Coding Plan', 'Grok Build', 'MiMo Token Plan', 'GitHub Copilot CLI']) {
+    const tab = picker.getByRole('tab', { name, exact: true });
+    await tab.click();
+    await expect(tab.getByText(name, { exact: true })).toBeVisible();
+  }
+  await expect(picker).not.toContainText('Antigravity'); // not installed in the preview
+  await showHarness(page, 'glm');
   await expect(page.getByText('GLM-5.3', { exact: true }).first()).toBeVisible();
 });
 
@@ -449,9 +511,9 @@ test('GitHub Copilot CLI has CLI sign-in guidance, a path override, Default mode
   await showHarness(page, 'github-copilot');
   const copilot = picker.locator('.model-menu-option[data-provider="github-copilot"][data-model="default"]');
   await expect(copilot).toContainText('Default');
-  await page.getByRole('combobox', { name: 'Search harnesses and models' }).fill('custom-copilot-model');
+  await page.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('custom-copilot-model');
   await expect(picker.locator('.model-menu-option[data-provider="github-copilot"][data-model="custom-copilot-model"]')).toHaveCount(0);
-  await page.getByRole('combobox', { name: 'Search harnesses and models' }).fill('');
+  await page.getByRole('combobox', { name: 'Search models and harnesses', exact: true }).fill('');
   await showHarness(page, 'github-copilot');
   await expect(copilot).toBeVisible();
   await copilot.click();
@@ -487,14 +549,14 @@ test('Devin CLI lists its models with their own thinking levels, Devin modes, an
   await page.keyboard.press('Escape');
 
   const model = page.getByRole('button', { name: /^Model: / });
-  const search = page.getByRole('combobox', { name: 'Search harnesses and models' });
+  const search = page.getByRole('combobox', { name: 'Search models and harnesses', exact: true });
   const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
   const group = picker;
   await model.click();
   await showHarness(page, 'devin');
-  // A long catalog opens as a short list; search covers every model, and custom IDs are not offered.
+  // The whole catalog is listed (#645); search narrows it, and custom IDs are not offered.
   await expect(group.locator('.model-menu-option[data-model="adaptive"]')).toBeVisible();
-  await expect(group.locator('.model-menu-option[data-model^="fusion-"]')).toHaveCount(0);
+  await expect(group.locator('.model-menu-option[data-model^="fusion-"]')).toHaveCount(1);
   await search.fill('fusion');
   await expect(group.locator('.model-menu-option[data-model="fusion-claude-opus-5-5-medium-sidekick-swe-2-medium"]')).toBeVisible();
   await search.fill('custom-devin-model');
@@ -506,13 +568,19 @@ test('Devin CLI lists its models with their own thinking levels, Devin modes, an
 
   // Each model carries its own thinking levels.
   await model.click();
-  const effort = picker.getByRole('radiogroup', { name: 'Effort' }).getByRole('radio');
-  await expect(effort).toHaveCount(6);
+  const checkEffort = async (name: string, count: number) => {
+    const button = picker.getByRole('button', { name: `Effort for ${name}, Default`, exact: true });
+    await button.click();
+    const list = picker.getByRole('listbox', { name: `Effort for ${name}`, exact: true });
+    await expect(list.getByRole('option')).toHaveCount(count);
+    await button.click();
+  };
+  await checkEffort('Claude Opus 5.5', 6);
   await search.fill('glm');
   await expect(group.locator('.model-menu-option[data-model="glm-5-2"]')).toHaveAttribute('title', 'Text only');
   await group.locator('.model-menu-option[data-model="glm-5-2"]').click();
   await model.click();
-  await expect(effort).toHaveCount(4);
+  await checkEffort('GLM-5.2 High', 4);
   await page.keyboard.press('Escape');
 
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
@@ -673,3 +741,28 @@ test('Hermes Agent has an install card, four approval modes, and executable sett
   await expect(card.getByLabel('Hermes Agent executable', { exact: true })).toBeVisible();
 });
 
+
+test('picker visibility is independent for Claude Code and the key-based plans and survives reload', async ({ page }) => {
+  const open = async () => {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('tab', { name: 'Agents', exact: true }).click();
+    await page.getByRole('tab', { name: 'Providers', exact: true }).click();
+    for (const provider of ['claude', 'glm', 'mimo', 'alibaba']) {
+      await page.locator(`details.connection-card:has(#model-picker-show-${provider}) > summary`).click();
+    }
+  };
+  const show = (provider: string) => page.getByRole('switch', { name: 'Show in model picker' }).and(page.locator(`#model-picker-show-${provider}`));
+  await page.goto('/');
+  await open();
+  for (const provider of ['claude', 'glm', 'mimo', 'alibaba']) await expect(show(provider)).toBeChecked();
+  await show('glm').uncheck();
+  await show('alibaba').uncheck();
+  await expect(show('claude')).toBeChecked();
+  await expect(show('mimo')).toBeChecked();
+  await page.reload();
+  await open();
+  await expect(show('glm')).not.toBeChecked();
+  await expect(show('alibaba')).not.toBeChecked();
+  await show('glm').check();
+  await expect(show('alibaba')).not.toBeChecked();
+});

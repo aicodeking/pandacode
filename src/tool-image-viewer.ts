@@ -1,3 +1,4 @@
+import { copyToClipboard } from './clipboard.ts';
 import { escape, icon, isImeKey } from './dom.ts';
 import { isMac, isWindows } from './platform.ts';
 import { basename, bindToolImages, buttonSession, defaultLoader, hydrateToolImages, isAbsolutePath, isImageDataUrl, isNetworkPath, MISSING_TITLE, missingTitle, toolImageCache, type ToolImageLoader } from './tool-images.ts';
@@ -237,7 +238,7 @@ function copyPath(viewer: Viewer): void {
     viewer.copyTimer = window.setTimeout(() => label(COPY_LABEL, COPIED_LABEL), COPY_FEEDBACK_MS);
   };
   const target = viewer.items[viewer.index].path;
-  Promise.resolve().then(() => navigator.clipboard.writeText(target))
+  copyToClipboard(target)
     .then(() => flash(COPIED_LABEL), error => { console.error('Copy path failed', error); flash('Couldn’t copy'); });
 }
 

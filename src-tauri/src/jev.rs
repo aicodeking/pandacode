@@ -281,10 +281,21 @@ pub fn enabled() -> bool {
 pub fn decisions_enabled() -> bool {
     runtime().is_ok_and(|state| state.saved.settings.decisions_enabled)
 }
-pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisions::Provider)> {
+pub(crate) fn decision_credentials(
+    expected_provider: Option<&str>,
+) -> Result<(bool, String, crate::jev_decisions::Provider, String)> {
+    decision_credentials_for(&runtime()?.saved, expected_provider)
+}
+
+fn decision_credentials_for(
+    saved: &Saved,
+    expected_provider: Option<&str>,
+) -> Result<(bool, String, crate::jev_decisions::Provider, String)> {
     use crate::jev_decisions::Provider;
-    let state = runtime()?;
-    let settings = &state.saved.settings;
+    let settings = &saved.settings;
+    if expected_provider.is_some_and(|expected| expected != settings.decision_provider) {
+        return Err("The Jev decision provider changed. Preview the evidence again before running Jev.".into());
+    }
     let (key, provider) = match settings.decision_provider.as_str() {
         "openrouter" => (
             openrouter_key().unwrap_or_default(),
@@ -294,9 +305,9 @@ pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisio
             String::new(),
             Provider::Laya { endpoint: crate::jev_decisions::laya_endpoint(&settings.decision_base_url)? },
         ),
-        _ => (state.saved.typesafe_key.clone(), Provider::TypeSafe),
+        _ => (saved.typesafe_key.clone(), Provider::TypeSafe),
     };
-    Ok((settings.decisions_enabled, key, provider))
+    Ok((settings.decisions_enabled, key, provider, settings.decision_provider.clone()))
 }
 pub fn is_busy() -> bool {
     crate::jev_decisions::is_busy()
@@ -735,7 +746,13 @@ async fn process_output(
     process.finish().await;
     result
 }
-async fn doctor() -> Result<Doctor> {
+fn should_probe_laya(settings: &Settings, probe: Option<bool>) -> bool {
+    probe.unwrap_or(false)
+        && settings.decision_provider == "laya"
+        && (settings.decisions_enabled || settings.enabled)
+}
+
+async fn doctor(probe: Option<bool>) -> Result<Doctor> {
     let (dir, saved, setup_warning) = {
         let state = runtime()?;
         (
@@ -780,9 +797,8 @@ async fn doctor() -> Result<Doctor> {
         result.issues.push("Enable Jev browser testing.".into());
     }
     if saved.settings.decision_provider == "laya" {
-        // Local Laya replaces the TypeSafe decision key for both features; only a real
-        // local evaluation proves the configured server is answering.
-        if saved.settings.decisions_enabled || saved.settings.enabled {
+        // A real local evaluation runs only after an explicit setup check.
+        if should_probe_laya(&saved.settings, probe) {
             if let Err(error) = crate::jev_decisions::probe_laya(&saved.settings.decision_base_url).await {
                 result.issues.push(format!("Local decisions: {error}"));
             }
@@ -800,8 +816,8 @@ async fn doctor() -> Result<Doctor> {
     Ok(result)
 }
 #[tauri::command]
-pub async fn jev_doctor() -> Result<Doctor> {
-    doctor().await
+pub async fn jev_doctor(probe: Option<bool>) -> Result<Doctor> {
+    doctor(probe).await
 }
 struct InstallGuard;
 impl Drop for InstallGuard {
@@ -906,7 +922,7 @@ pub async fn jev_install_runtime(app: tauri::AppHandle) -> Result<Doctor> {
     command.current_dir(&dir);
     process_output(command, None, 300, MAX_OUTPUT).await.map_err(|_| "Jev installation failed. Check your internet connection and Python installation, then retry.".to_string())?;
     write_runner(&dir)?;
-    let report = doctor().await?;
+    let report = doctor(None).await?;
     let _ = app.emit(
         "jev-install",
         json!({"status":"finished","message":"Jev runtime installed."}),
@@ -1783,6 +1799,18 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn a_run_rejects_the_provider_from_a_stale_preview() {
+        let request: crate::jev_decisions::Request = serde_json::from_value(serde_json::json!({
+            "kind": "review", "expectedProvider": "openrouter",
+        })).unwrap();
+        let saved = Saved::default();
+        let error = decision_credentials_for(&saved, request.expected_provider.as_deref()).unwrap_err();
+        assert!(error.contains("Preview the evidence again"));
+        assert!(decision_credentials_for(&saved, Some("typesafe")).is_ok());
+        assert!(decision_credentials_for(&saved, None).is_ok());
+    }
+
+    #[test]
     fn decision_provider_defaults_to_typesafe_and_validates_the_alternatives() {
         assert_eq!(Settings::default().decision_provider, "typesafe");
         assert_eq!(Settings::default().decision_base_url, "http://127.0.0.1:8000");
@@ -1814,6 +1842,27 @@ mod tests {
         assert!(!decision_needs_key(&saved, &Some("sk-or-test".into())));
         let local = Saved { settings: Settings { decisions_enabled: true, decision_provider: "laya".into(), decision_base_url: "http://127.0.0.1:8000".into(), ..Settings::default() }, ..Saved::default() };
         assert!(!decision_needs_key(&local, &None));
+    }
+    #[test]
+    fn setup_probe_requires_explicit_consent_and_enabled_local_provider() {
+        for provider in ["typesafe", "openrouter", "laya"] {
+            for enabled in [false, true] {
+                for decisions_enabled in [false, true] {
+                    let settings = Settings {
+                        decision_provider: provider.into(),
+                        enabled,
+                        decisions_enabled,
+                        ..Settings::default()
+                    };
+                    assert!(!should_probe_laya(&settings, None));
+                    assert!(!should_probe_laya(&settings, Some(false)));
+                    assert_eq!(
+                        should_probe_laya(&settings, Some(true)),
+                        provider == "laya" && (enabled || decisions_enabled)
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn verifies_assertions_instead_of_model_done() {

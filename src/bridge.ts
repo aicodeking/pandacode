@@ -1,3 +1,5 @@
+import type { LocalModelDownloadProgress, LocalMonitorPreferences, LocalMonitorSnapshot } from './local-models-types';
+import { isMac } from './platform';
 import type { AgentEvent, BrowserElement, BrowserStatus, TerminalEvent } from './types';
 
 /** Running inside the Tauri desktop window. */
@@ -27,11 +29,17 @@ export async function call<T>(command: string, args: Record<string, unknown> = {
   }
   return (await coreImport()).invoke<T>(command, args);
 }
+export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
+export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-changed', callback: (event: LocalMonitorSnapshot) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-preferences-changed', callback: (event: LocalMonitorPreferences) => void): Promise<() => void>;
+export async function subscribe(name: 'local-monitor-open-settings', callback: (event: Record<string, never>) => void): Promise<() => void>;
 export async function subscribe(name: 'voice-event', callback: (event: import('./voice-types').VoiceEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://local-model', callback: (event: import('./voice-types').VoiceLocalModelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://mic-test-level', callback: (event: import('./voice-types').VoiceMicLevelEvent) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://test-ended', callback: (event: import('./voice-types').VoiceTestEnded) => void): Promise<() => void>;
 export async function subscribe(name: 'voice://transcript', callback: (event: import('./voice-types').VoiceClosedTranscript) => void): Promise<() => void>;
+export async function subscribe(name: 'bambooed-sign-in', callback: (event: import('./bambooed-settings').BambooedSignIn) => void): Promise<() => void>;
 export async function subscribe(name: 'agent-update-progress', callback: (event: import('./agent-updates').AgentUpdateProgress) => void): Promise<() => void>;
 export async function subscribe(name: 'jev-run', callback: (event: import('./jev').JevReport) => void): Promise<() => void>;
 export async function subscribe(name: 'jev-frame', callback: (event: import('./jev-live').JevFrame) => void): Promise<() => void>;
@@ -80,12 +88,14 @@ export async function chooseFolder(title = 'Open a project in PandaCode'): Promi
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title });
   return typeof result === 'string' ? result : null;
 }
+/** Image formats AppKit decodes on import; elsewhere they would only fail later. */
+const MAC_IMAGE_EXTENSIONS = ['heic', 'heif', 'tif', 'tiff', 'gif', 'bmp', 'avif'];
 /** Files to attach to a message. The preview returns a fixed sample selection. */
 export async function chooseAttachments(): Promise<string[]> {
   if (preview) return (await previewImport()).samplePick('files');
   if (webMode) return (await webImport()).webChoosePaths('Attach files to your message', true);
   const result = await (await import('@tauri-apps/plugin-dialog')).open({ multiple: true, title: 'Attach to your message', filters: [
-    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log'] },
+    { name: 'Images and documents', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pdf', 'txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'xml', 'html', 'rtf', 'doc', 'docx', 'odt', 'pages', 'key', 'numbers', 'pptx', 'xlsx', 'epub', 'log', ...(isMac ? MAC_IMAGE_EXTENSIONS : [])] },
     { name: 'All files', extensions: ['*'] },
   ] });
   return Array.isArray(result) ? result : typeof result === 'string' ? [result] : [];

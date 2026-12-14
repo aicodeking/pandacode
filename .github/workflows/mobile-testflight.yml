@@ -1,0 +1,174 @@
+name: Mobile TestFlight (EAS) and SideStore IPA
+# Builds the iPhone app once with EAS, keeps that build's IPA on the ios-v<version>
+# GitHub Release for SideStore/AltStore (never marked latest), then submits the same
+# build to TestFlight and opens a PR that updates appstore/source.json.
+# Manual only, because it needs the EXPO_TOKEN secret and App Store Connect credentials
+# configured in EAS. Use mobile-release.yml for an unsigned build with no Apple secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      submit:
+        description: 'Submit this build to TestFlight after saving the IPA'
+        type: boolean
+        default: true
+# Read-only by default; only the publish job may write.
+permissions:
+  contents: read
+env:
+  # Pinned so a new eas-cli major can't change the build or submit behaviour unreviewed.
+  EAS_CLI: eas-cli@28.2.0
+jobs:
+  build-submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Require EXPO_TOKEN
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::EXPO_TOKEN is not set. Add it as a repository secret, or run the 'Mobile release (unsigned IPA)' workflow instead."
+            exit 1
+          fi
+      - name: Install dependencies
+        working-directory: mobile
+        run: npm ci
+      - name: Build with EAS
+        id: eas
+        working-directory: mobile
+        run: |
+          npx --yes "$EAS_CLI" build --platform ios --profile production --non-interactive --wait --json > "$RUNNER_TEMP/build.json"
+          node -e '
+            const raw = require(process.argv[1]);
+            const list = Array.isArray(raw) ? raw : (raw.results || [raw]);
+            const build = list.find(entry => entry && entry.id) || {};
+            const url = build.artifacts && build.artifacts.buildUrl;
+            if (!build.id || !url) {
+              console.error("EAS did not return a finished build with an artifact.");
+              process.exit(1);
+            }
+            console.log("id=" + build.id);
+            console.log("url=" + url);
+            console.log("version=" + (build.appVersion || ""));
+            console.log("build=" + (build.appBuildVersion || ""));
+          ' "$RUNNER_TEMP/build.json" >> "$GITHUB_OUTPUT"
+      - name: Resolve version and build
+        id: release
+        env:
+          EAS_VERSION: ${{ steps.eas.outputs.version }}
+          EAS_BUILD: ${{ steps.eas.outputs.build }}
+        run: |
+          version="$EAS_VERSION"
+          [ -n "$version" ] || version=$(node -p "require('./mobile/app.json').expo.version")
+          build="$EAS_BUILD"
+          [ -n "$build" ] || build=$(node -p "String(require('./mobile/app.json').expo.ios.buildNumber || '1')")
+          # Both name a release tag and a branch below.
+          if ! printf '%s' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::Version '$version' is not x.y.z."; exit 1
+          fi
+          if ! printf '%s' "$build" | grep -Eq '^[0-9]+$'; then
+            echo "::error::Build number '$build' is not a whole number."; exit 1
+          fi
+          printf 'version=%s\nbuild=%s\n' "$version" "$build" >> "$GITHUB_OUTPUT"
+      - name: Download the IPA
+        env:
+          IPA_URL: ${{ steps.eas.outputs.url }}
+        run: |
+          curl -fL --retry 3 --retry-max-time 300 "$IPA_URL" -o PandaCode.ipa
+          shasum -a 256 PandaCode.ipa > PandaCode.ipa.sha256
+      - name: Write the SideStore source
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          BUILD: ${{ steps.release.outputs.build }}
+        run: |
+          node scripts/release/mobile-source.mjs \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --date "$(date -u +%F)" \
+            --size "$(stat -c%s PandaCode.ipa)" \
+            --output appstore/source.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pandacode-mobile-${{ steps.release.outputs.version }}-${{ steps.release.outputs.build }}
+          path: |
+            PandaCode.ipa
+            PandaCode.ipa.sha256
+            appstore/source.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Submit to TestFlight
+        if: inputs.submit
+        working-directory: mobile
+        env:
+          BUILD_ID: ${{ steps.eas.outputs.id }}
+        run: npx --yes "$EAS_CLI" submit --platform ios --id "$BUILD_ID" --non-interactive
+  publish:
+    needs: build-submit
+    # The IPA is saved even when the TestFlight submit fails, once the build itself finished.
+    if: ${{ !cancelled() && needs.build-submit.outputs.build != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that writes: the release, and a branch plus PR for appstore/source.json.
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build-submit.outputs.version }}
+      BUILD: ${{ needs.build-submit.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pandacode-mobile-${{ needs.build-submit.outputs.version }}-${{ needs.build-submit.outputs.build }}
+          path: ${{ runner.temp }}/mobile
+      - name: Publish the release assets
+        run: |
+          cd "$RUNNER_TEMP/mobile"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          PandaCode mobile $VERSION (build $BUILD) IPA from the EAS build submitted to
+          TestFlight. SideStore or AltStore re-signs it with your own Apple ID on install.
+          See docs/app-store/sideloading.md.
+          EOF
+          if gh release view "ios-v$VERSION" >/dev/null 2>&1; then
+            gh release upload "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json --clobber
+          else
+            # Never latest: the desktop updater reads releases/latest/download/latest.json.
+            gh release create "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json \
+              --latest=false --title "PandaCode mobile $VERSION (build $BUILD)" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+      - name: Open a PR for the updated source
+        # A PR, not a push to main: main only moves through reviewed commits with CI.
+        run: |
+          cp "$RUNNER_TEMP/mobile/appstore/source.json" appstore/source.json
+          if git diff --quiet -- appstore/source.json; then
+            echo "appstore/source.json is unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="appstore-source/ios-v$VERSION-$BUILD"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- appstore/source.json
+          git commit -m "chore: update SideStore source for $VERSION (build $BUILD)"
+          git push --force origin "HEAD:refs/heads/$branch"
+          if ! url=$(gh pr create --base main --head "$branch" \
+            --title "chore: update SideStore source for $VERSION (build $BUILD)" \
+            --body "Points appstore/source.json at the ios-v$VERSION release (build $BUILD). The same file is attached to that release."); then
+            echo "::warning::Could not open a PR for $branch; open it manually."
+            exit 0
+          fi
+          echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"

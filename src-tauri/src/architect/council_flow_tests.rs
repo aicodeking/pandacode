@@ -91,7 +91,7 @@ fn failing_over_clears_a_reviewers_nudge_summary_and_score() {
     team.workers[0].status = "failed".into();
     team.workers[0].score_nudged = true;
     team.workers[0].summary = "The old session's report.".into();
-    team.workers[0].council = Some(CouncilSeat { round: 1, lens: "ux".into(), score: Some(3.0), started_at: 1 });
+    team.workers[0].council = Some(CouncilSeat { round: 1, lens: "ux".into(), score: Some(3.0), danger: None, started_at: 1 });
     assert!(fail_over(&store, &mut team, 0, "harness error").unwrap());
     assert!(!team.workers[0].score_nudged);
     assert!(team.workers[0].summary.is_empty());
@@ -136,7 +136,7 @@ fn council_status_follows_the_gate() {
     assert_eq!(state_of(&team_with(on(9.0, 0, 0), pair(8.0))), "fixing");
     assert_eq!(state_of(&team_with(on(9.0, 1, 0), pair(8.0))), "limit");
     let status = council::status(&team_with(on(9.5, 0, 0), pair(8.0))).unwrap();
-    assert_eq!(status, CouncilStatus { state: "fixing".into(), round: 1, lowest: Some(8.0), target: 9.5, stale: false, notice: None });
+    assert_eq!(status, CouncilStatus { state: "fixing".into(), round: 1, lowest: Some(8.0), target: 9.5, stale: false, notice: None, merge_danger: None });
     assert_eq!(serde_json::to_value(&status).unwrap(), json!({"state":"fixing","round":1,"lowest":8.0,"target":9.5,"stale":false}));
     // Saved and emitted snapshots carry it while Council is on, and drop it when it is off.
     let (state, sid) = council_state(on(9.0, 0, 0));
