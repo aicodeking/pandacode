@@ -10,11 +10,11 @@ html[data-theme="dark"] .conversation-pane .composer{--composer-tint:2%}
 .workspace[data-scene] .conversation-pane .composer-area :is(.composer,.composer-box):is(:focus-within,.is-idle-parked:where(:has(#prompt[data-caret-park="idle"])),:has(:where(#prompt.is-idle-parked[data-caret-park="idle"]))){border-color:var(--ds-border);box-shadow:var(--ds-shadow-card)}
 .workspace[data-scene] .conversation-pane .composer-area .composer{border-color:var(--ds-border)}
 /* Keep both 1px edges in layout: the parked launch field and the adopted prompt share this origin. */
-.conversation-pane .composer-input{display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid color-mix(in srgb,var(--ds-border) 40%,transparent);border-radius:var(--ds-inner-radius);background-color:inherit;box-shadow:none;transition:border-color var(--ds-ease-out) ease-out}
+.conversation-pane .composer-input{display:flex;align-items:flex-end;gap:8px;min-width:0;padding:0 10px 10px 0;border:1px solid transparent;border-radius:var(--ds-inner-radius);background-color:inherit;box-shadow:none;transition:border-color var(--ds-ease-out) ease-out}
 .workspace[data-scene="sky"] .conversation-pane .composer-input{background-color:var(--bg)}
 /* Text fields also match :focus-visible after a click. Only keyboard navigation adds the ring. */
 :root:not([data-streaming]) #composer:has(#prompt:is(:focus,[data-caret-park="idle"],[data-native-input="1"])){border-color:var(--ds-border-strong)}
-.conversation-pane .composer-area .composer-input:has(#prompt:is(:focus,[data-caret-park="idle"],[data-native-input="1"])){border-color:color-mix(in srgb,var(--ds-border) 55%,transparent);transition-duration:var(--ds-ease-in)}
+.conversation-pane .composer-area .composer-input:has(#prompt:is(:focus,[data-caret-park="idle"],[data-native-input="1"])){border-color:transparent;transition-duration:var(--ds-ease-in)}
 :root[data-keyboard-focus] .conversation-pane .composer-area .composer-input:has(#prompt:is(:focus-visible,[data-caret-park="idle"],[data-native-input="1"])){border-color:var(--focus);outline:2px solid var(--focus);outline-offset:-1px;box-shadow:none}
 .workspace .conversation-pane .composer-area :is(.composer,.composer-box,.composer-input):has(:where(#prompt[data-caret-park="idle"])){transition:none}
 .conversation-pane .composer-input textarea{flex:1;min-width:0;min-height:60px;padding:16px 0 6px 16px}
@@ -24,6 +24,47 @@ html[data-theme="dark"] .conversation-pane .composer{--composer-tint:2%}
  * own backing store) as soon as anything inside it is composited. */
 /* Empty holders take no flex gap, so nothing sits between the box's edge and the input. */
 .composer>:is(.attachments,.browser-context-attachments):empty{display:none}
+/* Constrain the flex parent so the grid gets a definite height when it shrinks.
+ * A max-height on the grid alone leaves auto tracks at their intrinsic sizes.
+ * Reserve 48px of transcript above the composer in a 540px desktop window. */
+.conversation-pane .composer-area:has(>#composer>:not(.composer-input,.composer-toolbar,.composer-steer-bar,[hidden],:empty)){
+  display:flex;flex-direction:column;max-height:calc(100dvh - 103px)
+}
+.conversation-pane .composer-area #composer:has(>:not(.composer-input,.composer-toolbar,.composer-steer-bar,[hidden],:empty)){
+  display:grid;min-height:0
+}
+#composer{container:composer / inline-size;grid-template-columns:minmax(0,1fr)}
+#composer>*{grid-column:1/-1}
+#composer>:is(.queue-panel,.design-mode-strip-slot,.council-strip-slot,.attachments,.wake-strip){
+  min-width:0;min-height:0;overflow:auto;scroll-padding:3px;scrollbar-width:thin
+}
+/* A small bias gives a wrapped queue heading and two 30px entries room. */
+#composer>.queue-panel{min-height:12px}
+#composer>.wake-strip{min-height:36px}
+#composer .wake-line{padding-inline:7px 11px}
+/* A resized form can be narrower than its host. Query the usable space inside
+ * the frame, leaving the whole row to each section until both columns fit. */
+.conversation-pane .composer-area #composer:has(>.queue-panel){
+  grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);column-gap:0
+}
+@container composer (width > 600px) and (width > 42.857rem){
+  #composer:has(.design-mode-strip-toggle[aria-expanded=true]):not(:has(>.council-strip-slot:not(:empty)))>:is(.queue-panel,.design-mode-strip-slot){grid-column:auto}
+  #composer:not(:has(>.council-strip-slot:not(:empty)))>.design-mode-strip-slot:has(.design-mode-strip-toggle[aria-expanded=true]){border-inline-start:1px solid var(--ds-border)}
+}
+
+/* Files share the draft's text and action edges. Keep partial-read details
+ * visible under the filename when two columns no longer fit. */
+#composer>.attachments{display:block;padding:0 11px 0 17px;max-height:max(180px,12rem)}
+#composer>.attachments:empty{display:none}
+#composer .attachments>.prompt-chip{display:flex;max-width:none;min-height:36px;padding:3px 0;border-radius:0}
+#composer .attachments>.prompt-chip:not([data-missing]){background:transparent}
+#composer .attachments>.prompt-chip+.prompt-chip{border-top:1px solid var(--ds-border)}
+#composer .prompt-chip-text{flex:1;overflow-wrap:anywhere}
+#composer .prompt-chip-text :is(.prompt-chip-name,small){white-space:normal;overflow:visible}
+#composer .attachments>.prompt-chip button{scroll-margin-block:1.5rem;display:grid;place-items:center;width:28px;height:28px;border-radius:var(--ds-control-radius)}
+@container composer (min-width:38rem){
+  #composer .prompt-chip-text{display:grid;grid-template-columns:minmax(0,1fr) 16em;gap:12px;align-items:baseline}
+}
 .composer-actions{display:flex;align-items:center;gap:10px;flex:none}
 /* The paperclip sits outside the pill, muted, as in the reference. */
 .conversation-pane .composer-actions>[data-action="attach"]{flex:none;width:36px;height:36px;color:var(--muted)}
@@ -34,6 +75,18 @@ html[data-theme="dark"] .conversation-pane .composer{--composer-tint:2%}
 #composer .composer-pill>.send-button{width:62px;height:36px;border-radius:inherit;background-color:var(--ds-primary-bg);color:var(--ds-primary-fg);box-shadow:inset 0 0 0 1px var(--ds-border-strong);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,scale var(--spring-fast-duration) var(--spring-fast)}
 #composer .composer-pill>.send-button:not(:disabled):hover{background-color:var(--ds-primary-hover);transition-duration:var(--ds-ease-in),var(--ds-ease-in),var(--spring-fast-duration)}
 #composer .composer-pill>.send-button:not(:disabled):active{scale:var(--ds-press)}
+/* Compact the running queue's controls by width alone. Changing their width
+ * in response to line wrapping would invalidate the measured prompt height. */
+@container composer (max-width:386px) or ((width < 20rem) and (width <= 406px)){
+  #composer:has(>.queue-panel) .composer-actions{gap:0}
+  #composer:has(>.queue-panel) .composer-pill:has(>.send-button){min-width:40px}
+  #composer:has(>.queue-panel) .composer-pill>.send-button{width:40px}
+}
+/* At enlarged type the two-line editor is already tall enough for a column. */
+@container composer (width < 20rem) and (width <= 406px){
+  #composer:has(>.queue-panel) .composer-actions:has(.stop-button){flex-direction:column;gap:2px}
+  #composer:has(>.queue-panel) .composer-actions:has(.stop-button)>button{height:32px}
+}
 /* Empty prompts still accept a click. Only bots accept an attachment without text. */
 .conversation-pane:not(.bot-thread) #composer:has(#prompt:placeholder-shown) .send-button:not(.stop-button),
 #composer:has(#prompt:placeholder-shown):not(:has(#attachments>*)) .send-button:not(.stop-button),
@@ -43,8 +96,12 @@ html[data-theme="dark"] .conversation-pane .composer{--composer-tint:2%}
 .composer-pill>.send-button .icon{--icon-size:24px;--icon-stroke:1.85}
 .composer-pill>.stop-button .icon{--icon-size:28px;fill:currentColor;stroke-width:0}
 .composer-pill>:is(.remote-checking,.remote-composer-retry){height:36px;border-radius:inherit}
+@container composer (max-width:28rem){
+  #composer .composer-pill>:is(.remote-checking,.remote-composer-retry){max-width:6rem;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;display:block}
+  #composer .remote-composer-retry .icon{display:none}
+}
 /* Keep the row stable throughout the run. Edit and Clear need text, but a file alone can enable Queue. */
-.composer-steer-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:36px;padding:0 6px}
+.composer-steer-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:36px;padding-inline:17px 11px}
 .composer-steer-bar>.icon-button{flex:none;width:32px;height:32px;border-radius:var(--ds-control-radius);color:var(--muted);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out,opacity var(--ds-ease-in) ease-out}
 .composer-steer-bar>.icon-button:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
 .composer-steer-bar>.icon-button .icon{--icon-size:var(--ds-icon-tray);--icon-stroke:var(--icon-stroke-lg)}
@@ -218,7 +275,7 @@ html[data-theme] .conversation-pane .approval-allow:hover:not(:disabled){backgro
 }
 @container composer (max-width:490px){
   /* At 360px a computer, usage ring and issue can all share the row. Give the model the saved space. */
-  .conversation-pane .composer-tray{--tray-slot:clamp(var(--control-sm),10cqi - 8px,var(--control-lg));padding-inline:6px;gap:0}
+  .conversation-pane .composer-tray{--tray-slot:clamp(var(--control-sm),10cqi - 6.6px,var(--control-lg));padding-inline:6px;gap:0}
   .conversation-pane .composer-tray .composer-tools{gap:0}
   .conversation-pane .composer-tray .composer-tools>button,.composer-tray .composer-context>:is(.composer-computer,.composer-local,.link-chip){min-width:var(--tray-slot);padding-inline:0;justify-content:center}
   .conversation-pane .composer-tray .context-ring{width:var(--tray-slot)}

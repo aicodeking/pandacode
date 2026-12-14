@@ -1116,3 +1116,22 @@ test('preview design systemSave enforces DESIGN.md CAS when overwriting an exist
   assert.equal(repaired.designDoc, '# Repaired');
   assert.equal(repaired.designDocUnverified, undefined);
 });
+
+test('an out-of-range latest round reports actual completions without assuming first-round variations', () => {
+  const status = { round: 9, roundsCompleted: 1, roundsTarget: 2, variationsCompleted: 2, variationsTarget: 3 };
+  const exploring = makeProgress({ ...status, stage: 'exploring' });
+  assert.equal(designModeStateText(exploring), 'Exploring 2 variations · 1 of 2 rounds complete');
+  assert.equal(designModeStateText(exploring, { status: 'paused' }), 'Paused · 1 of 2 rounds complete');
+  assert.equal(designSteps(exploring)[1].detail, '2 variations');
+  const refining = makeProgress({ ...status, stage: 'refining', roundsCompleted: 0 });
+  assert.equal(designModeStateText(refining), 'Refining design philosophy · 0 of 2 rounds complete');
+  assert.equal(designSteps(refining)[2].detail, '0 of 2 rounds complete');
+});
+
+test('worker history puts implementation last and orders each group by creation', () => {
+  const first = designWorker('variation', 1);
+  const second = designWorker('variation', 1);
+  const implementation = designWorker('implement', 0);
+  const history = designWorkers({ workers: [implementation, second, first] });
+  assert.deepEqual(history.groups.flatMap(group => group.workers), [first, second, implementation]);
+});

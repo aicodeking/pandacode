@@ -1026,9 +1026,11 @@ html[data-solid-surfaces] :is(.project-board,.browser-home)::before{display:none
 .bot-working-label{color:var(--muted);font-size:var(--type-meta);}
 .bot-working-elapsed{color:var(--faint);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-variant-numeric:tabular-nums}
 .bot-jump{position:relative;z-index:5;flex:none;align-self:center;margin:-44px 0 12px;padding:6px 14px;border-radius:var(--radius-full);background:var(--panel);box-shadow:0 6px 20px rgb(0 0 0 / .12);font-size:var(--type-body);font-weight:var(--weight-medium);color:var(--text)}
-.bot-reply-chip{display:flex;align-items:center;gap:6px;margin:8px 10px 0;padding:4px 6px 4px 10px;border-radius:var(--radius-chip);background:var(--raised);color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading);width:fit-content}
+.composer-input:has(>.bot-reply-chip){flex-wrap:wrap;row-gap:0}
+.bot-reply-chip{display:flex;align-items:center;gap:8px;flex:0 0 100%;min-width:0;min-height:36px;padding-inline-start:16px;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+.bot-reply-chip span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);font-weight:var(--weight-medium)}
 .bot-reply-chip .icon{--icon-size:var(--icon-sm)}
-.bot-reply-chip button{display:grid;place-items:center;width:20px;height:20px;border-radius:var(--radius-hair);color:var(--muted)}
+.bot-reply-chip button{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:var(--ds-control-radius);color:var(--muted)}
 .bot-reply-chip button:hover{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text)}
 .bot-welcome>h1{margin:0;font-size:var(--type-title);font-weight:var(--type-title-weight);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight)}
 .bot-suggestions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;max-width:560px;margin:24px auto 0}

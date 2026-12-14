@@ -20,7 +20,7 @@ import {
 } from './design-mode';
 
 /* Design mode in the composer: the tray's settings button and glass popover, plus a compact
- * progress strip inside the prompt box (phase state, model/board chips, step bar, worker drawer,
+ * progress strip inside the prompt box (phase state, model/board counts, phase history, worker drawer,
  * and escape-hatch actions). */
 
 export type DesignModeHost = {
@@ -55,9 +55,17 @@ const settled = (stage: DesignModeStage): boolean => stage === 'complete' || sta
 const cycleKey = (team: TeamSnapshot): string => `${team.sessionId}:${team.designSince ?? 0}`;
 
 /** Per-thread strip action state, expanded drawer set, and dismissed settled cycles. */
-const actions = new Map<string, { busy: boolean; error: string }>();
+const actions = new Map<string, { busy: boolean; error: string; action: 'advance' | 'accept'; retry?: boolean }>();
 const expanded = new Set<string>();
 const dismissed = new Set<string>();
+const setupOpen = new Set<string>();
+
+function stripNotice(team: TeamSnapshot, progress: DesignModeProgress): string | null {
+  const notice = designModeNotice(team);
+  if (notice || !teamActive(team) || settled(progress.stage)) return notice;
+  const waiting = progress.workers.workers.find(worker => worker.status === 'waiting');
+  return waiting ? `${waiting.design.label?.trim() || waiting.name} needs attention` : null;
+}
 
 function face(
   team: TeamSnapshot | null,
@@ -76,7 +84,7 @@ function face(
     if (optimistic) return { label: `Design mode: on (${designModeSummary(optimistic)})`, on: true, cue: '' };
     return { label: 'Design mode: off', on: false, cue: '' };
   }
-  const notice = designModeNotice(effective!);
+  const notice = stripNotice(effective!, progress);
   const cue: '' | 'notice' | 'settled' = notice ? 'notice' : progress.stage === 'complete' ? 'settled' : '';
   const label =
     progress.stage === 'waiting'
@@ -114,7 +122,7 @@ export function createDesignMode(host: DesignModeHost) {
     const team = shownTeam(sessionId);
     const progress = team && designModeProgress(team);
     const text = progress ? designModeStateText(progress, team!) : '';
-    const notice = team ? designModeNotice(team) ?? '' : '';
+    const notice = team && progress ? stripNotice(team, progress) ?? '' : '';
     const before = heard?.sessionId === sessionId && heard.text ? heard : undefined;
     heard = { sessionId, text, notice };
     if (!before || !progress) return;
@@ -383,7 +391,7 @@ export function createDesignMode(host: DesignModeHost) {
       const current = opener?.isConnected ? opener : document.querySelector<HTMLElement>(BUTTON);
       if (!panel || !current) return;
       const rect = current.getBoundingClientRect();
-      const width = Math.min(PANEL_WIDTH, window.innerWidth - 24);
+      const width = Math.min(Math.max(PANEL_WIDTH, 19 * parseFloat(getComputedStyle(panel).fontSize)), window.innerWidth - 24);
       panel.style.width = `${width}px`;
       panel.style.left = `${Math.max(12, Math.min(window.innerWidth - width - 12, rect.left + rect.width / 2 - width / 2))}px`;
       panel.style.maxHeight = '';
@@ -515,7 +523,7 @@ export function createDesignMode(host: DesignModeHost) {
         ? active === trigger || trigger.contains(active)
         : startedAction && active?.closest(`[data-action="${CSS.escape(startedAction)}"]`),
     );
-    actions.set(sessionId, { busy: true, error: '' });
+    actions.set(sessionId, { busy: true, error: '', action, retry: Boolean(actions.get(sessionId)?.error) });
     refresh(sessionId);
     let error = '';
     const label = action === 'advance' ? 'Skip to implement' : 'Accept & finish';
@@ -531,7 +539,7 @@ export function createDesignMode(host: DesignModeHost) {
     } catch (cause) {
       error = `${label} did not go through: ${cause instanceof Error ? cause.message : String(cause)}`;
     }
-    actions.set(sessionId, { busy: false, error });
+    actions.set(sessionId, { busy: false, error, action });
     refresh(sessionId);
     if (error && host.currentSession() === sessionId && !document.querySelector(`#composer .design-mode-strip-slot[data-session-id="${CSS.escape(sessionId)}"] .design-mode-strip-error`)) {
       host.announce(error);
@@ -559,6 +567,16 @@ export function createDesignMode(host: DesignModeHost) {
         document.querySelector<HTMLElement>('#prompt')
     )?.focus({ preventScroll: true });
   }
+
+  // The composer replaces the strip during redraws. Keep the fold with its cycle.
+  document.addEventListener('click', event => {
+    const button = (event.target as Element).closest<HTMLElement>('#composer .design-mode-setup-toggle');
+    if (!button) return;
+    const key = button.dataset.cycle!;
+    if (setupOpen.has(key)) setupOpen.delete(key);
+    else setupOpen.add(key);
+    button.setAttribute('aria-expanded', String(setupOpen.has(key)));
+  });
 
   function toggle(sessionId: string): void {
     if (expanded.has(sessionId)) expanded.delete(sessionId);
@@ -612,6 +630,7 @@ const MARK_PULSE = '<span class="design-mode-pulse" aria-hidden="true"></span>';
 const MARK_RING = '<span class="design-mode-ring" aria-hidden="true"></span>';
 const MARK_DOT = '<span class="design-mode-dot" aria-hidden="true"></span>';
 const MARK_SKIP = '<span class="design-mode-skip" aria-hidden="true"></span>';
+const STEP_LABEL = { done: 'Done', active: 'Current', pending: 'Pending', skipped: 'Skipped' } as const;
 const STEP_STATUS = { done: 'done', active: 'in progress', pending: 'pending', skipped: 'skipped' } as const;
 
 function workerStatusView(
@@ -666,48 +685,61 @@ function stepsHtml(progress: DesignModeProgress, active: boolean): string {
               : MARK_RING;
       const tone = step.state === 'done' ? 'success' : step.state === 'active' ? 'team' : '';
       const current = step.state === 'active' ? ' aria-current="step"' : '';
-      const skipped = step.state === 'skipped' ? `<span aria-hidden="true">${step.detail ? ' · ' : ''}Skipped</span>` : '';
-      const detail = step.detail || skipped ? `<span class="design-mode-step-detail">${escape(step.detail ?? '')}${skipped}</span>` : '';
-      return `<li class="design-mode-step" data-step="${step.key}" data-step-state="${step.state}"${current}><span class="design-mode-step-mark"${tone ? ` data-state-tone="${tone}"` : ''} aria-hidden="true">${mark}</span><span class="design-mode-step-label">${escape(step.label)}</span><span class="sr-only">, ${STEP_STATUS[step.state]}</span>${detail}</li>`;
+      const word = STEP_LABEL[step.state];
+      const [count, models] = step.detail?.split(' · ') ?? [];
+      const detail = count
+        ? `<span class="design-mode-step-detail">${escape(count)}${models ? `<span class="design-mode-step-models"> · ${escape(models)}</span>` : ''}</span>`
+        : '';
+      const description = step.state === 'active' && !active ? 'current' : STEP_STATUS[step.state];
+      return `<li class="design-mode-step" data-step="${step.key}" data-step-state="${step.state}"${current}><span class="design-mode-step-mark"${tone ? ` data-state-tone="${tone}"` : ''} aria-hidden="true">${mark}</span><span class="design-mode-step-label">${escape(step.label)}</span><span class="sr-only">, ${description}</span><span aria-hidden="true">${word}</span>${detail}</li>`;
     })
     .join('')}</ol>`;
 }
 
-function escapeHatchActionsHtml(progress: DesignModeProgress, busy: boolean, className: string): string {
+function escapeHatchActionsHtml(progress: DesignModeProgress, sessionId: string, className: string): string {
   const { status } = progress;
   if (status.stage === 'waiting' || status.stage === 'complete' || status.stage === 'accepted') return '';
   const canAdvance = status.implementRequired && !status.implemented && status.stage !== 'implementing';
-  const canAccept = true;
-  if (!canAdvance && !canAccept) return '';
-  const off = busy ? ' aria-disabled="true" aria-busy="true"' : '';
-  return `<div class="${className}" role="group" aria-label="Design mode actions">${canAdvance ? `<button type="button" class="ds-btn" data-action="design-mode-advance"${off}>Skip to implement</button>` : ''}${canAccept ? `<button type="button" class="ds-btn" data-action="design-mode-accept"${off}>Accept &amp; finish</button>` : ''}</div>`;
+  const state = actions.get(sessionId);
+  const button = (action: 'advance' | 'accept', label: string) => {
+    const off = state?.busy ? ' aria-disabled="true" aria-busy="true"' : '';
+    const reason = state?.error && state.action === action ? ` aria-describedby="design-mode-error-${escape(sessionId)}"` : '';
+    return `<button type="button" class="ds-btn" data-action="design-mode-${action}"${off}${reason}>${label}</button>`;
+  };
+  const skip = canAdvance ? button('advance', 'Skip to implement') : '';
+  return `<div class="${className}" role="group" aria-label="Design mode actions">${skip}${button('accept', 'Accept &amp; finish')}</div>`;
 }
 
-function drawerHtml(progress: DesignModeProgress, team: TeamSnapshot, busy: boolean, includeActions: boolean): string {
+function drawerHtml(progress: DesignModeProgress, team: TeamSnapshot, includeActions: boolean): string {
   const { workers, config } = progress;
-  const active = teamActive(team);
-  const groupsMarkup = workers.groups.length
-    ? workers.groups
-        .map(group => {
-          const title = group.round > 0 ? `Round ${group.round} · ${designPhaseLabel(group.phase)}` : designPhaseLabel(group.phase);
-          const rows = group.workers
-            .map(worker => {
-              const label = worker.design.label?.trim() || worker.name;
-              const view = workerStatusView(worker, active);
-              const model = worker.model || worker.provider;
-              const modelTitle = [worker.provider, worker.model].filter(Boolean).join(' · ');
-              const aria = `${label}${model ? `, ${model}` : ''}: ${view.word}. Open worker`;
-              return `<button type="button" class="design-mode-worker" data-id="${escape(worker.id)}" data-action="open-team-worker" data-worker-id="${escape(worker.id)}" aria-label="${escape(aria)}"><span class="design-mode-worker-mark"${view.tone ? ` data-state-tone="${view.tone}"` : ''}>${view.mark}</span><span class="design-mode-worker-label" title="${escape(label)}">${escape(label)}</span>${model ? `<span class="design-mode-worker-model" title="${escape(modelTitle)}">${escape(model)}</span>` : ''}<span class="design-mode-worker-status">${escape(view.word)}</span></button>`;
-            })
-            .join('');
-          return `<div class="design-mode-group"><div class="design-mode-group-title">${escape(title)}</div><div class="design-mode-group-rows">${rows}</div></div>`;
-        })
-        .join('')
-    : `<p class="design-mode-empty">No design agents yet · ${escape(designModeSummary(config))}</p>`;
+  const active = teamActive(team) && !settled(progress.stage);
+  const groups = workers.groups.map(group => {
+    const title = group.round > 0 ? `Round ${group.round} · ${designPhaseLabel(group.phase)}` : designPhaseLabel(group.phase);
+    const rows = group.workers
+      .map(worker => {
+        const label = worker.design.label?.trim() || worker.name;
+        const view = workerStatusView(worker, active);
+        const model = worker.model?.trim() || worker.provider;
+        const modelTitle = [worker.provider, worker.model?.trim()].filter(Boolean).join(' · ');
+        const aria = `${label}${model ? `, ${model}` : ''}: ${view.word}. Open worker`;
+        return `<button type="button" class="design-mode-worker" data-id="${escape(worker.id)}" data-action="open-team-worker" data-worker-id="${escape(worker.id)}" aria-label="${escape(aria)}"><span class="design-mode-worker-mark"${view.tone ? ` data-state-tone="${view.tone}"` : ''}>${view.mark}</span><span class="design-mode-worker-label" title="${escape(label)}">${escape(label)}</span>${model ? `<span class="design-mode-worker-model" title="${escape(modelTitle)}">${escape(model)}</span>` : ''}<span class="design-mode-worker-status">${escape(view.word)}</span></button>`;
+      })
+      .join('');
+    return `<div class="design-mode-group" role="group" aria-label="${escape(title)}" data-id="${escape(group.phase)}-${group.round}"><div class="design-mode-group-title">${escape(title)}</div><div class="design-mode-group-rows">${rows}</div></div>`;
+  });
+  const setupCount = workers.groups.findIndex(group => group.round !== 0 || !['philosophy', 'system'].includes(group.phase));
+  const setup = workers.groups.slice(0, Math.max(0, setupCount)).flatMap(group => group.workers);
+  if (setup.length && setup.every(worker => worker.status === 'completed')) {
+    const key = cycleKey(team);
+    const id = `design-setup-${escape(team.sessionId)}`;
+    const body = groups.splice(0, setupCount).join('');
+    groups.unshift(`<button type="button" class="design-mode-setup-toggle" data-cycle="${escape(key)}" data-action="design-mode-setup" aria-controls="${id}" aria-expanded="${setupOpen.has(key)}">${icon('chevron')}Completed setup<span>${setup.length} ${setup.length === 1 ? 'worker' : 'workers'}</span></button><div class="design-mode-setup" id="${id}">${body}</div>`);
+  }
+  const groupsMarkup = groups.join('') || `<p class="design-mode-empty">No design agents yet · ${escape(designModeSummary(config))}</p>`;
 
-  const actionButtons = includeActions ? escapeHatchActionsHtml(progress, busy, 'design-mode-drawer-actions') : '';
+  const actionButtons = includeActions ? escapeHatchActionsHtml(progress, team.sessionId, 'design-mode-drawer-actions') : '';
 
-  return `<div class="design-mode-groups">${groupsMarkup}</div>${actionButtons}`;
+  return `<div class="design-mode-groups" tabindex="0" role="region" aria-label="Design history">${stepsHtml(progress, active && !designModeNotice(team))}${groupsMarkup}</div>${actionButtons}`;
 }
 
 function stripHtml(team: TeamSnapshot): string {
@@ -718,21 +750,20 @@ function stripHtml(team: TeamSnapshot): string {
 
   const id = team.sessionId;
   const open = expanded.has(id);
-  const { busy = false, error = '' } = actions.get(id) ?? {};
-  const notice = designModeNotice(team);
+  const { retry, error = '' } = actions.get(id) ?? {};
+  const notice = stripNotice(team, progress);
   const stateText = designModeStateText(progress, team);
   const active = teamActive(team);
-  const showInlineActions = Boolean(notice) || (!active && !ended && progress.stage !== 'waiting');
-  const inlineActions = showInlineActions ? escapeHatchActionsHtml(progress, busy, 'design-mode-strip-recovery') : '';
+  // A waiting seat is a cue to open that worker, not a pipeline refusal.
+  const showInlineActions = Boolean(designModeNotice(team) || error || retry) || (!active && !ended && progress.stage !== 'waiting');
+  const inlineActions = showInlineActions ? escapeHatchActionsHtml(progress, team.sessionId, 'design-mode-strip-recovery') : '';
   const headMark = headerMark(progress, team, Boolean(notice));
-  const stateTone = notice
-    ? 'full'
-    : progress.stage === 'complete'
-      ? 'success'
-      : team.status === 'failed'
-        ? 'danger'
-        : '';
-
+  const cue = notice && !designModeNotice(team);
+  const { round, roundsTarget, variationsCompleted, variationsTarget } = progress.status;
+  const firstRound = round === 1 && variationsCompleted <= variationsTarget && variationsTarget > 0;
+  const compact = cue && progress.stage === 'exploring' && round > 0 && round <= roundsTarget
+    ? `R${round}/${roundsTarget} · Explore ${firstRound ? `${variationsCompleted}/${variationsTarget}` : variationsCompleted}`
+    : '';
   const chips: string[] = [];
   if (progress.distinctModels > 0) {
     chips.push(
@@ -747,9 +778,9 @@ function stripHtml(team: TeamSnapshot): string {
 
   const quickActions = [
     progress.status.hasDesignDoc
-      ? '<button type="button" class="ds-btn design-mode-quick-btn" data-action="design-mode-open-doc">Open DESIGN.md</button>'
+      ? `<button type="button" class="design-mode-quick-btn" data-action="design-mode-open-doc" aria-label="Open DESIGN.md" data-tip="Open DESIGN.md">${icon('file')}<span>DESIGN.md</span></button>`
       : '',
-    '<button type="button" class="ds-btn design-mode-quick-btn" data-action="design-mode-open-studio">Open Studio</button>',
+    `<button type="button" class="design-mode-quick-btn" data-action="design-mode-open-studio" aria-label="Open Studio" data-tip="Open Studio">${DESIGN_MODE_ICON}<span>Studio</span></button>`,
     ended
       ? `<button type="button" class="icon-button design-mode-strip-dismiss" data-action="design-mode-dismiss" aria-label="Dismiss Design mode status" data-tip="Dismiss">${icon('close')}</button>`
       : '',
@@ -757,7 +788,18 @@ function stripHtml(team: TeamSnapshot): string {
     .filter(Boolean)
     .join('');
 
-  return `<section class="design-mode-strip" data-session-id="${escape(id)}" data-stage="${progress.stage}" aria-label="Design mode"><div class="design-mode-strip-head"><button type="button" class="design-mode-strip-toggle" data-action="design-mode-strip-toggle" aria-expanded="${open}" aria-controls="design-mode-details-${escape(id)}"><span class="design-mode-strip-lead"><span class="design-mode-status-mark"${headMark.tone ? ` data-state-tone="${headMark.tone}"` : ''} aria-hidden="true">${headMark.mark}</span><span class="design-mode-strip-state"${stateTone ? ` data-state-tone="${stateTone}"` : ''} title="${escape(stateText)}">${escape(stateText)}</span></span>${chips.length ? `<span class="design-mode-strip-chips">${chips.join('')}</span>` : ''}${icon('chevron')}</button><span class="design-mode-strip-end">${quickActions}</span></div>${stepsHtml(progress, active)}${notice ? `<p class="design-mode-strip-notice"><span class="design-mode-notice-icon" data-state-tone="full" aria-hidden="true">${icon('alert')}</span><span>${escape(notice)}</span></p>` : ''}${inlineActions}${error ? `<p class="design-mode-strip-error" role="alert">${escape(error)}</p>` : ''}<div class="design-mode-details" id="design-mode-details-${escape(id)}"${open ? '' : ' hidden'}>${open ? drawerHtml(progress, team, busy, !showInlineActions) : ''}</div></section>`;
+  const detailsId = `design-mode-details-${escape(id)}`;
+  const mark = `<span class="design-mode-status-mark"${headMark.tone ? ` data-state-tone="${headMark.tone}"` : ''} aria-hidden="true">${headMark.mark}</span>`;
+  const label = `<span class="design-mode-strip-state" title="${escape(stateText)}">${escape(stateText)}</span>`;
+  const short = compact ? `<span class="design-mode-compact" aria-hidden="true">${compact}</span>` : '';
+  const counts = chips.length ? `<span class="design-mode-strip-chips">${chips.join('<span aria-hidden="true">·</span>')}</span>` : '';
+  const lead = `<span class="design-mode-strip-lead">${mark}${label}${short}${icon('chevron')}</span>`;
+  const toggle = `<button type="button" class="design-mode-strip-toggle" data-action="design-mode-strip-toggle" aria-expanded="${open}" aria-controls="${detailsId}">${lead}${counts}</button>`;
+  const reason = notice ? `<p class="design-mode-strip-notice"${cue ? ' data-worker-cue' : ''}>${escape(notice)}</p>` : '';
+  const alert = error ? `<p class="design-mode-strip-error" id="design-mode-error-${escape(id)}" role="alert">${escape(error)}</p>` : '';
+  const history = open ? drawerHtml(progress, team, !showInlineActions) : stepsHtml(progress, active && !ended && !designModeNotice(team));
+  const details = `<div class="design-mode-details" id="${detailsId}"${open ? '' : ' hidden'}>${history}</div>`;
+  return `<section class="design-mode-strip" data-session-id="${escape(id)}" data-stage="${progress.stage}" aria-label="Design mode"><div class="design-mode-strip-head">${toggle}<span class="design-mode-strip-end">${quickActions}</span></div>${reason}${inlineActions}${alert}${details}</section>`;
 }
 
 const STRIP_EXIT_MS = 120;
@@ -788,7 +830,23 @@ function paintStrip(slot: HTMLElement, team: TeamSnapshot | null): void {
     return;
   }
   if (shown?.dataset.leaving) slot.replaceChildren();
-  morph(slot, html);
+  // The same worker can move when an earlier round arrives or setup finishes.
+  const focused = document.activeElement?.closest<HTMLElement>('[data-action]');
+  const previous = focused && slot.contains(focused) ? focused : null;
+  const workerId = previous?.dataset.workerId;
+  const action = previous?.dataset.action;
+  morph(slot, html, 10);
+  if (action) {
+    const target = slot.querySelector<HTMLElement>(workerId
+      ? `[data-worker-id="${CSS.escape(workerId)}"]`
+      : `[data-action="${CSS.escape(action)}"]`) ?? slot.querySelector<HTMLElement>('.design-mode-strip-toggle');
+    const fold = target?.closest('.design-mode-setup')?.previousElementSibling;
+    if (fold instanceof HTMLElement && fold.offsetWidth && fold.dataset.cycle) {
+      setupOpen.add(fold.dataset.cycle);
+      fold.setAttribute('aria-expanded', 'true');
+    }
+    if (target && target !== document.activeElement) target.focus();
+  }
   const stripEl = slot.querySelector<HTMLElement>(':scope > .design-mode-strip');
   if (!stripEl) return;
   loaded(id);

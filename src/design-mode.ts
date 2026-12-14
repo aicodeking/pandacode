@@ -114,10 +114,13 @@ export function designWorkers(team: Pick<TeamSnapshot, 'workers' | 'designSince'
     }
   }
 
+  // Implementation is recorded as round zero, but follows the exploration rounds.
   const groups = [...groupMap.values()].sort(
-    (a, b) => a.round - b.round || PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase],
+    (a, b) => Number(a.phase === 'implement') - Number(b.phase === 'implement')
+      || a.round - b.round || PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase],
   );
 
+  for (const group of groups) group.workers.sort((a, b) => a.createdAt - b.createdAt);
   return {
     workers,
     groups,
@@ -160,6 +163,15 @@ function variationCount(status: DesignModeProgress['status'], withUnit = false):
     return `${variationsCompleted}/${variationsTarget}${withUnit ? ' variations' : ''}`;
   }
   return `${variationsCompleted} ${variationsCompleted === 1 ? 'variation' : 'variations'}`;
+}
+
+// Native reports the latest seat index separately from the number of completed rounds.
+// After a target change or gaps in history, only the latter describes progress.
+function completedRounds(status: DesignModeStatus): string {
+  const { roundsCompleted, roundsTarget } = status;
+  return roundsCompleted > roundsTarget
+    ? `${roundsCompleted} rounds complete`
+    : `${roundsCompleted} of ${roundsTarget} ${roundsTarget === 1 ? 'round' : 'rounds'} complete`;
 }
 
 /** Ordered steps for the composer progress strip:
@@ -210,10 +222,11 @@ export function designSteps(progress: DesignModeProgress): DesignStep[] {
     : accepted && refineDone ? 'done'
     : 'pending';
   const shownRound = Math.max(status.round, status.roundsCompleted);
-  const refineDetail =
-    status.roundsTarget > 0 && (refineState === 'active' || refineState === 'done')
-      ? `Round ${Math.min(shownRound, status.roundsTarget)}/${status.roundsTarget}`
-      : null;
+  const refineDetail = status.roundsTarget <= 0 || (refineState !== 'active' && refineState !== 'done')
+    ? null
+    : shownRound > status.roundsTarget || !shownRound
+      ? completedRounds(status)
+      : `Round ${shownRound}/${status.roundsTarget}`;
 
   const steps: DesignStep[] = [
     {
@@ -270,6 +283,7 @@ export function designModeStateText(
   if (status.stage === 'complete') return status.implementRequired ? 'Design implemented' : 'Design complete';
   if (status.stage === 'accepted') return 'Design accepted';
 
+  const overshoot = status.roundsTarget > 0 && status.round > status.roundsTarget;
   const idle = Boolean(run && !teamActive(run as TeamSnapshot));
   if (idle && run) {
     if (status.stage === 'waiting') {
@@ -285,7 +299,7 @@ export function designModeStateText(
         case 'implementing': return 'Finished before implementation';
       }
     }
-    const rounds = status.round > 0 && status.roundsTarget > 0 ? `round ${status.round} of ${status.roundsTarget}` : '';
+    const rounds = overshoot ? completedRounds(status) : status.round > 0 && status.roundsTarget > 0 ? `round ${status.round} of ${status.roundsTarget}` : '';
     const where =
       status.stage === 'philosophy'
         ? 'DESIGN.md'
@@ -303,12 +317,14 @@ export function designModeStateText(
     case 'philosophy':
       return status.hasDesignDoc && !status.hasTokens ? 'Authoring design tokens' : 'Authoring DESIGN.md & tokens';
     case 'exploring': {
+      if (overshoot) return `Exploring ${variationCount(status, true)} · ${completedRounds(status)}`;
       const roundPrefix =
         status.round > 0 && status.roundsTarget > 0 ? `Round ${status.round} of ${status.roundsTarget} · ` : '';
       const count = variationCount(status, true);
       return roundPrefix ? `${roundPrefix}exploring ${count}` : `Exploring ${count}`;
     }
     case 'refining':
+      if (overshoot) return `Refining design philosophy · ${completedRounds(status)}`;
       return status.round > 0 && status.roundsTarget > 0
         ? `Round ${status.round} of ${status.roundsTarget} · refining philosophy`
         : 'Refining design philosophy';

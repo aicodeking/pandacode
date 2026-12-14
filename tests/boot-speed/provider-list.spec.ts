@@ -314,6 +314,7 @@ test('showProviderConnections awaits knownProviders before mounting', async ({ p
 
 test('open composer menu stays open when list_providers lands on a thread with queued messages and updates queue agent name in place', async ({ page }) => {
   test.setTimeout(45_000);
+  await page.setViewportSize({ width: 420, height: 760 });
   await slowProviders(page, [{ id: 'claude', name: 'Claude (last launch)', installed: true, models: [] }], true);
   await page.addInitScript(() => { (window as BootWindow).__holdAgent = true; });
   await page.goto('/');
@@ -329,6 +330,16 @@ test('open composer menu stays open when list_providers lands on a thread with q
   const queueNext = queuePanel.locator('.queue-next');
   await expect(queueNext).toHaveText('Waiting – Claude (last launch) is working', { timeout: 10_000 });
   await queuePanel.evaluate(el => { (el as HTMLElement & { __kept?: boolean }).__kept = true; });
+  await queueNext.evaluate(el => { (el as HTMLElement & { __kept?: boolean }).__kept = true; });
+  // A narrow queue shows only “Waiting”; the agent's name stays in the text for assistive tech.
+  const compact = () => queuePanel.evaluate(panel => {
+    const rect = (selector: string) => panel.querySelector(selector)!.getBoundingClientRect();
+    return { panel: panel.getBoundingClientRect().width, agent: rect('.queue-agent').width, heading: rect('.queue-heading').height, firstRow: rect('.queue-row').top - rect('.queue-heading').top };
+  });
+  const before = await compact();
+  expect(before.panel, 'the queue is narrow enough for the compact status').toBeLessThanOrEqual(352);
+  expect(before.agent, 'only “Waiting” shows').toBeLessThanOrEqual(1);
+  expect(before.heading).toBeLessThanOrEqual(36);
 
   await page.locator('#team-trigger').click();
   const teamMenu = page.getByRole('dialog', { name: 'Team', exact: true });
@@ -340,6 +351,14 @@ test('open composer menu stays open when list_providers lands on a thread with q
   await expect(queueNext).toHaveText('Waiting – Claude Code is working', { timeout: 10_000 });
   await expect(teamMenu).toBeVisible();
   expect(await queuePanel.evaluate(el => (el as HTMLElement & { __kept?: boolean }).__kept)).toBe(true);
+  expect(await queueNext.evaluate(el => (el as HTMLElement & { __kept?: boolean }).__kept), 'the status was patched in place').toBe(true);
+  // Still compact after the rename: the header did not grow over the queued rows.
+  expect(await compact()).toEqual(before);
+  await expect(queueNext.locator('.queue-agent')).toHaveCount(1);
+  // A desktop-width queue shows the full status.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect.poll(async () => (await compact()).agent).toBeGreaterThan(1);
+  await expect(queueNext).toHaveText('Waiting – Claude Code is working');
 });
 
 test('⌘N does not wait for list_providers when the last launch\'s list has the default harness installed', async ({ page }) => {

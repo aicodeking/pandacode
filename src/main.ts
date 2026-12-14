@@ -43,7 +43,7 @@ import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
-import { queuePanel, type HoldReason, type QueuedMessage } from './message-queue';
+import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
 import { createQueueOps } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
@@ -2263,8 +2263,8 @@ function refreshQueueAgentNames(): void {
     if (!task || !state.queues.get(task.id)?.length || state.queueHolds.has(task.id) || !isRunning(task.id)) return;
     const label = document.querySelector<HTMLElement>(selector);
     if (!label) return;
-    const text = agentName ? `Waiting – ${agentName} is working` : 'Sends when the agent finishes';
-    if (label.textContent !== text) label.textContent = text;
+    const html = waitingStatus(agentName);
+    if (label.innerHTML !== html) label.innerHTML = html;
   };
   const main = session();
   patch('#composer > .queue-panel .queue-next', main, main ? (botForThread()?.name ?? provider(main.provider)?.name) : undefined);

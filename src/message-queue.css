@@ -11,6 +11,7 @@
 .queue-row{display:flex;align-items:center;gap:var(--ds-row-gap);min-width:0;min-height:var(--ds-row-h);padding:2px 6px 2px var(--ds-row-pad-x);border-radius:var(--ds-control-radius);font-size:var(--type-body);transition:background-color var(--ds-ease-out) ease-out}
 .queue-row:hover{background:var(--ds-row-hover);transition-duration:var(--ds-ease-in)}
 .queue-index{flex:none;width:auto;min-width:max(20px,1.6em);text-align:center;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--faint);font-variant-numeric:tabular-nums}
+.queue-content{display:contents}
 .queue-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .queue-attachments{display:inline-flex;align-items:center;gap:2px;flex:none;font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted)}
 .queue-attachments .icon{width:12px;height:12px}
@@ -54,3 +55,60 @@ html[data-theme] .queue-row .queue-confirm button,.queue-confirm button{padding:
 @media(prefers-reduced-motion:no-preference){.queue-row,.queue-resume{transition:background-color var(--ds-ease-out) ease-out}.queue-row{animation:mi-fade-in 160ms ease-out}@keyframes mi-fade-in{from{opacity:0}}}
 /* A narrow composer keeps Steer and Send now as icons (their names stay in aria-label and title). */
 @container composer (max-width:720px){.queue-panel .queue-now>span{display:none}.queue-panel .queue-now{width:30px;padding:0;justify-content:center}}
+
+/* Measure the queue itself, since expanded Design can share the available width. */
+#composer .queue-panel{container:queue/inline-size;margin-inline:17px 11px;padding:0;overscroll-behavior:contain;border-bottom:1px solid var(--ds-border)}
+#composer .queue-heading{min-height:36px;padding:3px 0;gap:2px 8px;flex-wrap:wrap;overflow-wrap:anywhere}
+#composer .queue-heading strong{color:var(--text)}
+#composer .queue-count{min-width:0;padding:0;background:none;box-shadow:none;font-size:var(--type-meta);font-weight:var(--weight-regular)}
+#composer :is(.queue-next,.queue-hold){margin:0;white-space:normal;font-weight:var(--weight-regular);color:var(--muted)}
+#composer .queue-next:has(.queue-agent){display:block}
+#composer .queue-resume{margin-inline-start:auto;white-space:normal}
+#composer .queue-list{display:block;max-height:none;overflow:visible;padding:0 0 4px;background:none;border:none;box-shadow:none}
+#composer .queue-row{min-height:30px;padding:0;gap:4px 6px;overflow-wrap:anywhere}
+#composer .queue-content{display:flex;flex:1 1 7em;min-width:0;align-items:center;flex-wrap:wrap;gap:0 6px}
+#composer .queue-text{white-space:normal;overflow:visible;color:var(--text)}
+#composer .queue-index{min-width:14px;color:var(--muted)}
+#composer .queue-actions{margin-inline-start:auto;opacity:1}
+#composer .queue-actions .icon-button{width:28px;height:28px;min-height:28px;border-radius:var(--ds-control-radius)}
+#composer .queue-now{width:auto;min-height:28px;border-radius:var(--ds-control-radius);padding:0 6px;gap:4px;color:var(--text);font-size:var(--type-meta)}
+#composer .queue-now>span{display:inline}
+#composer .queue-actions [data-action="queue-remove"]:enabled:hover{color:var(--ds-danger)}
+#composer .queue-panel :focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+#composer .queue-row:focus-visible{box-shadow:none}
+#composer .queue-row.editing{gap:5px;padding:6px 8px;border:1px solid var(--ds-border);background:var(--ds-card-inner);border-radius:var(--ds-inner-radius);box-shadow:var(--ds-shadow-card)}
+#composer :is(.queue-edit-head,.queue-edit-actions,.queue-confirm){flex-wrap:wrap;gap:4px 8px}
+#composer .queue-edit{min-width:0;border-radius:var(--ds-control-radius);background:var(--ds-card);line-height:var(--type-body-leading)}
+#composer :is(.queue-edit-actions,.queue-confirm) button{height:auto;min-height:28px;padding:3px 8px;border-radius:var(--ds-control-radius)}
+.queue-feedback{display:flex;flex:1 0 100%;min-width:0;flex-wrap:wrap;align-items:center;gap:0 8px;font-size:var(--type-meta);color:var(--muted);overflow-wrap:anywhere}
+.queue-feedback .queue-badge{display:inline-flex;gap:4px;align-items:center;padding:0;min-height:28px;background:none;box-shadow:none;font-size:var(--type-meta)}
+.queue-feedback .icon{--icon-size:var(--icon-sm)}
+#composer .queue-row:has(.queue-feedback){gap:4px 16px;padding-bottom:6px}
+#composer .queue-row:has(.queue-feedback) .queue-index{display:none}
+#composer .queue-content:has(.queue-feedback){flex-basis:16rem}
+#composer .queue-content:has(.queue-feedback) .queue-text{font-size:var(--type-prose);line-height:var(--type-prose-leading)}
+@container queue (max-width:622px){
+  #composer .queue-content:has(.queue-feedback){flex-basis:100%}
+}
+@container queue (max-width:32rem){
+  #composer .queue-now>span{display:none}
+  #composer .queue-now{width:28px;padding:0;justify-content:center}
+  #composer .queue-row{gap:4px;font-size:var(--type-meta);min-height:28px}
+}
+@container queue (min-width:19rem) and (max-width:32rem){
+  #composer .queue-row:has(.queue-feedback) .queue-now{width:auto;padding:0 4px}
+  #composer .queue-row:has(.queue-feedback) .queue-now>span{display:inline}
+}
+@container queue (max-width:22rem){
+  /* Keep the full waiting status in the reading order when only “Waiting” fits. */
+  #composer .queue-agent{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  #composer .queue-heading:has(.queue-next){min-height:28px;padding:0;font-size:var(--type-meta);line-height:var(--type-meta-leading)}
+  #composer .queue-actions{gap:0}
+  #composer .queue-content{flex-basis:5em}
+}
+@container queue (max-width:16rem){
+  #composer .queue-content:has(.queue-feedback) .queue-text{font-size:var(--type-body);line-height:var(--type-body-leading)}
+  #composer .queue-feedback,#composer .queue-badge.warn{font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+  #composer .queue-feedback{column-gap:4px}
+  #composer .queue-feedback .icon{display:none}
+}
