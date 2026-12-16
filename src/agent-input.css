@@ -1,31 +1,116 @@
-.live-inputs:empty{display:none}
-.agent-input{margin:12px 0 18px 31px;padding:16px;border-radius:var(--ds-card-radius);background:var(--panel);font-size:var(--type-body);line-height:var(--type-body-leading)}
-.agent-input h3{display:flex;align-items:center;gap:8px;margin:0 0 12px;font-size:var(--type-heading);line-height:var(--type-heading-leading);font-weight:var(--type-heading-weight);letter-spacing:var(--tracking-tight)}
-.agent-input h3::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--ds-warn)}
-.agent-input-fields,.agent-input-question{border:0;padding:0;margin:0;min-width:0}
-.agent-input-question+.agent-input-question,.agent-input-field+.agent-input-field{margin-top:16px}
-.agent-input legend{padding:0;margin-bottom:8px;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none);overflow-wrap:anywhere;width:100%}
-.agent-input-header{display:block;font-size:var(--type-subheading);line-height:var(--type-subheading-leading);color:var(--muted);font-weight:var(--type-subheading-weight);margin-bottom:2px}
-.agent-input-option{display:flex;align-items:flex-start;gap:8px;padding:7px 8px;background:var(--fill-hover);border-radius:var(--ds-control-radius);margin-top:5px;cursor:pointer;--code-copy-radius:var(--radius-hair)}
-.agent-input-option .markdown :is(pre,blockquote,.md-admonition){border-radius:var(--radius-chip);--code-copy-radius:var(--radius-hair)}
-.agent-input-option .markdown :is(blockquote,.md-admonition) :is(pre,blockquote,.md-admonition){border-radius:var(--radius-hair);--code-copy-radius:var(--radius-hair)}
-.agent-input-option:has(input:checked){background:var(--accent-dim)}
-.agent-input-option>span{min-width:0;overflow-wrap:anywhere}.agent-input-option>span>strong,.agent-input-option>span>strong.markdown{display:block;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}.agent-input-option>span>strong :is(strong,b){font-weight:var(--weight-medium)}
-.agent-input small,.agent-input-option small.markdown{display:block;color:var(--muted);font-size:var(--type-meta);line-height:var(--type-meta-leading);font-weight:var(--type-meta-weight)}
-.agent-input input:is([type=radio],[type=checkbox]){width:15px;height:15px;flex-shrink:0;accent-color:var(--accent);margin:3px 0 0}
-.agent-input-field,.agent-input-custom{display:grid;gap:6px;margin-top:10px;min-width:0}
-.agent-input-custom:has(>input[type=radio]),.agent-input-custom:has(>input[type=checkbox]){grid-template-columns:15px minmax(0,1fr);column-gap:8px}
-.agent-input-custom>input:not([type=radio],[type=checkbox]){grid-column:1/-1}
-.agent-input input:not([type=radio],[type=checkbox]),.agent-input select{width:100%;min-width:0;border:0;border-radius:var(--ds-control-radius);padding-block:8px;padding-inline-start:10px;background-color:var(--bg);font:inherit;font-weight:var(--type-body-weight);color:var(--text)}
-.agent-input input:not([type=radio],[type=checkbox]),.agent-input select:where([multiple],[size]:not([size="1"])){padding-inline-end:10px}
-.agent-input-message{margin:0 0 12px;white-space:pre-wrap;overflow-wrap:anywhere}.agent-input-url{font-family:var(--mono);font-size:var(--mono-size);overflow-wrap:anywhere;color:var(--muted)}
-.agent-input-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap}.agent-input-actions button{padding:7px 12px}
-.agent-input-error{margin:10px 0 0;color:var(--ds-danger);white-space:pre-wrap;overflow-wrap:anywhere}
-.workspace[data-scene] .conversation-pane .agent-input{background:var(--thread-surface)}
-.workspace[data-scene] .conversation-pane .agent-input :is(input:not([type=radio],[type=checkbox]),select){background-color:var(--thread-inset)}
-.workspace[data-scene] .conversation-pane .agent-input-option:has(input:checked){background:var(--thread-accent)}
-.side-thread .agent-input{margin-left:28px;padding:12px;font-size:var(--type-meta);line-height:var(--type-meta-leading)}
-@media(max-width:650px){.agent-input{margin-left:0}}
+/* Agent questions and integration requests: one quiet panel, docked in the composer (`.composer-questions`) for the
+   open thread and inline in worker and side-thread transcripts. Tokens only (DESIGN.md). */
+.live-inputs:empty,.composer-questions:empty{display:none}
+.agent-input [hidden]{display:none!important}
+.agent-input{position:relative;min-width:0;margin:12px 0 18px 31px;padding:10px 8px 8px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);box-shadow:var(--ds-shadow-card);color:var(--text);font-size:var(--type-body);line-height:var(--type-body-leading);overflow:hidden}
+.composer-questions{display:grid;gap:4px;min-width:0}
+.composer-questions .agent-input{margin:0}
 
-/* Micro-interactions: only without reduced motion. */
-@media(prefers-reduced-motion:no-preference){.agent-input-option,.agent-input input:not([type=radio],[type=checkbox]),.agent-input select{transition:background-color var(--ds-ease-in) ease-out,border-color var(--ds-ease-in) ease-out}.agent-input-option:hover{border-color:color-mix(in srgb,var(--muted) 50%,var(--border))}}
+/* Thin segmented progress on the top edge, in text tones. */
+.agent-input-progress{position:absolute;top:0;left:var(--ds-inner-radius);right:var(--ds-inner-radius);display:flex;gap:3px;height:2px}
+.agent-input-progress i{flex:1;border-end-start-radius:var(--radius-hair);border-end-end-radius:var(--radius-hair);background:var(--ds-border)}
+.agent-input-progress i[data-state=done]{background:var(--muted)}
+.agent-input-progress i[data-state=current]{background:var(--text)}
+
+.agent-input-head{display:flex;align-items:center;gap:8px;min-height:24px;padding:0 6px;font-size:var(--type-meta);color:var(--muted)}
+.agent-input-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:var(--weight-medium)}
+.agent-input-label p{display:inline;margin:0}
+.agent-input-counter{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+.agent-input-back{flex:none;display:inline-flex;align-items:center;gap:2px;height:24px;margin-left:-4px;padding:0 8px 0 4px;border:0;border-radius:var(--radius-chip);background:var(--ds-fill);box-shadow:inset 0 0 0 1px var(--ds-border);color:var(--text);font:inherit}
+.agent-input-back svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+
+.agent-input-fields,.agent-input-question{min-width:0;min-height:0;margin:0;padding:0;border:0}
+/* The panel stays within about half the pane: its content scrolls between the fixed header and footer. */
+.agent-input-fields{max-height:calc(50vh - 96px);overflow:auto;overscroll-behavior:contain;padding:0 0 2px}
+.agent-input legend{display:block;width:100%;padding:0;margin:6px 0 8px}
+.agent-input-question-text{padding:0 6px;font-size:var(--type-heading);font-weight:var(--type-heading-weight);line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight);overflow-wrap:anywhere}
+.agent-input-question-text[data-clamped]{max-height:calc(3 * 1.4em);overflow:hidden}
+.agent-input-more{display:block;margin:-4px 6px 8px;padding:0;border:0;background:none;color:var(--muted);font:inherit;font-size:var(--type-meta)}
+.agent-input-more:hover{color:var(--text)}
+
+/* Options are full-width rows: keycap, label and description, check glyph. The real input is visually hidden. */
+.agent-input-options{display:grid;gap:2px;min-width:0}
+.agent-input-option{position:relative;display:flex;align-items:flex-start;gap:var(--ds-row-gap);min-height:var(--ds-row-h);padding:8px var(--ds-row-pad-x);border-radius:var(--ds-control-radius);cursor:pointer}
+.agent-input-option:hover{background:var(--ds-row-hover)}
+.agent-input-option:has(.agent-input-native:checked){background:var(--ds-fill-hover)}
+.agent-input-option:has(:focus-visible){box-shadow:inset 0 0 0 1.5px var(--focus)}
+.agent-input-native{position:absolute;width:1px;height:1px;margin:0;opacity:0}
+.agent-input-key{flex:none;display:inline-grid;place-items:center;width:22px;height:22px;border-radius:var(--radius-chip);background:var(--ds-card-inner);box-shadow:inset 0 0 0 1px var(--ds-border-strong);font-size:var(--type-meta);font-weight:var(--weight-medium);color:var(--muted);font-variant-numeric:tabular-nums}
+.agent-input-key:empty{visibility:hidden}
+.agent-input-option:has(.agent-input-native:checked) .agent-input-key{background:var(--accent-dim);color:var(--accent-ink);box-shadow:none}
+.agent-input-option>span:not([class]){flex:1;min-width:0;padding-top:2px;overflow-wrap:anywhere}
+.agent-input-option>span>strong{display:block;font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading);letter-spacing:var(--tracking-none)}
+.agent-input-option>span>strong :is(strong,b){font-weight:var(--weight-medium)}
+.agent-input-option small{display:block;margin-top:2px;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--muted)}
+.agent-input-mark{flex:none;display:grid;place-items:center;width:18px;height:18px;margin-top:2px;color:var(--text);visibility:hidden}
+.agent-input-mark svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.agent-input-option:has(.agent-input-native:checked) .agent-input-mark{visibility:visible}
+/* Multiple choice shows a box glyph on every row, filled when checked. */
+.agent-input-mark[data-multi=true]{visibility:visible;width:16px;height:16px;margin-top:3px;border-radius:var(--radius-chip);box-shadow:inset 0 0 0 1.5px var(--ds-border-strong);color:transparent}
+.agent-input-option:has(.agent-input-native:checked) .agent-input-mark[data-multi=true]{background:var(--text);box-shadow:none;color:var(--ds-card-inner)}
+.agent-input-mark[data-multi=true] svg{width:12px;height:12px;stroke-width:2.6}
+
+/* "Other…" is the last row; its inline field reads as the row label until it is used. */
+.agent-input-custom{align-items:center;cursor:text}
+.agent-input .agent-input-custom .agent-input-text{flex:1;min-width:0;height:24px;padding:0;border:0;border-radius:0;background:none;box-shadow:none;font-size:var(--type-body)}
+.agent-input-custom .agent-input-text::placeholder{color:var(--muted)}
+.agent-input-custom .agent-input-mark{margin-top:0}
+.agent-input-custom:has(.agent-input-text:focus-visible){box-shadow:inset 0 0 0 1.5px var(--focus)}
+.agent-input-answer{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:0 2px}
+.agent-input-answer .agent-input-text{flex:1 1 220px}
+.agent-input-secret{display:inline-flex;align-items:center;gap:10px}
+.agent-input-reveal{height:26px;padding:0 10px;border:0;border-radius:var(--ds-control-radius);background:var(--ds-fill);box-shadow:inset 0 0 0 1px var(--ds-border);color:var(--text);font:inherit;font-size:var(--type-meta)}
+.agent-input-note{font-size:var(--type-meta);color:var(--muted)}
+
+/* Form fields and text answers. */
+.agent-input input:not([type=radio],[type=checkbox]),.agent-input select{width:100%;min-width:0;height:34px;padding-block:0;padding-inline-start:10px;border:0;border-radius:var(--ds-control-radius);background-color:var(--ds-card);box-shadow:inset 0 0 0 1px var(--ds-border);font:inherit;font-weight:var(--type-body-weight);color:var(--text)}
+.agent-input input:not([type=radio],[type=checkbox]){padding-inline-end:10px}
+.agent-input input:not([type=radio],[type=checkbox]):focus-visible,.agent-input select:focus-visible{outline:none;box-shadow:inset 0 0 0 1.5px var(--focus)}
+.agent-input-field{display:grid;gap:4px;min-width:0;padding:6px}
+.agent-input-field>span{font-weight:var(--weight-medium)}
+.agent-input-field>small{font-size:var(--type-meta);color:var(--muted)}
+.agent-input-switch{grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:12px}
+.agent-input-switch>.ds-toggle{grid-column:2;grid-row:1/span 2}
+.agent-input-message{margin:6px 6px 8px;font-size:var(--type-heading);font-weight:var(--type-heading-weight);line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight);white-space:pre-wrap;overflow-wrap:anywhere}
+.agent-input-url{margin:0 6px 10px;font-family:var(--mono);font-size:var(--type-meta);overflow-wrap:anywhere;color:var(--muted)}
+.agent-input-fields>.ds-btn{height:30px;margin:0 6px 4px;font-size:var(--type-meta)}
+
+.agent-input-error{margin:6px 6px 0;font-size:var(--type-meta);color:var(--ds-danger);white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* Footer: Skip (or Cancel), a muted keyboard hint, then Decline and the primary step button. */
+.agent-input-actions{display:flex;align-items:center;gap:8px;margin-top:8px;padding-left:2px}
+.agent-input-skip{flex:none;height:30px;padding:0 8px;border:0;border-radius:var(--ds-control-radius);background:none;color:var(--muted);font:inherit;font-size:var(--type-meta)}
+.agent-input-skip:not(:disabled):hover{background:var(--ds-row-hover);color:var(--text)}
+.agent-input-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-meta);color:var(--faint)}
+.agent-input-actions .ds-btn,.agent-input-actions .ds-btn-primary{height:30px;padding:0 14px;border:0;border-radius:var(--ds-control-radius);font-size:var(--type-body)}
+.agent-input-actions [aria-busy=true]{animation:state-pulse 1.2s ease-in-out infinite}
+/* The hint names the prompt, so it only shows where the prompt is. */
+.agent-input-hint:not(.composer-questions *){visibility:hidden}
+
+/* The transcript keeps one quiet line while the composer holds the question. */
+.agent-input-marker{display:inline-flex;align-items:center;gap:8px;margin:4px 0 12px 31px;padding:2px 6px;border:0;border-radius:var(--ds-control-radius);background:none;color:var(--faint);font:inherit;font-size:var(--type-meta)}
+.agent-input-marker::before{content:"";width:6px;height:6px;border-radius:50%;box-shadow:0 0 0 1.5px var(--ds-border-strong),inset 0 0 0 3px var(--faint)}
+.agent-input-marker:hover{background:var(--ds-row-hover);color:var(--text)}
+:root[data-keyboard-focus] :is(.agent-input-marker,.agent-input-skip,.agent-input-back,.agent-input-more,.agent-input-reveal):focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+
+.side-thread .agent-input{margin-left:28px}
+@media(max-width:650px){.agent-input,.agent-input-marker{margin-left:0}}
+
+/* Increase Contrast: solid hairlines, no shadows. */
+@media(prefers-contrast:more){
+  .agent-input,.agent-input-back,.agent-input-key,.agent-input-reveal{border-color:var(--border);box-shadow:none}
+  .agent-input-key,.agent-input-back,.agent-input-reveal,.agent-input input:not([type=radio],[type=checkbox]),.agent-input select{box-shadow:inset 0 0 0 1px var(--border)}
+  .agent-input-option:has(.agent-input-native:checked){box-shadow:inset 0 0 0 1px var(--text)}
+}
+@media(forced-colors:active){
+  .agent-input-option:has(.agent-input-native:checked){outline:2px solid Highlight}
+  .agent-input-progress i[data-state]{background:CanvasText}
+}
+
+/* Micro-interactions: only without reduced motion, and never before the window is ready. */
+@media(prefers-reduced-motion:no-preference){
+  [data-ready] .agent-input-option,[data-ready] .agent-input-skip,[data-ready] .agent-input-marker{transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+  [data-ready] .agent-input-option:hover,[data-ready] .agent-input-skip:hover{transition-duration:var(--ds-ease-in)}
+  [data-ready] .composer-questions .agent-input{transition:opacity var(--ds-ease-out) ease-out,scale var(--ds-ease-out) ease-out}
+  @starting-style{[data-ready] .composer-questions .agent-input{opacity:0;scale:.98}}
+}

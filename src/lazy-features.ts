@@ -619,14 +619,16 @@ export function createLazyAgentInput(report: (error: unknown) => void) {
     const shell = document.createElement('form');
     shell.className = 'agent-input';
     let inner: import('./agent-input').AgentInput | undefined;
-    let disposed = false;
+    let disposed = false, focusWanted = false;
     void loadAgentInput().then(loaded => {
       if (disposed) return;
       inner = loaded.createAgentInput(sessionId, requestId, data, done, remote, () => loaded.readAgentImageCheckout(sessionId, projectId));
       shell.replaceWith(inner.element);
+      if (focusWanted && inner.element.isConnected) inner.focus();
     }).catch(report);
     return {
       get element() { return inner?.element ?? shell; },
+      focus: () => { if (inner) inner.focus(); else focusWanted = true; },
       dispose: () => { disposed = true; inner?.dispose(); shell.remove(); },
     };
   };

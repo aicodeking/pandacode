@@ -62,8 +62,9 @@ export function cloudChip(session: Session): string {
 export function cloudStrip(session: Session): string {
   const cloud = session.cloud; if (!cloud) return '';
   const text = stageText(cloud.stage, cloud.detail, session.provider);
-  const lead = busyStage(cloud.stage) ? '<span class="support-spinner" aria-hidden="true"></span>' : CLOUD_ICON;
-  return `<div class="cloud-strip" data-stage="${cloud.stage}"><span class="cloud-strip-status" role="status">${lead}<span class="cloud-strip-text">${escape(cloud.label)} · ${escape(text)}</span></span><button type="button" id="cloud-menu" class="cloud-strip-menu" data-action="cloud-menu" aria-haspopup="dialog" aria-expanded="false" aria-label="Cloud machine actions" title="Cloud machine actions">${icon('more')}</button></div>`;
+  const lead = busyStage(cloud.stage) ? '<span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span>'
+    : cloud.stage === 'error' ? CLOUD_ICON.replace('<svg ', '<svg data-state-tone="danger" ') : CLOUD_ICON;
+  return `<div class="cloud-strip ds-status-row" data-stage="${cloud.stage}"><span class="cloud-strip-status ds-status-row-main" role="status">${lead}<span class="cloud-strip-text ds-status-row-text">${escape(cloud.label)} · ${escape(text)}</span></span><button type="button" id="cloud-menu" class="cloud-strip-menu ds-status-row-icon" data-action="cloud-menu" aria-haspopup="dialog" aria-expanded="false" aria-label="Cloud machine actions" title="Cloud machine actions">${icon('more')}</button></div>`;
 }
 
 export function cloudActionItems(session: Session) {

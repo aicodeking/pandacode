@@ -308,8 +308,8 @@ test.describe('thread errors', () => {
     await expect(note).not.toHaveAttribute('role', /.+/);
     await expect(note).not.toHaveAttribute('aria-live', /.+/);
     await expect(note.locator('button, a, [tabindex]')).toHaveCount(0);
-    const [color, faint] = await note.evaluate(node => [getComputedStyle(node).color, (() => { const probe = document.createElement('span'); probe.style.color = 'var(--faint)'; node.parentElement!.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; })()]);
-    expect(color).toBe(faint);
+    const [color, muted] = await note.evaluate(node => [getComputedStyle(node).color, (() => { const probe = document.createElement('span'); probe.style.color = 'var(--muted)'; node.parentElement!.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; })()]);
+    expect(color).toBe(muted);
     // It outlives the toast (for this app session), and Undo takes it away with the rows' return.
     await page.locator('#toast').getByRole('button', { name: 'Undo', exact: true }).click();
     await expect(note).toHaveCount(0);

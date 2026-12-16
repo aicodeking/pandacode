@@ -1,7 +1,12 @@
 import './approval-bar.css';
 import { escape, icon, morph } from './dom';
 
-/* Pending approvals sit above the prompt. Requests with detail show it before their actions. */
+/* Pending approvals are a request panel docked in the composer (and in the By the way panel): a header, the request
+ * (its full text before its actions when it has detail), and Deny / Approve. Several are grouped under one header that
+ * expands to a request each, with Deny all / Approve all. */
+
+/** A request waits on you: the needs-you (amber) tone, on the icon only. Requests carry no risk level to show. */
+const MARK = icon('lock', 'approval-mark').replace('<svg ', '<svg data-state-tone="limited" ');
 
 export type PendingApproval = { id: string; text: string };
 type ViewedInterval = { start: number; end: number };
@@ -26,7 +31,7 @@ export function approvalSummary(text: string): string {
 
 function actions(id: string, busy: boolean, requiresReview = false): string {
   const disabled = busy ? 'disabled' : '';
-  return `<span class="approval-actions"><button type="button" class="approval-review-btn" data-action="approval-review" data-request="${escape(id)}" ${disabled}${requiresReview ? '' : ' hidden'}>Scroll to review</button><button type="button" class="approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button><button type="button" class="approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${busy || requiresReview ? 'disabled' : ''}>Approve</button></span>`;
+  return `<span class="approval-actions"><button type="button" class="ds-btn approval-review-btn" data-action="approval-review" data-request="${escape(id)}" ${disabled}${requiresReview ? '' : ' hidden'}>Scroll to review</button><button type="button" class="ds-btn approval-deny" data-action="approval-deny" data-request="${escape(id)}" ${disabled}>Deny</button><button type="button" class="ds-btn-primary approval-allow" data-action="approval-allow" data-request="${escape(id)}" ${busy || requiresReview ? 'disabled' : ''}>Approve</button></span>`;
 }
 
 function needsFullText(text: string): boolean {
@@ -42,7 +47,7 @@ function row(approval: PendingApproval, busy: boolean, reviewed: boolean): strin
   const summary = approvalSummary(approval.text);
   const full = needsFullText(approval.text);
   return `<li class="approval-row" data-approval="${id}" data-request-id="${id}" data-id="${id}" data-approval-text="${escape(approvalTextKey(approval.text))}">
-    <div class="approval-line">${icon('lock', 'approval-mark')}<span class="approval-summary${full ? ' approval-has-detail' : ''}" title="${escape(summary)}">${escape(summary)}</span>${full ? '' : actions(approval.id, busy)}</div>
+    <div class="approval-line"><span class="approval-summary${full ? ' approval-has-detail' : ''}" title="${escape(summary)}">${escape(summary)}</span>${full ? '' : actions(approval.id, busy)}</div>
     ${full ? `<pre class="approval-full" tabindex="0" aria-label="Full approval request"><span>${escape(visualizeHiddenUnicode(approval.text))}</span></pre>
     <div class="approval-line approval-detail-actions">${actions(approval.id, busy, !reviewed)}</div>` : ''}
   </li>`;
@@ -158,11 +163,11 @@ export function approvalBarHtml(approvals: PendingApproval[], options: {
   const label = group ? `${approvals.length} approvals needed` : 'Approval needed';
   const batch = escape(JSON.stringify(approvals.map(approval => approval.id)));
   const review = expanded && !options.reviewed
-    ? `<button type="button" class="approval-review-btn" data-id="review" data-action="approval-review-all"${busy ? ' disabled' : ''}>Mark ${approvals.length} requests reviewed</button>` : '';
-  const bulkActions = `<span class="approval-actions approval-bulk-actions">${review}<button type="button" class="approval-deny" data-id="deny-all" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button><button type="button" class="approval-allow" data-id="allow-all" data-action="approval-allow-all" ${busy || !expanded || !options.reviewed ? 'disabled' : ''}>Approve all</button></span>`;
+    ? `<button type="button" class="ds-btn approval-review-btn" data-id="review" data-action="approval-review-all"${busy ? ' disabled' : ''}>Mark ${approvals.length} requests reviewed</button>` : '';
+  const bulkActions = `<span class="approval-actions approval-bulk-actions">${review}<button type="button" class="ds-btn approval-deny" data-id="deny-all" data-action="approval-deny-all" ${busy ? 'disabled' : ''}>Deny all</button><button type="button" class="ds-btn-primary approval-allow" data-id="allow-all" data-action="approval-allow-all" ${busy || !expanded || !options.reviewed ? 'disabled' : ''}>Approve all</button></span>`;
   // Keep the header slot in single mode so expanding a group can keep the focused request node.
-  return `<section class="approval-bar${group ? ' is-group' : ''}${expanded ? ' is-expanded' : ''}" aria-label="${label}" data-approval-ids="${batch}">
-    ${group ? `<div class="approval-line approval-group">${icon('lock', 'approval-mark')}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${expanded}"><strong>${label}</strong><span>${escape(approvalSummary(approvals[0].text))} and ${approvals.length - 1} more</span>${icon('chevron', 'approval-chevron')}</button>${expanded ? '' : bulkActions}</div>` : '<div hidden></div>'}
+  return `<section class="approval-bar${group ? ' is-group' : ''}${expanded ? ' is-expanded' : ''}" role="region" aria-label="${label}" data-approval-ids="${batch}">
+    ${group ? `<div class="approval-line approval-group">${MARK}<button type="button" class="approval-summary" data-action="approval-group" aria-expanded="${expanded}"><strong>${label}</strong><span>${escape(approvalSummary(approvals[0].text))} and ${approvals.length - 1} more</span>${icon('chevron', 'approval-chevron')}</button>${expanded ? '' : bulkActions}</div>` : `<div class="approval-head">${MARK}<strong>Approval needed</strong></div>`}
     ${!group || expanded ? `<ul class="approval-list"${expanded ? ' tabindex="0" aria-label="Pending approval requests"' : ''}>${approvals.map(approval =>
       row(approval, options.busy(approval.id), hasReviewedApproval(options.individualReview?.get(approval.id), approval.text))).join('')}</ul>` : ''}
     ${expanded ? `<footer class="approval-line approval-footer">${bulkActions}</footer>` : ''}

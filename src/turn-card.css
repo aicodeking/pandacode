@@ -101,8 +101,18 @@ html[data-theme="dark"] .turn-card-more{color:color-mix(in srgb,var(--accent) 70
 .turn-card-errors:empty{display:none}
 .turn-card-errors{display:flex;flex-direction:column;gap:4px;padding:4px 0 0}
 .turn-card-errors.thread-errors{margin:0}
-.turn-card-errors .message-error{margin:0;border-radius:var(--ds-inner-radius);color:var(--ds-danger)}
+.turn-card-errors .message-error{margin:0;border-radius:var(--ds-inner-radius);color:var(--text);background:var(--ds-card-inner)}
 .turn-card-errors .message-error.error-row{color:var(--text);background:var(--ds-card-inner)}
+
+/* Calm errors (DESIGN.md "Errors"): the danger tone lives on the leading icon only (`data-state-tone="danger"`); words read
+ * in --text, metadata (×N, the dismissed note) in --muted, and nothing takes a tinted fill — over a scene too, where
+ * wallpapers.css would otherwise tint a thread's error box with --thread-error. `html` outranks styles.css/tool-trace.css. */
+html .workspace[data-scene] .conversation-pane .message-error.error-row{background:var(--ds-card-inner)}
+html .errors-dismissed-note{color:var(--muted)}
+html .tool-trace[data-tool-failed]>:is(summary,.tool-trace-summary)>.tool-trace-verb:not(.is-lead){color:var(--text)}
+html .tool-trace-more-steps.is-failed{color:var(--text)}
+html .tool-trace-note.is-error{color:var(--text)}
+html .tool-trace-badge.is-failed{background:var(--ds-fill);box-shadow:inset 0 0 0 1px var(--ds-border);color:var(--text)}
 html .turn-changes.turn-card-foot{display:flex;flex-direction:row;align-items:center;gap:4px;min-height:40px;margin:0;padding:4px 0 0;border:0;border-radius:0;background:none;box-shadow:none;container-type:normal;font-size:var(--type-body);line-height:var(--type-body-leading)}
 .turn-card-foot-open{flex:1;display:flex;align-items:center;gap:10px;min-width:0;min-height:36px;padding:0 var(--ds-row-pad-x);border:0;border-radius:var(--ds-control-radius);background:transparent;color:var(--text);text-align:left;cursor:pointer;
   transition:background-color var(--ds-ease-out) ease-out}
@@ -149,8 +159,11 @@ html[data-theme] .workspace[data-scene] .conversation-pane .turn-card .turn-acti
   .turn-card,.turn-card>.turn-card-reply{border-color:var(--border);box-shadow:none}
   html[data-theme] .workspace[data-scene] .conversation-pane .turn-card{background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none}
   .turn-card-time{color:var(--muted)}
+  html .errors-dismissed-note{color:var(--text)}
+  html .tool-trace-badge.is-failed{box-shadow:inset 0 0 0 1px var(--text)}
 }
 @media(forced-colors:active){.turn-card,.turn-card>.turn-card-reply{border:1px solid CanvasText}.turn-card-skeleton>i{background:GrayText}.turn-card-more{color:LinkText}
+  html .tool-trace-badge.is-failed{background:Canvas;box-shadow:none;border:1px solid CanvasText;color:CanvasText}
   /* System colours carry no fade: the clamped reply's last line stays at full ink. */
   .turn-card-reply-body{-webkit-mask-image:none!important;mask-image:none!important}}
 @media(prefers-reduced-motion:reduce){.turn-card :is(.turn-activity-summary,.turn-card-more,.turn-card-foot-open){transition:none}}

@@ -1095,28 +1095,20 @@ html[data-theme="dark"] body .dialog-plate{box-shadow:0 40px 100px -30px rgb(0 0
 .steer-state .icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm)}
 :is(.steer-state,.queue-status,.queue-next) .support-spinner{width:11px;height:11px}
 .queue-status{margin-left:auto;font-size:var(--type-meta);color:var(--muted)}
-/* A New task starting on another computer (src/remote-progress.ts), like .cloud-strip. */
-.remote-start-strip{display:flex;align-items:center;gap:8px;min-width:0;margin:0 0 6px;padding:4px 4px 4px 10px;min-height:32px;border-radius:var(--ds-inner-radius);background:rgb(var(--accent-rgb) / .08);color:var(--text);font-size:var(--type-body);}
-.remote-start-status{display:inline-flex;align-items:center;gap:7px;min-width:0;flex:1}
-.remote-start-status>.support-spinner{width:12px;height:12px;color:var(--accent)}
-.remote-start-status>.icon{--icon-size:var(--icon-sm);--icon-stroke:var(--icon-stroke-sm);flex-shrink:0;color:var(--danger)}
-.remote-start-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* A New task starting on another computer (src/remote-progress.ts): a .ds-status-row (design-system.css) with a quiet progress bar. */
 .remote-start-device{font-size:var(--type-subheading);font-weight:var(--type-subheading-weight);line-height:var(--type-subheading-leading)}
-.remote-start-bar{appearance:none;-webkit-appearance:none;flex:0 1 120px;min-width:48px;height:4px;margin-right:6px;border:0;border-radius:var(--radius-hair);background:rgb(var(--accent-rgb) / .18);color:var(--accent);overflow:hidden}
+.remote-start-bar{appearance:none;-webkit-appearance:none;flex:0 1 120px;min-width:48px;height:4px;margin-right:6px;border:0;border-radius:var(--radius-hair);background:var(--ds-fill-hover);color:var(--muted);overflow:hidden}
 .remote-start-bar::-webkit-progress-bar{background:transparent}
-.remote-start-bar::-webkit-progress-value{background:var(--accent);border-radius:var(--radius-hair)}
-.remote-start-bar::-moz-progress-bar{background:var(--accent);border-radius:var(--radius-hair)}
-.remote-start-strip[data-stage="error"]{background:color-mix(in srgb,var(--danger) 12%,transparent)}
-.remote-start-retry,.remote-start-dismiss{display:inline-flex;align-items:center;gap:5px;min-height:24px;border-radius:var(--ds-control-radius);color:var(--muted)}
-.remote-start-retry{padding:0 8px;color:var(--text);font-size:var(--type-body);}
-.remote-start-dismiss{justify-content:center;width:24px;height:24px}
-.remote-start-retry:hover,.remote-start-dismiss:hover{background:var(--raised);color:var(--text)}
-:is(.remote-start-retry,.remote-start-dismiss) .icon{width:13px;height:13px}
-.composer-inline-note{margin:0 0 6px;padding:6px 10px;border-radius:var(--ds-inner-radius);background:rgb(var(--accent-rgb) / .08);color:var(--text);font-size:var(--type-meta);}
-.remote-missing-note{display:flex;align-items:center;gap:8px;white-space:nowrap}
-.remote-missing-note>span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis}
-.remote-note-action{flex-shrink:0;padding:0;color:var(--accent-ink);font-size:var(--type-body);font-weight:var(--weight-medium);text-decoration:underline;text-underline-offset:2px}
-.remote-note-action:hover{color:var(--text)}
+.remote-start-bar::-webkit-progress-value{background:var(--muted);border-radius:var(--radius-hair)}
+.remote-start-bar::-moz-progress-bar{background:var(--muted);border-radius:var(--radius-hair)}
+@media(forced-colors:active){.remote-start-bar{background:Canvas;border:1px solid CanvasText}.remote-start-bar::-webkit-progress-value{background:Highlight}.remote-start-bar::-moz-progress-bar{background:Highlight}}
+/* The composer's inline notes are status rows too (design-system.css); the unpaired-computer note wraps its compact action when it runs out of room. */
+.remote-missing-note{justify-content:flex-end}
+.remote-missing-note>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.remote-note-action{flex:none;height:28px;padding:0 10px;border-radius:var(--ds-control-radius);background:var(--ds-raised);box-shadow:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-raised);color:var(--text);font-size:var(--type-meta);font-weight:var(--weight-medium);transition:background-color var(--ds-ease-out) ease-out}
+.remote-note-action:hover{background:color-mix(in srgb,var(--text) 4%,var(--ds-raised));transition-duration:var(--ds-ease-in)}
+@media(prefers-contrast:more){.remote-note-action{box-shadow:inset 0 0 0 1px var(--text)}}
+@media(forced-colors:active){.remote-note-action{border:1px solid ButtonText}}
 .remote-connection{display:flex;align-items:center;gap:8px;margin:6px auto;padding:5px 6px 5px 10px;border-radius:var(--ds-inner-radius);background:rgb(var(--accent-rgb) / .08);color:var(--text);font-size:var(--type-body);}
 .remote-connection>span{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .remote-connection .secondary-button,.remote-composer-retry,.remote-checking{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 8px;font-size:var(--type-body);white-space:nowrap}

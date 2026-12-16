@@ -236,26 +236,6 @@ html[data-theme] .workspace .conversation-pane .composer-tray :is(#team-trigger,
 .conversation-pane{--trace-card-fill:var(--ds-card)}
 .conversation-pane .tool-trace-card{border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
 .workspace[data-scene] .conversation-pane .tool-trace-card{background:var(--ds-card)}
-/* Approvals and agent questions: cards, with the neutral primary for the answer and a tone fill for the rest. */
-.conversation-pane .approval-bar{padding:6px 6px 6px 14px;border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
-.workspace[data-scene] .conversation-pane .approval-bar{background:var(--thread-surface)}
-.conversation-pane .approval-actions button{min-height:28px;padding:0 12px;border-radius:var(--ds-control-radius);font-size:var(--type-body)}
-.conversation-pane .approval-allow{background:var(--ds-primary-bg);color:var(--ds-primary-fg)}
-html[data-theme] .conversation-pane .approval-allow:hover:not(:disabled){background:var(--ds-primary-hover);color:var(--ds-primary-fg)}
-.conversation-pane .approval-deny{background:var(--ds-raised);box-shadow:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-raised);color:var(--text)}
-.conversation-pane .approval-deny:hover:not(:disabled){background:color-mix(in srgb,var(--text) 4%,var(--ds-raised))}
-.conversation-pane .approval-full{border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
-.conversation-pane .agent-input{padding:var(--ds-card-pad);border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card);font-size:var(--type-body)}
-.workspace[data-scene] .conversation-pane .agent-input{background:var(--ds-card)}
-.conversation-pane .agent-input>:not(.agent-input-actions){margin-inline:12px}
-.conversation-pane .agent-input>:first-child{margin-top:12px}
-.conversation-pane .agent-input h3{font-size:var(--type-heading);font-weight:var(--type-heading-weight);line-height:var(--type-heading-leading);letter-spacing:var(--tracking-tight);}
-.conversation-pane .agent-input-option{min-height:var(--ds-row-h);align-items:center;padding:10px 14px;border:1px solid var(--ds-border);border-radius:var(--ds-control-radius);background:var(--ds-card-inner)}
-.conversation-pane .agent-input-option:hover{background:var(--ds-row-hover)}
-.conversation-pane .agent-input-option:has(input:checked){background:var(--ds-fill-hover)}
-.conversation-pane .agent-input :is(input:not([type=radio],[type=checkbox]),select){border-radius:var(--ds-control-radius);background-color:var(--ds-card-inner);box-shadow:inset 0 0 0 1px var(--ds-border)}
-.conversation-pane .agent-input-actions{margin:12px 8px 8px}
-.conversation-pane .agent-input-actions :is(button,.primary-button,.secondary-button){height:var(--ds-btn-h);padding:0 14px;border-radius:var(--ds-control-radius)}
 /* Subagent and team panels: cards of rows. */
 .subagents-list,.architect-worker-list{gap:2px}
 .subagent-row,.architect-worker-row{min-height:var(--ds-row-h-sub);padding:var(--ds-row-pad-y) var(--ds-row-pad-x);border-radius:var(--ds-control-radius)}

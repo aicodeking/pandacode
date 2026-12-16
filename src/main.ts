@@ -2359,6 +2359,33 @@ function updateStreamStatus(current: Stream, status: string): void {
   // Providers can flush buffered activity while cancellation is in progress.
   if (current.status !== 'Stopping agent') current.status = status;
 }
+/** The open thread's pending questions dock in the composer, above the prompt. The panels are the retained
+ *  `createAgentInput` elements (selection, typed text), moved into the slot after every composer render. */
+function mountComposerInputs(): boolean {
+  const slot = document.querySelector<HTMLElement>('#composer .composer-questions'); if (!slot) return false;
+  const elements = [...(state.streams.get(state.sessionId)?.inputs.values() ?? [])].map(input => input.element);
+  for (const child of [...slot.children]) if (!elements.includes(child as HTMLFormElement)) child.remove();
+  for (const element of elements) if (element.parentElement !== slot) slot.append(element);
+  return true;
+}
+/** Remembers focus (and a text caret) inside `host` so a render that detaches it can put it back. */
+function focusIn(host: Element | null): (() => void) | undefined {
+  const active = document.activeElement;
+  if (!host || !(active instanceof HTMLElement) || !host.contains(active)) return undefined;
+  const caret = active instanceof HTMLInputElement && ['text', 'password'].includes(active.type) ? [active.selectionStart, active.selectionEnd] as const : undefined;
+  return () => {
+    if (!active.isConnected) return;
+    active.focus({ preventScroll: true });
+    if (caret && active instanceof HTMLInputElement && caret[0] !== null) active.setSelectionRange(caret[0], caret[1]);
+  };
+}
+function inputMarker(): HTMLButtonElement {
+  const marker = document.createElement('button');
+  marker.type = 'button'; marker.className = 'agent-input-marker';
+  marker.textContent = 'Waiting for your answer ↓';
+  marker.addEventListener('click', () => state.streams.get(state.sessionId)?.inputs.values().next().value?.focus());
+  return marker;
+}
 function clearAgentInputs(current: Stream): void {
   for (const input of current.inputs.values()) input.dispose();
   current.inputs.clear();
@@ -4284,11 +4311,18 @@ function paintStream(region: HTMLElement, sessionId: string, transcript: HTMLEle
     paintAccountSwitches(parts.accountSwitches, current.accountSwitches);
     paintLiveActivity(region, current, transcript, context);
     paintLiveErrors(parts.errors, current, sessionId, finishing?.error);
-    // Approvals live in the bar above the prompt, not in the transcript.
+    // Approvals live in the panel docked in the composer, not in the transcript.
     if (parts.approvals.firstChild) parts.approvals.replaceChildren();
     if (main) renderApprovalBar();
+    // The open thread answers in the composer; the transcript keeps a one-line marker. Elsewhere the panel stays inline.
     const inputs = parts.inputs;
-    for (const input of current.inputs.values()) if (input.element.parentElement !== inputs) inputs.append(input.element);
+    if (main && sessionId === state.sessionId && mountComposerInputs()) {
+      if (!current.inputs.size) inputs.replaceChildren();
+      else if (!inputs.querySelector('.agent-input-marker') || inputs.children.length > 1) inputs.replaceChildren(inputMarker());
+    } else {
+      inputs.querySelector('.agent-input-marker')?.remove();
+      for (const input of current.inputs.values()) if (input.element.parentElement !== inputs) inputs.append(input.element);
+    }
     region.dataset.revision = String(current.revision);
   }
   // In a card the header already reads the running step, so its own row waits until it finishes or prints (no echo).
@@ -5109,7 +5143,7 @@ function hydrateDraftAttachments(s: Session): void {
       attachments.markMissing(s.id, results.filter(item => !item.present).map(item => item.id));
     });
 }
-/** Pending approvals for the open task, in the bar directly above the prompt. */
+/** Pending approvals for the open task, in the panel docked in the composer above its questions. */
 /** Tasks whose grouped approval bar is expanded (the main bar and the By the way panel's are separate). */
 const approvalGroupsOpen = new Set<string>();
 const reviewedApprovalBatches = new Map<string, string[]>();
@@ -5134,13 +5168,14 @@ function renderApprovalBar(): void {
   const appeared = count > 0 && sameSession && approvalBarShown.count === 0;
   const changed = approvalBarShown.host !== host || approvalBarShown.html !== html;
   approvalBarShown = { sessionId, count, host, html };
-  updateApprovalBar(host, html);
+  // The host outlives composer redraws, so an unchanged request list leaves its focus, scroll and review state alone.
+  if (changed) updateApprovalBar(host, html);
   const list = changed && host.querySelector('.approval-list');
   if (list) recordApprovalReview(sessionId, list);
   if (!count) approvalGroupsOpen.delete(sessionId);
   if (appeared) settleUnfolded(host);
 }
-/** A task's pending approvals as the bar above its prompt. */
+/** A task's pending approvals as the panel docked in its composer. */
 function taskApprovalsHtml(sessionId: string): string {
   const pending = state.streams.get(sessionId)?.approvals;
   const approvals = [...pending ?? []].map(([id, text]) => ({ id, text }));
@@ -5493,7 +5528,10 @@ function renderComposer(): void {
   const stripFocus = document.activeElement?.closest<HTMLElement>(`${stripSlot} [data-action]`);
   const toolbarHtml = composerToolbarContents(s, modelLocked, running || togglingTeam);
   const steer = running && !team ? steerHints(s) : undefined;
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
+  const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
+  const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -5530,12 +5568,12 @@ function renderComposer(): void {
     target?.focus({ preventScroll: true });
   }
   rememberComposerTools(toolbarHtml.tools);
-  // Approvals sit above everything that rides on the prompt, the context bar included.
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
-  $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="approval-bar"></div>');
+  if (approvalSlot) $('#approval-bar').replaceWith(approvalSlot);
   $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNotes.has(s.id) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
   renderApprovalBar(); renderBotFailover(); syncOrchestration();
+  mountComposerInputs(); approvalFocus?.(); questionFocus?.();
   trayStateChanged();
   $('#transcript').toggleAttribute('data-running', running);
   void github.status(s.projectId);
@@ -8519,6 +8557,8 @@ function onAgent(event: AgentEvent): void {
       scheduleStreamNavigation(true);
     }, Boolean(s?.remoteDevice), s?.projectId));
     current.revision++; updateStreamStatus(current, 'Waiting for your answer');
+    // A question takes the keyboard only when the prompt is idle (empty; the open thread focuses it on its own).
+    if (sessionId === state.sessionId && mountComposerInputs() && !promptField()?.value) current.inputs.get(requestId)?.focus();
     if (sessionId !== state.sessionId) notify(`${(s?.title ?? 'Task').replace(/ · You$/, '')} needs your answer`, undefined, { important: true });
     notifyEvent('input', sessionId, (s?.title ?? 'Task').replace(/ · You$/, ''), requestId);
   }
@@ -12056,7 +12096,7 @@ document.addEventListener('keydown', event => {
   else if (event.key === 'Escape' && toastVisible($('#toast')) && escapeClosesToast({ visible: true, focusInToast: $('#toast').contains(document.activeElement), urgent: $('#toast').hasAttribute('data-danger') || Boolean(toastUndo), shownAt: toastShownAt, now: Date.now(), blocked: escapeTaken(event) })) { event.preventDefault(); dismissToast(); }
   else if (event.key === 'Escape' && settingsView && !event.defaultPrevented && !dialogEl().open && !document.querySelector('.floating-menu')) { event.preventDefault(); closeSettings(); }
   else if (event.key === 'Escape' && state.view !== 'conversation' && state.boardPanel && !event.defaultPrevented) { event.preventDefault(); closeMenus(); state.boardPanel = false; renderBoardView(); }
-  else if (event.key === 'Escape' && (event.target as Element).closest?.('.composer-steer-bar') && !event.defaultPrevented) { event.preventDefault(); promptField()?.focus({ preventScroll: true }); }
+  else if (event.key === 'Escape' && (event.target as Element).closest?.('.composer-steer-bar, #approval-bar') && !event.defaultPrevented) { event.preventDefault(); promptField()?.focus({ preventScroll: true }); }
   else if (event.key === 'Escape' && isRunning() && !terminalPanel.open && !event.defaultPrevented) { event.preventDefault(); if (session()) run(stopTask(session()!)); }
   // Last, so menus, dialogs, the composer and Stop keep Escape; it only closes a toast nothing else wanted it for. A lasting
   // notice (the crash notice) closes by Escape only with focus in it (toast-keys.ts).

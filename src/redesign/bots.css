@@ -145,9 +145,21 @@ html[data-theme] .bc-card:hover{background:var(--ds-row-hover);transition-durati
 html[data-theme] .bc-card[aria-pressed=true]{border-color:var(--ds-border-strong);background:var(--ds-thumb);box-shadow:var(--ds-shadow-raised)}
 html[data-theme] .bc-actions>.primary-button{min-height:var(--ds-btn-primary-h);border-radius:var(--ds-control-radius);font-size:var(--type-body);font-weight:var(--weight-medium)}
 
-/* Failover hold card in a bot conversation. */
-html[data-theme] .bot-failover{border:1px solid var(--ds-border);border-radius:var(--ds-card-radius);background:var(--ds-card);box-shadow:var(--ds-shadow-card)}
+/* Failover hold above a bot conversation's composer: status-row language (DESIGN.md "Status rows"), on the
+ * row's --ds-card-inner plate and hairline; tone only on the icon; compact neutral actions. Markup: bots.ts failoverHtml. */
+html[data-theme] .bot-failover{gap:6px;margin:0 auto 6px;padding:8px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);box-shadow:none;font-size:var(--type-body)}
+html[data-theme] .bot-failover header{min-height:20px}
+html[data-theme] .bot-failover header strong{min-width:0;font-weight:var(--weight-medium);color:var(--text)}
+html[data-theme] .bot-failover header small{flex:none;font-size:var(--type-meta)}
 html[data-theme] .bot-failover-icon{color:var(--ds-warn)}
+html[data-theme] .bot-failover-icon>.icon{width:16px;height:16px}
+html[data-theme] .bot-failover p{font-size:var(--type-meta)}
+html[data-theme] .bot-failover-actions{flex-wrap:wrap;gap:6px}
+html[data-theme] .bot-failover-actions>:is(.primary-button,.secondary-button){min-height:28px;height:28px;padding:0 10px;border-radius:var(--ds-control-radius);font-size:var(--type-meta)}
+html[data-theme] .bot-failover-actions>.secondary-button{background:var(--ds-raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--ds-border),var(--ds-shadow-raised)}
+html[data-theme] .bot-failover-always{font-size:var(--type-meta)}
+@media(prefers-contrast:more){html[data-theme] .bot-failover{border-color:var(--text)}html[data-theme] .bot-failover-actions>.secondary-button{box-shadow:inset 0 0 0 1px var(--text)}}
+@media(forced-colors:active){html[data-theme] .bot-failover{border-color:CanvasText;background:Canvas}html[data-theme] .bot-failover-icon{color:CanvasText}}
 
 /* ---------- Bot conversation: header crumb and welcome ---------- */
 html[data-theme] .bot-crumb-who{transition:background-color var(--ds-ease-out) ease-out}
