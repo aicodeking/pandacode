@@ -4484,6 +4484,7 @@ mod tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
+                allow_worker_model_override: true,
             },
             status: "running".into(),
             round: 3,

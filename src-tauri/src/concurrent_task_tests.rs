@@ -947,6 +947,7 @@ fn settled_team_lead(provider: &str, stage: &str, status: &str) -> (Arc<AppState
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
+                allow_worker_model_override: true,
             },
         );
         team.status = status.into();
