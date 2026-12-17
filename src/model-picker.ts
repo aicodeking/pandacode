@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import type { ContextUsage, Provider, ProviderId, ProviderModel } from './types';
 import { advertisedModelsOnly, fallbackModel, modelChoices, modelEndpointLabels, showsInModelPicker, tokenCount } from './model-catalog';
 import { escape, icon, isImeKey } from './dom';
@@ -34,7 +35,7 @@ const RECENT_LIMIT = 5;
 const WIDTH = 336;
 const MAX_HEIGHT = 440;
 /** The harness list row while `loadProviders` is out; the search field then says "Loading models…". */
-const PROVIDERS_LOADING = 'Loading…';
+const PROVIDERS_LOADING = t('Loading…');
 const recentKey = (provider: ProviderId) => `pandacode.recent-models.${provider}`;
 function storedRecent(provider: ProviderId): string[] {
   try {
@@ -80,7 +81,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
   const panel = document.createElement('section');
   panel.className = 'model-menu floating-menu';
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'Harness and model');
+  panel.setAttribute('aria-label', t('Harness and model'));
   const searchLabel = teams.length ? 'Search models, harnesses and teams' : 'Search models and harnesses';
   panel.innerHTML = `
     <div class="model-menu-search">${icon('search')}<input type="search" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${uid}-list" aria-label="${searchLabel}" autocomplete="off" spellcheck="false" maxlength="200"><kbd aria-hidden="true">Esc</kbd></div>
@@ -95,7 +96,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     </div>
     <p class="model-menu-error" role="alert" hidden></p>
     <div class="model-menu-settings" hidden></div>
-    <p class="model-menu-pending" role="status" hidden>Applying…</p>`;
+    <p class="model-menu-pending" role="status" hidden>${t("Applying…")}</p>`;
   const actions = panel.querySelector<HTMLElement>('.model-menu-actions')!;
   const back = panel.querySelector<HTMLElement>('.model-menu-back')!;
   const search = panel.querySelector<HTMLInputElement>('input')!;
@@ -400,7 +401,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
       if (group) {
         const visible = orderedModels(group.provider.id, group.models);
         total = visible.length;
-        const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>Loading…</span>`;
+        const status = group.locked ? '<span>New task required</span>' : group.failure ? `<span data-tip="${escape(group.failure)}">Unavailable</span>` : group.unavailable ? '<span>Unavailable</span>' : `<span data-catalog-loading="${group.provider.id}" hidden>${t("Loading…")}</span>`;
         markup = group.locked || group.unavailable ? `<div class="model-menu-group-heading" role="status">${status}</div>` : status;
         if (group.provider.id === 'local' && !group.failure && !catalogLoading.has('local')) {
           if (!teamSelected && current.provider === 'local' && current.model && current.model !== 'default' && !currentModel().model) {
@@ -829,7 +830,7 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     void options.loadProviders().then(found => {
       if (closed) return;
       providers = availableProviders(found);
-      providersStatus = providers.length ? '' : 'No harnesses on this computer';
+      providersStatus = providers.length ? '' : t('No harnesses on this computer');
       loadCatalogs();
       revealTab();
     }).catch(failure => {
