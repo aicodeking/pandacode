@@ -341,10 +341,10 @@ fn json5_running_snapshots_are_tracked_and_recovered() {
 #[test]
 fn read_only_store_accepts_supported_and_future_versions() {
     let (fixture, db) = TestDatabase::v37();
-    for schema in [36, 37, 38] {
+    for schema in [SCHEMA_VERSION - 1, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
         db.pragma_update(None, "user_version", schema).unwrap();
         let current = Store::open_read_only(&fixture.path());
-        if schema < 37 {
+        if schema < SCHEMA_VERSION {
             assert!(current.err().unwrap().contains("open PandaCode to migrate"));
         } else {
             let reader = current.unwrap();
@@ -357,7 +357,7 @@ fn read_only_store_accepts_supported_and_future_versions() {
 
 #[test]
 fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl() {
-    for schema in [SCHEMA_VERSION, 38, 39] {
+    for schema in [SCHEMA_VERSION, SCHEMA_VERSION + 1, SCHEMA_VERSION + 2] {
         let (fixture, db) = TestDatabase::v37();
         batch(&db, CORE_ROWS);
         drop(db);
@@ -368,7 +368,7 @@ fn future_schema_with_incompatible_recovery_tables_and_columns_opens_without_ddl
             ALTER TABLE machine_threads RENAME TO future_machine_threads;
             UPDATE sessions SET sidebar_order=NULL;",
         );
-        if schema == 39 {
+        if schema == SCHEMA_VERSION + 2 {
             batch(&store.db,
                 "ALTER TABLE architect_library RENAME TO future_architect_library;
                 ALTER TABLE sessions RENAME COLUMN archived TO future_archived;
@@ -796,7 +796,7 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
 
 #[test]
 fn recovery_preserves_json5_numbers_that_normalize_to_infinity() {
-    for schema in [37, 38] {
+    for schema in [SCHEMA_VERSION - 1, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
         let (fixture, db) = TestDatabase::v37();
         batch(&db, CORE_ROWS);
         let child = "{status:'running',tools:[0x10000000000000000,{status:'waiting'}]}";
@@ -807,11 +807,11 @@ fn recovery_preserves_json5_numbers_that_normalize_to_infinity() {
         db.pragma_update(None, "user_version", schema).unwrap();
         drop(db);
         let store = Store::open(&fixture.path()).unwrap();
-        assert_eq!(version(&store.db), schema);
+        assert_eq!(version(&store.db), schema.max(SCHEMA_VERSION));
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM architect_teams WHERE session_id='lead'"), team);
         // Exercise both per-session settlement paths too, with and without trackers.
-        super::super::schema_v38::settle_unfinished_subagents(&store.db, Some("lead"), "stopped", schema == 37).unwrap();
+        super::super::schema_v38::settle_unfinished_subagents(&store.db, Some("lead"), "stopped", schema <= SCHEMA_VERSION).unwrap();
         assert_eq!(scalar::<String>(&store.db, "SELECT content FROM subagents WHERE id='overflow'"), child);
     }
 }
@@ -826,7 +826,7 @@ fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
             [unsafe_tool, "{type:'tool_activity',version:1,status:'running',output:'partial',input:{n:0x10}}"],
         ).unwrap();
     };
-    for schema in [37, 38] {
+    for schema in [SCHEMA_VERSION - 1, SCHEMA_VERSION, SCHEMA_VERSION + 1] {
         for startup in [true, false] {
             let (fixture, db) = TestDatabase::v37();
             batch(&db, CORE_ROWS);
@@ -836,8 +836,8 @@ fn tool_recovery_preserves_json5_numbers_that_normalize_to_infinity() {
             }
             drop(db);
             let store = Store::open(&fixture.path()).unwrap();
-            assert_eq!(version(&store.db), schema);
-            assert_eq!(store.trackers_usable, schema == 37);
+            assert_eq!(version(&store.db), schema.max(SCHEMA_VERSION));
+            assert_eq!(store.trackers_usable, schema <= SCHEMA_VERSION);
             if !startup {
                 seed_tools(&store.db);
                 store.finish_tools("active").unwrap();
@@ -865,7 +865,7 @@ fn released_0_3_164_resync_rejects_preserved_damaged_jsonb() {
     db.execute("INSERT INTO subagents(session_id,id,content,updated_at) VALUES('lead','damaged',?1,1)", [&damaged]).unwrap();
     drop(db);
     let store = Store::open(&fixture.path()).unwrap();
-    assert_eq!(version(&store.db), 37);
+    assert_eq!(version(&store.db), SCHEMA_VERSION);
     assert_eq!(scalar::<Vec<u8>>(&store.db, "SELECT content FROM subagents WHERE id='damaged'"), damaged);
     // Released 0.3.164 resynchronizes the subagent tracker using flag 6. That
     // superficial JSONB check accepts this damaged object; extraction then fails.
