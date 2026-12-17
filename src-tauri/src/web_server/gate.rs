@@ -92,7 +92,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "turn_change_diff", "turn_change_summary", "task_token_usage", "usage_ledger",
     // Task controls, teams and the queue (a running Codex is only asked, never started).
     "codex_jobs", "fork_session_at_message", "get_message_content", "export_task", "save_task_export",
-    "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
+    "export_debug_bundle", "architect_worker_messages", "architect_worker_set_model", "architect_team_messages", "architect_profiles",
     "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
     "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.

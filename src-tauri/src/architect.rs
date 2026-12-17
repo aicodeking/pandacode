@@ -7108,6 +7108,9 @@ mod scheduler_selection_tests {
             let rows = query.query_map([], |row| row.get::<_, String>(3)).unwrap();
             rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
         })
+    }
+}
+#[cfg(test)]
 mod worker_model_override_tests {
     use super::*;
 
