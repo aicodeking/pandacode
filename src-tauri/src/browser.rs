@@ -42,12 +42,15 @@ pub struct BrowserStatus {
 pub struct BrowserState {
     status: Mutex<BrowserStatus>,
     document: Mutex<BrowserDocument>,
+    #[cfg(target_os = "macos")]
     agent_status: Mutex<BrowserStatus>,
     lifecycle: tokio::sync::Mutex<()>,
     view_generation: AtomicU64,
     load_generation: AtomicU64,
     generation: AtomicU64,
+    #[cfg(target_os = "macos")]
     agent_view_generation: AtomicU64,
+    #[cfg(target_os = "macos")]
     agent_load_generation: AtomicU64,
     pick_key: Mutex<Option<String>>,
 }
@@ -113,6 +116,7 @@ fn invalidate_document(app: &tauri::AppHandle) {
     };
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn agent_bounds(inner_width: f64, inner_height: f64) -> BrowserBounds {
     let width = if inner_width.is_finite() {
         inner_width.clamp(1.0, 1280.0)
@@ -235,6 +239,7 @@ fn update(app: &tauri::AppHandle, f: impl FnOnce(&mut BrowserStatus)) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn update_agent(app: &tauri::AppHandle, f: impl FnOnce(&mut BrowserStatus)) {
     if let Ok(mut status) = app.state::<BrowserState>().agent_status.lock() {
         f(&mut status);
@@ -432,7 +437,7 @@ pub async fn browser_agent_open(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, url);
-        return Err("The background browser is unavailable on this platform.".into());
+        Err("The background browser is unavailable on this platform.".into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -518,6 +523,7 @@ pub async fn browser_agent_open(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn current_agent_view(app: &tauri::AppHandle, generation: u64) -> bool {
     app.state::<BrowserState>()
         .agent_view_generation
@@ -525,6 +531,7 @@ fn current_agent_view(app: &tauri::AppHandle, generation: u64) -> bool {
         == generation
 }
 
+#[cfg(target_os = "macos")]
 fn lower(view: &Webview) -> Result<()> {
     #[cfg(target_os = "macos")]
     view.with_webview(|platform| {
@@ -544,6 +551,7 @@ fn lower(view: &Webview) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn sync_agent_status(view: &Webview, generation: u64) {
     if !current_agent_view(view.app_handle(), generation) {
         return;
@@ -553,6 +561,7 @@ fn sync_agent_status(view: &Webview, generation: u64) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn watch_agent_loading(app: &tauri::AppHandle, generation: u64) {
     let watch = app
         .state::<BrowserState>()
@@ -759,7 +768,7 @@ pub async fn browser_agent_action(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, action);
-        return Err("The background browser is unavailable on this platform.".into());
+        Err("The background browser is unavailable on this platform.".into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -795,7 +804,7 @@ pub async fn browser_agent_capture(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        return Err("The background browser is unavailable on this platform.".into());
+        Err("The background browser is unavailable on this platform.".into())
     }
     #[cfg(target_os = "macos")]
     {
