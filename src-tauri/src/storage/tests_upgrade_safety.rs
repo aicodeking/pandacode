@@ -38,6 +38,8 @@ impl TestDatabase {
             db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
         }
         db.execute_batch("DROP TABLE task_model_runs").unwrap();
+        // The additive multi-folder tables are not part of the released schema.
+        db.execute_batch("DROP TABLE session_repos; DROP TABLE project_folders; DROP TABLE task_repo_links;").unwrap();
         for index in V38_SCHEMA_INDEXES.into_iter().chain(V38_BOT_INDEXES) {
             db.execute_batch(&format!("DROP INDEX {index}")).unwrap();
         }
@@ -422,6 +424,23 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
     before.insert("task_model_runs".into(), TableSnapshot {
         columns: ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"]
             .into_iter().map(str::to_owned).collect(),
+        rows: Vec::new(),
+    });
+    // The additive upgrade seeds one primary folder per project and adds the two other
+    // multi-folder tables empty; task_links keeps its released shape.
+    let folders = before["projects"].rows.iter().map(|row| {
+        vec![row[0].clone(), row[2].clone(), 0_i64.into(), 1_i64.into()]
+    }).collect();
+    before.insert("project_folders".into(), TableSnapshot {
+        columns: ["project_id", "path", "position", "is_primary"].into_iter().map(str::to_owned).collect(),
+        rows: folders,
+    });
+    before.insert("session_repos".into(), TableSnapshot {
+        columns: ["session_id", "path", "worktree_path", "worktree_branch"].into_iter().map(str::to_owned).collect(),
+        rows: Vec::new(),
+    });
+    before.insert("task_repo_links".into(), TableSnapshot {
+        columns: ["session_id", "kind", "repo", "number", "url", "title", "state", "checked_at"].into_iter().map(str::to_owned).collect(),
         rows: Vec::new(),
     });
     assert_eq!(snapshot(&store.db, false), before);

@@ -271,7 +271,7 @@ fn task_links_keep_labels_and_name_their_unreadable_fields() {
         assert_eq!((pull.number, pull.url.as_str(), pull.title.as_str()), (2, "", "Bad URL"));
         assert!(row.unreadable_fields.contains(&"issue") && row.unreadable_fields.contains(&"pullRequest"), "{:?}", row.unreadable_fields);
     }
-    let numbers: Vec<i64> = store.project_links(&task.project_id).unwrap().iter().map(|(_, link)| link.number).collect();
+    let numbers: Vec<i64> = store.project_links(&task.project_id).unwrap().iter().map(|(_, _repo, link)| link.number).collect();
     assert_eq!(numbers, [1, 2], "a refresh still sees every link it can address");
     // A refresh needs each link's number: one it cannot read fails the batch instead of hiding.
     let other = store.create_session(&task.project_id, "codex", "default", "auto").unwrap();

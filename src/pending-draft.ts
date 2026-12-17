@@ -7,6 +7,8 @@ import type { ProviderId, Session } from './types';
 export type PendingDraft = { id: string; previousId: string; generation: number; created?: string; flushDraftPaint?: () => void };
 /** A failed placeholder keeps its attachments, including imports in flight, until its project's next New task. */
 export type RetryDraft = { id: string; projectId: string; provider: ProviderId; typed: string };
+/** A project file attached to a message; `folder` names the task folder it came from (absent = the primary). */
+export type DraftFile = { path: string; folder?: string };
 
 export interface PendingDraftDeps {
   prefix: string;
@@ -46,7 +48,7 @@ export function createPendingDrafts(deps: PendingDraftDeps) {
   let pendingDraftCount = 0;
   const retryDrafts = new Map<string, RetryDraft>();
   /** Project files from drafts that are away or about to take over a placeholder. */
-  const parkedDraftFiles = new Map<string, string[]>();
+  const parkedDraftFiles = new Map<string, DraftFile[]>();
   /** The handoff being opened. Actions that span hydration keep their own reference to it. */
   let handoff: PendingDraft | undefined;
 

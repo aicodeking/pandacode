@@ -15,7 +15,7 @@ pub(crate) const MAX_SCRIPT: u64 = 64 * 1024;
 /// Kept short: the run_project/preview_file tool descriptions carry the details, and this text
 /// rides along in every request of every turn.
 pub const INSTRUCTIONS: &str = r#"
-For runnable app edits, keep a workspace-root POSIX shell script named pandacode-run.sh. Use verified project commands. No invented installs or destructive setup. Keep servers foregrounded. For previews add one `# pandacode-preview: http://127.0.0.1:PORT` comment with the actual URL or generated workspace-relative HTML/SVG path. Call pandacode_run_project if available. For static HTML/SVG alone use pandacode_preview_file instead. If the preview tool is unavailable, give the user the preview path or URL. Team workers leave runs to the architect. Honor user command limits. Previews don't verify tests.
+For runnable app edits, keep a workspace-root POSIX shell script named pandacode-run.sh at the primary folder's root. Use verified project commands. No invented installs or destructive setup. Keep servers foregrounded. For previews add one `# pandacode-preview: http://127.0.0.1:PORT` comment with the actual URL or generated workspace-relative HTML/SVG path. Call pandacode_run_project if available. For static HTML/SVG alone use pandacode_preview_file instead. If the preview tool is unavailable, give the user the preview path or URL. Team workers leave runs to the architect. Honor user command limits. Previews don't verify tests.
 "#;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

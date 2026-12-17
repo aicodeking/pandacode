@@ -5,7 +5,7 @@ import base, { outputRoot, perfSpecs } from './playwright.config';
 export default defineConfig(base, {
   workers: 1,
   outputDir: `${outputRoot}/webkit`,
-  testMatch: ['**/change-project-folder.spec.ts', '**/caret-park.spec.ts', '**/boot-launch-contrast.spec.ts', '**/page-state.spec.ts', '**/streaming-contrast.spec.ts',
+  testMatch: ['**/change-project-folder.spec.ts', '**/project-folders.spec.ts', '**/folders-inspector.spec.ts', '**/folders-changes.spec.ts', '**/caret-park.spec.ts', '**/boot-launch-contrast.spec.ts', '**/page-state.spec.ts', '**/streaming-contrast.spec.ts',
     '**/scenes.spec.ts',
     '**/sky/*.spec.ts',
     '**/sky-idle/*.spec.ts',
@@ -271,6 +271,7 @@ export default defineConfig(base, {
     /a thread warms again when its run ends/,
     /a run that ends as the reader moves straight on/,
     /Change folder|native refusal/,
+    /folders/,
   ].map((pattern) => pattern.source).join('|')),
   // The scene GPU budget cases skip where EXT_disjoint_timer_query is missing (WebKit exposes no WebGL timer queries).
   use: { browserName: 'webkit', launchOptions: {} },
