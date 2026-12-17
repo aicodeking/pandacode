@@ -2,16 +2,21 @@
 //! bounded, read-only process per query: no daemon, no index service and no
 //! telemetry (`CODEDB_NO_TELEMETRY=1`). When codedb is not installed the tool
 //! says so, and agents keep their harness's own search tools.
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use crate::workspace::run_process;
+use crate::workspace::{checked, run_process};
 
-const MISSING: &str = "codedb is not installed (or not on the app's PATH), so pandacode_code_search is unavailable. Install codedb and put it on PATH, or use the harness's own file search tools instead.";
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+const MISSING: &str = "codedb is not installed, so pandacode_code_search is unavailable. Install it from PandaCode Settings → Tools → Add-ons (Code search row), or run `npm install -g codedeebee`, or use the harness's own file search tools instead.";
+const CODEDB_INSTALL: &str = "npm install -g codedeebee";
 const QUERY_MAX: usize = 4096;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -21,6 +26,90 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// with a minimal PATH.
 pub(crate) fn executable() -> Option<PathBuf> {
     crate::providers::tool_path("codedb")
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodeSearchInfo {
+    id: &'static str,
+    name: &'static str,
+    installed: bool,
+    version: String,
+    install: &'static str,
+    installable: bool,
+    path: String,
+}
+
+fn probe_version(path: &Path) -> Option<String> {
+    let mut command = Command::new(path);
+    command.arg("--version");
+    let output = run_process(command, "codedb", 4096, Duration::from_secs(8))
+        .ok()
+        .filter(|output| output.status.success())
+        .or_else(|| {
+            let mut command = Command::new(path);
+            command.arg("version");
+            run_process(command, "codedb", 4096, Duration::from_secs(8))
+                .ok()
+                .filter(|output| output.status.success())
+        })?;
+    Some(crate::token_saver::version_line(&String::from_utf8_lossy(
+        &output.stdout.bytes,
+    )))
+}
+
+pub(crate) fn status() -> CodeSearchInfo {
+    let path = executable();
+    let version = path.as_deref().and_then(probe_version);
+    CodeSearchInfo {
+        id: "codedb",
+        name: "Code search",
+        installed: version.is_some(),
+        version: version.unwrap_or_default(),
+        install: CODEDB_INSTALL,
+        installable: true,
+        path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub async fn code_search_status() -> crate::Result<CodeSearchInfo> {
+    crate::blocking(|| Ok(status())).await
+}
+
+#[tauri::command]
+pub async fn code_search_install() -> crate::Result<CodeSearchInfo> {
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("Code search is already being installed.".into());
+    }
+    let result = crate::blocking(|| {
+        let current = status();
+        if current.installed {
+            return Ok(current);
+        }
+        let npm = crate::providers::tool_path("npm").ok_or_else(|| {
+            format!(
+                "Node.js and npm are needed to install Code search. Run `{CODEDB_INSTALL}` after installing Node.js."
+            )
+        })?;
+        let mut command = Command::new(npm);
+        command
+            .args(["install", "--global", "codedeebee"])
+            .env("npm_config_yes", "true")
+            .env("npm_config_update_notifier", "false")
+            .env("npm_config_fund", "false")
+            .env("NONINTERACTIVE", "1");
+        checked(run_process(command, "npm", 1024 * 1024, Duration::from_secs(600))?)
+            .map_err(|error| format!("Could not install Code search: {}", error.lines().last().unwrap_or(&error)))?;
+        let installed = status();
+        if !installed.installed {
+            return Err("npm finished, but codedb was not found afterwards. Check that its bin folder is on PATH.".into());
+        }
+        Ok(installed)
+    })
+    .await;
+    INSTALLING.store(false, Ordering::SeqCst);
+    result
 }
 
 pub(crate) fn search(root: &Path, query: &str, symbols: bool) -> Result<Value, String> {
