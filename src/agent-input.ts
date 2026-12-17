@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import './agent-input.css';
 import { call } from './bridge';
 import { isImeKey } from './dom';
@@ -26,27 +27,27 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
   const element = node('form', 'agent-input');
   element.dataset.requestId = requestId; element.dataset.kind = text(request.kind);
   element.noValidate = questions;
-  element.setAttribute('aria-label', questions ? 'Agent questions' : 'Integration request');
+  element.setAttribute('aria-label', questions ? t('Agent questions') : t('Integration request'));
   const progress = node('div', 'agent-input-progress'); progress.setAttribute('aria-hidden', 'true'); progress.hidden = true;
   const head = node('div', 'agent-input-head');
-  const back = node('button', 'agent-input-back'); back.type = 'button'; back.innerHTML = BACK; back.append('Back'); back.hidden = true;
-  const label = node('span', 'agent-input-label', questions ? 'Question' : 'Input needed');
+  const back = node('button', 'agent-input-back'); back.type = 'button'; back.innerHTML = BACK; back.append(t('Back')); back.hidden = true;
+  const label = node('span', 'agent-input-label', questions ? 'Question' : t('Input needed'));
   const counter = node('span', 'agent-input-counter'); counter.setAttribute('aria-live', 'polite'); counter.hidden = true;
   head.append(back, label, counter);
   const fields = node('fieldset', 'agent-input-fields');
   const error = node('p', 'agent-input-error'); error.setAttribute('role', 'alert'); error.hidden = true;
   const actions = node('div', 'agent-input-actions');
-  const cancel = node('button', 'agent-input-skip', questions ? 'Skip' : 'Cancel'); cancel.type = 'button';
+  const cancel = node('button', 'agent-input-skip', questions ? 'Skip' : t('Cancel')); cancel.type = 'button';
   const hint = node('span', 'agent-input-hint'); hint.setAttribute('aria-hidden', 'true');
-  const decline = node('button', 'ds-btn', 'Decline'); decline.type = 'button';
-  const submit = node('button', 'ds-btn-primary', questions ? 'Submit' : 'Continue'); submit.type = 'submit';
+  const decline = node('button', 'ds-btn', t('Decline')); decline.type = 'button';
+  const submit = node('button', 'ds-btn-primary', questions ? 'Submit' : t('Continue')); submit.type = 'submit';
   actions.append(cancel, hint); if (!questions) actions.append(decline); actions.append(submit);
   element.append(progress, head, fields, error, actions);
   let disposed = false, pending = false, step = 0;
   let steps: QuestionStep[] = [];
   let response: () => AgentInputResponse;
   const fail = (message: string) => { error.textContent = message; error.hidden = false; };
-  const submitLabel = () => !questions ? 'Continue' : step < steps.length - 1 ? 'Next' : 'Submit';
+  const submitLabel = () => !questions ? t('Continue') : step < steps.length - 1 ? 'Next' : 'Submit';
   // Questions may carry Markdown, images from this task's workspace, charts and HTML views.
   let checkout: Promise<string> | undefined;
   const richContext: RichContext = { image: async path => {
@@ -94,10 +95,10 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
       })) });
     } else if (request.kind === 'url') {
       const url = new URL(text(request.url));
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('This request does not contain a supported web address.');
-      fields.append(node('p', 'agent-input-message', text(request.message) || 'Complete the requested step in your browser, then continue.'));
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error(t('This request does not contain a supported web address.'));
+      fields.append(node('p', 'agent-input-message', text(request.message) || t('Complete the requested step in your browser, then continue.')));
       fields.append(node('p', 'agent-input-url', url.origin));
-      const open = node('button', 'ds-btn', 'Open in browser'); open.type = 'button';
+      const open = node('button', 'ds-btn', t('Open in browser')); open.type = 'button';
       open.title = url.href;
       open.addEventListener('click', async () => {
         open.disabled = true;
@@ -107,20 +108,20 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
       });
       fields.append(open);
       response = () => ({ action: 'accept', content: null });
-    } else throw new Error('This input format is not supported. Cancel to let the agent continue.');
+    } else throw new Error(t('This input format is not supported. Cancel to let the agent continue.'));
   } catch (cause) {
     steps.forEach(item => item.dispose()); steps = [];
     fields.replaceChildren(); submit.hidden = true; decline.hidden = true; hint.hidden = true; counter.hidden = true; progress.hidden = true;
     label.textContent = questions ? 'Question' : 'Input needed';
     fail(cause instanceof Error ? cause.message : String(cause));
-    response = () => { throw new Error('This input format is not supported.'); };
+    response = () => { throw new Error(t('This input format is not supported.')); };
   }
 
   async function send(value: AgentInputResponse): Promise<void> {
     if (disposed || pending) return;
     pending = true; fields.disabled = true;
     element.querySelectorAll<HTMLButtonElement>('.agent-input-head button,.agent-input-actions button').forEach(button => { button.disabled = true; });
-    error.hidden = true; submit.textContent = 'Sending…'; submit.setAttribute('aria-busy', 'true');
+    error.hidden = true; submit.textContent = t('Sending…'); submit.setAttribute('aria-busy', 'true');
     try {
       await call('respond_user_input', { sessionId, requestId, response: value, attended: true });
       if (!disposed) resolved();
@@ -182,7 +183,7 @@ export function createAgentInput(sessionId: string, requestId: string, data: unk
 
 type FieldReader = { name: string; read(): unknown };
 function renderSchema(host: HTMLElement, raw: unknown): FieldReader[] {
-  const unsupported = () => new Error('This integration asks for a form format that PandaCode cannot display yet. Cancel this request to continue.');
+  const unsupported = () => new Error(t('This integration asks for a form format that PandaCode cannot display yet. Cancel this request to continue.'));
   if (!object(raw) || raw.type !== 'object' || !object(raw.properties) || Object.keys(raw.properties).length > 30) throw unsupported();
   const topKeys = new Set(['type', 'properties', 'required', 'title', 'description', 'additionalProperties', '$schema', '$id']);
   if (Object.keys(raw).some(key => !topKeys.has(key))) throw unsupported();
@@ -194,7 +195,7 @@ function renderSchema(host: HTMLElement, raw: unknown): FieldReader[] {
     if (!['string', 'number', 'integer', 'boolean', 'array'].includes(text(schema.type))) throw unsupported();
     const isRequired = required.has(name), title = text(schema.title) || name;
     const field = node('label', 'agent-input-field');
-    field.append(node('span', '', title + (isRequired ? '' : ' (optional)')));
+    field.append(node('span', '', title + (isRequired ? '' : t(' (optional)'))));
     if (text(schema.description)) field.append(node('small', '', text(schema.description)));
     host.append(field);
     if (schema.type === 'array') {
@@ -209,14 +210,14 @@ function renderSchema(host: HTMLElement, raw: unknown): FieldReader[] {
       });
       return { name, read() {
         const value = choices.filter(input => input.checked).map(input => input.value);
-        if (typeof schema.minItems === 'number' && value.length < schema.minItems || typeof schema.maxItems === 'number' && value.length > schema.maxItems) throw new Error(`Choose the requested number of options for “${title}”.`);
+        if (typeof schema.minItems === 'number' && value.length < schema.minItems || typeof schema.maxItems === 'number' && value.length > schema.maxItems) throw new Error(t`Choose the requested number of options for “${title}”.`);
         return !isRequired && !value.length ? undefined : [...new Set(value)];
       } };
     }
     if (Array.isArray(schema.enum)) {
       if (!schema.enum.length || schema.enum.length > 50 || schema.enum.some(value => value === null || !['string', 'number', 'boolean'].includes(typeof value))) throw unsupported();
       const select = node('select'); select.required = isRequired; select.setAttribute('aria-label', title);
-      select.append(new Option('Choose…', ''));
+      select.append(new Option(t('Choose…'), ''));
       schema.enum.forEach((value, index) => select.append(new Option(Array.isArray(schema.enumNames) ? text(schema.enumNames[index]) || String(value) : String(value), String(index))));
       const defaultIndex = schema.enum.indexOf(schema.default); if (defaultIndex >= 0) select.value = String(defaultIndex);
       field.append(select);
@@ -249,7 +250,7 @@ function renderSchema(host: HTMLElement, raw: unknown): FieldReader[] {
 }
 
 function validate(value: unknown, schema: ObjectValue, title: string): unknown {
-  const invalid = () => { throw new Error(`Enter a valid value for “${title}”.`); };
+  const invalid = () => { throw new Error(t`Enter a valid value for “${title}”.`); };
   if (schema.type === 'string') {
     if (typeof value !== 'string') return invalid();
     if (typeof schema.minLength === 'number' && [...value].length < schema.minLength || typeof schema.maxLength === 'number' && [...value].length > schema.maxLength) return invalid();

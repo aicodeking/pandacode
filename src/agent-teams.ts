@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 /* Settings → Agents: the classic Team setup switch and named agent teams. A team is a name,
  * the models it may orchestrate and the one that leads; it appears in the model picker. */
 import './agent-teams.css';
@@ -18,18 +19,18 @@ export interface AgentTeamsOptions {
 
 export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): () => void {
   host.innerHTML = `<div class="settings-group agent-teams">
-    <div class="setting-row"><div><strong>Classic team setup</strong><small>Team opens Architect & workers.</small></div><input type="checkbox" class="settings-switch" aria-label="Classic team setup" ${classicTeamSetup() ? 'checked' : ''}></div>
-    <div class="setting-row"><div><strong>Agent teams</strong><small>Pick one in the model picker.</small></div><button type="button" class="secondary-button agent-team-new">${icon('plus')}New team</button></div>
-    <div class="setting-row"><div><strong>Lead guidance</strong><small>Added to the architect's built-in rules for every team.</small></div><button type="button" class="secondary-button agent-guidance-save">Save</button></div>
-    <div class="agent-guidance-row"><textarea class="agent-guidance" aria-label="Lead guidance" rows="3" spellcheck="false" placeholder="Leave empty for the built-in rules. For example: you only lead; never edit files yourself."></textarea></div>
+    <div class="setting-row"><div><strong>${t('Classic team setup')}</strong><small>${t('Team opens Architect & workers.')}</small></div><input type="checkbox" class="settings-switch" aria-label="${t('Classic team setup')}" ${classicTeamSetup() ? 'checked' : ''}></div>
+    <div class="setting-row"><div><strong>${t('Agent teams')}</strong><small>${t('Pick one in the model picker.')}</small></div><button type="button" class="secondary-button agent-team-new">${icon('plus')}${t('New team')}</button></div>
+    <div class="setting-row"><div><strong>${t('Lead guidance')}</strong><small>${t("Added to the architect's built-in rules for every team.")}</small></div><button type="button" class="secondary-button agent-guidance-save">${t('Save')}</button></div>
+    <div class="agent-guidance-row"><textarea class="agent-guidance" aria-label="${t('Lead guidance')}" rows="3" spellcheck="false" placeholder="${t('Leave empty for the built-in rules. For example: you only lead; never edit files yourself.')}"></textarea></div>
     <p class="agent-guidance-status" role="status" hidden></p>
-    <ul class="agent-team-list" aria-label="Agent teams"></ul>
-    <form class="agent-team-editor" aria-label="Agent team" hidden>
-      <label class="agent-team-field"><span>Team name</span><input type="text" maxlength="80" autocomplete="off" spellcheck="false" aria-label="Team name" placeholder="Reviewers"></label>
-      <input type="search" class="agent-team-filter" aria-label="Filter models" placeholder="Filter models…" autocomplete="off" spellcheck="false">
-      <div class="agent-team-models" role="group" aria-label="Team models"><p class="agent-team-loading" role="status">Loading models…</p></div>
-      <label class="agent-team-field" hidden><span>Lead effort</span><select class="agent-team-lead-effort" aria-label="Lead effort"></select></label>
-      <div class="agent-team-actions"><span class="agent-team-count" aria-live="polite"></span><button type="button" class="secondary-button agent-team-cancel">Cancel</button><button type="submit" class="primary-button">Save team</button></div>
+    <ul class="agent-team-list" aria-label="${t('Agent teams')}"></ul>
+    <form class="agent-team-editor" aria-label="${t('Agent team')}" hidden>
+      <label class="agent-team-field"><span>${t('Team name')}</span><input type="text" maxlength="80" autocomplete="off" spellcheck="false" aria-label="${t('Team name')}" placeholder="${t('Reviewers')}"></label>
+      <input type="search" class="agent-team-filter" aria-label="${t('Filter models')}" placeholder="${t('Filter models…')}" autocomplete="off" spellcheck="false">
+      <div class="agent-team-models" role="group" aria-label="${t('Team models')}"><p class="agent-team-loading" role="status">${t('Loading models…')}</p></div>
+      <label class="agent-team-field" hidden><span>${t('Lead effort')}</span><select class="agent-team-lead-effort" aria-label="${t('Lead effort')}"></select></label>
+      <div class="agent-team-actions"><span class="agent-team-count" aria-live="polite"></span><button type="button" class="secondary-button agent-team-cancel">${t('Cancel')}</button><button type="submit" class="primary-button">${t('Save team')}</button></div>
     </form>
     <p class="agent-team-error" role="alert" hidden></p>
   </div>`;
@@ -55,7 +56,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
   function renderList(): void {
     const teams = library ? namedTeams(library) : [];
     list.hidden = !teams.length;
-    list.innerHTML = teams.map(team => `<li class="agent-team-row" data-id="${escape(team.id)}"><span class="provider-small ${team.setup.architect.provider}">${providerLogo(team.setup.architect.provider)}</span><span class="agent-team-name"><strong>${escape(team.name)}</strong><small>${escape(teamDetail(team, harnessName))}</small></span><button type="button" class="secondary-button" data-team-edit aria-label="Edit ${escape(team.name)}">Edit</button><button type="button" class="icon-button" data-team-delete aria-label="Delete ${escape(team.name)}" title="Delete team">${icon('close')}</button></li>`).join('');
+    list.innerHTML = teams.map(team => `<li class="agent-team-row" data-id="${escape(team.id)}"><span class="provider-small ${team.setup.architect.provider}">${providerLogo(team.setup.architect.provider)}</span><span class="agent-team-name"><strong>${escape(team.name)}</strong><small>${escape(teamDetail(team, harnessName))}</small></span><button type="button" class="secondary-button" data-team-edit aria-label="${t`Edit ${escape(team.name)}`}">${t('Edit')}</button><button type="button" class="icon-button" data-team-delete aria-label="${t`Delete ${escape(team.name)}`}" title="${t('Delete team')}">${icon('close')}</button></li>`).join('');
   }
   async function refresh(): Promise<void> {
     try {
@@ -87,7 +88,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
   function updateLoading(): void {
     loading.hidden = [...groups.values()].some(group => !group.element.hidden);
     if (loading.hidden) return;
-    const message = pending ? 'Loading models…' : rows.size ? 'No matching models.' : 'No installed agents report models yet.';
+    const message = pending ? t('Loading models…') : rows.size ? t('No matching models.') : t('No installed agents report models yet.');
     if (loading.textContent !== message) loading.textContent = message;
   }
   function discoverModels(): void {
@@ -113,7 +114,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
   }
   function setEfforts(select: HTMLSelectElement, model: TeamModel | undefined, current: string): void {
     const efforts = model?.efforts ?? [];
-    const choices = [new Option('Default effort', ''), ...efforts.map(effort => new Option(effort.name, effort.id))];
+    const choices = [new Option(t('Default effort'), ''), ...efforts.map(effort => new Option(effort.name, effort.id))];
     if (current && !efforts.some(effort => effort.id === current)) choices.push(new Option(current, current));
     if (choices.length !== select.length || choices.some((option, index) => {
       const existing = select.options[index];
@@ -169,7 +170,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
     });
     const newRows = [...choices].filter(([key]) => !rows.has(key));
     const previousLast = group.element.lastElementChild!;
-    group.element.insertAdjacentHTML('beforeend', newRows.map(([key]) => `<div class="agent-team-model" data-key="${escape(key)}"><label><input type="checkbox" value="${escape(key)}"><span></span></label><label class="agent-team-lead"><input type="radio" name="agent-team-lead" value="${escape(key)}"><span>Lead</span></label></div>`).join(''));
+    group.element.insertAdjacentHTML('beforeend', newRows.map(([key]) => `<div class="agent-team-model" data-key="${escape(key)}"><label><input type="checkbox" value="${escape(key)}"><span></span></label><label class="agent-team-lead"><input type="radio" name="agent-team-lead" value="${escape(key)}"><span>${t('Lead')}</span></label></div>`).join(''));
     let element = previousLast.nextElementSibling as HTMLElement;
     for (const [key, model] of newRows) {
       const box = element.querySelector<HTMLInputElement>('input[type=checkbox]')!;
@@ -190,14 +191,14 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
       row.search = search;
       const text = row.box.nextElementSibling!;
       if (text.textContent !== model.name) text.textContent = model.name;
-      row.box.setAttribute('aria-label', `Include ${label}`);
-      row.radio.setAttribute('aria-label', `${label} leads`);
+      row.box.setAttribute('aria-label', t`Include ${label}`);
+      row.radio.setAttribute('aria-label', t`${label} leads`);
       if (row.model.efforts?.length) {
         if (!row.effort) {
           row.element.insertAdjacentHTML('beforeend', '<select class="agent-team-effort"></select>');
           row.effort = row.element.querySelector<HTMLSelectElement>('select')!;
         }
-        row.effort.setAttribute('aria-label', `Worker effort for ${label}`);
+        row.effort.setAttribute('aria-label', t`Worker effort for ${label}`);
         setEfforts(row.effort, row.model, current);
       }
     }
@@ -222,7 +223,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
     setEfforts(leadEffort, leadModel, lead === leadSelected ? leadEffort.value : '');
     leadSelected = lead;
     leadEffort.parentElement!.hidden = !leadModel?.efforts?.length;
-    count.textContent = included.length >= TEAM_MODELS_MAX ? TEAM_FULL : included.length ? `${included.length} model${included.length === 1 ? '' : 's'}` : 'Choose models';
+    count.textContent = included.length >= TEAM_MODELS_MAX ? TEAM_FULL : included.length ? (included.length === 1 ? t`1 model` : t`${included.length} models`) : t('Choose models');
   }
   function applyFilter(): void {
     const query = filterQuery();
@@ -259,8 +260,8 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
     const leadKey = models.querySelector<HTMLInputElement>('input[type=radio]:checked')?.value;
     const leadModel = included.find(model => modelKey(model) === leadKey);
     const lead = leadModel && { ...leadModel, reasoningEffort: leadEffort.value || null };
-    if (!teamName) { showError(new Error('Give this team a name.')); name.focus(); return; }
-    if (!included.length || !lead) { showError(new Error('Choose at least one model for this team.')); return; }
+    if (!teamName) { showError(new Error(t('Give this team a name.'))); name.focus(); return; }
+    if (!included.length || !lead) { showError(new Error(t('Choose at least one model for this team.'))); return; }
     const savingDraft = draft;
     busy = true; error.hidden = true;
     try {
@@ -308,7 +309,7 @@ export function mountAgentTeams(host: HTMLElement, options: AgentTeamsOptions): 
         library = await options.call<TeamLibrary>('architect_set_lead_guidance', { guidance: wanted || null });
         if (disposed) return;
         guidanceEdited = false; guidance.value = library.leadGuidance ?? '';
-        guidanceStatus.textContent = wanted ? 'Lead guidance saved. Every team follows it from its next turn.' : 'Lead guidance cleared. Teams use the built-in rules.';
+        guidanceStatus.textContent = wanted ? t('Lead guidance saved. Every team follows it from its next turn.') : t('Lead guidance cleared. Teams use the built-in rules.');
         guidanceStatus.hidden = false;
       } catch (cause) { if (!disposed) showError(cause); }
       finally { busy = false; if (!disposed) guidanceSave.disabled = false; }
