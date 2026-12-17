@@ -1745,6 +1745,7 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            allow_worker_model_override: true,
         };
         let args = json!({"assignments":[
             {"key":"v1","profileId":"auto","name":"Round two","prompt":"Continue the work.","files":[".pandacode/design/v1.html"],"designPhase":"variation"},
