@@ -1,6 +1,15 @@
 import { isImeKey } from './ime-key';
 import { BOOT_SEND_QUEUED, launchComposition, removeBootQueuedStatus, stageLaunchSendQueued, watchLaunchComposition } from './startup/launch-input';
 import { call, nativeDesktop } from './bridge';
+import { catalogLocale, languagePref, registerBackendCatalog, registerCatalog, resolvedLocale, setAvailableLocales, setActiveLocale, notifyNativeLanguage } from './i18n.ts';
+
+type Catalog = { default: Record<string, string>; backend?: Record<string, string> };
+
+// The active catalog loads before any view module, so module-level t() calls resolve in the right language.
+// Catalogs land one locale per PR, so src/locales/ is globbed rather than listed: each file there is its own
+// lazy chunk, and which files exist decides the languages the Settings picker offers.
+const catalogs = import.meta.glob<Catalog>('./locales/*.ts');
+setAvailableLocales(Object.keys(catalogs).flatMap(path => catalogLocale(path) ?? []));
 
 /** Injected only into the early macOS main window. Browser and other desktop boots use the HTML field directly. */
 const nativeBootWindow = nativeDesktop && (window as Window & { __pandacodeNativeBoot?: boolean }).__pandacodeNativeBoot === true;
@@ -244,11 +253,22 @@ function watchNativeBootPreferences(): void {
   }
 }
 
-if (view === 'launcher') {
-  void import('./overlay');
-} else if (view === 'tray') {
-  void import('./tray-popover');
-} else {
-  window.__bootHandoff = { pending: nativeHandoff, takeLaunchNewTask, syncNativeBootPreferences, watchNativeBootPreferences };
-  void import('./main');
-}
+void (async () => {
+  const locale = resolvedLocale(languagePref());
+  setActiveLocale(locale);
+  try {
+    const load = catalogs[`./locales/${locale}.ts`];
+    if (load) {
+      const module = await load();
+      registerCatalog(locale, module.default);
+      if (module.backend) registerBackendCatalog(locale, module.backend);
+    }
+  } catch { /* a missing catalog falls back to the source English strings */ }
+  notifyNativeLanguage(locale);
+  if (view === 'launcher') await import('./overlay');
+  else if (view === 'tray') await import('./tray-popover');
+  else {
+    window.__bootHandoff = { pending: nativeHandoff, takeLaunchNewTask, syncNativeBootPreferences, watchNativeBootPreferences };
+    await import('./main');
+  }
+})();
