@@ -108,7 +108,7 @@ export function createLazyGithub(
   const github = {
     connected: (projectId: string): boolean => githubFeature?.connected(projectId) ?? false,
     // Status, links and context are best effort, as before: a chunk that fails to load reads as not connected.
-    status: (projectId: string) => loadGithub().then(feature => feature.status(projectId), featureUnavailable('GitHub', null)),
+    status: (...args: Parameters<GithubFeature['status']>) => loadGithub().then(feature => feature.status(...args), featureUnavailable('GitHub', null)),
     refreshLinks: (projectId: string) => loadGithub().then(feature => feature.refreshLinks(projectId), featureUnavailable('GitHub', undefined)),
     mentionSearch: async (...args: Parameters<GithubFeature['mentionSearch']>) => (await loadGithub()).mentionSearch(...args),
     contextFor: (...args: Parameters<GithubFeature['contextFor']>) => loadGithub().then(feature => feature.contextFor(...args), featureUnavailable('GitHub', '')),
@@ -205,11 +205,11 @@ export function createLazyPullView(
   let pullFeature: PullFeature | undefined, pullShowTicket = 0;
   const loadPullView = lazyModule(() => import('./github-pull').then(({ createPullView }) => pullFeature ??= createPullView(options)));
   return {
-    show: (target: HTMLElement, task: Session): void => {
-      if (pullFeature) { pullFeature.show(target, task); return; }
+    show: (target: HTMLElement, task: Session, selection?: Parameters<PullFeature['show']>[2]): void => {
+      if (pullFeature) { pullFeature.show(target, task, selection); return; }
       // A later show or dispose (the inspector redrew) supersedes this one while the chunk loads.
       const ticket = ++pullShowTicket;
-      void loadPullView().then(view => { if (ticket === pullShowTicket && target.isConnected) view.show(target, task); }).catch(report);
+      void loadPullView().then(view => { if (ticket === pullShowTicket && target.isConnected) view.show(target, task, selection); }).catch(report);
     },
     dispose: (): void => { ++pullShowTicket; pullFeature?.dispose(); },
     forget: (sessionId: string): void => pullFeature?.forget(sessionId),

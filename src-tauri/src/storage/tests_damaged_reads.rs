@@ -317,7 +317,7 @@ fn unreadable_link_and_search_fields_leave_other_results_available() {
             .project_links(&task.project_id)
             .unwrap()
             .iter()
-            .map(|(_, l)| l.number)
+            .map(|(_, _repo, l)| l.number)
             .collect::<Vec<_>>(),
         [1, 2, 3]
     );
