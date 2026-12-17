@@ -440,6 +440,35 @@ fn a_released_runtime_keeps_its_last_known_name_and_hardware() {
 }
 
 #[test]
+fn a_thread_reconciles_removed_saved_runtimes_from_the_local_store() {
+    let mut old = record("ep-a", "T4", "STANDARD");
+    old.session_id = Some("s".into());
+    let mut fresh = record("ep-b", "L4", "STANDARD");
+    fresh.session_id = Some("s".into());
+    let tracker = Tracker::default();
+    sync_local(&tracker, "s", &records(&[old, fresh.clone()]), T0);
+    let before = tracker.merge("s", None, T0);
+    assert_eq!(states(&before), vec![("colab:ep-a".into(), "ready".into()), ("colab:ep-b".into(), "ready".into())]);
+    // The old runtime expired and left colab-sessions.json; the new one is saved.
+    sync_local(&tracker, "s", &records(&[fresh]), T0 + 10_000);
+    let list = tracker.merge("s", None, T0 + 10_000);
+    assert_eq!(states(&list), vec![("colab:ep-a".into(), "stopped".into()), ("colab:ep-b".into(), "ready".into())]);
+    assert_eq!(list[0].browser_url, None, "a stopped runtime keeps no stale browser link");
+    assert!(!shown(&list, "ep-a") && shown(&list, "ep-b"));
+}
+
+#[test]
+fn a_stale_open_click_uses_the_newest_live_runtime_in_the_thread() {
+    let stopped = ColabThreadRuntime { state: "stopped".into(), browser_url: None, ..ready_entry("ep-a", &info("old", "T4 GPU"), T0) };
+    let fresh = ready_entry("ep-b", &info("new", "L4 GPU"), T0 + 1_000);
+    let newer = ready_entry("ep-c", &info("newer", "L4 GPU"), T0 + 2_000);
+    assert_eq!(live_open_endpoint(&[stopped.clone(), fresh.clone(), newer.clone()], "ep-a").as_deref(), Some("ep-c"));
+    assert_eq!(live_open_endpoint(&[fresh.clone(), newer], "ep-b").as_deref(), Some("ep-b"), "a live requested runtime wins even when another is newer");
+    assert_eq!(live_open_endpoint(&[stopped], "ep-a"), None, "a stopped runtime with no live successor is not opened");
+    assert_eq!(live_open_endpoint(&[fresh], "ep-missing"), None, "an unknown endpoint never falls back to another runtime");
+}
+
+#[test]
 fn a_threads_saved_runtimes_return_after_a_restart() {
     let mut mine = record("ep", "T4", "STANDARD");
     mine.session_id = Some("s".into());

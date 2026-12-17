@@ -263,11 +263,20 @@ fn cloud_runtime(app: &tauri::AppHandle, session_id: &str, records: &Records, no
     from_cloud(&state, &info, now)
 }
 
+/// Reconciles the thread's tracked runtimes with the local `colab-sessions.json`, then adds
+/// the runtimes that file saves for the thread. The file is the local source of truth: a
+/// tracked runtime that vanished from it (expired or replaced outside PandaCode) reads as
+/// stopped instead of keeping a stale browser link.
+fn sync_local(tracker: &Tracker, session_id: &str, records: &Records, now: u64) {
+    tracker.reconcile(session_id, records, now);
+    tracker.adopt_saved(session_id, saved_for(records, session_id, now));
+}
+
 /// The thread's runtimes, from memory and local files only: never a network call.
 pub fn list_for_session(app: &tauri::AppHandle, session_id: &str) -> Vec<ColabThreadRuntime> {
     let now = now_ms();
     let records = local_records();
-    tracker().adopt_saved(session_id, saved_for(&records, session_id, now));
+    sync_local(tracker(), session_id, &records, now);
     let derived = cloud_runtime(app, session_id, &records, now);
     tracker().merge(session_id, derived, now)
 }
@@ -466,6 +475,19 @@ pub fn shows(app: &tauri::AppHandle, session_id: &str, endpoint: &str) -> bool {
 }
 fn shown(list: &[ColabThreadRuntime], endpoint: &str) -> bool {
     !endpoint.is_empty() && list.iter().any(|r| r.endpoint == endpoint && r.state != "stopped")
+}
+
+/// The runtime to open for a click on `requested` in `list`. A live requested runtime wins;
+/// when it has gone since the list was shown, the newest live runtime in the same thread is
+/// opened instead. None when the requested endpoint is not in the thread or no live runtime
+/// is left.
+pub fn live_open_endpoint(list: &[ColabThreadRuntime], requested: &str) -> Option<String> {
+    let runtime = list.iter().find(|r| r.endpoint == requested)?;
+    let live = |r: &ColabThreadRuntime| !r.endpoint.is_empty() && r.state != "stopped" && r.browser_url.is_some();
+    if live(runtime) {
+        return Some(runtime.endpoint.clone());
+    }
+    list.iter().filter(|r| live(r)).max_by_key(|r| r.started_at).map(|r| r.endpoint.clone())
 }
 
 /// A runtime was released (stopped or deleted), from anywhere: it leaves every thread, an
