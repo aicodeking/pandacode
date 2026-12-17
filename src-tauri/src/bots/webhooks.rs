@@ -372,12 +372,24 @@ fn deliver(app: &tauri::AppHandle<impl tauri::Runtime>, store: &Store, webhook: 
     if bot.paused { return Err("This bot is paused.".into()); }
     let channel = format!("webhook-{}", webhook.id);
     let (session, _) = super::thread_session(store, &bot, &channel, &channel, &format!("{} · {}", bot.name, webhook.title))?;
-    let turn = super::gateway::compose(app, store, &bot, &session, "schedule", "", &format!("{}\n\nEvent:\n{text}", webhook.prompt))?;
     super::log(store, &bot.id, "webhook", &webhook.title, json!({"webhookId": webhook.id, "sessionId": session}))?;
+    let message = format!("{}\n\nEvent:\n{text}", webhook.prompt);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = super::gateway::start_or_queue(&app, super::gateway::TurnRequest { bot: &bot, session_id: &session, text: turn, image_ids: None, sender_id: "webhook", force_queue: true, scheduled: false }).await {
-            super::note(&app, &bot.id, "error", &format!("Webhook could not start: {error}"), json!({"sessionId": session}));
+        // The caller holds the store lock while routing, so the brief is composed once this
+        // task runs and `compose` can take the lock itself.
+        let composed = {
+            let state = app.state::<AppState>();
+            super::gateway::compose(&app, &state.store, &bot, &session, "schedule", "", &message)
+        };
+        match composed {
+            Ok((turn, briefed)) => {
+                if let Err(error) = super::gateway::start_or_queue(&app, super::gateway::TurnRequest { bot: &bot, session_id: &session, text: turn, image_ids: None, sender_id: "webhook", force_queue: true, scheduled: false }).await {
+                    super::gateway::unbrief(&app, &session, briefed, bot.memory_version);
+                    super::note(&app, &bot.id, "error", &format!("Webhook could not start: {error}"), json!({"sessionId": session}));
+                }
+            }
+            Err(error) => super::note(&app, &bot.id, "error", &format!("Webhook could not start: {error}"), json!({"sessionId": session})),
         }
         let _ = app.emit("bots-changed", ());
         let _ = app.emit("sessions-changed", ());

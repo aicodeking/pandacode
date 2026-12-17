@@ -358,7 +358,7 @@ async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: 
 
 /// `compose` marks the brief seen before the turn starts. When the turn never starts (a refused
 /// launch or a full image limit) the brief was not delivered, so the next message carries it.
-fn unbrief(app: &tauri::AppHandle, session_id: &str, previous: i64, composed: i64) {
+pub(super) fn unbrief(app: &tauri::AppHandle, session_id: &str, previous: i64, composed: i64) {
     if let Ok(store) = app.state::<AppState>().store.lock() {
         let _ = restore_brief(&store, session_id, previous, composed);
     }
