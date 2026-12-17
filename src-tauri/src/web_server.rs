@@ -2199,6 +2199,8 @@ fn web_blocked_command(command: &str) -> bool {
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
     // Only caller-supplied Markdown/source. The bridge delivers raw replies as ArrayBuffer.
     "loom_compile_segment", "loom_compile_highlights",
+    "project_folders", "add_project_folder", "remove_project_folder", "set_primary_folder",
+    "workspace_folders", "worktree_paths", "linked_pulls",
     // PandaOS Connect: the same host-side relay pairing, server setup and SSH probes the desktop
     // Settings dialog runs; a signed-in tab can already start harness terminals on this host.
     "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",

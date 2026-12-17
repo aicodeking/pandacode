@@ -95,6 +95,8 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
     "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
     "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
+    "project_folders", "add_project_folder", "remove_project_folder", "set_primary_folder",
+    "workspace_folders", "worktree_paths", "linked_pulls",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
     "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
     "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
