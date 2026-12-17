@@ -466,7 +466,7 @@ fn authorize_design_discard_checks_nested_root_design_doc_for_full_bot_and_alias
     store
         .lock()
         .unwrap()
-        .update(&full.id, None, None, None, Some("ask".into()))
+        .update(&full.id, None, None, None, Some("ask".into()), None)
         .unwrap();
     assert!(authorize("nested/DESIGN.md", false, false).is_ok());
 

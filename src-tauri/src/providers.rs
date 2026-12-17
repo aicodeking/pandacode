@@ -131,6 +131,10 @@ const TOOL_INPUT_LIMIT: usize = 4096;
 const TOOL_OUTPUT_LIMIT: usize = 8192;
 const TOOL_CACHE_LIMIT: usize = 64;
 const PREVIEW_TRUNCATED: &str = "\n[Preview truncated]";
+/// Write-class tools answered by the per-task auto-approve-writes toggle in Standard and
+/// Accept edits modes. Reads, questions and Plan mode still ask; the allowlist is explicit
+/// so a `!plan_read_only` shortcut can never wave through reads of credential paths.
+const AUTO_WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "TodoWrite"];
 
 /// A frame buffer grown past 1 MiB by one large message gives the memory back once drained.
 fn should_shrink(len: usize, capacity: usize) -> bool {
@@ -251,6 +255,7 @@ pub struct RunConfig {
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub mode: String,
+    pub auto_writes: bool,
     pub cwd: PathBuf,
     pub resume_id: Option<String>,
     pub prompt: String,
@@ -3670,6 +3675,11 @@ impl Protocol {
                     // Full access skips approvals, so Codex still gets the accept it waits
                     // on (a permissions request grants the asked permissions for this turn).
                     step.write.push(codex_decision(&value, true));
+                } else if self.config.auto_writes && self.config.mode == "ask" && method != "item/permissions/requestApproval" {
+                    // The task's auto-approve-writes toggle accepts command and file-change
+                    // approvals in Standard mode itself; escalations and the Approve-for-me
+                    // reviewer (auto mode) still reach the user.
+                    step.write.push(json!({"id":value["id"],"result":{"decision":"accept"}}));
                 } else {
                     let label=if params["command"].is_string() { string(params,"command") } else if params["reason"].is_string() {string(params,"reason")} else {"Allow this agent action?".into()};
                     self.approval(value,label,&mut step);
@@ -3912,7 +3922,15 @@ impl Protocol {
                     return Ok(step);
                 }
                 // session/load can replay history before its response; UI already owns that history.
-                if self.phase==0{return Ok(step);}
+                // Keep replayed tool names cached without events: DeepSeek names its edits in the
+                // tool call's title, and the permission request that follows carries only a kind.
+                if self.phase==0{
+                    if matches!(string(update,"sessionUpdate").as_str(), "tool_call"|"tool_call_update") {
+                        let mut cached=Step::default();
+                        self.kimi_tool(update,&mut cached);
+                    }
+                    return Ok(step);
+                }
                 match string(update,"sessionUpdate").as_str() {
                     "agent_message_chunk"=>{
                         let content=&update["content"];
@@ -4418,6 +4436,10 @@ impl Protocol {
                         // Full access skips approvals, but an always-ask tool still asks
                         // even here: full access never creates a paid Colab runtime or
                         // touches connected cloud accounts unasked.
+                        step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
+                    } else if self.config.auto_writes && matches!(self.config.mode.as_str(), "ask" | "auto") && AUTO_WRITE_TOOLS.contains(&name.as_str()) {
+                        // The task's auto-approve-writes toggle answers write tools itself;
+                        // reads, questions and restricted modes fall through and keep asking.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else {
                         self.approval(
@@ -7238,6 +7260,7 @@ echo --include-hook-events
             model: "default".into(),
             reasoning_effort: None,
             mode: "ask".into(),
+            auto_writes: false,
             cwd: PathBuf::from("/tmp"),
             resume_id: None,
             prompt: "Explain this project".into(),
@@ -10547,6 +10570,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 model: model.clone(),
                 reasoning_effort: None,
                 mode: "ask".into(),
+                auto_writes: false,
                 cwd: root.clone(),
                 resume_id: resume.clone(),
                 prompt: prompt.into(),

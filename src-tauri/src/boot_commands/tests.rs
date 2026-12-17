@@ -44,7 +44,7 @@ async fn a_manual_sidebar_title_is_private_and_preserves_the_claude_warm_key() {
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let task = store.create_session(&project.id, "claude", "sonnet", "auto").unwrap();
         let warm = prewarm_config(&store, &task.id).unwrap().unwrap();
-        store.update(&task.id, Some(title.into()), None, None, None).unwrap();
+        store.update(&task.id, Some(title.into()), None, None, None, None).unwrap();
         (task, warm)
     };
     let (tx, _rx) = unbounded_channel();
@@ -622,7 +622,7 @@ fn the_boot_fallback_skips_archived_threads_and_removed_projects() {
     let (state, project_id) = test_state();
     let archived = task_with(&state, &project_id, 1);
     let kept = task_with(&state, &project_id, 1);
-    state.store.lock().unwrap().update(&archived.id, None, Some(true), None, None).unwrap();
+    state.store.lock().unwrap().update(&archived.id, None, Some(true), None, None, None).unwrap();
     let boot = bootstrap_in(&state, None, open_page_bounds(None, None)).unwrap();
     let sessions = boot.sessions;
     assert_eq!(boot_session(&sessions, &boot.projects, Some("gone")).map(|t| t.id.as_str()), Some(kept.id.as_str()));
