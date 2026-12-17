@@ -150,13 +150,15 @@ pub struct ScheduleInput {
 pub struct SchedulerSettings {
     pub agents_may_schedule: bool,
     pub ask_before_messaging_other_tasks: bool,
+    /// Lets a task's agent message, steer or start tasks in another registered project.
+    pub cross_project_folder_work: bool,
     pub paused: bool,
     pub agent_limit_per_task: i64,
 }
 
 impl Default for SchedulerSettings {
     fn default() -> Self {
-        Self { agents_may_schedule: true, ask_before_messaging_other_tasks: true, paused: false, agent_limit_per_task: 10 }
+        Self { agents_may_schedule: true, ask_before_messaging_other_tasks: true, cross_project_folder_work: false, paused: false, agent_limit_per_task: 10 }
     }
 }
 
