@@ -64,6 +64,7 @@ function functionSource(file, name) {
   assert.ok(found, `${name} exists in ${file}`);
   return stripTypeScriptTypes(found);
 }
+const i18nT = (s, ...values) => typeof s === 'string' ? s : s.reduce((acc, part, i) => acc + part + (i < values.length ? String(values[i]) : ''), '');
 function loadFunction(file, name, scope) {
   return new Function(...Object.keys(scope), `${functionSource(file, name)}; return ${name};`)(...Object.values(scope));
 }
@@ -627,7 +628,7 @@ test('transcript replacements transfer visibility and release the old thread fai
       chatTask: () => scenario.chat, projectWelcomeHtml: () => 'project welcome',
       sharedChannelThreadHtml: () => 'channel history', sidebarBots: [],
       finishingStreams, holdTranscript: () => false, transcriptHold: undefined,
-      notePaneSession: memory.notePaneSession, tagDesignOwner() {}, tagTranscriptRows() {},
+      notePaneSession: memory.notePaneSession, tagDesignOwner() {}, tagTranscriptRows() {}, t: i18nT, tBackend: s => s,
     });
     render();
     await Promise.resolve();
@@ -960,7 +961,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
     'clearRemoteCatalog', 'remoteCatalogs', 'remoteModelCatalogs', 'isRunning', 'runHides',
     'openLiveErrors', 'mirrorPrompts', 'wakeHolds', 'stepImageForced', 'lastErrorToasts',
     'transcriptVisible', 'afterTypingQuiet', 'typingRecently', 'typingQuietWait', 'formatDuration', 'workStart',
-    'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'Date',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'Date', 't',
     `let reusableMarkdown, navParked = false, workTimerParked = false, cancelWorkTimer, idleShed = false, cancelIdleWake;
      ${functionSource('main.ts', 'shedThreadCaches')}
      ${functionSource('main.ts', 'unparkNavigation')}
@@ -980,7 +981,7 @@ test('idle shed parks #navigation, parks background work timers, and sets data-i
     () => {}, new Map(), new Map(), id => state.streams.has(id), new Map(),
     new Map(), new Map(), new Map(), new Map(), new Map(),
     () => true, afterTypingQuiet, () => typing, () => 0, formatDuration, s => s.startedAt,
-    schedule(frames), id => frames.delete(id), schedule(timers), id => timers.delete(id), { now: () => now },
+    schedule(frames), id => frames.delete(id), schedule(timers), id => timers.delete(id), { now: () => now }, i18nT,
   );
 
   // Start the background timer before idle shed.
