@@ -451,9 +451,6 @@ fn parse_models(snapshot: &Value) -> Result<Vec<ModelInfo>, String> {
                 .as_u64()
                 .filter(|n| *n > 0 && *n <= 1_000_000_000),
             image_input: input["supportsImage"] == true,
-            max_output_tokens: entry["maxOutputTokens"]
-                .as_u64()
-                .filter(|n| *n > 0 && *n <= 1_000_000_000),
             disabled_reason,
         });
     }
