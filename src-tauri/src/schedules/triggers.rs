@@ -170,7 +170,7 @@ pub struct WebhookOutcome {
 pub(crate) enum WebhookDecision {
     Skip(String),
     Duplicate,
-    Fire(TaskSchedule),
+    Fire(Box<TaskSchedule>),
 }
 
 /// Maps the event against the schedule's trigger config, records `(schedule_id,
@@ -197,7 +197,7 @@ pub(crate) fn claim_webhook_run(store: &Store, schedule_id: &str, event_id: &str
     if claimed == 0 {
         return Ok(WebhookDecision::Duplicate);
     }
-    Ok(WebhookDecision::Fire(advance(store, &schedule, now, true)?))
+    Ok(WebhookDecision::Fire(Box::new(advance(store, &schedule, now, true)?)))
 }
 
 /// Runs one schedule for one external event: the same advance + deliver internals as
@@ -206,7 +206,7 @@ pub(crate) fn claim_webhook_run(store: &Store, schedule_id: &str, event_id: &str
 pub async fn schedule_webhook_run(app: tauri::AppHandle, state: State<'_, AppState>, schedule_id: String, event_id: String, event: TriggerEvent) -> Result<WebhookOutcome> {
     let schedule = {
         let store = super::lock(&state)?;
-        get(&*store, &schedule_id)?
+        get(&store, &schedule_id)?
     };
     if super::firing::console_only(&state, &schedule.session_id) {
         return Err("This thread's harness console is open; close it, then deliver the event again.".into());
