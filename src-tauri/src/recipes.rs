@@ -204,7 +204,10 @@ fn rank(status: &str) -> u8 {
 /// `/`) the harness offers in this task, from `list_slash_commands`. A step never silently
 /// takes a weaker path: a missing command is `blocked`, unless the step carries fallback text.
 pub fn dry_run(recipe: &Recipe, provider: &str, slash: &[String]) -> Result<Vec<StepReport>, String> {
-    if !HARNESSES.contains(&provider) {
+    // Custom ACP clients run recipes like any harness: slash steps resolve against the
+    // commands the task actually offers, and steering falls back (their ids are not in
+    // STEERING). The registry decides validity at run time, not here.
+    if !HARNESSES.contains(&provider) && !crate::acp_registry::is_custom(provider) {
         return Err("Unknown harness.".into());
     }
     validate(recipe)?;
@@ -415,5 +418,32 @@ mod tests {
             let reports = dry_run(&r, provider, &[]).unwrap();
             assert_eq!(reports[0].status, "fallback", "{provider} holds the message until the run ends");
         }
+    }
+
+    /// A custom ACP client runs recipes like any harness: slash steps resolve against
+    /// the commands its task actually offers, steering falls back (its id is not in
+    /// STEERING), and unknown non-custom providers are still refused.
+    #[test]
+    fn dry_run_accepts_custom_acp_clients() {
+        let r = recipe(vec![
+            step("prompt", Some("Look"), None, &[]),
+            step("slash", None, Some("/review main"), &[]),
+            step("slash", Some("Review the diff"), Some("/missing"), &[]),
+            step("slash", None, Some("/missing"), &[]),
+            step("check", Some("npm test"), None, &["steer"]),
+            step("prompt", Some("x"), None, &["slash:review"]),
+        ]);
+        let id = format!("{}{}", crate::acp_registry::PREFIX, uuid::Uuid::new_v4());
+        let slash = vec!["/review".to_string()];
+        let reports = dry_run(&r, &id, &slash).unwrap();
+        assert_eq!(
+            reports.iter().map(|s| s.status).collect::<Vec<_>>(),
+            ["supported", "supported", "fallback", "blocked", "fallback", "supported"],
+            "steer falls back on a custom client; a missing command without text blocks"
+        );
+        assert!(reports[3].reason.contains(&id), "reasons name the client by its provider id, never a product name");
+        // Any acp: id counts as a custom client here; the registry validates it at run time.
+        assert!(dry_run(&r, "acp:not-a-uuid", &slash).is_ok());
+        assert!(dry_run(&r, "nope", &slash).is_err(), "unknown non-custom harnesses are unchanged");
     }
 }
