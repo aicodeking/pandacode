@@ -180,6 +180,7 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
             provider: "local".into(),
             model: key,
             mode: "ask".into(),
+            auto_writes: false,
             cwd: dir.0.clone(),
             prompt: "Create the requested file.".into(),
             reasoning_effort: None,

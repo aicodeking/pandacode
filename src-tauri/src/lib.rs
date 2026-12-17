@@ -3780,7 +3780,7 @@ mod live_loom {
         };
         let archived = task("archivedpangolin");
         let completed = task("completedpangolin");
-        store.update(&archived, None, Some(true), None, None).unwrap();
+        store.update(&archived, None, Some(true), None, None, None).unwrap();
         store.set_task_stage(&completed, "completed").unwrap();
         for sid in [&archived, &completed] {
             let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
@@ -5261,29 +5261,27 @@ fn update_session_in(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
     session_id: &str,
-    title: Option<String>,
-    archived: Option<bool>,
-    model: Option<String>,
-    mode: Option<String>,
+    update: SessionUpdate,
 ) -> Result<()> {
-    let discard_warm = model.is_some() || mode.is_some() || archived == Some(true);
+    let SessionUpdate { title, archived, model, mode, auto_writes } = update;
     // Connect holds the read side through comment commits. Store checks the
     // live harness registry while the write side serializes console launches.
-    let need_gate = mode.is_some() || archived.is_some();
+    let need_gate = mode.is_some() || auto_writes.is_some() || archived.is_some();
     let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(agents, need_gate)?;
-    if (model.is_some() || mode.is_some()) && agents.contains_key(session_id) {
+    if (model.is_some() || mode.is_some() || auto_writes.is_some()) && agents.contains_key(session_id) {
         return Err("Stop the agent before changing its model or permissions.".into());
     }
-    if mode.is_some() {
+    if mode.is_some() || auto_writes.is_some() {
         refuse_worktree_op(session_id)?;
     }
     let _store_order = need_gate.then(|| {
         crate::task_mode_gate::lock_order::acquire(crate::task_mode_gate::lock_order::Rank::Store)
     });
+    let discard_warm = model.is_some() || mode.is_some() || auto_writes.is_some() || archived == Some(true);
     store
         .lock()
         .map_err(|e| e.to_string())?
-        .update(session_id, title, archived, model, mode)?;
+        .update(session_id, title, archived, model, mode, auto_writes)?;
     drop(_store_order);
     drop((agents, _mode_gate));
     if discard_warm {
@@ -5331,7 +5329,7 @@ fn create_pandaos_install_chat(
         transaction.execute("UPDATE projects SET name='Chat' WHERE id=?1", [&project.id]).map_err(|e| e.to_string())?;
         let task = store.create_session(&project.id, provider, model, "ask")?;
         if title.is_some() {
-            store.update(&task.id, title, None, None, None)?;
+            store.update(&task.id, title, None, None, None, None)?;
         }
         store.mark_pandaos_install_locked(&task.id, host, operation)?;
         let task = store.session(&task.id)?;
@@ -5344,6 +5342,51 @@ fn create_pandaos_install_chat(
     result
 }
 
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionUpdate {
+    title: Option<String>,
+    archived: Option<bool>,
+    model: Option<String>,
+    mode: Option<String>,
+    auto_writes: Option<bool>,
+}
+
+#[cfg(test)]
+mod session_update_tests {
+    use super::SessionUpdate;
+
+    #[test]
+    fn auto_writes_update_accepts_the_existing_flat_command_payload() {
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "title": "Title", "archived": false,
+            "model": "model", "mode": "review", "autoWrites": true,
+        })).unwrap();
+        assert_eq!(update, SessionUpdate {
+            title: Some("Title".into()), archived: Some(false),
+            model: Some("model".into()), mode: Some("review".into()),
+            auto_writes: Some(true),
+        });
+    }
+
+    #[test]
+    fn auto_writes_update_preserves_false_and_absent_fields() {
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "autoWrites": false,
+        })).unwrap();
+        assert_eq!(update, SessionUpdate {
+            auto_writes: Some(false), ..SessionUpdate::default()
+        });
+        let empty: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionId": "task-1", "autoWrites": null,
+        })).unwrap();
+        assert_eq!(empty, SessionUpdate::default());
+        assert!(serde_json::from_value::<SessionUpdate>(serde_json::json!({
+            "autoWrites": "false",
+        })).is_err());
+    }
+}
+
 /// `update_session` from the window (`attended: true`) or a tab (forced `false`): a Codex rename's
 /// app-server starts inside `tab_scoped`, isolated for a tab while computer use is on.
 #[tauri::command(rename = "update_session")]
@@ -5352,33 +5395,38 @@ async fn update_session_command(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-    title: Option<String>,
-    archived: Option<bool>,
-    model: Option<String>,
-    mode: Option<String>,
     attended: Option<bool>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<()> {
-    tab_scoped(attended, update_session(app, state, session_id, title, archived, model, mode)).await
+    // Read the options from the whole payload to keep the existing flat IPC
+    // contract (including autoWrites), rather than requiring a nested object.
+    let tauri::ipc::InvokeBody::Json(body) = request.body() else {
+        return Err("Expected JSON session update options.".into());
+    };
+    let update = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+    tab_scoped(attended, update_session_options(app, state, session_id, update)).await
 }
-pub(crate) async fn update_session(
+
+async fn update_session_options(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
-    title: Option<String>,
-    archived: Option<bool>,
-    model: Option<String>,
-    mode: Option<String>,
+    update: SessionUpdate,
 ) -> Result<()> {
-    pandaos::enforce_install_mode_lock(mode.as_deref(), || {
+    let SessionUpdate { title, archived, model, mode, auto_writes } = update;
+    pandaos::enforce_install_mode_lock(mode.as_deref(), auto_writes == Some(true), || {
         state.store.lock().map_err(|e| e.to_string())?.is_pandaos_install_locked(&session_id)
     })?;
     // A mirror's permissions are its host's; the local row follows below.
     if let Some(mode) = &mode {
         remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"mode": mode})).await?;
     }
+    if let Some(auto_writes) = auto_writes {
+        remote::route(&app, &state, &session_id, "task.configure", serde_json::json!({"autoWrites": auto_writes})).await?;
+    }
     if let Some(title) = title
         .as_deref()
-        .filter(|_| model.is_none() && mode.is_none() && archived.is_none())
+        .filter(|_| model.is_none() && mode.is_none() && archived.is_none() && auto_writes.is_none())
     {
         let task = state
             .store
@@ -5394,10 +5442,7 @@ pub(crate) async fn update_session(
         &state.store,
         &state.agents,
         &session_id,
-        title,
-        archived,
-        model,
-        mode,
+        SessionUpdate { title, archived, model, mode, auto_writes },
     )?;
     if restored {
         schedule_archive(&app, ArchiveJob::Forget(session_id.clone()));
@@ -6985,7 +7030,7 @@ const INSTALL_TARGET_CHANGED: &str = "PandaOS install approval declined: this ch
 
 fn check_pandaos_install_run(store: &Store, task: &Session) -> Result<()> {
     let locked = store.is_pandaos_install_locked(&task.id)?;
-    pandaos::enforce_install_mode_lock(Some(&task.mode), || Ok(locked))?;
+    pandaos::enforce_install_mode_lock(Some(&task.mode), task.auto_writes, || Ok(locked))?;
     pandaos::enforce_install_provider_lock(&task.provider, || Ok(locked))
 }
 
@@ -7354,6 +7399,7 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         model: session.model,
         reasoning_effort: session.reasoning_effort,
         mode: session.mode,
+        auto_writes: session.auto_writes,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -7774,6 +7820,7 @@ fn prepare_cloud_attach(
         model: session.model,
         reasoning_effort: session.reasoning_effort,
         mode: session.mode,
+        auto_writes: session.auto_writes,
         cwd,
         resume_id: session.resume_id,
         prompt: String::new(),
@@ -10320,10 +10367,7 @@ mod worktree_lock_tests {
                         &store,
                         &agents,
                         &sid,
-                        None,
-                        None,
-                        None,
-                        Some("full".into()),
+                        SessionUpdate { mode: Some("full".into()), ..SessionUpdate::default() },
                     )
                 }),
             );

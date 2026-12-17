@@ -242,7 +242,7 @@ mod tests {
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let task = store.create_session(&project.id, "claude", "default", "ask").unwrap();
         assert!(prewarm_config(&store, &task.id).unwrap().is_some());
-        store.update(&task.id, None, Some(true), None, None).unwrap();
+        store.update(&task.id, None, Some(true), None, None, None).unwrap();
         assert!(prewarm_config(&store, &task.id).unwrap().is_none());
     }
 
@@ -271,7 +271,7 @@ mod tests {
             shutdown: Default::default(),
         };
         providers::test_archive_discards_warm_spare(&task.id, || {
-            update_session_in(&state.store, &state.agents, &task.id, None, Some(true), None, None).unwrap();
+            update_session_in(&state.store, &state.agents, &task.id, SessionUpdate { archived: Some(true), ..SessionUpdate::default() }).unwrap();
             assert!(state.store.lock().unwrap().session(&task.id).unwrap().archived);
         }).await;
     }

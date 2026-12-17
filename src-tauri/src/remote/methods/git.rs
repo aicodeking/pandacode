@@ -2401,7 +2401,7 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .update(&full.id, None, None, None, Some("ask".into()))
+            .update(&full.id, None, None, None, Some("ask".into()), None)
             .unwrap();
         assert_eq!(discard_as(renamed, false, false).unwrap(), (1, 0));
         assert!(root.join(&design_doc).is_file());
@@ -2411,7 +2411,7 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .update(&full.id, None, None, None, Some("full".into()))
+            .update(&full.id, None, None, None, Some("full".into()), None)
             .unwrap();
         git(&["rm", "--", &design_doc]);
         git(&[
@@ -2555,7 +2555,7 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .update(&full.id, None, None, None, Some("ask".into()))
+            .update(&full.id, None, None, None, Some("ask".into()), None)
             .unwrap();
         assert_eq!(discard(renamed).unwrap(), (1, 0));
         assert!(root.join(comments).is_file());
