@@ -11,7 +11,7 @@ async function openCloudSettings(page: Page) {
   // The keyed providers sit in the "More cloud machines" fold, which opens by itself once one is connected.
   await expect(settings.getByRole('button', { name: 'Connect Daytona', exact: true }).or(settings.getByRole('button', { name: 'Disconnect Daytona', exact: true }))).toBeVisible();
   const fold = settings.locator('details.cloud-more');
-  if (!(await fold.evaluate(node => (node as HTMLDetailsElement).open))) await fold.locator('summary').click();
+  if (!(await fold.evaluate(node => (node as HTMLDetailsElement).open))) await fold.locator(':scope > summary').click();
   await expect(fold).toHaveAttribute('open', '');
   return settings;
 }
@@ -157,10 +157,10 @@ test('a connected cloud can inherit the harness environment, off by default', as
   const box = row.getByRole('checkbox', { name: 'Include provider environment variables' });
   await expect(box).not.toBeChecked();
   await box.check();
-  await expect(card.getByRole('status')).toContainText('include the saved environment variables');
+  await expect(card.locator('.cloud-row-status')).toContainText('include the saved environment variables');
   await expect(box).toBeChecked();
   await box.uncheck();
-  await expect(card.getByRole('status')).toContainText('Nothing from the provider environment is sent to this cloud');
+  await expect(card.locator('.cloud-row-status')).toContainText('Nothing from the provider environment is sent to this cloud');
   await expect(box).not.toBeChecked();
 
   // Deploy-only providers never offer the toggle: they cannot host agents.
@@ -191,6 +191,8 @@ test('InstaBox offers a machine image select once connected and saves the choice
   // The choice is kept natively, so a reopened Settings shows it.
   await settings.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
   settings = await openCloudSettings(page);
+  // Each provider card folds shut again when Settings reopens, so open InstaBox to read its saved image.
+  if (!await card.evaluate(node => (node as HTMLDetailsElement).open)) await card.locator(':scope > summary').click();
   await expect(settings.getByRole('combobox', { name: 'InstaBox machine image' })).toHaveValue('snapshot:sn_preview1');
 
   await settings.getByRole('button', { name: 'Disconnect InstaBox', exact: true }).click();

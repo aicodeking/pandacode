@@ -432,6 +432,8 @@ test('cloud sandboxes: reopened Settings picks up a running Google Colab sign-in
 test('cloud sandboxes: Colab shows the uv prerequisite and pinned CLI setup before sign-in', async ({ page }) => {
   await openCloud(page, '/?uv=missing');
   const colab = page.locator('[data-provider="colab"]');
+  // Provider cards fold shut until opened, and the uv hints sit inside the Colab card.
+  await colab.evaluate(node => { (node as HTMLDetailsElement).open = true; });
   await expect(colab.getByRole('button', { name: SIGN_IN })).toBeVisible();
   await expect(colab.getByText('brew install uv', { exact: true })).toBeVisible();
   await expect(colab.getByText('uv tool install google-colab-cli==0.8.0', { exact: true })).toBeVisible();
