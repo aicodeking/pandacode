@@ -106,14 +106,7 @@ impl ReleasedReader {
 }
 
 fn assert_release_reads(fixture: &TestDatabase, prompt_count: u64) {
-    // The cron/timezone migration bumps the schema and rebuilds task_schedules.
-    // The released reader must refuse it, but its historical SQL must still read
-    // the task data through a direct read-only connection.
-    let refusal = ReleasedReader::open_read_only(&fixture.path()).err().unwrap();
-    assert!(refusal.contains("differs from expected 37"), "{refusal}");
-    let reader = ReleasedReader {
-        db: Connection::open_with_flags(fixture.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
-    };
+    let reader = ReleasedReader::open_read_only(&fixture.path()).unwrap();
     assert_eq!(reader.prompt_activity(0).unwrap(), [(0, "codex".to_owned(), prompt_count)]);
     assert!(reader.prompt_activity(313).unwrap().is_empty());
 
@@ -126,7 +119,7 @@ fn assert_release_reads(fixture: &TestDatabase, prompt_count: u64) {
 }
 
 #[test]
-fn legacy_0_3_151_queries_and_reupgrade_preserve_all_data() {
+fn rollback_to_0_3_151_and_reupgrade_preserves_all_data() {
     let (fixture, db) = TestDatabase::v37();
     batch(&db, CORE_ROWS);
     let project_path = fixture.0.join("project");
@@ -145,7 +138,7 @@ fn legacy_0_3_151_queries_and_reupgrade_preserve_all_data() {
 
     let old = Connection::open(fixture.path()).unwrap();
     batch(&old, "PRAGMA foreign_keys=ON");
-    assert_eq!(version(&old), SCHEMA_VERSION, "legacy SQL does not change the migrated version");
+    assert_eq!(version(&old), 37, "v0.3.151 requires schema 37 for read-only lookups");
     install_legacy_team_status(&old);
     let saved_status = "SELECT status FROM architect_team_status WHERE session_id='lead'";
     assert_eq!(scalar::<String>(&old, saved_status), "idle");
@@ -745,7 +738,7 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
         } else {
             install_released_tracker_triggers(&old, &canonical_triggers, release);
         }
-        assert_eq!(version(&old), 38);
+        assert_eq!(version(&old), 37);
         // History append, tool/subagent upserts and the released team save.
         batch(&old, r#"
             INSERT INTO messages(session_id,role,content,created_at) VALUES('lead','user','Rollback prompt',3);
