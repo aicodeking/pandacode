@@ -130,11 +130,13 @@ fn database_install_lock_guards_reconfiguration_and_run_admission() {
         let task = store.create_session(&project, "claude", "default", "ask").unwrap();
         store.mark_pandaos_install_locked(&task.id, "", "install-usb").unwrap();
         for mode in ["auto", "full", "review"] {
-            assert_eq!(store.update(&task.id, None, None, None, Some(mode.into())).unwrap_err(), INSTALL_MODE_ERROR);
+            assert_eq!(store.update(&task.id, None, None, None, Some(mode.into()), None).unwrap_err(), INSTALL_MODE_ERROR);
         }
+        assert_eq!(store.update(&task.id, None, None, None, None, Some(true)).unwrap_err(), INSTALL_MODE_ERROR);
+        store.update(&task.id, None, None, None, None, Some(false)).unwrap();
         assert_eq!(store.configure(&task.id, "codex", "default", None).err().unwrap(), provider_error);
-        store.update(&task.id, Some("Install".into()), None, None, None).unwrap();
-        store.update(&task.id, None, None, None, Some("ask".into())).unwrap();
+        store.update(&task.id, Some("Install".into()), None, None, None, None).unwrap();
+        store.update(&task.id, None, None, None, Some("ask".into()), None).unwrap();
         store.configure(&task.id, "vibe", "default", None).unwrap();
         store.configure(&task.id, "glm", "default", None).unwrap();
         task.id
@@ -149,6 +151,8 @@ fn database_install_lock_guards_reconfiguration_and_run_admission() {
         ).unwrap();
         assert_eq!(run().err().unwrap(), error);
     }
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET provider='glm',auto_writes=1 WHERE id=?1", [&sid]).unwrap();
+    assert_eq!(run().err().unwrap(), INSTALL_MODE_ERROR);
     {
         let store = state.store.lock().unwrap();
         assert!(store.messages(&sid, None).unwrap().is_empty());

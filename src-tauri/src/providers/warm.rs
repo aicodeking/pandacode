@@ -268,7 +268,7 @@ fn key_with_disabled(
     json!({
         "namedConnection": connection,
         "provider": config.provider, "model": config.model, "effort": config.reasoning_effort,
-        "mode": config.mode, "cwd": external_path(&config.cwd), "resume": config.resume_id,
+        "mode": config.mode, "autoWrites": config.auto_writes, "cwd": external_path(&config.cwd), "resume": config.resume_id,
         "instructions": config.instructions, "tools": tools,
         // Claude's fast mode rides `--settings` on the command line.
         "serviceTier": config.codex_settings.as_ref().map(|settings| settings["serviceTier"].clone()),

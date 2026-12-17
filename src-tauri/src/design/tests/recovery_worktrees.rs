@@ -219,7 +219,7 @@ fn archived_and_plan_tasks_cannot_admit_agent_design_writes() {
         .create_session(&project.id, "codex", "m", "plan")
         .unwrap();
     store
-        .update(&archived.id, None, Some(true), None, None)
+        .update(&archived.id, None, Some(true), None, None, None)
         .unwrap();
     for (task, error) in [
         (
