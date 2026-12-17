@@ -274,35 +274,18 @@ fn reconcile_environment(settings: &mut Settings) {
     secret_environment.retain(|_, names| !names.is_empty());
 }
 
-/// The provider's effective environment: the global list unless the provider
-/// opted out, then the provider's own variables, plain and secret alike. A
-/// secret whose stored value is missing is skipped, so one broken secret never
-/// blocks a launch.
-fn effective_environment(settings: &Settings, provider: &str) -> Vec<(String, String)> {
-    let mut vars = BTreeMap::new();
-    if !settings.global_environment_disabled.iter().any(|id| id == provider) {
-        for (name, value) in &settings.global_environment {
-            vars.insert(name.to_owned(), value.to_owned());
-        }
-        for name in &settings.secret_global_environment {
-            if let Some(value) = crate::secret_store::get(SERVICE, &secret_account(None, name)) {
-                vars.insert(name.to_owned(), value);
-            }
-        }
-    }
-    if let Some(own) = settings.environment.get(provider) {
-        for (name, value) in own {
-            vars.insert(name.to_owned(), value.to_owned());
-        }
-    }
-    if let Some(names) = settings.secret_environment.get(provider) {
-        for name in names {
-            if let Some(value) = crate::secret_store::get(SERVICE, &secret_account(Some(provider), name)) {
-                vars.insert(name.to_owned(), value);
-            }
-        }
-    }
-    vars.into_iter().collect()
+/// Whether the provider's launches still include the shared global set.
+pub(crate) fn includes_global_environment(provider: &str) -> bool {
+    CONFIG
+        .get()
+        .and_then(|runtime| runtime.lock().ok())
+        .is_none_or(|runtime| {
+            !runtime
+                .settings
+                .global_environment_disabled
+                .iter()
+                .any(|id| id == provider)
+        })
 }
 
 
@@ -339,16 +322,75 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
 
 /// The provider's effective environment variables, in name order.
 pub fn environment(provider: &str) -> Vec<(String, String)> {
+    environment_with_global(provider, true)
+}
+
+/// The same, with the caller's decision on the shared global set: a team that
+/// opted out of it launches its harnesses with the provider's own variables only.
+pub(crate) fn environment_with_global(provider: &str, include_global: bool) -> Vec<(String, String)> {
     let Some(runtime) = CONFIG.get().and_then(|runtime| runtime.lock().ok()) else {
         return Vec::new();
     };
-    effective_environment(&runtime.settings, provider)
+    effective_environment_with(&runtime.settings, provider, include_global)
 }
 
 /// Applies the provider's saved environment to a command about to start its CLI.
 /// Provider sign-in and endpoint configuration is applied after this and wins.
 pub fn apply_environment(provider: &str, command: &mut impl crate::child_env::EnvTarget) {
-    apply_vars(&environment(provider), command);
+    apply_provider_environment(provider, true, command);
+}
+
+/// The same, with the caller's decision on the shared global set: a team that
+/// opted out of it starts its harnesses with the provider's own variables only.
+pub(crate) fn apply_provider_environment(
+    provider: &str,
+    include_global: bool,
+    command: &mut impl crate::child_env::EnvTarget,
+) {
+    let vars = CONFIG
+        .get()
+        .and_then(|runtime| runtime.lock().ok())
+        .map(|runtime| effective_environment_with(&runtime.settings, provider, include_global))
+        .unwrap_or_default();
+    apply_vars(&vars, command);
+}
+
+/// The team's own variables for a launch, applied after the provider's saved
+/// environment so a team value wins over a shared name.
+pub(crate) fn apply_team_environment(
+    vars: &BTreeMap<String, String>,
+    command: &mut impl crate::child_env::EnvTarget,
+) {
+    for (name, value) in vars {
+        command.set_var(std::ffi::OsStr::new(name.as_str()), std::ffi::OsStr::new(value.as_str()));
+    }
+}
+
+fn effective_environment_with(settings: &Settings, provider: &str, include_global: bool) -> Vec<(String, String)> {
+    let mut vars = BTreeMap::new();
+    if include_global && !settings.global_environment_disabled.iter().any(|id| id == provider) {
+        for (name, value) in &settings.global_environment {
+            vars.insert(name.to_owned(), value.to_owned());
+        }
+        for name in &settings.secret_global_environment {
+            if let Some(value) = crate::secret_store::get(SERVICE, &secret_account(None, name)) {
+                vars.insert(name.to_owned(), value);
+            }
+        }
+    }
+    if let Some(own) = settings.environment.get(provider) {
+        for (name, value) in own {
+            vars.insert(name.to_owned(), value.to_owned());
+        }
+    }
+    if let Some(names) = settings.secret_environment.get(provider) {
+        for name in names {
+            if let Some(value) = crate::secret_store::get(SERVICE, &secret_account(Some(provider), name)) {
+                vars.insert(name.to_owned(), value);
+            }
+        }
+    }
+    vars.into_iter().collect()
 }
 
 fn apply_vars(vars: &[(String, String)], command: &mut impl crate::child_env::EnvTarget) {
@@ -2082,6 +2124,59 @@ mod tests {
     }
 
     #[test]
+    fn the_team_environment_overrides_provider_variables_on_a_command() {
+        // Spawn order: the provider's saved variables are applied first, then the
+        // team's pre-merged environment, so a team variable wins over a shared name.
+        let provider = vec![("FOO".to_string(), "provider".to_string())];
+        let team = BTreeMap::from([
+            ("FOO".to_string(), "team".to_string()),
+            ("BAR".to_string(), "team".to_string()),
+        ]);
+        let mut command = tokio::process::Command::new("claude");
+        apply_vars(&provider, &mut command);
+        apply_team_environment(&team, &mut command);
+        let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("FOO")], Some(std::ffi::OsStr::new("team")));
+        assert_eq!(env[std::ffi::OsStr::new("BAR")], Some(std::ffi::OsStr::new("team")));
+    }
+
+    #[test]
+    fn the_include_global_flag_drops_the_shared_set_but_keeps_the_providers_own() {
+        let settings = Settings {
+            global_environment: BTreeMap::from([("GLOBAL_ONE".into(), "g".into())]),
+            environment: BTreeMap::from([(
+                "claude".into(),
+                BTreeMap::from([("OWN_ONE".into(), "o".into())]),
+            )]),
+            global_environment_disabled: Vec::new(),
+            ..Settings::default()
+        };
+        let with_global = effective_environment_with(&settings, "claude", true);
+        assert_eq!(
+            with_global,
+            vec![
+                ("GLOBAL_ONE".to_string(), "g".to_string()),
+                ("OWN_ONE".to_string(), "o".to_string()),
+            ]
+        );
+        // A team that opted out: the provider's own variables still launch.
+        let without = effective_environment_with(&settings, "claude", false);
+        assert_eq!(without, vec![("OWN_ONE".to_string(), "o".to_string())]);
+        // The provider card disabled global inheritance: the shared set drops
+        // regardless of the flag, and its own variables keep launching.
+        let mut settings = settings;
+        settings.global_environment_disabled = vec!["claude".into()];
+        assert_eq!(
+            effective_environment_with(&settings, "claude", true),
+            vec![("OWN_ONE".to_string(), "o".to_string())]
+        );
+        assert_eq!(
+            effective_environment_with(&settings, "claude", false),
+            vec![("OWN_ONE".to_string(), "o".to_string())]
+        );
+    }
+
+    #[test]
     fn configuration_lists_environment_names_but_never_values() {
         let (glm_key_saved, _) = credential_status(Ok(None));
         let configuration = Configuration {
@@ -2156,7 +2251,7 @@ mod tests {
         };
         // Global on for claude; the provider's own value overrides the shared name.
         assert_eq!(
-            effective_environment(&settings, "claude"),
+            effective_environment_with(&settings, "claude", true),
             [
                 (
                     "HTTPS_PROXY".to_string(),
@@ -2169,11 +2264,11 @@ mod tests {
             ]
         );
         // The opt-out leaves codex with nothing of its own.
-        assert_eq!(effective_environment(&settings, "codex"), Vec::new());
+        assert_eq!(effective_environment_with(&settings, "codex", true), Vec::new());
         // Different effective environments produce different warm-key fingerprints.
         assert_ne!(
-            serde_json::to_string(&effective_environment(&settings, "claude")).unwrap(),
-            serde_json::to_string(&effective_environment(&settings, "codex")).unwrap()
+            serde_json::to_string(&effective_environment_with(&settings, "claude", true)).unwrap(),
+            serde_json::to_string(&effective_environment_with(&settings, "codex", true)).unwrap()
         );
     }
 
@@ -2405,7 +2500,7 @@ mod tests {
             serde_json::json!([name])
         );
         assert_eq!(
-            effective_environment(&runtime.settings, "claude"),
+            effective_environment_with(&runtime.settings, "claude", true),
             [(name.clone(), "private-value".to_string())]
         );
         provider_settings_test_cleanup(&directory, &[&name]);
@@ -2478,7 +2573,7 @@ mod tests {
         // The stored value for `missing` was never written, as after a lost store.
         assert_eq!(crate::secret_store::get(SERVICE, &secret_account(Some("claude"), &missing)), None);
         assert_eq!(
-            effective_environment(&runtime.settings, "claude"),
+            effective_environment_with(&runtime.settings, "claude", true),
             [
                 ("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string()),
                 (present.clone(), "private-value".to_string()),

@@ -35,7 +35,7 @@ pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
     let _refresh = acp_catalog::refresh_lock("qwen", path).await;
     if let Some(models) = acp_catalog::get("qwen", path) { return Ok(models); }
     let discovery = acp_catalog::begin("qwen", path);
-    let mut command = super::provider_command("qwen", path)?;
+    let mut command = super::provider_command("qwen", path, true)?;
     command.arg("--acp");
     let (metadata, _) = acp::inspect(command, &std::env::temp_dir(), false).await?;
     acp_catalog::store(discovery, &metadata);

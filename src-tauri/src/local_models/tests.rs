@@ -124,6 +124,8 @@ pub(super) fn run_config(dir: &Temp, key: String) -> crate::providers::RunConfig
         codex_settings: None,
         images: Vec::new(),
         no_fresh_resume_fallback: false,
+        team_environment: Default::default(),
+        team_use_global_environment: true,
         install_lock: None,
         auto_retry: false,
     }

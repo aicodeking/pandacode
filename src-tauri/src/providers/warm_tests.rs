@@ -76,6 +76,23 @@ fn a_warm_agent_is_used_only_for_the_exact_launch_it_was_started_for() {
 }
 
 #[test]
+fn warm_key_distinguishes_team_environments() {
+    let base = crate::providers::tests::config("claude");
+    let tools = vec![json!({"type":"function","name":"pandacode_title"})];
+    let original = key(&base, &tools);
+    assert_eq!(original, key(&base.clone(), &tools));
+    let with_team = |vars: &[(&str, &str)]| RunConfig {
+        team_environment: vars.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect(),
+        ..base.clone()
+    };
+    // A warm process spawned with one team's environment is never adopted by a
+    // run with another team's environment; equal environments keep matching keys.
+    assert_ne!(key(&with_team(&[("TEAM_MODE", "review")]), &tools), original);
+    assert_ne!(key(&with_team(&[("TEAM_MODE", "review")]), &tools), key(&with_team(&[("TEAM_MODE", "ship")]), &tools));
+    assert_eq!(key(&with_team(&[("TEAM_MODE", "review")]), &tools), key(&with_team(&[("TEAM_MODE", "review")]), &tools));
+}
+
+#[test]
 fn toggling_colab_mcp_starts_the_next_turn_cold() {
     let config = crate::providers::tests::config("claude");
     let none = std::collections::BTreeSet::new();

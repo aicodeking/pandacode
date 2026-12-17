@@ -4,7 +4,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
@@ -278,6 +278,13 @@ pub struct RunConfig {
     /// (`retry_transient`): a plain user turn, not a team, goal, cloud or pooled one,
     /// which retry on their own.
     pub(crate) auto_retry: bool,
+    /// The team's pre-merged environment (its own values plus the shared global set
+    /// it did not opt out of), decided once at spawn prep. Applied after the
+    /// provider's saved variables, so a team value wins over a shared name.
+    pub team_environment: BTreeMap<String, String>,
+    /// Whether the launch still receives the shared global environment set: the
+    /// team's choice AND the provider card's, decided at spawn prep.
+    pub team_use_global_environment: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1137,10 +1144,15 @@ fn executable_with(
 
 /// Starts a provider CLI with the provider's saved environment variables applied.
 /// Everything else a launch adds (credentials, endpoints, a named connection)
-/// is applied later and wins.
-pub(crate) fn provider_command(provider: &str, path: &Path) -> Result<Command, String> {
+/// is applied later and wins. `include_global` drops the shared global set for a
+/// team that opted out of it.
+pub(crate) fn provider_command(
+    provider: &str,
+    path: &Path,
+    include_global: bool,
+) -> Result<Command, String> {
     let mut command = command(path)?;
-    crate::provider_settings::apply_environment(provider, &mut command);
+    crate::provider_settings::apply_provider_environment(provider, include_global, &mut command);
     if provider == "vibe" {
         vibe::configure(&mut command);
     }
@@ -1364,7 +1376,7 @@ fn warm_hook_events(delay: Duration) {
             std::thread::sleep(delay);
         }
         let Some(path) = executable("claude") else { return };
-        if let Ok(command) = provider_command("claude", &path) {
+        if let Ok(command) = provider_command("claude", &path, true) {
             // A dynamic wrapper's help depends on how the task launches it.
             let binary = claude_binary_path(command.as_std());
             let Some(stamp) = cli_versions::BinaryStamp::of(binary) else { return };
@@ -1964,7 +1976,7 @@ async fn opencode_v2_catalog_in(path: &Path, app_data: Option<&Path>) -> Result<
         );
         ZeroingString(format!("Basic {}", encoded.0))
     };
-    let mut command = provider_command("opencode", path)?;
+    let mut command = provider_command("opencode", path, true)?;
     // Explicitly override OPENCODE_PASSWORD after apply_environment so an inherited
     // or saved password cannot shadow the per-call secret.
     command
@@ -2405,7 +2417,7 @@ async fn read_claude_models(stdout: &mut (impl tokio::io::AsyncRead + Unpin)) ->
 }
 
 async fn claude_models(path: &Path) -> Result<Vec<ModelInfo>, String> {
-    let mut command = provider_command("claude", path)?;
+    let mut command = provider_command("claude", path, true)?;
     claude_auth::configure(&mut command, "claude");
     command
         .args([
@@ -2449,7 +2461,7 @@ async fn claude_models(path: &Path) -> Result<Vec<ModelInfo>, String> {
 }
 
 async fn codex_models(path: &Path) -> Result<Vec<ModelInfo>, String> {
-    let mut command = provider_command("codex", path)?;
+    let mut command = provider_command("codex", path, true)?;
     command
         .arg("app-server")
         .current_dir(std::env::temp_dir())
@@ -5102,6 +5114,46 @@ pub(crate) struct LocalRun {
     pub turn_message_id: i64,
 }
 
+/// Scrub team values before an event is persisted or emitted, or an error is logged.
+fn redact_team_text(text: &str, values: &[String]) -> String {
+    values.iter().fold(text.to_owned(), |text, value| text.replace(value, "[redacted]"))
+}
+
+fn redact_team_value(value: &mut Value, values: &[String]) {
+    match value {
+        Value::String(text) => *text = redact_team_text(text, values),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_team_value(item, values)),
+        Value::Object(items) => {
+            let old = std::mem::take(items);
+            for (name, mut value) in old {
+                redact_team_value(&mut value, values);
+                items.insert(redact_team_text(&name, values), value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_team_event(event: &mut AgentEvent, values: &[String]) {
+    event.text = redact_team_text(&event.text, values);
+    if let Some(data) = &mut event.data { redact_team_value(data, values); }
+    if let Some(tool) = &mut event.tool {
+        tool.input = redact_team_text(&tool.input, values);
+        tool.output = redact_team_text(&tool.output, values);
+        tool.name = redact_team_text(&tool.name, values);
+        if let Some(paths) = &mut tool.write_paths {
+            for path in paths { *path = redact_team_text(path, values); }
+        }
+    }
+}
+
+fn team_secret_values(config: &RunConfig) -> Vec<String> {
+    let mut values: Vec<_> = config.team_environment.values().filter(|v| !v.is_empty()).cloned().collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    values
+}
+
 /// `run_with_tools`, also setting `taken` once the run's loop takes a stop (`stop_taken`).
 pub(crate) async fn run_with_tools_reporting(
     config: RunConfig,
@@ -5112,6 +5164,14 @@ pub(crate) async fn run_with_tools_reporting(
     taken: Arc<std::sync::atomic::AtomicBool>,
     local: Option<LocalRun>,
 ) -> Result<(), String> {
+    let values = team_secret_values(&config);
+    let sink = if values.is_empty() { sink } else {
+        let values = values.clone();
+        Arc::new(move |mut event: AgentEvent| {
+            redact_team_event(&mut event, &values);
+            sink(event);
+        }) as Sink
+    };
     let session_id = config.session_id.clone();
     let announce = {
         let sink = sink.clone();
@@ -5158,6 +5218,7 @@ pub(crate) async fn run_with_tools_reporting(
         }))
         .await
     };
+    let result = result.map_err(|error| redact_team_text(&error, &values));
     if let Err(error) = &result {
         let mut event = identity.event("error", short(error), None);
         match failure::classify(&provider, error) {
@@ -5644,7 +5705,8 @@ async fn run_inner_with(
         })?;
     config.cwd = external_path(&config.cwd);
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
-    let mut command = provider_command(&config.provider, &path)?;
+    let mut command = provider_command(&config.provider, &path, config.team_use_global_environment)?;
+    crate::provider_settings::apply_team_environment(&config.team_environment, &mut command);
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
     let mut command = {
         let (config, disabled, agents) =
@@ -6506,7 +6568,7 @@ echo --include-hook-events
 "#).unwrap();
             let listed = super::privacy::FORCE.with(|force| {
                 let previous = force.replace(Some(true));
-                let mut command = super::provider_command("claude", path).unwrap();
+                let mut command = super::provider_command("claude", path, true).unwrap();
                 command.env("DISABLE_TELEMETRY", "0");
                 command.env("PANDACODE_TEST_PROBE_ENV", "configured");
                 let listed = super::claude_lists_hook_events(&command);
@@ -6528,7 +6590,7 @@ echo --include-hook-events
             let shim = shims.join("claude");
             std::fs::write(&shim, "#!/bin/sh\nexec ./claude \"$@\"\n").unwrap();
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut command = super::provider_command("claude", &shim).unwrap();
+            let mut command = super::provider_command("claude", &shim, true).unwrap();
             command.current_dir(workspace);
             std::fs::write(target, "#!/bin/sh\necho 'old help'\n").unwrap();
             assert!(!super::claude_lists_hook_events(&command));
@@ -6550,7 +6612,7 @@ echo --include-hook-events
                 std::fs::create_dir(workspace).unwrap();
                 std::fs::write(workspace.join("help"), help).unwrap();
             }
-            let mut command = super::provider_command("claude", &wrapper).unwrap();
+            let mut command = super::provider_command("claude", &wrapper, true).unwrap();
             command.current_dir(&first);
             assert!(super::claude_lists_hook_events(&command));
             command.current_dir(&second);
@@ -6634,7 +6696,7 @@ echo --include-hook-events
             let stamp = super::cli_versions::BinaryStamp::of(&claude).unwrap();
             assert!(!stamp.shim(), "resolved node_modules cli.js must not be treated as a shim");
 
-            let command = super::provider_command("claude", &claude).unwrap();
+            let command = super::provider_command("claude", &claude, true).unwrap();
             assert!(super::claude_lists_hook_events(&command));
             assert!(super::claude_lists_hook_events(&command));
             assert!(super::claude_lists_hook_events_with_stamp(&command, Some(&stamp)));
@@ -6672,7 +6734,7 @@ echo --include-hook-events
             super::setup_cli(&dir).unwrap();
             assert!(!log.exists(), "cold-start setup_cli must not spawn claude --help immediately");
 
-            let mut command = super::provider_command("claude", &claude).unwrap();
+            let mut command = super::provider_command("claude", &claude, true).unwrap();
             let mut run = config("claude");
             run.cwd = dir.clone();
             super::configure_claude_hook_events(&mut command, &run);
@@ -7122,6 +7184,21 @@ echo --include-hook-events
     use super::*;
 
     #[test]
+    fn team_values_are_scrubbed_from_output_nested_events_and_errors() {
+        let mut config = config("claude");
+        config.team_environment.insert("TOKEN".into(), "private-token-value".into());
+        config.team_environment.insert("EMPTY".into(), String::new());
+        let values = team_secret_values(&config);
+        let mut event = Protocol::new(config).event("tool", "private-token-value", Some(&json!({"nested":[{"private-token-value":"private-token-value"}]})));
+        event.tool = Some(ToolActivity { id: "tool-id".into(), name: "shell".into(), status: "done".into(), input: "echo private-token-value".into(), output: "private-token-value".into(), write_paths: None });
+        redact_team_event(&mut event, &values);
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(!text.contains("private-token-value"));
+        assert!(text.contains("[redacted]"));
+        assert_eq!(redact_team_text("failed: private-token-value", &values), "failed: [redacted]");
+    }
+
+    #[test]
     fn github_copilot_is_discovered_with_its_direct_cli_executable_and_no_effort_override() {
         assert!(PROVIDERS.contains(&("github-copilot", "GitHub Copilot CLI")));
         assert_eq!(executable_name("github-copilot"), "copilot");
@@ -7249,6 +7326,8 @@ echo --include-hook-events
             no_fresh_resume_fallback: false,
             install_lock: None,
             auto_retry: false,
+            team_environment: BTreeMap::new(),
+            team_use_global_environment: true,
         }
     }
 
@@ -10558,6 +10637,8 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 no_fresh_resume_fallback: false,
                 install_lock: None,
                 auto_retry: false,
+                team_environment: Default::default(),
+                team_use_global_environment: true,
             };
             let mut task = tokio::spawn(run(cfg, sink, receiver));
             let outcome = match tokio::time::timeout(Duration::from_secs(90), &mut task).await {
