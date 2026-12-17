@@ -185,7 +185,7 @@ impl Run for Open {
                 Target::Task(session_id) => Some(session_id.clone()),
                 Target::Project(_) => None,
             };
-            let terminal_id = crate::start_terminal(ctx.app.clone(), ctx.state(), project_id, session_id.clone(), self.cols, self.rows).await?;
+            let terminal_id = crate::start_terminal(ctx.app.clone(), ctx.state(), project_id, session_id.clone(), None, self.cols, self.rows).await?;
             slot.started = Some(terminal_id.clone());
             drop(slot);
             if let Some(session_id) = &session_id {
