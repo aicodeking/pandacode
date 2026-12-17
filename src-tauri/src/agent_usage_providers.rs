@@ -112,20 +112,20 @@ pub(crate) async fn credential_bytes(path: &Path) -> Result<Option<Vec<u8>>, ()>
 /// The key the GLM quota and reset reads may use, resolved once for both: a
 /// failed background read cannot establish which key the harness uses, so
 /// only a successful, empty store lookup falls back to the environment.
-async fn glm_api_key() -> Result<String, Usage> {
+async fn glm_api_key() -> Result<String, Box<Usage>> {
     let saved = tokio::task::spawn_blocking(crate::provider_settings::glm_key_for_usage).await;
     let saved = saved.ok().and_then(Result::ok).ok_or(());
     match saved_key_or_environment(saved, env_key("ZAI_API_KEY")) {
         Ok(Some(key)) => Ok(key),
-        Ok(None) => Err(Usage::empty("glm", "signedOut", "Add your Z.AI Coding Plan key in Settings → Agents to read its limits.")),
-        Err(()) => Err(Usage::empty("glm", "unavailable", "The configured GLM account could not be verified without opening secure storage. View its limits in the Z.AI dashboard.")),
+        Ok(None) => Err(Box::new(Usage::empty("glm", "signedOut", "Add your Z.AI Coding Plan key in Settings → Agents to read its limits."))),
+        Err(()) => Err(Box::new(Usage::empty("glm", "unavailable", "The configured GLM account could not be verified without opening secure storage. View its limits in the Z.AI dashboard."))),
     }
 }
 
 async fn fetch_glm() -> Usage {
     let api_key = match glm_api_key().await {
         Ok(api_key) => api_key,
-        Err(usage) => return usage,
+        Err(usage) => return *usage,
     };
     let client = match http_client() {
         Ok(client) => client,
