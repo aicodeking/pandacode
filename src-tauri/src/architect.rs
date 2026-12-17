@@ -1982,6 +1982,12 @@ pub(crate) async fn set_council_team(
 }
 /// Accepts this cycle's Council scores: the lead may finish now, and Council stays on.
 #[tauri::command]
+pub async fn architect_council_accept(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    attended: Option<bool>,
+) -> Result<serde_json::Value> {
     // Accepting wakes the lead to finish: a tab's or a phone's (`attended: false`) wake is unattended.
     crate::turn_origin::resume_team(&session_id, attended);
     Ok(redact_team(&council_accept_team(app, state, session_id).await?))

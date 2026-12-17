@@ -1385,7 +1385,7 @@ fn warm_hook_events(delay: Duration) {
             std::thread::sleep(delay);
         }
         let Some(path) = executable("claude") else { return };
-        if let Ok(command) = provider_command("claude", &path) {
+        if let Ok(command) = provider_command("claude", &path, true) {
             // A dynamic wrapper's help depends on how the task launches it.
             let binary = claude_binary_path(command.as_std());
             let Some(stamp) = cli_versions::BinaryStamp::of(binary) else { return };
@@ -6651,7 +6651,7 @@ echo --include-hook-events
 "#).unwrap();
             let listed = super::privacy::FORCE.with(|force| {
                 let previous = force.replace(Some(true));
-                let mut command = super::provider_command("claude", path).unwrap();
+                let mut command = super::provider_command("claude", path, true).unwrap();
                 command.env("DISABLE_TELEMETRY", "0");
                 command.env("PANDACODE_TEST_PROBE_ENV", "configured");
                 let listed = super::claude_lists_hook_events(&command);
@@ -6673,7 +6673,7 @@ echo --include-hook-events
             let shim = shims.join("claude");
             std::fs::write(&shim, "#!/bin/sh\nexec ./claude \"$@\"\n").unwrap();
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut command = super::provider_command("claude", &shim).unwrap();
+            let mut command = super::provider_command("claude", &shim, true).unwrap();
             command.current_dir(workspace);
             std::fs::write(target, "#!/bin/sh\necho 'old help'\n").unwrap();
             assert!(!super::claude_lists_hook_events(&command));
@@ -6695,7 +6695,7 @@ echo --include-hook-events
                 std::fs::create_dir(workspace).unwrap();
                 std::fs::write(workspace.join("help"), help).unwrap();
             }
-            let mut command = super::provider_command("claude", &wrapper).unwrap();
+            let mut command = super::provider_command("claude", &wrapper, true).unwrap();
             command.current_dir(&first);
             assert!(super::claude_lists_hook_events(&command));
             command.current_dir(&second);
@@ -6779,7 +6779,7 @@ echo --include-hook-events
             let stamp = super::cli_versions::BinaryStamp::of(&claude).unwrap();
             assert!(!stamp.shim(), "resolved node_modules cli.js must not be treated as a shim");
 
-            let command = super::provider_command("claude", &claude).unwrap();
+            let command = super::provider_command("claude", &claude, true).unwrap();
             assert!(super::claude_lists_hook_events(&command));
             assert!(super::claude_lists_hook_events(&command));
             assert!(super::claude_lists_hook_events_with_stamp(&command, Some(&stamp)));
@@ -6817,7 +6817,7 @@ echo --include-hook-events
             super::setup_cli(&dir).unwrap();
             assert!(!log.exists(), "cold-start setup_cli must not spawn claude --help immediately");
 
-            let mut command = super::provider_command("claude", &claude).unwrap();
+            let mut command = super::provider_command("claude", &claude, true).unwrap();
             let mut run = config("claude");
             run.cwd = dir.clone();
             super::configure_claude_hook_events(&mut command, &run);

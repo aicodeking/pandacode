@@ -3474,7 +3474,7 @@ mod tests {
                 let body = &chunk[..chunk.find("\n}\n").unwrap_or(chunk.len())];
                 // `architect_get` is a read: its wake only resumes work an active team already has due, and a
                 // tab's makes the team unattended first (`architect_get_wakes_a_team_unattended_for_a_tab`).
-                if ["wake(", "::accept(", "lift_turn("].iter().any(|call| body.contains(call)) && web_allowed_command(&name) && name != "architect_get" {
+                if ["wake(", "::accept(", "lift_turn(", "set_council_team(", "council_accept_team("].iter().any(|call| body.contains(call)) && web_allowed_command(&name) && name != "architect_get" {
                     found.push((name, body.to_owned()));
                 }
             }

@@ -46,7 +46,7 @@ impl Host for AppHost {
 
     fn command(&self, provider: &'static str) -> Result<tokio::process::Command> {
         let path = crate::providers::executable(provider).ok_or_else(|| not_installed(name_of(provider)))?;
-        let mut command = crate::providers::provider_command(provider, &path)?;
+        let mut command = crate::providers::provider_command(provider, &path, true)?;
         command.args(login_args(provider));
         quiet_browser(&mut command);
         die_with_parent(&mut command);
