@@ -21,12 +21,13 @@ test('the idle automatic updater sleeps between release checks', async t => {
     './bridge': 'export const nativeDesktop = true, preview = false, call = async () => false;',
     './about-settings': 'export const PROJECT_LINKS = {};',
     '@tauri-apps/plugin-updater': 'export const check = async () => null;',
+    './i18n.ts': 'export const t = (s, ...v) => typeof s === "string" ? s : s.reduce((a, p, i) => a + p + (i < v.length ? String(v[i]) : ""), ""); export const tBackend = s => s;',
   };
   const hooks = registerHooks({
     resolve(name, context, next) {
       if (context.parentURL?.endsWith('/src/app-updates.ts')) {
         if (Object.hasOwn(stubs, name)) return { url: `data:text/javascript,${encodeURIComponent(stubs[name])}`, shortCircuit: true };
-        if (name.startsWith('./')) return next(`${name}.ts`, context);
+        if (name.startsWith('./')) return next(name.endsWith('.ts') ? name : `${name}.ts`, context);
       }
       return next(name, context);
     },

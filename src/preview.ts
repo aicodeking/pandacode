@@ -2309,6 +2309,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (args.enabled && !(s.limitedAt && s.limitedUntil)) throw new Error('This task has no usage limit with a known reset time.');
       s.resumeAtReset = Boolean(args.enabled) && Boolean(s.limitedAt); result = s; break;
     }
+    case 'set_ui_language': result = null; break;
     case 'tray_seen': result = null; break;
     // Startup and first-word hints for the native side (pre-warming Claude, batching off-screen threads): no-ops here,
     // recorded so tests can see them.

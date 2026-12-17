@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 /** The queue above the composer: follow-ups typed while an agent works, delivered in order. */
 import { escape, icon } from './dom';
 
@@ -15,10 +16,10 @@ export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image'
 
 export type HoldReason = 'restart' | 'failed' | 'stopped' | 'limited' | 'reset';
 export const HOLD_LABEL: Record<HoldReason, string> = {
-  restart: 'Paused after restart',
-  failed: 'Paused after the run failed',
-  stopped: 'Paused after you stopped the run',
-  limited: 'Paused until the usage limit resets',
+  restart: t('Paused after restart'),
+  failed: t('Paused after the run failed'),
+  stopped: t('Paused after you stopped the run'),
+  limited: t('Paused until the usage limit resets'),
   reset: 'The usage limit has reset',
 };
 
@@ -42,34 +43,34 @@ const SPINNER = '<span class="support-spinner" aria-hidden="true"></span>';
 
 function attachmentLabel(entry: QueuedMessage): string {
   const count = entry.attachments.length;
-  return count ? `<span class="queue-attachments" title="${count} ${count === 1 ? 'attachment' : 'attachments'}">${icon('attach')}${count}</span>` : '';
+  return count ? `<span class="queue-attachments" title="${count} ${count === 1 ? t('attachment') : t('attachments')}">${icon('attach')}${count}</span>` : '';
 }
 
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
   if (entry.id === view.editingId) {
-    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">${escape(entry.text)}</textarea>
-      <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
+    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">${t('Editing')}</span><span class="queue-edit-notice" role="note">${t('You are editing a queued message. Save or cancel the edit to let it run.')}</span></div><textarea class="queue-edit" aria-label="${t('Edit queued message')}" rows="2">${escape(entry.text)}</textarea>
+      <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">${t('Cancel edit')}</button><button type="button" class="primary-button" data-action="queue-save">${t('Save')}</button></div></li>`;
   }
   const preview = escape(entry.text.slice(0, 60));
   if (view.steering.has(entry.id)) {
     return `<li class="queue-row steering" data-queue-id="${escape(entry.id)}" aria-busy="true"><span class="queue-index" aria-hidden="true">${icon('spark')}</span>
-    <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span><span class="queue-status" role="status">${SPINNER}Steering…</span></li>`;
+    <span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || t('(attachments only)'))}</span><span class="queue-status" role="status">${SPINNER}${t('Steering…')}</span></li>`;
   }
-  const steer = view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="Steer message" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
-  const sendNow = view.sendable && !view.busy ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
+  const steer = view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${t('Steer message')}" aria-label="${t`Steer now: ${preview}`}">${icon('spark')}<span>${t('Steer')}</span></button>` : '';
+  const sendNow = view.sendable && !view.busy ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? t('Send this now') : view.steerable && !entry.attachments.length ? t('Send into the running turn') : t('Stop the run and send this next')}" aria-label="${t`Send now: ${preview}`}">${icon('forward')}<span>${t('Send now')}</span></button>` : '';
   const failure = view.notSteered?.get(entry.id);
   const movable = !view.busy && view.entries.length > 1;
   const reorder = movable ? 'Drag to reorder, or press Alt with an arrow key.' : '';
-  const description = failure === undefined ? reorder : `Not steered. ${failure} ${reorder}`.trim();
-  const feedback = failure === undefined ? '' : `<span class="queue-feedback"><span class="queue-badge warn" title="${escape(failure)}" tabindex="0" aria-description="${escape(failure)}">${icon('alert')}Not steered</span><span class="queue-reason">${escape(failure)}</span></span>`;
-  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="Queued message ${index + 1}: ${preview}"${description ? ` aria-description="${escape(description)}"` : ''}${movable ? ' aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
-    <span class="queue-content"><span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || '(attachments only)')}</span>${attachmentLabel(entry)}${feedback}</span>
-    <span class="queue-actions">${steer}${sendNow}<button type="button" class="icon-button" data-action="queue-edit" aria-label="Edit queued message ${index + 1}" title="Edit message" ${view.busy ? 'disabled' : ''}>${icon('edit')}</button><button type="button" class="icon-button" data-action="queue-remove" aria-label="Remove queued message ${index + 1}" title="Delete message" data-held="${view.hold ? '1' : ''}" ${view.busy ? 'disabled' : ''}>${icon('trash')}</button></span></li>`;
+  const description = failure === undefined ? reorder : `${t("Not steered")}. ${failure} ${reorder}`.trim();
+  const feedback = failure === undefined ? '' : `<span class="queue-feedback"><span class="queue-badge warn" title="${escape(failure)}" tabindex="0" aria-description="${escape(failure)}">${icon('alert')}${t("Not steered")}</span><span class="queue-reason">${escape(failure)}</span></span>`;
+  return `<li class="queue-row" data-queue-id="${escape(entry.id)}" draggable="${movable ? 'true' : 'false'}" tabindex="0" aria-label="${t`Queued message ${index + 1}: ${preview}`}"${description ? ` aria-description="${escape(description)}"` : ''}${movable ? ' aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}><span class="queue-index" aria-hidden="true">${icon('spark')}${movable ? icon('grip', 'queue-grip') : ''}</span>
+    <span class="queue-content"><span class="queue-text" title="${escape(entry.text)}">${escape(entry.text.split('\n')[0] || t('(attachments only)'))}</span>${attachmentLabel(entry)}${feedback}</span>
+    <span class="queue-actions">${steer}${sendNow}<button type="button" class="icon-button" data-action="queue-edit" aria-label="${t`Edit queued message ${index + 1}`}" title="${t("Edit message")}" ${view.busy ? t('disabled') : ''}>${icon('edit')}</button><button type="button" class="icon-button" data-action="queue-remove" aria-label="${t`Remove queued message ${index + 1}`}" title="${t("Delete message")}" data-held="${view.hold ? '1' : ''}" ${view.busy ? t('disabled') : ''}>${icon('trash')}</button></span></li>`;
 }
 
 /** The running queue's status markup; main.ts patches it in place with the same markup when the agent's name lands. */
 export function waitingStatus(agentName?: string): string {
-  return agentName ? `Waiting<span class="queue-agent"> – ${escape(agentName)} is working</span>` : 'Sends when the agent finishes';
+  return agentName ? `Waiting<span class="queue-agent"> – ${escape(agentName)} is working</span>` : t('Sends when the agent finishes');
 }
 
 /** Markup for the queue panel, or an empty string when nothing is queued. */
@@ -77,10 +78,10 @@ export function queuePanel(view: QueueView): string {
   if (!view.entries.length) return '';
   const count = view.entries.length;
   // A limit is resolved from its banner (Continue now or Resume at reset), so the queue offers no Resume then.
-  const resume = view.hold === 'limited' ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
+  const resume = view.hold === 'limited' ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? t('Resume after this run') : t('Resume')}</button>`;
   const status = view.hold ? `<span class="queue-hold">${HOLD_LABEL[view.hold]}</span>${resume}`
-    : `<span class="queue-next">${view.running ? waitingStatus(view.agentName) : `${SPINNER}Sending next…`}</span>`;
-  return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
+    : `<span class="queue-next">${view.running ? waitingStatus(view.agentName) : `${SPINNER}${t("Sending next…")}`}</span>`;
+  return `<section class="queue-panel" aria-label="${t("Queued messages")}"><header class="queue-heading"><strong>${t("Queued")}</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
 }
 
 /** The order of ids once `id` has moved to `target`: dragged down it lands after that row, dragged up before it. */
