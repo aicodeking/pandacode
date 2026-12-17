@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import './attachments.css';
 import { call, chooseAttachmentFolder, chooseAttachments, nativeDesktop, preview, webMode } from './bridge';
 import { escape, icon } from './dom';
@@ -83,11 +84,12 @@ function id(): string { return crypto.randomUUID(); }
 function baseName(path: string): string { return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path; }
 /** A path the agent can open itself, quoted when it holds spaces. */
 export function quotePath(path: string): string { return /\s/.test(path) ? `"${path.replace(/"/g, '\\"')}"` : path; }
+
 function formatSize(bytes: number): string { return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`; }
 function documentLabel(document: PromptDocument): string {
   const ext = document.name.split('.').pop()?.toUpperCase();
-  const type = ext && ext !== document.name.toUpperCase() && ext.length <= 8 ? ext : 'Text';
-  return `${type} · ${formatSize(document.size)}${document.truncated ? ' · first 32 KB' : ''}`;
+  const type = ext && ext !== document.name.toUpperCase() && ext.length <= 8 ? ext : t('Text');
+  return `${type} · ${formatSize(document.size)}${document.truncated ? t(' · first 32 KB') : ''}`;
 }
 
 /** Office apps (Excel, Numbers, Sheets, Word…) put a preview image beside copied text; that
@@ -207,7 +209,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       const current = list(taskId);
       const unsupported = kind === 'image' && host.imagesUnsupported?.(taskId);
       if (unsupported) throw new AttachRefused(unsupported);
-      if (attachment.path && current.some(a => a.kind === kind && a.path === attachment.path)) throw new AttachDuplicate(`${attachment.name} is already attached.`);
+      if (attachment.path && current.some(a => a.kind === kind && a.path === attachment.path)) throw new AttachDuplicate(t`${attachment.name} is already attached.`);
       const settled = current.filter(a => a.kind === kind).length + (kind === 'image' ? host.otherImages(taskId) : 0);
       if (settled >= limit) {
         const suffix = kind === 'image' ? ', including browser screenshots' : '';
@@ -235,7 +237,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
 
   function target(): string {
     const taskId = host.taskId();
-    const reason = taskId ? host.blocked(taskId) : 'Start a task before attaching anything.';
+    const reason = taskId ? host.blocked(taskId) : t('Start a task before attaching anything.');
     if (reason) throw new Error(reason);
     return taskId;
   }
@@ -245,7 +247,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     // Refuse what cannot be sent before the native import writes a copy.
     const unsupported = host.imagesUnsupported?.(taskId);
     if (unsupported) throw new AttachRefused(unsupported);
-    if (source.path && list(taskId).some(a => a.kind === 'image' && a.path === source.path)) throw new AttachDuplicate(`${baseName(source.path)} is already attached.`);
+    if (source.path && list(taskId).some(a => a.kind === 'image' && a.path === source.path)) throw new AttachDuplicate(t`${baseName(source.path)} is already attached.`);
     const imported = await call<{ id: string; name: string; width: number; height: number; thumbnail: string }>('import_prompt_image', { path: source.path, dataUrl: source.dataUrl, name: source.name });
     taskId = resolveId(work.taskId);
     const reason = host.blocked(taskId); if (reason) throw new AttachRefused(reason);
@@ -305,7 +307,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
    * agent can still open them. Returns false when there was no prompt to take them. */
   function insertInstead(work: AttachmentImport, lines: string[], what: string): boolean {
     if (!lines.length || !host.insertText(resolveId(work.taskId), lines.join('\n'), work.awaited === true)) return false;
-    const notice = lines.length === 1 ? `Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : `Inserted ${what}s for ${lines.length} files`;
+    const notice = lines.length === 1 ? t`Inserted ${what} for ${what === 'path' ? baseName(lines[0].replace(/^"|"$/g, '')) : lines[0].split(' (')[0]}` : t`Inserted ${what}s for ${lines.length} files`;
     // After a refusal held back in this batch, one error toast carries both facts, refusal first, so it stays the last
     // toast and the refusal shows once.
     if (held(work)) return true;
@@ -348,11 +350,12 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         if (dropped && !(error instanceof AttachRefused)) failed.push({ path, error }); else if (error instanceof AttachDuplicate) duplicate(work, error); else fail(work, error);
       } finally { work.slots.shift(); }
     }
-    if (attached.length && !quiet(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
+    if (attached.length && !quiet(work)) host.notify(attached.length === 1 ? `${t`Attached ${attached[0]}`}` : `${t`Attached ${attached.length} items`}`);
     // A path that went into the prompt is not a failure: a send waiting on this import carries it.
-    if (!finishBatch(work, failed.map(item => quotePath(item.path)), 'path') && failed.length) {
+    if (!finishBatch(work, failed.map(item => quotePath(item.path)), t('path')) && failed.length) {
       failed.forEach(item => fail(work, item.error));
     }
+
   }
 
   async function attachPaths(paths: string[], hint: PathHint = 'unknown', dropped = false): Promise<void> {
@@ -375,13 +378,13 @@ export function mountPromptAttachments(host: AttachmentsHost) {
       if (!work.holdRefusals) flushRefusals(work);
       try {
         if (fileKind(file) === 'image') {
-          const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('Could not read the image.')); reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file); });
+          const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error(t('Could not read the image.'))); reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file); });
           await addImage(work, { dataUrl, name: file.name || (origin === 'paste' ? 'Pasted image.png' : 'Image.png'), origin });
         } else {
           // Browser File objects carry no path, so only text can be read here. Read a bounded
           // prefix (a UTF-8 char is at most 4 bytes), never the whole file: a pasted video can be GBs.
           const text = (await file.slice(0, (MAX_INLINE_TEXT + 1) * 4).text()).slice(0, MAX_INLINE_TEXT + 1);
-          if (!text.trim() || isBinaryText(text)) throw new Error(`${file.name} is not a text document. Attach it with the picker instead.`);
+          if (!text.trim() || isBinaryText(text)) throw new Error(`${t`${file.name} is not a text document. Attach it with the picker instead.`}`);
           await add(work, { kind: 'document', id: id(), path: file.name, name: file.name, size: file.size, text: text.slice(0, MAX_INLINE_TEXT), truncated: text.length > MAX_INLINE_TEXT, method: 'text' });
         }
         attached.push(file.name);
@@ -395,12 +398,12 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     // A browser File carries no path, so the name goes in with a note instead. A name that went
     // into the prompt is not a failure: a send waiting on this import carries it.
     const note = origin === 'paste' ? 'pasted file, content not attached' : 'dropped file; PandaCode could not read it or find its path';
-    if (!finishBatch(work, failed.map(item => `${item.file.name} (${note})`), 'name') && failed.length) {
+    if (!finishBatch(work, failed.map(item => `${item.file.name} (${note})`), t('name')) && failed.length) {
       // A pasted folder rejects with a raw DOMException; say something a person can act on.
       failed.forEach(item => fail(work, origin === 'paste' ? new Error(`${item.file.name} could not be read as text. Attach it with the picker instead.`) : item.error));
     }
     // A paste shows up in the composer right away; no toast needed.
-    if (attached.length && origin !== 'paste' && !quiet(work)) host.notify(attached.length === 1 ? `Attached ${attached[0]}` : `Attached ${attached.length} items`);
+    if (attached.length && origin !== 'paste' && !quiet(work)) host.notify(attached.length === 1 ? `${t`Attached ${attached[0]}`}` : `${t`Attached ${attached.length} items`}`);
   }
 
   async function attachFiles(files: File[], origin: 'paste' | 'drop'): Promise<void> {
@@ -425,15 +428,15 @@ export function mountPromptAttachments(host: AttachmentsHost) {
 
   async function openMenu(anchor: HTMLElement): Promise<void> {
     const taskId = host.taskId();
-    const reason = taskId ? host.blocked(taskId) : 'Start a task before attaching anything.';
+    const reason = taskId ? host.blocked(taskId) : t('Start a task before attaching anything.');
     if (reason) { host.notify(reason); return; }
     // A harness without image input gets documents and folders only.
     const imageless = Boolean(host.imagesUnsupported?.(taskId));
     await host.menu(anchor, [
-      { id: 'files', label: 'Attach files…', description: imageless ? 'PDFs, documents' : 'Images, PDFs, documents', icon: 'attach' },
-      { id: 'folder', label: 'Attach a folder…', description: 'Path and structure', icon: 'folder' },
-      { id: 'project', label: 'Project files', description: 'From the Files tab', icon: 'file' },
-      ...imageless ? [] : [{ id: 'sketch', label: 'Sketch a mockup…', description: 'Draw and attach', icon: 'sketch' }],
+      { id: 'files', label: t('Attach files…'), description: imageless ? t('PDFs, documents') : t('Images, PDFs, documents'), icon: 'attach' },
+      { id: 'folder', label: t('Attach a folder…'), description: t('Path and structure'), icon: 'folder' },
+      { id: 'project', label: t('Project files'), description: t('From the Files tab'), icon: 'file' },
+      ...imageless ? [] : [{ id: 'sketch', label: t('Sketch a mockup…'), description: t('Draw and attach'), icon: 'sketch' }],
     ], async choice => {
       if (choice === 'project') { host.projectFiles(); return; }
       if (choice === 'sketch') { host.sketch(resolveId(taskId)); return; }
@@ -447,17 +450,17 @@ export function mountPromptAttachments(host: AttachmentsHost) {
 
   function chips(taskId: string): string {
     return list(taskId).map(item => {
-      const remove = `<button type="button" data-action="detach-prompt" data-id="${escape(item.id)}" aria-label="Remove ${escape(item.name)}">${icon('close')}</button>`;
+      const remove = `<button type="button" data-action="detach-prompt" data-id="${escape(item.id)}" aria-label="${t`Remove ${escape(item.name)}`}">${icon('close')}</button>`;
       const missing = item.missing === true;
       const mark = missing ? ' data-missing="true"' : '';
       if (item.kind === 'image') {
-        const edit = !missing && item.source === 'sketch' ? `<button type="button" class="prompt-chip-edit" data-action="edit-sketch" data-id="${escape(item.id)}" aria-label="Edit sketch ${escape(item.name)}">${icon('edit')}</button>` : '';
+        const edit = !missing && item.source === 'sketch' ? `<button type="button" class="prompt-chip-edit" data-action="edit-sketch" data-id="${escape(item.id)}" aria-label="${t`Edit sketch ${escape(item.name)}`}">${icon('edit')}</button>` : '';
         const lead = missing ? icon('alert') : `<img src="${escape(item.thumbnail)}" alt="" width="36" height="36">`;
-        const detail = missing ? 'File missing' : `${item.source === 'sketch' ? 'Mockup · ' : ''}${item.width} × ${item.height}`;
+        const detail = missing ? 'File missing' : `${item.source === 'sketch' ? t('Mockup · ') : ''}${item.width} × ${item.height}`;
         return `<span class="prompt-chip prompt-chip-image" data-attachment-id="${escape(item.id)}" data-source="${item.source}"${mark}>${lead}<span class="prompt-chip-text"><span class="prompt-chip-name">${escape(item.name)}</span><small>${detail}</small></span>${edit}${remove}</span>`;
       }
       if (item.kind === 'document') return `<span class="prompt-chip prompt-chip-document" data-attachment-id="${escape(item.id)}" title="${escape(item.path)}"${mark}>${missing ? icon('alert') : icon('file')}<span class="prompt-chip-text"><span class="prompt-chip-name">${escape(item.name)}</span><small>${missing ? 'File missing' : escape(documentLabel(item))}</small></span>${remove}</span>`;
-      const detail = `${item.files} ${item.files === 1 ? 'file' : 'files'} · ${item.folders} ${item.folders === 1 ? 'folder' : 'folders'}${item.truncated ? ' · partial' : ''}`;
+      const detail = `${item.files} ${item.files === 1 ? t('file') : t('files')} · ${item.folders} ${item.folders === 1 ? t('folder') : t('folders')}${item.truncated ? t(' · partial') : ''}`;
       return `<span class="prompt-chip prompt-chip-folder" data-attachment-id="${escape(item.id)}" title="${escape(item.path)}"${mark}>${missing ? icon('alert') : icon('folder')}<span class="prompt-chip-text"><span class="prompt-chip-name">${escape(item.name)}/</span><small>${missing ? 'File missing' : detail}</small></span>${remove}</span>`;
     }).join('');
   }
