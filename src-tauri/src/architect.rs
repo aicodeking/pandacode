@@ -4497,7 +4497,7 @@ fn team_action<'a>(
     {
         team.round += 1;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         let prompt = format!("{FAILED_PREFIX}{}{}{compact}", objective_quote(&team), failed_body(&team));
@@ -4516,7 +4516,7 @@ fn team_action<'a>(
         team.last_wake_at = storage::now();
         team.reviewed_coordination_revision = team.coordination_revision;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         let prompt = format!("A teammate sent a message or reported a blocker for this objective: {}\n\nRead your addressed messages and these progress checkpoints. Reply through send_team_message. Use read_worker for checkpoints omitted by this context budget. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after coordinating; settled work will trigger review.\n\n{compact}", objective_quote(&team));
         return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerUpdate, notify);
     }
@@ -4634,7 +4634,7 @@ fn team_action<'a>(
         team.round += 1;
         team.status = "running".into();
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, true, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, true, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         // A finish reopened for Council (`reopen_for_council`) keeps its refusal as the team's error.
@@ -4925,15 +4925,22 @@ pub(crate) fn mark_started(store: &Store, sid: &str, admission: Option<&Admissio
 }
 #[cfg(test)]
 fn review_summaries(team: &TeamSnapshot, all: bool) -> Value {
-    review_summaries_in(team, all, None)
+    review_summaries_in(team, all, None, &|_| false)
+}
+/// The lead's worker list, with the text of workers an unattended run left withheld from a lead
+/// that can use computer tools (`coordination::Gate`).
+fn lead_review(store: &Store, team: &TeamSnapshot, all: bool, design_summary: Option<&crate::design::DesignWorkspaceSummary>) -> Value {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), "architect");
+    review_summaries_in(team, all, design_summary, &|id| gate.withholds(id))
 }
 /// The worker list of a lead turn. `all` lists every direct worker (a review needs the whole
 /// set to finish); otherwise only changed or unsettled ones, which is all an update or failure
-/// turn acts on, and the rest are counted.
+/// turn acts on, and the rest are counted. A worker `hidden` names keeps its id, name and status.
 fn review_summaries_in(
     team: &TeamSnapshot,
     all: bool,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    hidden: &dyn Fn(&str) -> bool,
 ) -> Value {
     // The architect keeps its harness context; only changed results need to be repeated.
     // New results get the budget first, newest first, then checkpoints of live or changed
@@ -4943,14 +4950,14 @@ fn review_summaries_in(
     let changed = |w: &Worker| w.result_revision > team.reviewed_revision;
     // A live blocker goes first: it may be why this turn started, and long summaries must not crowd it out.
     let mut checkpoints: Vec<Option<Value>> = vec![None; team.workers.len()];
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status)) {
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status) && !hidden(&w.id)) {
         if let Some(c) = w.checkpoint.as_ref().filter(|c| c.blocker.is_some()) {
             checkpoints[i] = take_checkpoint(c, &mut remaining);
         }
     }
     let mut summaries = vec![String::new(); team.workers.len()];
-    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none()).count();
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none()) {
+    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)).count();
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)) {
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         summaries[i] = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summaries[i]) + ROW_OVERHEAD);
@@ -4959,10 +4966,14 @@ fn review_summaries_in(
     let settled = team.workers.iter().filter(|w| w.parent_worker.is_none() && !changed(w) && !unsettled(&w.status)).count();
     let workers = team.workers.iter().enumerate().filter(|(_, w)| w.parent_worker.is_none() && (all || changed(w) || unsettled(&w.status))).map(|(i, w)| {
         let children = team.workers.iter().filter(|c| child_of(c, &w.id)).map(|c| {
-            let note = c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary);
+            let note = if hidden(&c.id) { coordination::WITHHELD } else { c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary) };
             format!("{} {}: {}{}", c.id, c.name, c.status, if note.is_empty() { String::new() } else { format!(" - {}", bounded(&note.replace('\n', " "), 160)) })
         }).collect::<Vec<_>>();
-        let mut item = review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining);
+        let mut item = if hidden(&w.id) {
+            json!({"id":w.id,"name":w.name,"status":w.status,"attempt":w.attempt,"changed":changed(w),"summary":"","error":null,"abandoned":w.abandoned,"checkpoint":null,"withheld":coordination::WITHHELD})
+        } else {
+            review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining)
+        };
         if !children.is_empty() {
             item["subWorkers"] = json!(children);
         }

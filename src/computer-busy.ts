@@ -3,6 +3,7 @@ import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { isImeKey } from './dom';
 import { errorText } from './error-text';
+import { isolate } from './computer-approval';
 import { setIsolationActive } from './tool-trace-computer.ts';
 import { type Busy, appList, busyShortText, busyText, busyTitle, HAND_BACK_HELP, handBackHelp, heldShortText, heldText, STOP_HELP, TAKE_OVER_HELP } from './computer-busy-text.ts';
 export { busyText, busyShortText, busyTitle, heldShortText, heldText, HAND_BACK_HELP, STOP_HELP, TAKE_OVER_HELP };
@@ -24,9 +25,8 @@ export const NOTHING_HELD = 'Nothing to take over — the agent already finished
 export const BUSY_GRACE_MS = 1800;
 /** Moves focus to the chip's first button and back, like the toast's and the handoff panel's F6 (they win while they show). */
 const SHORTCUT = 'F6';
-
-/** First-strong isolates around a name in visible text, so an RTL name doesn't reorder the words around it. */
-const isolate = (name: string) => name.trim() ? `\u2068${name.trim()}\u2069` : name;
+/** A `computer_take_over` with no reply by then counts as failed: Stop and Take over come back (a late reply still applies). */
+export const TAKE_OVER_DEADLINE_MS = 5000;
 
 function valid(event: unknown): event is ComputerBusyEvent {
   const value = event as Partial<ComputerBusyEvent> | null;
@@ -273,23 +273,39 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const parked = document.activeElement;
     pending = true;
     enable(false);
+    const reply = call<unknown>('computer_take_over', {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Computer use didn’t answer in time.')), TAKE_OVER_DEADLINE_MS); });
     try {
-      const names = await call<unknown>('computer_take_over', {});
+      const names = await Promise.race([reply, deadline]);
       pending = false;
-      heldApps = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
-      // A batch in another app that started while the call ran is not held: it keeps running.
-      busy = heldApps.length ? busy.filter(entry => !heldApps.includes(entry.app.trim())) : [];
-      if (!heldApps.length) return nothingHeld(focused && document.activeElement === parked);
-      if (busyText(busy)) paint(); else showHeld();
-      live.textContent = `${heldText(heldApps)}. Agents stay out until you let them back in.`;
-      if (focused && document.activeElement === parked) handBack.focus({ preventScroll: true });
+      tookOver(names, focused && document.activeElement === parked);
     }
     catch (err) {
       pending = false;
       if (!chip.hidden) enable(true);
       if (focused && document.activeElement === parked && !takeOver.disabled) takeOver.focus({ preventScroll: true });
       onError(`Couldn’t take over: ${errorText(err)}`);
+      // Past the deadline native may still answer: what it then holds must show, or nothing offers to let agents back in.
+      reply.then(names => tookOver(names, false), late => console.error('computer busy: late take over', late));
     }
+    finally { clearTimeout(timer); }
+  }
+  /** Applies native's reply (the apps it now holds). A batch in an app it did not hold (one that started while the call
+   *  ran) keeps running and stays on the chip. */
+  function tookOver(names: unknown, refocus: boolean): void {
+    if (disposed) return;
+    heldApps = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
+    busy = busy.filter(entry => !heldApps.includes(entry.app.trim()));
+    if (!heldApps.length) {
+      if (!busyText(busy)) return nothingHeld(refocus);
+      paint();
+      if (refocus) takeOver.focus({ preventScroll: true });
+      return;
+    }
+    if (busyText(busy)) paint(); else showHeld();
+    live.textContent = `${heldText(heldApps)}. Agents stay out until you let them back in.`;
+    if (refocus) handBack.focus({ preventScroll: true });
   }
   /** Native held nothing: say so briefly, with Stop alone, and hide after the grace period. */
   function nothingHeld(refocus: boolean): void {

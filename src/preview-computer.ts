@@ -24,7 +24,7 @@ import type { ComputerActivity } from './computer-activity';
  *  `computer_status().busy` lists what runs now, kept in step with those events (contract-r15 item 5); a stop keeps
  *  each entry until its own `busy: false`. `computer_status` reads its answer when called, before any `__computerDelay`.
  *  `computer_stop` is the tray Stop: the same sequence as `__previewComputerStop`. `computer_take_over` (the chip's
- *  Take over) emits nothing and latches nothing, like native; it holds the busy apps and answers their names. While an
+ *  Take over) emits nothing and latches nothing, like native; it holds the busy apps (or `window.__computerTakeOverReply`) and answers their names. While an
  *  app is held, `__previewComputerBusy({ app, busy: true })` is refused like native's `run::permit` (no event, returns
  *  undefined) until `computer_hand_back`, a stop or turning computer use off. `__previewComputerApproval({ purpose })` carries the
  *  agent's stated purpose as native does (already cleaned: `approval::purpose`).
@@ -260,7 +260,12 @@ export function invokeComputer<T>(command: string, args: Record<string, any>): P
       case 'computer_stop': stopAll(); return null as T;
       // Like native `takeover::take_over`: running batches end (each still sends its own `busy: false`); no event,
       // no `stoppedSince`, open prompts stay.
-      case 'computer_take_over': held = [...new Set([...held, ...busy.map(entry => entry.app)])]; return [...held] as T;
+      // `window.__computerTakeOverReply = ['Safari']` holds just those apps (a batch elsewhere keeps running).
+      case 'computer_take_over': {
+        const only = (window as any).__computerTakeOverReply;
+        held = Array.isArray(only) ? [...only] : [...new Set([...held, ...busy.map(entry => entry.app)])];
+        return [...held] as T;
+      }
       case 'computer_hand_back': held = []; return null as T;
       case 'computer_activity': return activity as T;
       case 'computer_apps': return [{ name: 'TextEdit', bundleId: 'com.apple.TextEdit' }, { name: 'Notes', bundleId: 'com.apple.Notes' }, { name: 'Safari', bundleId: 'com.apple.Safari' }] as T;

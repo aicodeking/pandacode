@@ -227,10 +227,14 @@ fn web_access() -> (Vec<u16>, bool, Vec<String>) {
 
 /// The walls `web_access_served` takes: the default, configured and bound ports (0, a stopped
 /// server's bound port, is skipped), whether either bind address is beyond loopback
-/// (0.0.0.0 included; an IPv4-mapped loopback is not), and the trusted `Host` names.
+/// (0.0.0.0 included; an IPv4-mapped loopback is not), and the trusted `Host` names. A server
+/// turned off and stopped walls only the default port, as with no server, so a dev server
+/// later run on its configured port (3000, 5173) stays allowed.
 fn walls_of(server: Option<&crate::web_server::WebAccessWalls>) -> (Vec<u16>, bool, Vec<String>) {
     let default = crate::web_server::DEFAULT_PORT;
-    let Some(server) = server else { return (vec![default], false, Vec::new()) };
+    let Some(server) = server.filter(|server| server.enabled || server.bound_port != 0) else {
+        return (vec![default], false, Vec::new());
+    };
     let ports = [default, server.configured_port, server.bound_port].into_iter().filter(|port| *port != 0).collect();
     let exposed = [server.configured_host, server.bound_host].iter().any(|ip| !ip.to_canonical().is_loopback());
     (ports, exposed, server.allowed_hosts.clone())
@@ -713,6 +717,7 @@ mod tests {
     fn web_access_walls_follow_the_live_server() {
         use crate::web_server::WebAccessWalls;
         let walls = |configured_host: &str, bound_host: &str, configured_port, bound_port, names: &[&str]| WebAccessWalls {
+            enabled: true,
             configured_port,
             bound_port,
             configured_host: configured_host.parse().unwrap(),
@@ -742,6 +747,28 @@ mod tests {
         assert_eq!(walls_of(Some(&stopped)).0, vec![crate::web_server::DEFAULT_PORT, 50001], "port 0 while stopped is ignored");
         assert!(!served("http://localhost:0/", &stopped) && served("http://localhost:50001/", &stopped));
         assert_eq!(walls_of(None), (vec![crate::web_server::DEFAULT_PORT], false, Vec::new()));
+    }
+
+    #[test]
+    fn a_disabled_stopped_server_walls_only_the_default_port() {
+        let off = crate::web_server::WebAccessWalls {
+            enabled: false,
+            configured_port: 3000,
+            bound_port: 0,
+            configured_host: "0.0.0.0".parse().unwrap(),
+            bound_host: "0.0.0.0".parse().unwrap(),
+            allowed_hosts: vec!["mac.tail1234.ts.net".into()],
+        };
+        assert_eq!(walls_of(Some(&off)), walls_of(None), "off and stopped is the no-server fallback");
+        let (ports, exposed, names) = walls_of(Some(&off));
+        assert!(!web_access_served("http://localhost:3000/", &ports, exposed, &names), "a dev server on the old port is allowed");
+        assert!(web_access_served("http://localhost:47322/", &ports, exposed, &names));
+        // A session-only start (saved "off") is still walled while it runs.
+        let cli = crate::web_server::WebAccessWalls { bound_port: 50002, ..off.clone() };
+        assert!(walls_of(Some(&cli)).0.contains(&50002) && walls_of(Some(&cli)).1);
+        // Saved "on" but stopped (a failed bind, starting): the configured port stays walled.
+        let starting = crate::web_server::WebAccessWalls { enabled: true, ..off };
+        assert!(walls_of(Some(&starting)).0.contains(&3000));
     }
 
     #[test]

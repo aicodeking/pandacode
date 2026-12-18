@@ -615,3 +615,47 @@ test('the busy chip isolates an RTL app name in its line', async ({ page }) => {
   await expect(page.locator('.computer-busy .computer-busy-text')).toHaveText('⁨Codex⁩ is using ⁨ספארי⁩');
   await expect(page.getByRole('group', { name: 'Computer use' }).getByRole('button', { name: 'Stop: Codex is using ספארי' })).toBeVisible();
 });
+
+test('Take over that holds one of two apps keeps the other app\'s batch on the chip', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  await page.evaluate(() => { (window as any).__computerTakeOverReply = ['Safari']; });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Notes', agent: 'Claude Code', busy: true }));
+  await chip.getByRole('button', { name: /^Take over/ }).focus();
+  await page.keyboard.press('Enter');
+  await shown(chip.locator('.computer-busy-text')).toBe('Claude Code is using Notes. You have control of Safari.');
+  await expect(chip.getByRole('button', { name: 'Let agents back in to Safari' })).toBeFocused();
+  await expect(chip.getByRole('button', { name: /^Stop:/ })).toBeEnabled();
+  await expect(chip.getByRole('button', { name: /^Take over:/ })).toBeEnabled();
+});
+
+test('Take over that holds nothing while another batch runs keeps that batch on the chip', async ({ page }) => {
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  await page.evaluate(() => { (window as any).__computerTakeOverReply = []; });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Notes', agent: 'Codex', busy: true }));
+  await chip.getByRole('button', { name: /^Take over/ }).click();
+  await expect.poll(() => calls(page, 'computer_take_over').then(list => list.length)).toBe(1);
+  await page.waitForTimeout(BUSY_GRACE_MS + 300);
+  await expect(chip).toBeVisible();
+  await shown(chip.locator('.computer-busy-text')).toBe('Codex is using Notes');
+  await expect(chip.getByRole('button', { name: /^Stop:/ })).toBeEnabled();
+  await expect(chip.getByRole('button', { name: /^Let agents back in/ })).toBeHidden();
+});
+
+test('a Take over with no reply re-enables Stop and Take over after its deadline and says so', async ({ page }) => {
+  test.setTimeout(30_000);
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  await page.evaluate(() => { (window as any).__computerDelay = { computer_take_over: 600_000 }; });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+  const stop = chip.getByRole('button', { name: /^Stop:/ });
+  const takeOver = chip.getByRole('button', { name: /^Take over:/ });
+  await takeOver.click();
+  await expect(stop).toBeDisabled();
+  await expect(page.locator('#toast')).toContainText('Couldn’t take over: Computer use didn’t answer in time.', { timeout: 8000 });
+  await expect(stop).toBeEnabled();
+  await expect(takeOver).toBeEnabled();
+});

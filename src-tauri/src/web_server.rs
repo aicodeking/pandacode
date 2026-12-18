@@ -560,6 +560,8 @@ impl State {
 /// The web-access server's ports, bind addresses and trusted names (`WebServer::walls`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebAccessWalls {
+    /// The saved "on" setting; with `bound_port` 0 and this false, nothing serves.
+    pub enabled: bool,
     pub configured_port: u16,
     /// 0 while stopped.
     pub bound_port: u16,
@@ -738,6 +740,7 @@ impl WebServer {
         let state = lock(&self.state);
         let running = state.running.as_ref();
         WebAccessWalls {
+            enabled: state.config.enabled,
             configured_port: state.config.port,
             bound_port: running.map_or(0, |running| running.bound_addr.port()),
             configured_host: state.config.bind_host(),
@@ -4822,6 +4825,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(request(h.addr, "POST", "/api/auth", &[host(h.addr), bearer(&token_of(&rotated))], "").await.status, 200);
         h.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn walls_follow_start_configure_stop() {
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let started = server.start(fake.clone(), LOCAL, 0, true).await.unwrap();
+        let walls = server.walls();
+        assert!(walls.enabled);
+        assert_eq!((walls.bound_port, walls.bound_host), (started.port, LOCAL));
+        // Trusted names apply in place on the same port.
+        let names = vec!["mac.tail1234.ts.net".to_owned()];
+        let change = Configure { enabled: true, port: Some(started.port), allowed_hosts: Some(names.clone()), persist: Some(true), ..Default::default() };
+        server.configure(fake.clone(), change, None).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.bound_port, walls.allowed_hosts), (started.port, names));
+        server.stop_and_save(None, true).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.enabled, walls.bound_port), (false, 0), "stopped and off: nothing bound");
     }
 
     #[tokio::test]
