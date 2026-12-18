@@ -87,13 +87,14 @@ export function purposeHtml(purpose: unknown): string {
   const chars = [...full];
   const cut = chars.length > MAX_PURPOSE;
   const text = cut ? `${chars.slice(0, MAX_PURPOSE - 1).join('').trimEnd()}…` : full;
-  const quote = cut ? `<q aria-hidden="true">${escape(text)}</q><span class="sr-only">“${escape(full)}”</span>` : `<q>${escape(text)}</q>`;
+  const quote = cut ? `<q dir="auto" aria-hidden="true">${escape(text)}</q><span class="sr-only" dir="auto">“${escape(full)}”</span>` : `<q dir="auto">${escape(text)}</q>`;
   return `<p class="computer-approval-purpose" id="computer-approval-purpose"${cut ? ` data-tip="${escape(full)}"` : ''}>Its stated reason: ${quote}</p>`;
 }
 
 function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: ComputerHotkey | undefined, noAccess: boolean): string {
-  const app = escape(request.app || request.bundleId || 'this app');
-  const agent = escape(request.agent?.trim() || 'The agent');
+  // Names come from the agent and the app: <bdi> keeps a right-to-left name from reordering the sentence around it.
+  const app = `<bdi>${escape(request.app || request.bundleId || 'this app')}</bdi>`;
+  const agent = `<bdi>${escape(request.agent?.trim() || 'The agent')}</bdi>`;
   const view = request.scope === 'view';
   const hint = request.afterStop ? ALWAYS_PAUSED_HINT : ALWAYS_HINT;
   const can = view ? `It can read windows in ${app}, but not click or type in them.` : `It can read windows in ${app} and click, type and scroll in them, without moving your pointer.`;

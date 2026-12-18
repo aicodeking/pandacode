@@ -450,6 +450,7 @@ fn write_config(root: &Path, config: &Value) -> Option<AgentTemp> {
 
 /// Who sent a request: the client's port, this server's port and the run's agent pid.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy)]
 struct Caller {
     port: u16,
     server_port: u16,
@@ -977,9 +978,16 @@ impl Context {
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
                 }
-                // ponytail: scans process tables on the async worker (~1 ms); off-thread if it shows.
-                if name.starts_with("pandacode_computer_") && !caller.is_some_and(Caller::in_run) {
-                    return HttpResponse::error(id, -32603, PEER_REFUSED);
+                // The process-table walk (~1 ms) runs on the blocking pool, not this worker. It
+                // starts nothing, so no unattended scope needs carrying; a failed join refuses.
+                if name.starts_with("pandacode_computer_") {
+                    let in_run = match caller.copied() {
+                        Some(caller) => tokio::task::spawn_blocking(move || caller.in_run()).await.unwrap_or(false),
+                        None => false,
+                    };
+                    if !in_run {
+                        return HttpResponse::error(id, -32603, PEER_REFUSED);
+                    }
                 }
                 // A portable listing sent arrays of objects as JSON strings; undo that for every
                 // such parameter before the handler validates against the full catalog.

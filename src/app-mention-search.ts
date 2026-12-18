@@ -14,7 +14,7 @@ useUnattendedMarks((id, failure) => {
   const help = refused ? `${UNATTENDED_HELP} ${escape(failure)}` : UNATTENDED_HELP;
   return {
     refused,
-    steerTitle: 'Steer message (refused while the agent is using your apps: it was not started at this Mac)',
+    steerTitle: 'Steer message (refused in a run that can use your apps: it was not started at this Mac)',
     badge: `<span class="queue-badge queue-unattended" tabindex="0" aria-describedby="${helpId}" title="${help}">Not started here</span><span class="sr-only" id="${helpId}">${help}</span>`,
   };
 });

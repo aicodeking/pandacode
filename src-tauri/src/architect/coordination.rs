@@ -465,7 +465,7 @@ pub(super) fn dispatch_state(
     transaction.commit().map_err(|e| e.to_string())?;
     drop(store);
     if !steers.is_empty() {
-        let delivered = steer(state, parent, actor.id(), steers);
+        let delivered = steer(state, parent, actor.id(), sender_origin(&team, actor), steers);
         result["delivered"] = if result["recipient"] == "all" { json!(delivered) } else { delivered.into_values().next().map_or(json!("mailbox"), Value::String) };
     } else if result.get("recipient").is_some() {
         result["delivered"] = json!("mailbox");
@@ -698,15 +698,31 @@ fn take_urgent_slot(parent: &str, sender: &str, recipient: &str) -> bool {
     true
 }
 
+/// The origin of the sender's turns (`turn_origin::team_launch_origin`): unattended for the
+/// whole team when nobody at this Mac started it, and for a worker an unattended run left
+/// (`UNATTENDED_WORKERS`) even after an attended objective.
+fn sender_origin(team: &TeamSnapshot, actor: &Actor) -> crate::turn_origin::Origin {
+    let session = match actor {
+        Actor::Architect => Some(team.session_id.as_str()),
+        Actor::Worker { id, .. } => team.workers.iter().find(|w| w.id == *id).map(|w| w.session_id.as_str()),
+    };
+    // A sender not on the roster has no known origin: fails closed.
+    session.map_or(crate::turn_origin::Origin::Unattended, |session| crate::turn_origin::team_launch_origin(&team.session_id, session))
+}
+
 /// Injects urgent messages into running workers' current turns, like `steer_task` but
 /// in process only. The message is already in the mailbox, so a failure only means the
-/// worker reads it there. Returns `sent` (handed to the run, which may still refuse it) or `mailbox`
-/// per recipient.
-fn steer(state: &AppState, parent: &str, sender: &str, targets: Vec<SteerTarget>) -> std::collections::BTreeMap<String, String> {
+/// worker reads it there. An unattended sender's steer never reaches a run with computer tools
+/// (`refuse_unattended_into_computer_run`, as for any agent's steer). Returns `sent` (handed to
+/// the run, which may still refuse it) or `mailbox` per recipient.
+fn steer(state: &AppState, parent: &str, sender: &str, origin: crate::turn_origin::Origin, targets: Vec<SteerTarget>) -> std::collections::BTreeMap<String, String> {
     let agents = crate::run_requests::lock_agents(&state.agents).ok();
     targets.into_iter().map(|(recipient, session, id, message, whole)| {
         let sent = agents.as_ref().and_then(|agents| agents.get(&session)).is_some_and(|agent| {
-            if agent.stopped.load(Ordering::SeqCst) || !take_urgent_slot(parent, sender, &recipient) {
+            if agent.stopped.load(Ordering::SeqCst)
+                || crate::message_queue::refuse_unattended_into_computer_run(&session, origin).is_err()
+                || !take_urgent_slot(parent, sender, &recipient)
+            {
                 return false;
             }
             let (reply, accepted) = tokio::sync::oneshot::channel();

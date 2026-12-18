@@ -208,9 +208,40 @@ const OWN_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "
 /// extension page; a browser's own page (settings, passwords, history, flags: `chrome://` and
 /// the like, `about:` except about:blank, DevTools, page source); PandaCode's own webview; or
 /// a page PandaCode serves itself (the bots' web chat, whose buttons approve tools for an
-/// unattended bot: `own_served`). Ordinary http(s) and file pages are allowed.
+/// unattended bot: `own_served`; the web-access UI, which can pair Connect and answer
+/// approvals: `web_access_served`). Ordinary http(s) and file pages are allowed.
 pub fn extension_url(url: &str) -> bool {
-    builtin_walled(url) || own_served(url, &crate::bots::channels::web::served_ports(), &public_hosts())
+    builtin_walled(url) || own_served(url, &crate::bots::channels::web::served_ports(), &public_hosts()) || {
+        let (ports, exposed, names) = web_access();
+        web_access_served(url, &ports, exposed, &names)
+    }
+}
+
+/// The web-access server's walls, read live from its status: its default, configured and bound
+/// ports, whether it binds beyond loopback (0.0.0.0 included), and its trusted `Host` names. Before the app
+/// is set up (tests) only the default port.
+fn web_access() -> (Vec<u16>, bool, Vec<String>) {
+    use tauri::Manager;
+    let default = vec![crate::web_server::DEFAULT_PORT];
+    let Some(server) = crate::cloud_agents::app().and_then(|app| app.try_state::<crate::web_server::WebServer>()) else {
+        return (default, false, Vec::new());
+    };
+    let status = server.status();
+    let ports = default.into_iter().chain([status.configured_port, status.port]).filter(|port| *port != 0).collect();
+    let exposed = [&status.host, &status.configured_host].iter().any(|host| host.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.to_canonical().is_loopback()));
+    (ports, exposed, status.allowed_hosts)
+}
+
+/// Whether `url` is a page of PandaCode's web-access server: loopback on one of `ports`; any host
+/// on them while it binds a non-loopback address (`exposed`: this Mac's LAN or Tailscale address
+/// reaches it); and a trusted `Host` name in `names` on any port (a proxy such as Tailscale Serve
+/// fronts it on 443).
+// ponytail: `exposed` walls every host on those ports, not only this Mac's addresses; listing
+// the Mac's interfaces would narrow it.
+pub fn web_access_served(url: &str, ports: &[u16], exposed: bool, names: &[String]) -> bool {
+    let Some((host, port)) = host_port(url) else { return false };
+    (ports.contains(&port) && (exposed || loopback(&host)))
+        || names.iter().any(|name| name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.') == host)
 }
 
 /// The hosts (lowercase, with their port) a tunnel serves PandaCode's bot server on: the
@@ -657,6 +688,20 @@ mod tests {
         assert!(extension_url("https://wall-test.example.net/chat/x") && !extension_url("https://wall-test.example.org/"));
         set_public_hosts(&[]);
         assert!(!screenshot_allowed(&["https://bank.example/", "http://localhost:47321/chat/abc"], true), "a window showing the web chat is not captured");
+        // PandaCode's web-access UI: loopback on its default port, live and without the app.
+        for url in ["http://127.0.0.1:47322/#token=x", "http://localhost:47322/", "http://[::1]:47322/"] {
+            assert!(extension_url(url), "{url}");
+        }
+        assert!(!screenshot_allowed(&["http://127.0.0.1:47322/#token=x"], true), "a window showing web access is not captured");
+        let names = ["mac.tail1234.ts.net".to_string(), "[fd7a::1]".to_string()];
+        for url in ["http://localhost:47322/", "http://127.0.0.1:50000/#token=x", "https://mac.tail1234.ts.net/", "https://MAC.tail1234.ts.net.:8443/x", "http://[fd7a::1]:47322/"] {
+            assert!(web_access_served(url, &[47322, 50000], false, &names), "{url}");
+        }
+        for url in ["http://localhost:47323/", "http://127.0.0.1:3000/", "http://192.168.1.5:47322/", "https://other.tail1234.ts.net/", "https://ts.net/", "not a url"] {
+            assert!(!web_access_served(url, &[47322, 50000], false, &names), "{url}");
+        }
+        assert!(web_access_served("http://192.168.1.5:47322/", &[47322], true, &[]), "a LAN bind walls its port on any host");
+        assert!(!extension_url("http://localhost:47323/"), "an unrelated localhost port stays allowed");
     }
 
     #[test]

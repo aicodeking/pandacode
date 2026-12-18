@@ -3211,7 +3211,14 @@ mod platform_tests {
         // Connect fail-closes immediately while global locks (the task-mode gate, `terms`,
         // `LIVE_HARNESSES`) are released during PTY spawn and `verify_child_cwd`.
         {
-            let _mode = crate::task_mode_gate::try_read()
+            // Other tests in this process take the gate briefly; a guard kept by reserve_live_harness never frees.
+            let _mode = (0..500)
+                .find_map(|_| {
+                    crate::task_mode_gate::try_read().or_else(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    })
+                })
                 .expect("the task-mode gate must be released after reserve_live_harness");
             let _terms = terms
                 .try_lock()

@@ -6586,6 +6586,28 @@ mod tests {
         crate::disclaim::set_computer_use(None);
     }
 
+    /// While computer use is on, an attended desktop read outside any scope stays a plain `git`
+    /// spawn; the same read inside a `disclaim::unattended` dispatch goes through the trampoline.
+    /// Current-thread runtime: computer use and `LAST_GIT` are thread-locals.
+    #[tokio::test]
+    async fn attended_desktop_reads_stay_plain_git_while_computer_use_is_on() {
+        let f = Fixture::new(true);
+        let last = || LAST_GIT.with(|last| last.borrow().clone());
+        crate::disclaim::set_computer_use(Some(true));
+        LAST_GIT.with(|last| last.borrow_mut().clear());
+        let _ = git_status(&f.root, Trust::Desktop);
+        let attended = last();
+        LAST_GIT.with(|last| last.borrow_mut().clear());
+        crate::disclaim::unattended(async { drop(git_status(&f.root, Trust::Desktop)) }).await;
+        let unattended = last();
+        crate::disclaim::set_computer_use(None);
+        assert_eq!(attended.first().map(|a| a.as_os_str()), Some(std::ffi::OsStr::new("git")), "attended read runs plain Git");
+        if cfg!(target_os = "macos") {
+            assert_eq!(unattended.first(), Some(&std::env::current_exe().unwrap().into_os_string()), "unattended read uses the trampoline");
+            assert_eq!(unattended.get(1).map(|a| a.as_os_str()), Some(std::ffi::OsStr::new(crate::disclaim::FLAG)));
+        }
+    }
+
     /// Every plain `git`/`jj` spawn in the non-test code of `src-tauri/src`. Git and jj run
     /// hooks, filters, fsmonitor and signing programs the checkout's config names, so a call
     /// in a user checkout builds through `isolated_command`; a plain one must be listed here.
