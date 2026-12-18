@@ -27,6 +27,7 @@ export const BUSY_GRACE_MS = 1800;
 const SHORTCUT = 'F6';
 /** A `computer_take_over` with no reply by then counts as failed: Stop and Take over come back (a late reply still applies). */
 export const TAKE_OVER_DEADLINE_MS = 5000;
+const TAKE_OVER_LATE = 'Computer use didn’t answer in time.';
 
 function valid(event: unknown): event is ComputerBusyEvent {
   const value = event as Partial<ComputerBusyEvent> | null;
@@ -84,6 +85,9 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   let named: readonly Busy[] = [];
   /** The apps the user holds after Take over (native's names), until Let agents back in, a stop or turning computer use off. */
   let heldApps: readonly string[] = [];
+  /** Bumped by every stop (the chip's Stop, `computer-stopped`, computer use turned off): native drops its hold then,
+   *  so a Take over reply that arrives after one is stale. */
+  let stops = 0;
   /** A one-off line (`NOTHING_HELD`) shown until the chip hides or a batch starts. */
   let notice = '';
   /** The line the chip would say in full: the text's tip whenever the shown line is shorter or clipped. */
@@ -241,7 +245,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     }
     paint();
   }
-  function stopped(): void { busy = []; heldApps = []; hide(); }
+  function stopped(): void { stops++; busy = []; heldApps = []; hide(); }
   /** Turning computer use off ends native's hold: the chip forgets it too. Also keeps the trace's Isolate agents hint
    *  in step with native's `isolationActive` and `forcedIsolation`. */
   async function changedSettings(): Promise<void> {
@@ -249,12 +253,14 @@ export function installComputerBusy(onError: (message: string) => void): () => v
       const status = await call<{ enabled?: unknown; isolationActive?: unknown; forcedIsolation?: unknown }>('computer_status', {});
       setIsolationActive(status?.isolationActive === true, status?.forcedIsolation === true);
       setComputerUseOn(status?.enabled === true);
+      if (status?.enabled === false) stops++;
       if (status?.enabled === false && heldApps.length) { heldApps = []; if (busyText(busy)) paint(); else hide(); }
     } catch (err) { console.error('computer busy: status', err); }
   }
   async function onStop(): Promise<void> {
     if (stop.disabled) return;
     release();
+    stops++;
     pending = true;
     enable(false);
     try { await call('computer_stop', {}); }
@@ -275,7 +281,8 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     enable(false);
     const reply = call<unknown>('computer_take_over', {});
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Computer use didn’t answer in time.')), TAKE_OVER_DEADLINE_MS); });
+    const late = new Error(TAKE_OVER_LATE);
+    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(late), TAKE_OVER_DEADLINE_MS); });
     try {
       const names = await Promise.race([reply, deadline]);
       pending = false;
@@ -285,11 +292,25 @@ export function installComputerBusy(onError: (message: string) => void): () => v
       pending = false;
       if (!chip.hidden) enable(true);
       if (focused && document.activeElement === parked && !takeOver.disabled) takeOver.focus({ preventScroll: true });
-      onError(`Couldn’t take over: ${errorText(err)}`);
-      // Past the deadline native may still answer: what it then holds must show, or nothing offers to let agents back in.
-      reply.then(names => tookOver(names, false), late => console.error('computer busy: late take over', late));
+      const message = `Couldn’t take over: ${errorText(err)}`;
+      onError(message);
+      // Past the deadline native may still answer: what it then holds must show, or nothing offers to let agents back in,
+      // and the timeout toast goes. A stop in between ended native's hold: that reply is stale.
+      if (err !== late) return;
+      const since = stops;
+      reply.then(names => {
+        if (since !== stops) return;
+        dismissToast(message);
+        tookOver(names, false);
+      }, failed => console.error('computer busy: late take over', failed));
     }
     finally { clearTimeout(timer); }
+  }
+  /** Dismisses the app toast (through its own Dismiss button) while it still says `message`. */
+  function dismissToast(message: string): void {
+    const toast = document.querySelector('#toast');
+    if (toast?.querySelector(':scope>.toast-text')?.firstChild?.textContent !== message) return;
+    toast.querySelector<HTMLButtonElement>(':scope>.toast-close')?.click();
   }
   /** Applies native's reply (the apps it now holds). A batch in an app it did not hold (one that started while the call
    *  ran) keeps running and stays on the chip. */

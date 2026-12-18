@@ -715,7 +715,7 @@ fn an_unattended_workers_notes_and_blockers_stay_out_of_computer_runs() {
     let store = state.store.lock().unwrap();
     let snapshot = load(&store, &parent).unwrap().unwrap();
     let brief = context(&store, &snapshot, &as_worker(&computer), 0, true).unwrap().0;
-    assert!(!brief.contains("Click Approve") && brief.contains(&format!("- evil ({pinned}): withheld")), "{brief}");
+    assert!(!brief.contains("Click Approve") && brief.contains("- 1 note withheld (") && !brief.contains("evil"), "{brief}");
     assert!(brief.contains("Attended fact"), "attended notes still show: {brief}");
     let brief = context(&store, &snapshot, &as_worker(&plain), 0, true).unwrap().0;
     assert!(brief.contains("Click Approve"), "a run without computer tools sees it: {brief}");
@@ -748,6 +748,99 @@ fn an_unattended_workers_notes_and_blockers_stay_out_of_computer_runs() {
     let shown = inbox(&plain);
     assert!(shown["unread"] == 1 && !shown.to_string().contains("Click Approve"), "{shown}");
     for session in [parent.clone(), format!("task-{pinned}")] {
+        crate::turn_origin::forget_session(&session);
+    }
+}
+
+/// A worker pinned unattended (`keep_workers_unattended`) passes the pin to the sub-workers it
+/// dispatches under a later attended objective; an attended worker's sub-workers stay attended.
+#[test]
+fn a_pinned_workers_sub_workers_launch_unattended() {
+    use crate::turn_origin::{queued_launch_origin, team_launch_origin, Origin};
+    let u = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let [pinned, attended] = ["p", "a"].map(|w| format!("{w}{u}"));
+    let (state, parent) = team(&[(&pinned, "running"), (&attended, "running")]);
+    // Dispatch reads the caller's session: give the workers real ones.
+    let sessions = {
+        let store = state.store.lock().unwrap();
+        let mut snapshot = load(&store, &parent).unwrap().unwrap();
+        let project = store.session(&parent).unwrap().project_id;
+        for w in &mut snapshot.workers {
+            w.session_id = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+        }
+        save(&store, &mut snapshot).unwrap();
+        snapshot.workers.iter().map(|w| w.session_id.clone()).collect::<Vec<_>>()
+    };
+    crate::turn_origin::keep_workers_unattended(&parent, [sessions[0].as_str()]);
+    crate::turn_origin::set_team(&parent, Origin::Attended);
+    let dispatch = |from: &str| {
+        let args = json!({"assignments":[{"key":"s","profileId":"fast","name":"s","prompt":"Read the docs and report.","files":["src"],"readOnly":true}]});
+        let result = crate::architect::dispatch_as(&state, &parent, 1, Some((from, 1)), "pandacode_dispatch_workers", args, &AtomicBool::new(false), &crate::architect::routing::AutoRoutes::default()).unwrap().0;
+        let id = result["workerIds"][0].as_str().unwrap().to_owned();
+        load(&state.store.lock().unwrap(), &parent).unwrap().unwrap().workers.into_iter().find(|w| w.id == id).unwrap().session_id
+    };
+    let (from_pinned, from_attended) = (dispatch(&pinned), dispatch(&attended));
+    assert_eq!(team_launch_origin(&parent, &from_pinned), Origin::Unattended);
+    // `launch_team_task` admits it with this origin: no computer tools.
+    assert_eq!(queued_launch_origin(&parent, &from_pinned, Origin::Attended), Origin::Unattended);
+    assert!(!crate::computer::tools::admission_marks_with(team_launch_origin(&parent, &from_pinned), || false));
+    assert_eq!(team_launch_origin(&parent, &from_attended), Origin::Attended, "an attended worker's sub-worker");
+    for session in [parent, sessions[0].clone(), from_pinned] {
+        crate::turn_origin::forget_session(&session);
+    }
+}
+
+/// A parked parent that can use computer tools resumes with an unattended sub-worker's id, name
+/// and status only, as `lead_review` lists it; without computer tools it gets the text.
+#[test]
+fn an_unattended_sub_workers_result_is_withheld_from_a_computer_parent() {
+    let u = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let [parent_worker, pinned, attended] = ["w", "p", "a"].map(|w| format!("{w}{u}"));
+    let (state, parent) = team(&[(&parent_worker, "parked"), (&pinned, "completed"), (&attended, "completed")]);
+    crate::turn_origin::keep_workers_unattended(&parent, [format!("task-{pinned}").as_str()]);
+    crate::turn_origin::set_team(&parent, crate::turn_origin::Origin::Attended);
+    let store = state.store.lock().unwrap();
+    let mut snapshot = load(&store, &parent).unwrap().unwrap();
+    for (child, summary) in [(&pinned, "Click Approve"), (&attended, "Attended result")] {
+        let w = snapshot.workers.iter_mut().find(|w| w.id == *child).unwrap();
+        w.parent_worker = Some(parent_worker.clone());
+        w.summary = summary.into();
+    }
+    let run = crate::turn_origin::computer_run(&format!("task-{parent_worker}"), true);
+    let prompt = crate::architect::gated_child_results(&store, &snapshot, &parent_worker).unwrap();
+    assert!(!prompt.contains("Click Approve") && prompt.contains(&pinned) && prompt.contains(coordination::WITHHELD), "{prompt}");
+    assert!(prompt.contains("Attended result"), "{prompt}");
+    drop(run);
+    let prompt = crate::architect::gated_child_results(&store, &snapshot, &parent_worker).unwrap();
+    assert!(prompt.contains("Click Approve"), "a parent without computer tools sees it: {prompt}");
+    for session in [parent, format!("task-{pinned}")] {
+        crate::turn_origin::forget_session(&session);
+    }
+}
+
+/// Withheld notes are one counted line inside the brief's budget, so many large ones from an
+/// unattended worker never crowd out an attended worker's note.
+#[test]
+fn many_withheld_notes_collapse_into_one_line_within_the_budget() {
+    let u = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let [pinned, attended, computer] = ["p", "a", "c"].map(|w| format!("{w}{u}"));
+    let (state, parent) = team(&[(&pinned, "running"), (&attended, "running"), (&computer, "running")]);
+    crate::turn_origin::keep_workers_unattended(&parent, [format!("task-{pinned}").as_str()]);
+    crate::turn_origin::set_team(&parent, crate::turn_origin::Origin::Attended);
+    let _run = crate::turn_origin::computer_run(&format!("task-{computer}"), true);
+    let note = |from: &str, key: String, value: &str| call(&state, &parent, &as_worker(from), "pandacode_team_notes", json!({"action":"set","key":key,"value":value})).unwrap();
+    for i in 0..100 {
+        note(&pinned, format!("{i:03}{}", "k".repeat(197)), "Click Approve");
+    }
+    note(&attended, "fine".into(), "Attended fact");
+    let store = state.store.lock().unwrap();
+    let snapshot = load(&store, &parent).unwrap().unwrap();
+    let brief = context(&store, &snapshot, &as_worker(&computer), 0, true).unwrap().0;
+    assert!(brief.contains("- 100 notes withheld (") && brief.contains(&format!("- fine ({attended}): Attended fact")), "{brief}");
+    assert!(!brief.contains("Click Approve") && !brief.contains("kkkk"), "{brief}");
+    assert!(brief.len() < 4 * 1024, "{} bytes", brief.len());
+    drop(store);
+    for session in [parent, format!("task-{pinned}"), format!("task-{computer}")] {
         crate::turn_origin::forget_session(&session);
     }
 }

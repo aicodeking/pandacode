@@ -659,3 +659,52 @@ test('a Take over with no reply re-enables Stop and Take over after its deadline
   await expect(stop).toBeEnabled();
   await expect(takeOver).toBeEnabled();
 });
+
+test('a Take over reply after its deadline shows the hold and clears the timeout toast', async ({ page }) => {
+  test.setTimeout(30_000);
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  const toast = page.locator('#toast');
+  const logged: string[] = [];
+  page.on('console', message => { if (message.type() === 'error') logged.push(message.text()); });
+  await page.evaluate(() => { (window as any).__computerDelay = { computer_take_over: 6000 }; });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+  await chip.getByRole('button', { name: /^Take over:/ }).click();
+  await expect(toast).toContainText('Couldn’t take over: Computer use didn’t answer in time.', { timeout: 8000 });
+  await expect(chip.getByRole('button', { name: /^Stop:/ })).toBeEnabled();
+  await expect(chip.getByRole('button', { name: /^Take over:/ })).toBeEnabled();
+  await shown(chip.locator('.computer-busy-text')).toBe('You have control of Safari');
+  await expect(chip.getByRole('button', { name: 'Let agents back in to Safari' })).toBeEnabled();
+  // Dismissed as the reply lands, long before the toast's own timeout.
+  await expect(toast.filter({ hasText: 'Couldn’t take over' })).toBeHidden({ timeout: 1000 });
+  expect(logged.filter(line => line.includes('late take over'))).toEqual([]);
+});
+
+test('a late Take over reply after a Stop does not claim a hold', async ({ page }) => {
+  test.setTimeout(30_000);
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  await page.evaluate(() => { (window as any).__computerDelay = { computer_take_over: 6000 }; });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+  await chip.getByRole('button', { name: /^Take over:/ }).click();
+  await expect(page.locator('#toast')).toContainText('Couldn’t take over: Computer use didn’t answer in time.', { timeout: 8000 });
+  await page.evaluate(() => (window as any).__previewComputerStop());
+  await expect(chip).toBeHidden();
+  // The reply (native held Safari before the stop) lands now; the stop already ended that hold.
+  await page.waitForTimeout(1500);
+  await expect(chip).toBeHidden();
+  expect(await page.evaluate(async () => (await (await import('/src/bridge.ts' as string)).call('computer_status', {})).held)).toEqual([]);
+});
+
+test('a fast Take over failure logs no late take over', async ({ page }) => {
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  const logged: string[] = [];
+  page.on('console', message => { if (message.type() === 'error') logged.push(message.text()); });
+  await page.evaluate(() => (window as any).__previewComputerBusy({ app: 'Safari', agent: 'Codex', busy: true }));
+  await page.evaluate(() => { (window as any).__computerFail = 'computer_take_over'; });
+  await chip.getByRole('button', { name: /^Take over:/ }).click();
+  await expect(page.locator('#toast')).toContainText('Couldn’t take over: Computer use isn’t responding.');
+  await page.waitForTimeout(300);
+  expect(logged.filter(line => line.includes('late take over'))).toEqual([]);
+});

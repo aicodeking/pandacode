@@ -191,6 +191,14 @@ pub(crate) fn keep_workers_unattended<'a>(lead: &str, workers: impl IntoIterator
     }
 }
 
+/// A sub-worker dispatched by a pinned worker runs that worker's text: it is pinned too.
+pub(crate) fn pin_sub_worker(parent: &str, sub_worker: &str) {
+    let mut pinned = lock(&UNATTENDED_WORKERS);
+    if pinned.contains(parent) {
+        pinned.insert(sub_worker.to_owned());
+    }
+}
+
 /// The origin of one launch (`session_id`: the lead or a worker, a Council seat) of the team
 /// run led by `lead`: the run's origin, or unattended for a worker an unattended run left.
 pub(crate) fn team_launch_origin(lead: &str, session_id: &str) -> Origin {

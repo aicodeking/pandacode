@@ -3318,6 +3318,9 @@ fn dispatch_as_inner(
                     worker_permission_mode(&team, &worker),
                 )?;
                 worker.session_id = session.id;
+                if let Some(me) = &me {
+                    crate::turn_origin::pin_sub_worker(&me.session_id, &worker.session_id);
+                }
                 store.db.execute("UPDATE sessions SET title=?2,task_description=?3,worktree_path=?4,reasoning_effort=?5 WHERE id=?1",params![worker.session_id,worker.name,worker.assignment,parent.worktree_path,worker.reasoning_effort]).map_err(|e|e.to_string())?;
                 store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![sid,worker.id,worker.session_id]).map_err(|e|e.to_string())?;
                 record_request(&store, sid, &request_key(&worker.keys[0]), "dispatch", &request, &worker.id)?;
@@ -3999,12 +4002,25 @@ fn lead_answered(store: &Store, sid: &str) -> Result<bool> {
 
 /// The internal turn that resumes a parked worker with its sub-workers' bounded results it has not
 /// seen. Omitted ones are counted and readable, and count as reported with the rest (see `team_action`),
-/// or the same omitted results would park the parent again forever.
+/// or the same omitted results would park the parent again forever. An unattended child's text is
+/// withheld from a parent that can use computer tools (`coordination::Gate`, as `lead_review`).
+fn gated_child_results(store: &Store, team: &TeamSnapshot, parent: &str) -> Result<String> {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), parent);
+    child_results_in(team, parent, &|id| gate.withholds(id))
+}
+#[cfg(test)]
 fn child_results(team: &TeamSnapshot, parent: &str) -> Result<String> {
+    child_results_in(team, parent, &|_| false)
+}
+fn child_results_in(team: &TeamSnapshot, parent: &str, hidden: &dyn Fn(&str) -> bool) -> Result<String> {
     let mut remaining = 36 * 1024usize;
     let unreported = |w: &&Worker| child_of(w, parent) && !w.reported;
     let mut left = team.workers.iter().filter(unreported).count();
     let mut children = team.workers.iter().filter(unreported).rev().map(|w| {
+        if hidden(&w.id) {
+            left -= 1;
+            return json!({"id":w.id,"name":w.name,"status":w.status,"abandoned":w.abandoned,"withheld":coordination::WITHHELD});
+        }
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         let summary = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summary) + ROW_OVERHEAD);
@@ -4419,7 +4435,7 @@ fn team_action<'a>(
             // A parked worker resumes with its sub-workers' results, using no attempt or round.
             if team.workers[index].status == "parked" {
                 let id = team.workers[index].id.clone();
-                team.workers[index].resume_prompt = Some(child_results(&team, &id)?);
+                team.workers[index].resume_prompt = Some(gated_child_results(store, &team, &id)?);
                 for child in team.workers.iter_mut().filter(|w| child_of(w, &id)) {
                     child.reported = true;
                 }
