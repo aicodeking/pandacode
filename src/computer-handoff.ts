@@ -96,7 +96,8 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
       guarded = '';
       if (shown !== id) return;
       if (expired !== id && !answering) setButtons(false);
-      if (document.activeElement === dialog) focusEntry();
+      // After a swap focus lands on the "no" answer, so a held Enter can't hand back a step nobody did.
+      if (document.activeElement === dialog) dialog.querySelector<HTMLElement>(dialog.hasAttribute('data-chip') ? '.computer-handoff-chip' : '[data-done="false"]')?.focus();
     }, SWAP_GUARD_MS);
   }
   function goBack(): void {
@@ -171,6 +172,9 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
     // focus goes back to wherever it was unless it was already in the panel.
     const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const refocus = dialog.contains(before);
+    // A request that replaces one on screen is guarded even when focus is elsewhere: WKWebView does not focus a clicked
+    // button, so the second click of a double-click could otherwise answer it.
+    const replacing = dialog.open && shown !== '';
     shown = current.id;
     dialog.innerHTML = requestHtml(current, line);
     paintError();
@@ -179,6 +183,7 @@ export function installComputerHandoff(taskTitle: (sessionId: string) => string 
     place();
     // Focus was in the panel, so this request replaces one just answered or timed out: guard it like an approval swap.
     if (refocus) guard(current.id);
+    else if (replacing) { guard(current.id); if (before && before !== document.body) before.focus({ preventScroll: true }); }
     else if (before && before !== document.body) before.focus({ preventScroll: true });
     else if (dialog.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
     // A toast with buttons takes F6 first (toast-keys.ts), so the hint is only given when F6 reaches the panel.

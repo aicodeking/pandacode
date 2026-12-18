@@ -266,7 +266,7 @@ impl Server {
     /// A Claude `--mcp-config` (`claude_mcp_config`) in a 0600 file for `--mcp-config`: on the command line `ps` would show
     /// the token to every process of this user.
     pub(super) fn claude_config_path(&self, config: &Value) -> Result<PathBuf, String> {
-        const FAILED: &str = "Could not write the PandaCode tools configuration";
+        const FAILED: &str = "Could not write the PandaCode tools configuration to the app data folder. Check that the disk has free space and is writable, then try again.";
         #[cfg(not(test))]
         let root = crate::secret_store::dir().ok_or(FAILED)?.join(CONFIG_DIR);
         #[cfg(test)]
@@ -978,7 +978,7 @@ impl Context {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
                 }
                 // ponytail: scans process tables on the async worker (~1 ms); off-thread if it shows.
-                if name.starts_with("pandacode_computer_") && !caller.is_some_and(Caller::in_run) {
+                if (name.starts_with("pandacode_computer_") || name == crate::pandadive::TOOL) && !caller.is_some_and(Caller::in_run) {
                     return HttpResponse::error(id, -32603, PEER_REFUSED);
                 }
                 // A portable listing sent arrays of objects as JSON strings; undo that for every

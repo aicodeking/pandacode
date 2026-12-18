@@ -28,6 +28,10 @@ pub(crate) const TOOL: &str = "pandacode_pandadive_run";
 /// Settings hears each step's quota on this event, so its card stays live without polling.
 const QUOTA_EVENT: &str = "pandadive-quota";
 const MAX_GOAL: u64 = 4000;
+/// The gateway cuts history lines at 160 characters: a short thought keeps the action and its outcome.
+const THOUGHT_CHARS: usize = 100;
+/// `tools` is on for the server's web search, whose prompt also offers tools PandaCode never runs.
+const TOOLS_NOTE: &str = "0. Note: only screen actions and web_search work here. Shell, AppleScript and file tools are not available.";
 /// PandaDive's own per-task step cap for Standard; Super Fast's comes from the quota.
 const STANDARD_STEPS: u32 = 75;
 const FAST_STEPS: u32 = 100;
@@ -221,7 +225,14 @@ async fn dive_loop(call: &Call, base: &str, key: &str, mut dive: Dive) -> Result
         if this_call >= STEPS_PER_CALL || left(call) < RESERVE {
             return pause(call, dive);
         }
-        let shot = snapshot(call, &dive).await?;
+        let shot = match snapshot(call, &dive).await {
+            Ok(shot) => shot,
+            Err(error) => {
+                // A missing window or an approval that ran out the time keeps the run and its step count.
+                keep_dive(&call.session, dive);
+                return Err(error);
+            }
+        };
         // The snapshot may have waited on an approval: the gateway gets what is left, less room
         // for the act.
         let timeout = left(call).saturating_sub(ACT_ROOM).min(STEP_TIMEOUT);
@@ -230,7 +241,7 @@ async fn dive_loop(call: &Call, base: &str, key: &str, mut dive: Dive) -> Result
         }
         let reply = match stoppable(call, step(&|| left(call), base, key, &dive, &shot, timeout)).await? {
             Ok(reply) => reply,
-            Err(api::StepError::Limit(message)) => return Err(format!("{message} (PandaDive stopped after {} steps.)", dive.steps)),
+            Err(api::StepError::Limit(message) | api::StepError::Fatal(message)) => return Err(format!("{message} (PandaDive stopped after {} steps.)", dive.steps)),
             Err(error) => {
                 // A failed request keeps the run, so calling again goes on from here.
                 let message = format!("{} Call again with the same app and goal to go on.", error.message());
@@ -247,7 +258,7 @@ async fn dive_loop(call: &Call, base: &str, key: &str, mut dive: Dive) -> Result
         }
         dive.steps += 1;
         dive.tool_output = None;
-        let thought = crate::bambooed::clean(reply["thought"].as_str().unwrap_or_default(), 200);
+        let thought = crate::bambooed::clean(reply["thought"].as_str().unwrap_or_default(), THOUGHT_CHARS);
         let label = wire::label(&reply);
         progress(&format!("Step {}: {thought} → {label}", dive.steps));
         crate::computer::activity::record_as(&call.app, &call.session, "pandadive", &shot.window.name, &format!("PandaDive step {}: {label}", dive.steps), crate::computer::activity::Outcome::Ok);
@@ -293,7 +304,10 @@ async fn snapshot(call: &Call, dive: &Dive) -> Result<Shot, String> {
 
 /// The request for one step.
 fn step_body(dive: &Dive, shot: &Shot) -> Value {
-    let history: Vec<&String> = dive.history.iter().rev().take(HISTORY_SEND).rev().collect();
+    let mut history: Vec<&str> = dive.history.iter().rev().take(HISTORY_SEND).rev().map(String::as_str).collect();
+    if !dive.fast {
+        history.insert(0, TOOLS_NOTE);
+    }
     let mut body = json!({
         "goal": dive.goal,
         "image_b64": shot.data,

@@ -84,13 +84,15 @@ impl Quota {
 pub(crate) enum StepError {
     Limit(String),
     Retry(String),
+    /// Refused for a reason calling again won't fix (key, plan or request): the run ends.
+    Fatal(String),
     Other(String),
 }
 
 impl StepError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Limit(m) | Self::Retry(m) | Self::Other(m) => m,
+            Self::Limit(m) | Self::Retry(m) | Self::Fatal(m) | Self::Other(m) => m,
         }
     }
 }
@@ -103,6 +105,7 @@ pub(crate) fn step_error(status: u16, body: Option<&Value>) -> StepError {
     match (status, code) {
         (429, Some(LIMIT_CODE)) => StepError::Limit(format!("PandaDive allowance used up: {message}")),
         (429 | 503, _) => StepError::Retry(if status == 503 { "Bambooed PandaDive is busy or not available right now. Try again shortly.".into() } else { message }),
+        (400..500, _) => StepError::Fatal(message),
         _ => StepError::Other(message),
     }
 }

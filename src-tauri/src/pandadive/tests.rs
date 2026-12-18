@@ -127,7 +127,9 @@ fn allowance_is_told_apart_from_rate_limits() {
     let rate = json!({"error":{"message":"Account request rate exceeded.","type":"rate_limit_error"}});
     assert_eq!(step_error(429, Some(&rate)), StepError::Retry("Account request rate exceeded.".into()));
     assert!(matches!(step_error(503, None), StepError::Retry(_)));
-    assert_eq!(step_error(401, None), StepError::Other("Bambooed sign-in expired, reconnect in Settings.".into()));
+    assert_eq!(step_error(401, None), StepError::Fatal("Bambooed sign-in expired, reconnect in Settings.".into()), "calling again won't fix a key");
+    assert!(matches!(step_error(402, None), StepError::Fatal(_)), "nor a plan");
+    assert!(matches!(step_error(500, None), StepError::Other(_)), "a server error keeps the run");
 }
 
 #[test]
@@ -161,8 +163,10 @@ fn standard_steps_send_tools_and_fast_steps_send_a_session() {
     let shot = Shot { jpeg: Vec::new(), data: "aW1n".into(), window: win() };
     let standard = step_body(&dive(false), &shot);
     assert_eq!((standard["max_actions"].clone(), standard["tools"].clone(), standard["actions_v2"].clone()), (json!(3), json!(true), json!(true)));
-    assert_eq!(standard["history"].as_array().unwrap().len(), HISTORY_SEND);
-    assert_eq!(standard["history"][0], "8", "the last ones");
+    assert_eq!(standard["history"].as_array().unwrap().len(), HISTORY_SEND + 1);
+    assert_eq!(standard["history"][0], TOOLS_NOTE, "the server's tools prompt offers more than PandaCode runs");
+    assert!(TOOLS_NOTE.chars().count() <= 160, "the gateway cuts longer lines");
+    assert_eq!(standard["history"][1], "8", "the last ones");
     assert_eq!(standard["screen"], json!({"width":1000,"height":500}));
     assert!(standard.get("prior_image_b64").is_some() && standard.get("tool_output").is_some());
     let fast = step_body(&dive(true), &shot);

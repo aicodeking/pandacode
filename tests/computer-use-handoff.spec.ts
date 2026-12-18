@@ -170,7 +170,7 @@ test('computer handoff keeps focus in the panel when the next request replaces t
   await page.keyboard.press('F6');
   await page.keyboard.press('Enter');
   await expect(panel).toContainText('Solve the CAPTCHA');
-  await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeFocused();
+  await expect(panel.getByRole('button', { name: 'Can’t do it' })).toBeFocused();
 });
 
 test('computer handoff scrolls a tall request inside its glass', async ({ page }) => {
@@ -244,7 +244,19 @@ test('computer handoff guards the next request after Done, so a held Enter canno
   await expect(panel).toContainText('Solve the CAPTCHA');
   await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeDisabled();
   await panel.getByRole('button', { name: 'Done — hand back' }).click({ force: true });
-  await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeFocused();
+  await expect(panel.getByRole('button', { name: 'Can’t do it' })).toBeFocused();
+  await expect.poll(() => calls(page, 'computer_handoff_answer')).toEqual([{ id: first, done: true }]);
+});
+
+test('computer handoff guards the next request after a mouse answer too (a double-click cannot answer it)', async ({ page }) => {
+  await openComputerApp(page);
+  const [first] = await page.evaluate(() => [(window as any).__previewComputerHandoff({ reason: 'Sign in' }), (window as any).__previewComputerHandoff({ reason: 'Solve the CAPTCHA' })]);
+  const panel = handoff(page);
+  // WKWebView leaves focus where it was on a click: start from the composer, outside the panel.
+  await page.locator('#prompt').focus();
+  await panel.getByRole('button', { name: 'Done — hand back' }).dispatchEvent('click');
+  await expect(panel).toContainText('Solve the CAPTCHA');
+  await expect(panel.getByRole('button', { name: 'Done — hand back' })).toBeDisabled();
   await expect.poll(() => calls(page, 'computer_handoff_answer')).toEqual([{ id: first, done: true }]);
 });
 

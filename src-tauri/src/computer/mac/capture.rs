@@ -387,17 +387,23 @@ mod sck {
         });
         let (filters, configs, screenshots) = (class(c"SCContentFilter")?, class(c"SCStreamConfiguration")?, class(c"SCScreenshotManager")?);
         // SAFETY: documented initializers, setters and class method with matching types.
-        super::super::guarded(|| unsafe {
+        let made = super::super::guarded(|| unsafe {
             let filter: Allocated<AnyObject> = msg_send![filters, alloc];
-            let filter: Retained<AnyObject> = msg_send![filter, initWithDesktopIndependentWindow: &*window];
-            let config: Retained<AnyObject> = msg_send![configs, new];
+            // A nil filter or config (a window torn down mid-capture) must not panic: release builds abort.
+            let filter: Option<Retained<AnyObject>> = msg_send![filter, initWithDesktopIndependentWindow: &*window];
+            let config: Option<Retained<AnyObject>> = msg_send![configs, new];
+            let (Some(filter), Some(config)) = (filter, config) else { return false };
             let _: () = msg_send![&*config, setWidth: width as usize];
             let _: () = msg_send![&*config, setHeight: height as usize];
             let _: () = msg_send![&*config, setSourceRect: rect];
             let _: () = msg_send![&*config, setShowsCursor: false];
             let _: () = msg_send![&*config, setIgnoreShadowsSingleWindow: true];
             let _: () = msg_send![screenshots, captureImageWithFilter: &*filter, configuration: &*config, completionHandler: &*done];
+            true
         })?;
+        if !made {
+            return Err("ScreenCaptureKit could not set up a capture of this window".into());
+        }
         wait(&rx, deadline, stopped)
     }
 }

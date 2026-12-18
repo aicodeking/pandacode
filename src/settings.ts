@@ -575,7 +575,9 @@ export function mountSettings(host: HTMLElement, options: SettingsOptions): Sett
     }
     if (id === 'skills' && options.skills) cleanups.push(mountSkillManager(panel.querySelector<HTMLElement>('#skill-manager')!, options.skills));
     if (id === 'rules' && options.skills) cleanups.push(mountSkillsLibrary(panel.querySelector<HTMLElement>('#skills-library')!, options.skills));
-    if (id === 'computer') cleanups.push(mountComputerSettings(panel.querySelector<HTMLElement>('#computer-settings')!));
+    // Computer use drives the PandaCode Mac's own apps: a browser tab or another OS gets a note instead of failing computer_* calls.
+    if (id === 'computer' && (webMode || !isMac)) panel.querySelector<HTMLElement>('#computer-settings')!.innerHTML = `<div class="settings-group"><div class="setting-row"><div><strong>Computer use</strong><small>${webMode ? 'Computer use controls apps on the PandaCode machine and is only available in the desktop app.' : 'Computer use is only available on macOS.'}</small></div></div></div>`;
+    else if (id === 'computer') cleanups.push(mountComputerSettings(panel.querySelector<HTMLElement>('#computer-settings')!));
     if (id === 'providers') cleanups.push(mountBambooedSettings(panel.querySelector<HTMLElement>('#bambooed-settings')!));
     if (id === 'cloud' && options.cloud) cleanups.push(mountCloudSettings(panel.querySelector<HTMLElement>('#cloud-settings')!, options.cloud));
     if (id === 'about') {

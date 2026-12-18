@@ -293,6 +293,8 @@ fn paired(actions: &[Action]) -> Result<(), String> {
         match action {
             Action::MouseDown { button, .. } if down.iter().any(|(_, held)| held == button) => return Err(format!("Action {index} (mouse_down): {button:?} is already down; mouse_up first")),
             Action::MouseDown { button, .. } => down.push((index, *button)),
+            // A click or drag of a held button would end the hold early at an unchecked point.
+            Action::Click { button, .. } | Action::Drag { button, .. } if down.iter().any(|(_, held)| held == button) => return Err(format!("Action {index} ({}): {button:?} is held by a mouse_down; mouse_up first", action.kind())),
             Action::MouseUp { button, .. } => match down.iter().position(|(_, held)| held == button) {
                 Some(at) => {
                     down.remove(at);
@@ -568,6 +570,7 @@ mod tests {
             (json!([{"type":"mouse_up","ref":"e1"}]), "Action 0 (mouse_up): no mouse_down of Left before it"),
             (json!([{"type":"mouse_down","ref":"e1"},{"type":"mouse_up","ref":"e1","button":"right"}]), "Action 1 (mouse_up)"),
             (json!([{"type":"mouse_down","ref":"e1"},{"type":"mouse_down","ref":"e2"},{"type":"mouse_up","ref":"e1"}]), "Action 1 (mouse_down): Left is already down"),
+            (json!([{"type":"mouse_down","ref":"e1"},{"type":"click","ref":"e2"},{"type":"mouse_up","ref":"e1"}]), "Action 1 (click): Left is held by a mouse_down"),
         ] {
             let error = parse(&batch).unwrap_err();
             assert!(error.contains(want), "{batch} → {error}");

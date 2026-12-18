@@ -114,7 +114,9 @@ pub(crate) async fn turn(config: RunConfig, sink: Sink, mut input: UnboundedRece
 /// Finds the @app, then calls the tool through the turn's host while it pauses ("continue").
 async fn dive(config: &RunConfig, sink: &Sink, host: &ToolHost, turn_id: &str, running: &std::sync::Mutex<Option<ToolActivity>>) -> Result<Value, String> {
     let apps = (host.handler)("pandacode_computer_app".into(), json!({"action": "list"})).await?;
-    let (app, goal) = target(&config.prompt, apps.as_str().unwrap_or_default()).ok_or(NO_APP)?;
+    // A Local turn's prompt carries the sidebar title block; it is not part of the goal.
+    let prompt = config.prompt.split("\n\n<PandaCode task metadata>").next().unwrap_or_default();
+    let (app, goal) = target(prompt, apps.as_str().unwrap_or_default()).ok_or(NO_APP)?;
     let mut args = json!({"app": app, "goal": goal.chars().take(super::MAX_GOAL as usize).collect::<String>()});
     if config.model == FAST_MODEL {
         args["mode"] = json!("fast");

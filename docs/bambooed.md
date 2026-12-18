@@ -145,7 +145,15 @@ Fast (100 until the first step reports it); `maxSteps` can only lower them.
 
 Errors: 429 with `code: "pandadive_limit_reached"` (the month's steps and prepaid credit are spent)
 ends the run with "PandaDive allowance used up: <Bambooed's message>"; other 429s are rate limits,
-retried once. Once the included steps run out Bambooed meters steps from prepaid credit ($0.015
+retried once (`Retry-After` is not read yet). Any other 4xx (expired key, no plan, a rejected request)
+ends the run, since calling again would fail the same way; network and 5xx errors keep it so a
+second call resumes. A snapshot error keeps the run too.
+
+Standard sends `tools: true` for the server's web search; its prompt also offers shell, AppleScript
+and file tools, so each request's history opens with a note that only screen actions and web search
+work (a tool reply is still answered "not available"). Thoughts are cut to 100 characters because the
+gateway cuts each history line at 160. The goal leaves out the Local turn's `<PandaCode task metadata>`
+block. Once the included steps run out Bambooed meters steps from prepaid credit ($0.015
 Standard, $0.008 Super Fast) before it refuses. The WebSocket stream is not used.
 
 ## App instructions
