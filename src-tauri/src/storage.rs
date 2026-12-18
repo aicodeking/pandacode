@@ -451,10 +451,34 @@ impl Store {
         Ok(None)
     }
 
+    /// Best-effort idle maintenance. Never wait for a writer, enter a caller's
+    /// transaction, or analyze a newer schema installed by another build.
+    pub fn optimize_planner_stats(&self) {
+        if !self.trackers_usable || !self.db.is_autocommit() {
+            return;
+        }
+        let setting = |name| self.db.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+        let (Ok(timeout), Ok(limit)) = (setting("busy_timeout"), setting("analysis_limit")) else {
+            return;
+        };
+        if self.db.busy_timeout(std::time::Duration::ZERO).is_err() {
+            return;
+        }
+        let _ = self.in_transaction_immediate(|| {
+            if setting("user_version").map_err(|e| e.to_string())? == SCHEMA_VERSION {
+                self.db.execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize;")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+        let _ = self.db.execute_batch(&format!("PRAGMA analysis_limit={limit}; PRAGMA busy_timeout={timeout};"));
+    }
+
     /// Checkpoints available WAL frames and releases unpinned pager pages, keeping cached statements.
     pub(crate) fn release_memory(&self) -> rusqlite::Result<()> {
         use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
 
+        self.optimize_planner_stats();
         // PASSIVE never invokes the busy handler. The result row can report a partial
         // checkpoint under contention, and a busy or locked database can be retried later.
         let checkpoint = self.db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
@@ -1112,6 +1136,38 @@ mod tests_upgrade_safety;
 #[cfg(test)]
 mod ademark_tests {
     use super::*;
+
+    #[test]
+    fn release_optimizes_used_indexes_only_on_supported_writable_schema() {
+        let directory = std::env::temp_dir().join(format!("pandacode-stats-{}", id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let store = Store::open(&path).unwrap();
+        store.db.execute_batch(
+            "PRAGMA busy_timeout=123; PRAGMA analysis_limit=77;
+             CREATE TABLE planner_probe(value INTEGER);
+             CREATE INDEX planner_index ON planner_probe(value);
+             INSERT INTO planner_probe VALUES(1),(2),(3);
+             SELECT * FROM planner_probe WHERE value=2;"
+        ).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        reader.optimize_planner_stats();
+        drop(reader);
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        store.optimize_planner_stats();
+        let pragma = |name| store.db.pragma_query_value(None, name, |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(pragma("user_version"), SCHEMA_VERSION + 1);
+        let stats = || store.db.query_row("SELECT COUNT(*) FROM sqlite_stat1 WHERE idx='planner_index'", [], |r| r.get::<_, i64>(0));
+        assert_eq!(stats().unwrap_or(0), 0);
+        store.db.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+        store.release_memory().unwrap();
+        assert_eq!(stats().unwrap(), 1);
+        assert_eq!(pragma("user_version"), SCHEMA_VERSION);
+        assert_eq!(pragma("analysis_limit"), 77);
+        assert_eq!(pragma("busy_timeout"), 123);
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn release_memory_checkpoints_wal_with_no_writer_and_tolerates_a_busy_writer() {

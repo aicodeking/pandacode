@@ -255,19 +255,63 @@ export function findCounter(host: FindCountHost) {
   }
   return {
     count, prepare,
+    setToolOutput(message: Message, html: string) { tools.set(message, drawnText(html)); },
     turn: (turn: TranscriptTurn, query: string): number => turnMessages(turn).reduce((total, message) => message ? total + count(message, query) : total, 0),
   };
 }
 
-/** A saved tool's body, drawn the first time it is needed from the messages of the view it is in (`messagesOf`). */
-export function fillToolBody(tool: HTMLDetailsElement, messages: readonly Message[]): void {
-  const body = tool.querySelector<HTMLElement>(':scope > [data-tool-body]');
-  const id = body?.dataset.toolBody;
-  const message = id === undefined ? undefined : messages.find(item => String(item.id) === id);
-  if (!body || !message) return;
-  const [drawn] = parseRow(renderToolActivity(decodeToolActivity(message.content) ?? message.content, tool.dataset.toolKey!)).nodes;
-  body.removeAttribute('data-tool-body');
-  body.replaceChildren(...((drawn as Element).querySelector(':scope > .tool-activity-body')?.childNodes ?? []));
+const pendingOutputs = new WeakMap<Message, Promise<string | null>>();
+const hydratedOutput = new WeakMap<Message, string>();
+const paintedOutput = new WeakMap<HTMLDetailsElement, Message>();
+const hydrateSeq = new WeakMap<HTMLDetailsElement, number>();
+
+/** Draw the preview synchronously. Only terminal snapshots can share a full output. */
+export async function hydrateToolBody(tool: HTMLDetailsElement, messages: readonly Message[],
+  fetchOutput?: (session: string, id: number) => Promise<string | null>,
+  onHydrated?: (message: Message, html: string) => void): Promise<void> {
+  const seq = (hydrateSeq.get(tool) ?? 0) + 1;
+  hydrateSeq.set(tool, seq);
+  const body = tool.querySelector<HTMLElement>(':scope > .tool-activity-body');
+  const id = tool.dataset.toolMsgId ?? body?.dataset.toolBody;
+  if (!body || !id) return;
+  const message = messages.find(item => String(item.id) === id);
+  if (!message) return;
+  // A click and its open toggle share one body, potentially several MiB.
+  if (paintedOutput.get(tool) === message && body.dataset.toolBody === undefined) return;
+  paintedOutput.delete(tool);
+  const activity = decodeToolActivity(message.content);
+  const paint = (limit?: number) => {
+    const html = renderToolActivity(activity ?? message.content, tool.dataset.toolKey!, undefined, id, limit);
+    const [drawn] = parseRow(html).nodes;
+    body.removeAttribute('data-tool-body');
+    body.replaceChildren(...((drawn as Element).querySelector(':scope > .tool-activity-body')?.childNodes ?? []));
+    return html;
+  };
+  if (!activity?.outputDeferred) {
+    if (body.dataset.toolBody !== undefined || seq > 1) paint();
+    paintedOutput.set(tool, message);
+    return;
+  }
+  const running = activity.status === 'running';
+  let output = hydratedOutput.get(message);
+  if (output === undefined) {
+    if (body.dataset.toolBody !== undefined) paint();
+    if (!fetchOutput) return;
+    let pending = pendingOutputs.get(message);
+    if (!pending) {
+      pending = fetchOutput(message.sessionId, message.id).catch(() => null);
+      if (!running) pendingOutputs.set(message, pending);
+    }
+    const text = await pending;
+    pendingOutputs.delete(message);
+    if (text === null || hydrateSeq.get(tool) !== seq || !tool.isConnected) return;
+    if (!running) hydratedOutput.set(message, text);
+    output = text;
+  }
+  activity.output = output;
+  const html = paint(Infinity);
+  if (!running) paintedOutput.set(tool, message);
+  onHydrated?.(message, html);
 }
 
 /** Draws the lazy body of every drawn tool in `root` whose body holds `query`, so Find reaches text inside a closed tool. */
@@ -277,7 +321,7 @@ export function fillMatchingToolBodies(root: HTMLElement, query: string, message
   const byId = new Map(messages.map(message => [String(message.id), message]));
   for (const body of empty) {
     const message = byId.get(body.dataset.toolBody!), tool = body.parentElement;
-    if (message && tool instanceof HTMLDetailsElement && count(message, query)) fillToolBody(tool, messages);
+    if (message && tool instanceof HTMLDetailsElement && count(message, query)) void hydrateToolBody(tool, messages);
   }
 }
 

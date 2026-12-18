@@ -1,5 +1,7 @@
 import type { VoiceConfiguration, VoiceProfileInput, VoiceEvent, VoiceFailure, VoiceLocalCatalog, VoiceLocalModel, VoiceMicDevice, VoicePreferences } from './voice-types';
 import { VOICE_CANCELLED } from './voice-types';
+import { encodeRenderSegment, type RenderOp } from './render-segment';
+import type { LoomTelemetry } from './bridge';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
@@ -1830,6 +1832,22 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
 const botProjectIds = new Set<string>();
 const OPEN_PAGE_LIMIT = 50, PAGE_LIMIT = 100, OPEN_PAGE_MAX_BYTES = 512 * 1024, PAGE_MAX_BYTES = 2 * 1024 * 1024, MIN_PAGE_MAX_BYTES = 160 * 1024;
 const previewEncoder = new TextEncoder();
+const loomStats: LoomTelemetry = { observedSessions: 0, foldedText: 0, foldedTools: 0, writePaths: 0, compiledSegments: 0 };
+const coldSummaries = new Map<string, string>();
+// Literal phrase with a last-token prefix, without a SQLite dependency.
+const coldTokens = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ') ?? '';
+// Exercise the binary transport with a small Markdown subset. Unrecognized
+// syntax (including HTML) stays inert text, just as on the native wire.
+function previewLoomSegment(markdown: string): Uint8Array {
+  const strings: string[] = [], ops: RenderOp[] = [];
+  for (const block of markdown.trim().split(/\r?\n\s*\r?\n/)) {
+    if (!block) continue;
+    const heading = /^(#{1,4}) (.+)$/.exec(block);
+    ops.push({ op: 'OpenAllowedTag', tagId: heading ? 8 + heading[1].length : 0 },
+      { op: 'Text', strIdx: strings.push(heading?.[2] ?? block) - 1 }, { op: 'Close' });
+  }
+  return encodeRenderSegment({ strings, ops });
+}
 function isBotProject(projectList: Project[], projectId: string): boolean {
   return botProjectIds.has(projectId) || Boolean(projectList.find(project => project.id === projectId)?.path.startsWith('/Users/you/PandaCode Bots/'));
 }
@@ -2000,6 +2018,44 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('recipes_')) { const r = recipesCommand(command, args); if (r.handled) return r.result as T; }
   let result: unknown;
   switch (command) {
+    case 'get_tool_output': {
+      const row = messages[String(args.sessionId)]?.find(m => m.id === args.messageId && m.role === 'tool');
+      result = null;
+      if (row) {
+        try {
+          const output = JSON.parse(row.content)?.output;
+          if (typeof output === 'string') result = output;
+        } catch { /* Legacy tool rows may contain plain text. */ }
+      }
+      break;
+    }
+    case 'loom_set_observed_sessions': {
+      const observed = new Set<string>(args.visible.filter(Boolean));
+      if (args.inspector) observed.add(args.inspector);
+      loomStats.observedSessions = observed.size;
+      break;
+    }
+    case 'loom_compile_segment': {
+      const segment = previewLoomSegment(args.markdown);
+      loomStats.compiledSegments++;
+      return segment as T;
+    }
+    case 'loom_interference_report': result = []; break; // Sample workspaces have no overlapping writes.
+    case 'loom_seal_session_cold': {
+      const { id, draft, status } = session(args.sessionId);
+      if (draft || status === 'running' || status === 'waiting') throw new Error('Only a settled task can be sealed.');
+      if (coldSummaries.has(id)) throw new Error('Task already sealed.');
+      const rows = (messages[id] ?? []).filter(m => ['user', 'assistant', 'worker', 'coordination'].includes(m.role));
+      coldSummaries.set(id, coldTokens(rows.map(m => m.content).join('\n')));
+      break;
+    }
+    case 'loom_search_cold': {
+      const phrase = coldTokens(args.query);
+      result = phrase ? [...coldSummaries].filter(([, text]) => (' ' + text).includes(' ' + phrase))
+        .map(([id]) => id).slice(0, Math.min(args.limit ?? 20, 2000)) : [];
+      break;
+    }
+    case 'loom_telemetry': result = loomStats; break;
     case 'check_agent_updates': result = providers.filter(provider => provider.installed && !['glm', 'mimo', 'alibaba'].includes(provider.id)).map(provider => {
       const version = provider.version?.match(/\d+\.\d+\.\d+/)?.[0] ?? null;
       return { provider: provider.id, name: provider.name, providers: provider.id === 'claude' ? ['claude', 'glm', 'mimo', 'alibaba'] : [provider.id], installedVersion: version, latestVersion: version, status: 'current', method: null, canUpdate: false, message: 'Browser preview · installed agents are checked in the desktop app.', checkedAt: Date.now(), docsUrl: null };
@@ -2618,7 +2674,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       turnChanges.remove(deletedSessionIds);
       sessions = sessions.filter(task => !deletedSessionIds.includes(task.id));
       saveThreadOrder(sessions.map(threadOrder));
-      for (const id of deletedSessionIds) { delete messages[id]; previewQueueHolds.delete(id); }
+      for (const id of deletedSessionIds) { delete messages[id]; previewQueueHolds.delete(id); coldSummaries.delete(id); }
       emit('sessions-deleted', { sessionIds: deletedSessionIds }); emit('sessions-changed', undefined);
       result = { deletedSessionIds }; break;
     }

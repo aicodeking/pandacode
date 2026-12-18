@@ -6,6 +6,7 @@ import { captureTranscriptAnchor } from './transcript-scroll';
 import { groupTurns, turnLabel, type TranscriptTurn } from './turn-activity';
 import { errorText } from './error-text';
 import { DISMISS_BATCH, errorSummary, groupErrors } from './thread-errors';
+import { hydrateToolBody } from './transcript-host';
 import { decodeToolActivity, groupToolRuns, renderToolGroup, renderToolStatus } from './tool-activity';
 import { renderCoordination } from './coordination-message';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
@@ -98,6 +99,11 @@ export class OverlayThreadView {
     host.innerHTML = `<header class="launcher-thread-heading"><button class="launcher-thread-back" aria-label="Back to active agents">${icon('back')}</button><span class="launcher-thread-provider"></span><div><h2></h2><p></p></div></header><div class="launcher-thread-scroll" tabindex="0" aria-label="Conversation"><div class="launcher-thread-history"></div><p class="launcher-thread-empty" role="status">Loading conversation…</p><p class="launcher-thread-notice" role="status" hidden></p><button class="launcher-thread-retry" hidden>Retry loading conversation</button></div><div class="launcher-thread-undo" hidden><span role="status"></span><button type="button" aria-keyshortcuts="Meta+Z Control+Z">Undo</button></div><footer class="launcher-thread-footer"><span class="launcher-thread-status" role="status"></span><button class="launcher-thread-app">Open in app ${icon('forward')}</button></footer>`;
     this.scroll = host.querySelector('.launcher-thread-scroll')!;
     this.history = host.querySelector('.launcher-thread-history')!;
+    this.history.addEventListener('toggle', event => {
+      const tool = event.target as HTMLDetailsElement;
+      if (tool.open && tool.dataset.toolMsgId) void hydrateToolBody(tool, [...this.messages.values()],
+        (sessionId, messageId) => overlayCall<string | null>('get_tool_output', { sessionId, messageId }));
+    }, true);
     this.notice = host.querySelector('.launcher-thread-notice')!;
     // Thumbnails in tool rows load with the thread shown when they rendered and open the viewer, never toggling the row.
     // The launcher may not reveal files (`reveal_path` is the app's), so its viewer has no Reveal button.
@@ -329,7 +335,9 @@ export class OverlayThreadView {
     details.querySelector('summary')!.textContent = `${turnLabel(turn.durationMs,turn.estimated)}${toolCount ? ` · ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}` : ''}`;
     const activity = details.querySelector('div')!;
     const previous = this.activityMessages.get(activity);
-    if (!previous || previous.length !== turn.activity.length || turn.activity.some((message,index) => message.id !== previous[index].id || message.content !== previous[index].content)) {
+    if (!previous || previous.length !== turn.activity.length || turn.activity.some((message,index) =>
+      message.id !== previous[index].id || message.content !== previous[index].content ||
+      (message !== previous[index] && message.role === 'tool' && message.content.includes('"outputDeferred":true')))) {
       const opened = new Set([...activity.querySelectorAll<HTMLDetailsElement>('details[open]')].map(detail => detail.dataset.toolGroupKey ?? detail.dataset.toolKey));
       const toolKey = (message: Message) => {
         if (message.role !== 'tool' || message.content === 'Tool finished') return;
@@ -339,7 +347,7 @@ export class OverlayThreadView {
       const running = last && ['running','waiting','coordinating'].includes(this.latest?.subagent?.status || this.latest?.status || this.task!.status);
       const runs = groupToolRuns(turn.activity,toolKey);
       activity.innerHTML = runs.map((run,index) => {
-        if (run.kind === 'tools') return renderToolGroup(run.items.map(message => ({key:toolKey(message)!,content:message.content})), false, running && index === runs.length - 1);
+        if (run.kind === 'tools') return renderToolGroup(run.items.map(message => ({key:toolKey(message)!,content:message.content,id:String(message.id)})), false, running && index === runs.length - 1);
         const message = run.item;
         if (message.role === 'tool') return renderToolStatus(message.content);
         return `<article class="launcher-thread-message"${message.role === 'assistant' ? ` data-commentary="${message.id}" data-message-id="${message.id}"` : ''}><div></div>${message.role === 'assistant' || message.role === 'user' ? messageActionsHtml(message.sessionId, message.id, this.canFork(message)) : ''}</article>`;

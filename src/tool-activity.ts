@@ -23,19 +23,24 @@ export function decodeToolActivity(content: string): ToolActivity | undefined {
       || (record.status !== 'running' && record.status !== 'completed' && record.status !== 'failed')
       || typeof record.input !== 'string' || record.input.length > MAX_DETAIL
       || typeof record.output !== 'string' || record.output.length > MAX_DETAIL) return;
-    return { id: record.id, name: record.name, status: record.status, input: record.input, output: record.output };
+    return { id: record.id, name: record.name, status: record.status, input: record.input, output: record.output,
+      ...(typeof record.outputDeferred === 'boolean' && { outputDeferred: record.outputDeferred }),
+      ...(typeof record.outputBytes === 'number' && { outputBytes: record.outputBytes }) };
   } catch {
     return;
   }
 }
 
 function bounded(value: string, limit = MAX_DETAIL): string {
-  return value.length > limit ? value.slice(0, limit) + '\n[Display truncated]' : value;
+  if (value.length <= limit) return value;
+  const last = value.charCodeAt(limit - 1);
+  if (last >= 0xd800 && last <= 0xdbff) limit--;
+  return value.slice(0, limit) + '\n[Display truncated]';
 }
 
-function section(kind: 'input' | 'output', content: string): string {
+function section(kind: 'input' | 'output', content: string, limit?: number): string {
   const label = kind === 'input' ? 'Input' : 'Output';
-  return `<section class="tool-activity-section" data-tool-section="${kind}"><h4>${label}</h4><pre tabindex="0" aria-label="Tool ${kind}">${escape(bounded(content))}</pre></section>`;
+  return `<section class="tool-activity-section" data-tool-section="${kind}"><h4>${label}</h4><pre tabindex="0" aria-label="Tool ${kind}">${escape(bounded(content, limit))}</pre></section>`;
 }
 
 /** The row's verb already says a call is running or done; a note appears only when nothing else would explain an empty body. */
@@ -50,10 +55,10 @@ const RAW_LABEL = 'Raw input and output';
 const CODE_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 7-5 5 5 5m8-10 5 5-5 5M13.5 4l-3 16"/></svg>';
 
 /** The recorded input/output: behind a quiet `</>` button in the card's corner only when the card leaves something out; with no card they show open. */
-function rawRecord(tool: ToolActivity, preview: string): string {
+function rawRecord(tool: ToolActivity, preview: string, limit?: number): string {
   // A running call without a card has nothing to show yet, and a PandaCode row with no card and no output already says it all.
-  if (preview ? !preview.includes(PARTIAL) : tool.status === 'running' || pandacodeTool(tool.name) && !tool.output.trim()) return '';
-  const sections = (tool.input.trim() ? section('input', tool.input) : '') + (tool.output.trim() ? section('output', tool.output) : '');
+  if (!limit && (preview ? !preview.includes(PARTIAL) : tool.status === 'running' || pandacodeTool(tool.name) && !tool.output.trim())) return '';
+  const sections = (tool.input.trim() ? section('input', tool.input) : '') + (tool.output.trim() ? section('output', tool.output, limit) : '');
   return sections ? `<details class="tool-trace-raw"${preview ? '' : ' open'}><summary aria-label="${RAW_LABEL}">${CODE_ICON}</summary><div class="tool-trace-raw-body">${sections}</div></details>` : '';
 }
 
@@ -69,9 +74,10 @@ export function setTracePath(fn: () => string | undefined): void { tracePath = f
 
 /** Caller owns the stable key and restores native details.open when replacing activity rows. `lazyBody` (the tool's
  *  message id) leaves a disclosure's body empty, marked `data-tool-body`, for the caller to fill when it opens. */
-export function renderToolActivity(content: string | ToolActivity, key: string, lazyBody?: string): string {
+export function renderToolActivity(content: string | ToolActivity, key: string, lazyBody?: string, id = lazyBody, outputLimit?: number): string {
   const tool = typeof content === 'string' ? decodeToolActivity(content) : content;
-  if (!tool) return renderLegacyTool(content as string, key, lazyBody);
+  const message = id ? ` data-tool-msg-id="${escape(id)}"` : '';
+  if (!tool) return renderLegacyTool(content as string, key, lazyBody, message);
   const named = { ...tool, name: tool.name.slice(0, MAX_LABEL) };
   const trace = describeTool(named);
   // A call the harness refused is quiet, not a failure: it keeps its own icon and reads `Blocked: …`.
@@ -81,7 +87,7 @@ export function renderToolActivity(content: string | ToolActivity, key: string, 
   const preview = toolPreview(named, tracePath());
   const visible = preview.replace(/<!--trace-[a-z]+-->/g, '');
   // The card and its raw `</>` toggle share a frame so the toggle can sit in the card's corner.
-  const body = visible ? `<div class="tool-trace-frame">${visible}${rawRecord(tool, preview)}</div>${toolNote(tool)}` : toolNote(tool) + rawRecord(tool, preview);
+  const body = visible ? `<div class="tool-trace-frame">${visible}${rawRecord(tool, preview, outputLimit)}</div>${toolNote(tool)}` : toolNote(tool) + rawRecord(tool, preview, outputLimit);
   const family = trace.family ? ` data-tool-family="${escape(trace.family)}"` : '';
   const states = (failed ? ' data-tool-failed' : '') + (blocked ? ' data-tool-blocked' : '') + (trace.interrupted ? ' data-tool-interrupted' : '') + (trace.quiet ? ' data-tool-quiet' : '');
   const attrs = `data-tool-key="${escape(key)}" data-tool-status="${outcomeStatus(tool.status, failed, blocked)}" data-tool-kind="${trace.kind}"${family} data-tool-name="${escape(named.name)}"${states}`;
@@ -90,13 +96,13 @@ export function renderToolActivity(content: string | ToolActivity, key: string, 
   // The call's own description (Claude's Bash `description`) is the whole row's tooltip.
   const title = trace.title ? ` title="${escape(trace.title)}"` : '';
   // Nothing beyond the row: a plain line, not an empty disclosure.
-  if (!body) return `<div class="tool-activity tool-trace" ${attrs} data-static><div class="tool-trace-summary"${title}>${lead}${traceRowHtml(trace)}</div></div>`;
-  return `<details class="tool-activity tool-trace" ${attrs}${thread ? ` data-machine-thread="${escape(thread)}"` : ''}><summary${title}>${lead}${traceRowHtml(trace)}${icon('chevron', 'tool-trace-chevron')}</summary>${lazyBody === undefined ? `<div class="tool-activity-body">${visible ? body : `<div class="tool-trace-frame">${body}</div>`}</div>` : emptyBody(lazyBody)}</details>`;
+  if (!body && !tool.outputDeferred) return `<div class="tool-activity tool-trace" ${attrs} data-static><div class="tool-trace-summary"${title}>${lead}${traceRowHtml(trace)}</div></div>`;
+  return `<details class="tool-activity tool-trace" ${attrs}${message}${thread ? ` data-machine-thread="${escape(thread)}"` : ''}><summary${title}>${lead}${traceRowHtml(trace)}${icon('chevron', 'tool-trace-chevron')}</summary>${lazyBody === undefined ? `<div class="tool-activity-body">${visible ? body : `<div class="tool-trace-frame">${body}</div>`}</div>` : emptyBody(lazyBody)}</details>`;
 }
 
 const emptyBody = (id: string): string => `<div class="tool-activity-body" data-tool-body="${escape(id)}"></div>`;
 
-function renderLegacyTool(content: string, key: string, lazyBody?: string): string {
+function renderLegacyTool(content: string, key: string, lazyBody: string | undefined, message: string): string {
   const text = bounded(content).trim();
   const newline = text.indexOf('\n');
   const name = bounded(newline < 0 ? text : text.slice(0, newline), MAX_LABEL) || 'Tool activity';
@@ -104,7 +110,7 @@ function renderLegacyTool(content: string, key: string, lazyBody?: string): stri
   const body = remainder
     ? `<pre class="tool-activity-legacy-body" tabindex="0" aria-label="Recorded tool details">${escape(remainder)}</pre>`
     : '<p class="tool-activity-note">Details were not recorded for this earlier tool call.</p>';
-  return `<details class="tool-activity" data-tool-key="${escape(key)}"><summary>${icon('terminal')}<span class="tool-activity-name">${escape(name)}</span>${icon('chevron')}</summary>${lazyBody === undefined ? `<div class="tool-activity-body">${body}</div>` : emptyBody(lazyBody)}</details>`;
+  return `<details class="tool-activity" data-tool-key="${escape(key)}"${message}><summary>${icon('terminal')}<span class="tool-activity-name">${escape(name)}</span>${icon('chevron')}</summary>${lazyBody === undefined ? `<div class="tool-activity-body">${body}</div>` : emptyBody(lazyBody)}</details>`;
 }
 
 /** Generic status messages are plain rows, not empty expandable tool calls. */
@@ -145,5 +151,5 @@ export function renderToolGroup(entries: { key: string; content: string | ToolAc
   const stack = toolStackHtml(tools);
   const status = groupTallies(summary).map(([count, word]) => `<span class="tool-group-status ${TALLY_TONES[word] ?? 'is-blocked'}"> · ${count} ${word}</span>`).join('');
   const sentence = summary.sentence;
-  return `<details class="tool-group" data-tool-group-key="${escape('group:' + entries[0].key)}"${running ? ' data-running' : ''}${expanded ? ' open' : ''}><summary class="tool-group-summary">${failed ? icon('alert') : ''}<span class="tool-group-label">${escape(sentence)}</span>${stack}${status}${icon('chevron')}</summary><div class="tool-group-body">${entries.map(entry => renderToolActivity(entry.content, entry.key, lazy ? entry.id ?? '' : undefined)).join('')}</div></details>`;
+  return `<details class="tool-group" data-tool-group-key="${escape('group:' + entries[0].key)}"${running ? ' data-running' : ''}${expanded ? ' open' : ''}><summary class="tool-group-summary">${failed ? icon('alert') : ''}<span class="tool-group-label">${escape(sentence)}</span>${stack}${status}${icon('chevron')}</summary><div class="tool-group-body">${entries.map(entry => renderToolActivity(entry.content, entry.key, lazy ? entry.id ?? '' : undefined, entry.id)).join('')}</div></details>`;
 }

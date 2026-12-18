@@ -1,4 +1,6 @@
 import './sky-window.css';
+import { defaultLoomGovernor, displayTimestamp } from './loom-governor';
+import { noteDiffThread } from './diff-prefetch';
 import { DARK_CEILING, lightFloor, minutesOf, moonPosition, skyColorsAt, sunPosition } from './sky-math';
 import { fragmentOf, loadFragment, sceneById, sceneFor, type SceneMeta } from './scenes';
 import { bufferSize, cachedStill, context, copyFrame, programFor, release,
@@ -63,6 +65,34 @@ export interface SkyController {
 }
 type WakeReason = 'passive' | 'pointer' | 'urgent';
 const FADE_MS = 300;
+// All skies draw synchronously. Retire a missed slot before the next sky
+// ticks, so it can never retain a canvas or replay a stale draw.
+let skyFrontier = 0;
+// Native callbacks otherwise run in the same order every frame. Give the
+// least recently admitted canvas first chance at the next display budget.
+const skyFrames = new Map<number, { tick: FrameRequestCallback; lastDraw: number }>();
+const skyTimers = new Map<number, { tick: FrameRequestCallback; lastDraw: number; due: number }>();
+let nextSkyFrame = 0, skyRequest = 0;
+function runSkyFrames(now: number): void {
+  skyRequest = 0;
+  drainSkyTimers(undefined, now);
+}
+function drainSkyTimers(id?: number, now = performance.now()): void {
+  if (id !== undefined && !skyTimers.has(id)) return;
+  // Coalesce timers within one 120 Hz slot. Rejected draws join the next rAF.
+  const batch = id === undefined ? [...skyFrames.values()] : [];
+  if (id === undefined) skyFrames.clear();
+  for (const [key, item] of skyTimers) {
+    if (key !== id && item.due > now + 9) continue;
+    skyTimers.delete(key);
+    window.clearTimeout(key);
+    batch.push(item);
+  }
+  for (const { tick } of batch.sort((a, b) => a.lastDraw - b.lastDraw)) {
+    // Preserve native rAF isolation if another canvas loses its context.
+    try { tick(now); } catch (error) { queueMicrotask(() => { throw error; }); }
+  }
+}
 /** Pointer influence stops over the thread's readable surfaces: the clouds answer only where the sky shows. */
 const READABLE = '.message,.turn-activity,.message-error,.empty-conversation,.turn-changes-row,.thinking-block,#composer-area,.new-task-welcome,.workspace-header,#action-dock,.file-tabs,#thread-scroll-indicator,#thread-scroll-preview';
 /** The reader's input surfaces (`readerMoves`, `readerTypes`): what scrolls a thread, and what takes typing in one. Each
@@ -336,6 +366,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
    * armed wake fires at `holdUntil` at the latest, so nothing can extend the hold but another reader event. */
   function hold(): void {
     const now = performance.now();
+    if (ownsPaint) defaultLoomGovernor.markInputActivity(now);
     readerAt = now;
     // The still, the parked sky and the CSS sky before the startup gate paint nothing, so there is no animation to defer
     // (and typing never wakes them: a resumed tick there would park, reserve an encode and start the encoder worker).
@@ -413,10 +444,30 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   let stirring = false;
   /** The open scene's idle rate (fps) for the clock it last painted (`sceneIdleRate`, sky-governor.ts). */
   const idleRate = (): number => sceneIdleRate(scene, night);
+  let previousFrame: number | undefined;
+  let lastDraw = -Infinity;
+  function clearTimer(): void {
+    skyTimers.delete(timer);
+    window.clearTimeout(timer);
+    timer = 0;
+  }
+  function requestTimer(delay: number): void {
+    const id = timer = window.setTimeout(() => drainSkyTimers(id), delay);
+    skyTimers.set(id, { tick, get lastDraw() { return lastDraw; }, due: performance.now() + delay });
+  }
+  function requestFrame(): void {
+    frame = ++nextSkyFrame;
+    skyFrames.set(frame, { tick, get lastDraw() { return lastDraw; } });
+    if (!skyRequest) skyRequest = requestAnimationFrame(runSkyFrames);
+  }
   /** One frame: on rAF while anything moves, else on a timer at IDLE_FPS, so the idle sky never wakes every vsync. */
   function tick(now: number): void {
     const onFrame = frame !== 0;
     frame = 0; timer = 0;
+    // Only consecutive display timestamps measure refresh rate. Ignore the
+    // slower wind/idle timers, reader holds, and duplicate samples from tiles.
+    if (ownsPaint && onFrame && previousFrame !== undefined) defaultLoomGovernor.recordFrameDelta(now - previousFrame);
+    previousFrame = onFrame ? now : undefined;
     // An idle-rate wait (`slow`) is read and cleared before the hold below: a held idle frame does not pass its longer
     // span on to the frame that resumes after the hold, which keeps the .1 s clamp.
     const spanSlow = slow;
@@ -454,11 +505,8 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     // Rested for parkAfterMs: one last frame becomes the still and WebGL goes (`settle`); nothing is scheduled after it.
     // Two or more agents streaming: park on the still at once and stay there until they thin out (`stayParked`).
     if ((!busy && !churn && rested(now)) || crowdedNow(now)) { settle('parked'); return; }
-    const paintFrom = performance.now();
-    paint();
-    // A quiet frame (the rest or idle rate) feeds the rate governor; a run, the wind and the pointer never do.
     const quiet = !busy && !churn;
-    if (quiet) gov.measureFrame(performance.now() - paintFrom);
+    const drawn = draw(now, onFrame, quiet);
     setData('skyState', busy ? 'moving' : 'idle');
     // Full frame rate only while the pointer stirs the clouds and the transcript is not churning under it; the wind alone
     // moves slowly enough for 30, and a streaming thread, relaying out every frame, gets the idle 8 — the wind keeps
@@ -476,18 +524,37 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     // the same and keeps its pace, it just paints less often; `wake` cuts that wait short on any activity. A scene whose
     // idle rate is IDLE_FPS (fast motion) never goes slow. Where frames are costly (`restRate`) the rest and idle rates
     // halve, and such a wait is slow too: its frame integrates the real gap at REST_PACE, and activity cuts it short.
-    if (busy && stirring && !churn) frame = requestAnimationFrame(tick);
+    if (!drawn || busy && stirring && !churn) requestFrame();
     else {
       const rate = quiet ? gov.restRate(now - activityAt >= idleAfterMs, idleRate()) : busy && !churn ? WIND_FPS : IDLE_FPS;
       slow = quiet && rate < IDLE_FPS;
-      timer = window.setTimeout(() => tick(performance.now()), 1000 / rate);
+      requestTimer(1000 / rate);
     }
   }
+  function draw(now: number, onFrame = false, quiet = false): boolean {
+    const queued = defaultLoomGovernor.enqueue({
+      world: 'sky', frontier: skyFrontier, id: 'sky-draw', kind: 'sky-gpu', priority: 0, attentionProbability: 1,
+      deadlineMs: performance.now() + defaultLoomGovernor.budgetMs, estimatedMs: 1, cancellable: true,
+      run() {
+        lastDraw = now;
+        const paintFrom = performance.now();
+        paint();
+        if (quiet) gov.measureFrame(performance.now() - paintFrom);
+      },
+    });
+    if (queued && defaultLoomGovernor.runFrame(onFrame ? now : displayTimestamp() ?? now).includes('sky-draw')) return true;
+    defaultLoomGovernor.setFrontier('sky', ++skyFrontier);
+    return false;
+  }
   function stop(): void {
-    window.clearTimeout(timer); timer = 0;
+    previousFrame = undefined;
+    clearTimer();
     window.clearTimeout(resizeTimer); resizeTimer = 0;
     window.clearTimeout(deferTimer); deferTimer = 0;
-    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    if (frame) {
+      skyFrames.delete(frame); frame = 0;
+      if (!skyFrames.size && skyRequest) { cancelAnimationFrame(skyRequest); skyRequest = 0; }
+    }
     if ((still || disposed || parked) && gov.probeFrame) { cancelAnimationFrame(gov.probeFrame); gov.probeFrame = 0; gov.probing = false; }
   }
   /** The live loop has a frame queued. The CSS and parked skies only have a clock timer. */
@@ -539,7 +606,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     if (parked || rested(performance.now())) { settle('parked'); return; }
     parked = false;
     if (stills.waitingForEncode) cancelCapture();
-    frame = requestAnimationFrame(tick);
+    requestFrame();
   }
   function motionChanged(event: Event): void {
     const next = reducedMotion.matches || stillSkyEnabled();
@@ -575,18 +642,18 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
       if (readerHeld()) { stayParked(reason); return; }
       booted = true;
       // Replace the CSS clock timer so a cold pointer wake during a run can queue its first animation tick.
-      if (!parked) { window.clearTimeout(timer); timer = 0; }
+      if (!parked) { clearTimer(); }
     }
     // Parked: it stays so while the agents crowd it or the reader types or scrolls (`stayParked`). Otherwise the clock
     // refresh is the only timer, and it goes; the loop restores the context on its first frame.
     if (parked) {
       if (stayParked(reason)) return;
-      parked = false; window.clearTimeout(timer); timer = 0;
+      parked = false; clearTimer();
       if (stills.waitingForEncode) cancelCapture();
     }
     // An idle-rate wait (up to 333 ms) is cut short so the full rate is back at once. `slow` stays set, and `last` is kept
     // below, so the next frame integrates the real gap since the last paint: the scene neither loses that time nor jumps.
-    if (slow) { window.clearTimeout(timer); timer = 0; }
+    if (slow) { clearTimer(); }
     // Held by the reader: a rAF burst now would only be skipped, and its frames counted. The hold's own wake starts the
     // burst (and, through `step`, lets the parting settle) the moment the input stops.
     if (holding()) {
@@ -599,16 +666,16 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
       // parting the clouds.
       if (reason !== 'urgent') {
         setData('skyState', 'moving');
-        if (!timer) timer = window.setTimeout(() => tick(performance.now()), 1000 / IDLE_FPS);
+        if (!timer) requestTimer(1000 / IDLE_FPS);
         return;
       }
-      window.clearTimeout(timer); timer = 0;
+      clearTimer();
       setData('skyState', 'moving');
-      frame = requestAnimationFrame(tick);
+      requestFrame();
       return;
     }
     setData('skyState', 'moving');
-    if (slow) { frame = requestAnimationFrame(tick); return; }
+    if (slow) { requestFrame(); return; }
     schedule();
   }
   /** The run flipped: the wind starts moving on this frame (a small push, still eased by its spring), not a beat later. */
@@ -646,6 +713,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
    * thread, before the startup gate opens, with a still sky, while paused, or without WebGL. */
   function setThread(id: string | null): void {
     if (disposed) return;
+    if (ownsPaint) noteDiffThread(id);
     const next = sceneById(options.pinnedScene) ?? sceneFor(id), first = !hadThread;
     if (id) hadThread = true;
     if (next === scene) return;
@@ -756,7 +824,10 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   watchDpr();
   function resized(): void {
     if (!shown) return;
-    if (looping()) { paint(); return; }
+    if (looping()) {
+      if (!draw(performance.now()) && !frame) { clearTimer(); requestFrame(); }
+      return;
+    }
     // A paused or parked capture belongs to its original buffer. Keep any existing still as cover.
     if (stills.pendingCapture && stills.pendingCapture !== currentStillKey()) {
       cancelCapture();

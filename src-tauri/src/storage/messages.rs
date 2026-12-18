@@ -11,6 +11,9 @@ use rusqlite::{params, OptionalExtension};
 const UNAVAILABLE_CONTENT: &str = "Saved message content is unavailable.";
 /// Bytes of an assistant response read for its preview: 128 KiB plus room for one split code point.
 const ASSISTANT_PREVIEW_READ: usize = 128 * 1024 + 4;
+// Keep in sync with MAX_DETAIL and MAX_SCAN in the transcript.
+const TOOL_OUTPUT_PREVIEW_UTF16: usize = 20_000;
+const MAX_TOOL_OUTPUT_RECORD_BYTES: i64 = 8 * 1024 * 1024;
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +34,78 @@ pub(crate) struct ListedMessage {
 /// Saved text in TEXT or BLOB storage, when it is UTF-8. NULL and numbers are not text.
 fn stored_text(value: ValueRef<'_>) -> Option<&str> {
     value.as_bytes().ok().and_then(|bytes| std::str::from_utf8(bytes).ok())
+}
+
+fn truncate_utf16(text: &mut String, max_units: usize) -> bool {
+    if text.len() <= max_units || text.encode_utf16().count() <= max_units {
+        return false;
+    }
+    let mut units = 0;
+    let boundary = text.char_indices().find_map(|(index, c)| {
+        units += c.len_utf16();
+        (units > max_units).then_some(index)
+    }).unwrap();
+    text.truncate(boundary);
+    true
+}
+
+/// Match JavaScript's detail and serialized content limits without splitting surrogate pairs.
+fn compact_tool(content: &str, limit_utf16: usize) -> Option<String> {
+    const MAX_ENVELOPE: usize = 128 * 1024;
+    let fits = |s: &str| s.len() <= MAX_ENVELOPE && s.encode_utf16().count() <= 100_000;
+    if content.len() <= limit_utf16 && content.len() <= MAX_ENVELOPE {
+        return None;
+    }
+    let mut tool: serde_json::Value = serde_json::from_str(content).ok()?;
+    let bytes = tool.get("output").and_then(|value| value.as_str()).map_or(0, str::len);
+    let trim = |tool: &mut serde_json::Value, field: &str, cap: usize| {
+        if let Some(serde_json::Value::String(text)) = tool.get_mut(field) {
+            if truncate_utf16(text, cap) {
+                if field == "output" {
+                    tool["outputDeferred"] = true.into();
+                    tool["outputBytes"] = bytes.into();
+                } else {
+                    tool["inputTruncated"] = true.into();
+                }
+                return true;
+            }
+        }
+        false
+    };
+    let deferred = trim(&mut tool, "output", limit_utf16);
+    let truncated = trim(&mut tool, "input", limit_utf16);
+    if !deferred && !truncated && content.len() <= MAX_ENVELOPE {
+        return None;
+    }
+    let preview = tool.to_string();
+    if fits(&preview) {
+        return Some(preview);
+    }
+    // Escaping can cost six bytes per UTF-16 unit. Try output first so
+    // searchable input survives whenever it still fits.
+    for field in ["output", "input"] {
+        if trim(&mut tool, field, 7000) {
+            let preview = tool.to_string();
+            if fits(&preview) {
+                return Some(preview);
+            }
+        }
+    }
+    if let Some(fields) = tool.as_object_mut() {
+        fields.retain(|key, _| matches!(key.as_str(),
+            "type" | "version" | "id" | "name" | "status" | "input" | "output"
+            | "inputTruncated" | "outputDeferred" | "outputBytes"));
+        let preview = tool.to_string();
+        if fits(&preview) {
+            return Some(preview);
+        }
+    }
+    // Oversized metadata or non-string fields cannot be copied verbatim.
+    let output = tool["output"].as_str().unwrap_or_default();
+    Some(serde_json::json!({
+        "output": output, "outputDeferred": output.len() < bytes, "outputBytes": bytes,
+        "inputTruncated": tool.get("input").is_some()
+    }).to_string())
 }
 
 /// An assistant preview read as `substr(CAST(content AS BLOB),1,ASSISTANT_PREVIEW_READ)`. A code
@@ -595,13 +670,24 @@ impl Store {
     }
 
     pub fn messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<Message>> {
-        Ok(self.listed_messages(sid, before)?.into_iter().map(|row| row.message).collect())
+        Ok(self.read_message_page(sid, before, super::PAGE_LIMIT, super::PAGE_MAX_BYTES, None)?.into_iter().map(|row| row.message).collect())
     }
 
-    /// One transcript page, newest 100 rows within a 2 MiB budget, in order. A damaged row keeps
-    /// its ID and place. Unreadable fields are named in the wire row.
-    fn listed_messages(&self, sid: &str, before: Option<i64>) -> Result<Vec<ListedMessage>> {
-        self.listed_messages_within(sid, before, super::PAGE_LIMIT, super::PAGE_MAX_BYTES)
+    /// Read the original output only for a tool message owned by this session.
+    pub fn tool_output(&self, sid: &str, message_id: i64) -> Result<Option<String>> {
+        #[derive(serde::Deserialize)]
+        struct Output {
+            output: String,
+        }
+        self.db.prepare_cached(
+            "SELECT octet_length(content) > ?3, CASE WHEN octet_length(content) <= ?3 THEN content END
+             FROM messages WHERE session_id=?1 AND id=?2 AND role='tool'"
+        ).and_then(|mut query| query.query_row(params![sid, message_id, MAX_TOOL_OUTPUT_RECORD_BYTES], |row| {
+            if row.get::<_, Option<bool>>(0)? == Some(true) {
+                return Ok(Err("Saved tool output exceeds the preview limit.".into()));
+            }
+            Ok(Ok(json_text(row, 1)?.and_then(|text| serde_json::from_str::<Output>(text).ok()).map(|tool| tool.output)))
+        }).optional()).map_err(|e| e.to_string())?.unwrap_or(Ok(None))
     }
 
     /// One transcript page within caller-specified row and byte budgets, oldest first. The newest
@@ -614,8 +700,20 @@ impl Store {
         limit: usize,
         max_bytes: usize,
     ) -> Result<Vec<ListedMessage>> {
+        self.read_message_page(sid, before, limit, max_bytes, Some(TOOL_OUTPUT_PREVIEW_UTF16))
+    }
+
+    fn read_message_page(
+        &self,
+        sid: &str,
+        before: Option<i64>,
+        limit: usize,
+        max_bytes: usize,
+        max_tool_output_utf16: Option<usize>,
+    ) -> Result<Vec<ListedMessage>> {
         const PAGE_BYTES: usize = super::PAGE_MAX_BYTES;
-        // The SQL below spells `ASSISTANT_PREVIEW_READ` as a literal.
+        // Keep the literal SQL bounds in sync with both read limits.
+        const _: () = assert!(MAX_TOOL_OUTPUT_RECORD_BYTES == 8388608);
         const _: () = assert!(ASSISTANT_PREVIEW_READ == 131076);
         self.require_session(sid)?;
         let limit = i64::try_from(limit.clamp(1, super::PAGE_LIMIT)).unwrap_or(super::PAGE_LIMIT as i64);
@@ -624,13 +722,14 @@ impl Store {
         // UTF-8 code point beyond the existing byte-safe display truncation.
         let mut stmt = self.db.prepare_cached("SELECT m.id,m.session_id,m.role,CASE
             WHEN m.role='assistant' AND typeof(m.content) IN ('text','blob') THEN COALESCE(substr(CAST(m.content AS BLOB),1,131076),X'')
+            WHEN ?4 AND m.role='tool' AND octet_length(m.content)>8388608 THEN NULL
             WHEN m.role IN ('tool','handoff') AND typeof(m.content)='blob' THEN CASE WHEN json_valid(m.content,2) THEN CAST(m.content AS TEXT) END
             ELSE m.content END,m.created_at,m.turn_duration_ms,t.summary,
             CASE WHEN m.role='assistant' AND octet_length(m.content)>131076 THEN 1 ELSE 0 END
             FROM messages m LEFT JOIN turn_changes t ON t.message_id=m.id
             WHERE m.session_id=?1 AND m.id<?2 ORDER BY m.id DESC LIMIT ?3").map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![sid, before.unwrap_or(i64::MAX), limit], |r| {
+            .query_map(params![sid, before.unwrap_or(i64::MAX), limit, max_tool_output_utf16.is_some()], |r| {
                 // An unreadable role could hide an app-origin prompt: its row shows only the notice.
                 let role = optional_text(r, 2)?;
                 let content = match (role, r.get_ref(3)?) {
@@ -660,11 +759,16 @@ impl Store {
                         unreadable_fields.push(field);
                     }
                 }
+                let text = content.unwrap_or(UNAVAILABLE_CONTENT);
+                let preview = match (role, max_tool_output_utf16) {
+                    (Some("tool"), Some(cap)) => compact_tool(text, cap),
+                    _ => None,
+                };
                 let message = Message {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
                     role: role.unwrap_or("system").to_owned(),
-                    content: content.unwrap_or(UNAVAILABLE_CONTENT).to_owned(),
+                    content: preview.unwrap_or_else(|| text.to_owned()),
                     created_at: created_at.unwrap_or_default(),
                     turn_duration_ms,
                     author_provider: None,
@@ -684,7 +788,8 @@ impl Store {
                 row.unreadable_fields.push("coordinationKind");
             }
             const NOTICE:&str="\n\n[Message preview truncated at 128 KiB. The provider retains the complete conversation.]";
-            if message.content.len() > 128 * 1024 {
+            // Internal callers inspect original tool records, including links late in the output.
+            if message.content.len() > 128 * 1024 && !(message.role == "tool" && max_tool_output_utf16.is_none()) {
                 let mut end = 128 * 1024 - NOTICE.len();
                 while !message.content.is_char_boundary(end) {
                     end -= 1;
@@ -848,5 +953,153 @@ impl Store {
         }
         history.reverse();
         Ok(history)
+    }
+}
+
+#[cfg(test)]
+mod deferred_output_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn previews(store: &Store, sid: &str, before: Option<i64>, cap: usize) -> Vec<Message> {
+        use crate::storage::{PAGE_LIMIT, PAGE_MAX_BYTES};
+        store.read_message_page(sid, before, PAGE_LIMIT, PAGE_MAX_BYTES, Some(cap)).unwrap()
+            .into_iter().map(|row| row.message).collect()
+    }
+
+    fn fixture() -> (Store, String) {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        (store, session.id)
+    }
+
+    #[test]
+    fn compact_outputs_keep_utf8_metadata_and_pagination_without_rewriting_rows() {
+        let (store, sid) = fixture();
+        let small = r#"{ "output": "界a" }"#;
+        store.message(&sid, "tool", small).unwrap();
+        let output = "界🙂\n\0".repeat(20000);
+        let raw = json!({"output":output,"status":"completed","input":{"cmd":"test"}}).to_string();
+        let id = store.insert_message(&sid, "tool", &raw).unwrap();
+        let before = store.insert_message(&sid, "assistant", "later").unwrap();
+        let page = previews(&store, &sid, Some(before), 2);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].content, small);
+        assert_eq!(page[1].id, id);
+        let preview: Value = serde_json::from_str(&page[1].content).unwrap();
+        assert_eq!(preview, json!({"output":"界","outputBytes":output.len(),"outputDeferred":true,
+            "status":"completed","input":{"cmd":"test"}}));
+        assert_eq!(store.tool_output(&sid, id).unwrap(), Some(output));
+        let saved: String = store.db.query_row("SELECT content FROM messages WHERE id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(saved, raw);
+        let regular = store.messages(&sid, None).unwrap();
+        assert_eq!(regular[0].content, small);
+        assert_eq!(regular[1].content, raw);
+        let ui = store.message_page(&sid, None).unwrap();
+        let preview: Value = serde_json::from_str(&ui.messages[1].content).unwrap();
+        assert_eq!(preview["outputDeferred"], true);
+        assert_eq!(preview["outputBytes"], "界🙂\n\0".len() * 20000);
+        assert!(preview["output"].as_str().unwrap().encode_utf16().count() <= TOOL_OUTPUT_PREVIEW_UTF16);
+    }
+
+    #[test]
+    fn listed_tools_preserve_searchable_multibyte_details_and_defer_over_limit_output() {
+        let (store, sid) = fixture();
+        let detail = format!("{}needle", "界".repeat(7000));
+        let mut record = json!({"type":"tool_activity","version":1,"id":"t","name":"test",
+            "status":"completed","input":detail,"output":detail});
+        let raw = serde_json::to_string_pretty(&record).unwrap();
+        store.message(&sid, "tool", &raw).unwrap();
+        record["output"] = "界".repeat(20_005).into();
+        store.message(&sid, "tool", &record.to_string()).unwrap();
+        let page = store.listed_message_page(&sid, None).unwrap();
+        assert_eq!(page.messages[0].message.content, raw);
+        assert_eq!(page.messages[0].message.content.matches("needle").count(), 2);
+        let preview: Value = serde_json::from_str(&page.messages[1].message.content).unwrap();
+        assert_eq!(preview["input"], detail);
+        assert_eq!(preview["output"], "界".repeat(20_000));
+        assert_eq!(preview["outputDeferred"], true);
+        assert_eq!(preview["outputBytes"], 60_015);
+    }
+
+    #[test]
+    fn production_tool_preview_limits_output_and_total_row_bytes() {
+        let (store, sid) = fixture();
+        let exact = format!(r#"{{ "output": "{}" }}"#, "x".repeat(TOOL_OUTPUT_PREVIEW_UTF16));
+        store.message(&sid, "tool", &exact).unwrap();
+        let huge = json!({"input":"界".repeat(50_000),"output":"o".repeat(TOOL_OUTPUT_PREVIEW_UTF16 + 1)});
+        store.message(&sid, "tool", &huge.to_string()).unwrap();
+        let escaped = json!({"input":"\0".repeat(40_000),"output":"\0".repeat(40_000)});
+        store.message(&sid, "tool", &escaped.to_string()).unwrap();
+        let page = store.message_page(&sid, None).unwrap().messages;
+        assert_eq!(page[0].content, exact);
+        for row in &page[1..] {
+            assert!(row.content.len() <= 128 * 1024);
+            let preview: Value = serde_json::from_str(&row.content).unwrap();
+            assert_eq!(preview["inputTruncated"], true);
+            assert_eq!(preview["outputDeferred"], true);
+            assert!(preview["input"].as_str().unwrap().encode_utf16().count() <= TOOL_OUTPUT_PREVIEW_UTF16);
+        }
+        let preview: Value = serde_json::from_str(&page[1].content).unwrap();
+        assert_eq!(preview["input"], "界".repeat(20_000));
+        assert_eq!(preview["output"], "o".repeat(20_000));
+        assert_eq!(store.messages(&sid, None).unwrap()[1].content, huge.to_string());
+    }
+
+    #[test]
+    fn escaped_fields_at_utf16_limit_still_fit_the_json_envelope() {
+        let (store, sid) = fixture();
+        let detail = "\0".repeat(20_000);
+        let raw = json!({"input": detail, "output": detail}).to_string();
+        assert!(raw.len() > 128 * 1024);
+        let id = store.insert_message(&sid, "tool", &raw).unwrap();
+        let page = store.listed_message_page(&sid, None).unwrap();
+        let content = &page.messages[0].message.content;
+        assert!(content.len() <= 128 * 1024);
+        let preview: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(preview["outputDeferred"], true);
+        assert_eq!(preview["outputBytes"], detail.len());
+        assert_eq!(preview["inputTruncated"], true);
+        assert_eq!(store.tool_output(&sid, id).unwrap(), Some(detail));
+    }
+
+    #[test]
+    fn listed_page_marks_oversized_tool_content_unavailable() {
+        let (store, sid) = fixture();
+        let raw = json!({"output": "x".repeat(MAX_TOOL_OUTPUT_RECORD_BYTES as usize)}).to_string();
+        let id = store.insert_message(&sid, "tool", &raw).unwrap();
+        let page = store.listed_message_page(&sid, None).unwrap();
+        let row = &page.messages[0];
+        assert_eq!(row.message.id, id);
+        assert_eq!(row.message.content, UNAVAILABLE_CONTENT);
+        assert_eq!(row.unreadable_fields, ["content"]);
+        assert_eq!(store.messages(&sid, None).unwrap()[0].content, raw);
+    }
+
+    #[test]
+    fn oversized_tool_record_is_rejected_before_json_parsing() {
+        let (store, sid) = fixture();
+        let id = store.insert_message(&sid, "tool", &"x".repeat(MAX_TOOL_OUTPUT_RECORD_BYTES as usize + 1)).unwrap();
+        assert_eq!(store.tool_output("another", id).unwrap(), None);
+        assert_eq!(store.tool_output(&sid, id).unwrap_err(), "Saved tool output exceeds the preview limit.");
+    }
+
+    #[test]
+    fn tool_output_requires_matching_session_role_and_string_field() {
+        let (store, sid) = fixture();
+        let raw = r#"{"output":"private"}"#;
+        let id = store.insert_message(&sid, "tool", raw).unwrap();
+        assert_eq!(store.tool_output("another", id).unwrap(), None);
+        assert_eq!(store.tool_output(&sid, id).unwrap().as_deref(), Some("private"));
+        for (role, content) in [("assistant", raw), ("tool", "{"), ("tool", "{}"), ("tool", r#"{"output":3}"#)] {
+            let other = store.insert_message(&sid, role, content).unwrap();
+            assert_eq!(store.tool_output(&sid, other).unwrap(), None);
+        }
+        let compact = previews(&store, &sid, None, 0);
+        assert_eq!(serde_json::from_str::<Value>(&compact[0].content).unwrap()["output"], "");
+        assert_eq!(compact[1].content, raw);
+        assert_eq!(compact[2].content, "{");
+        assert_eq!(store.messages(&sid, None).unwrap()[0].content, raw);
     }
 }

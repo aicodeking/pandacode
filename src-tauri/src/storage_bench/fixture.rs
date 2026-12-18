@@ -587,3 +587,110 @@ pub(super) fn build_fixture() -> Fixture {
     let summary = format!("built in {:.1} s ({messages} messages inserted): {counts}, model-switch={switches}; tool rows {tool_share:.1}%; team snapshot avg {team_kib:.1} KiB; file {:.1} MiB", started.elapsed().as_secs_f64(), bytes as f64 / 1048576.0);
     Fixture { summary, scheduled_session, ..fixture }
 }
+
+// Separate from the archived benchmark fixture. Keep the team population and largest
+// snapshot at scale, sampling just the tool-heavy transcripts we will actually seal.
+pub(super) struct LoomFixture {
+    pub store: Store,
+    pub streams: Vec<String>,
+    pub history: Vec<String>,
+    pub markdown: String,
+}
+
+pub(super) fn loom_fixture(root: &TempRoot) -> LoomFixture {
+    let store = Store::open(&root.0.join("loom.db")).unwrap();
+    let project = store.add_project(&root.0).unwrap().id;
+    let mut rng = Rng(SEED);
+    let corpus = Corpus::new(&mut rng);
+    let mut b = Builder { store: &store, rng, corpus, messages: 0, handoffs: false, first_user: HashMap::new() };
+    let tx = store.db.unchecked_transaction().unwrap();
+    let mut streams = Vec::new();
+    let mut history = Vec::new();
+    {
+        let mut session = tx.prepare(
+            "INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at,title_origin)
+             VALUES(?1,?2,?1,'codex','gpt-5-codex','full',?3,?4,?4,'auto')"
+        ).unwrap();
+        let mut link = tx.prepare("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)").unwrap();
+        for t in 0..320 {
+            let at = 1_770_000_000_000_i64 + t * DAY_MS;
+            let lead = b.rng.uuid();
+            let status = match t { 0 => "running", 1 => "waiting", _ => "completed" };
+            session.execute(params![lead, project, "idle", at]).unwrap();
+            let count = match t { 0 => 20, 319 => 1320, _ => 4 };
+            let mut workers = Vec::with_capacity(count);
+            for k in 0..count {
+                let sid = b.rng.uuid();
+                let worker = format!("w{k}");
+                session.execute(params![sid, project, if t == 0 { "running" } else { "idle" }, at]).unwrap();
+                link.execute(params![lead, worker, sid]).unwrap();
+                if t == 0 {
+                    streams.push(sid.clone());
+                } else if t == 319 && k < 24 {
+                    let mut time = at;
+                    for _ in 0..2 {
+                        b.turn(&sid, &mut time, 5, (6144, 10240), true);
+                    }
+                    history.push(sid.clone());
+                }
+                workers.push((worker, sid));
+            }
+            let mut snapshot = team_json(&b.corpus, &mut b.rng, &lead, &workers, status, at);
+            if t == 0 || t == 319 {
+                let mut team: Value = serde_json::from_str(&snapshot).unwrap();
+                for worker in team["workers"].as_array_mut().unwrap() {
+                    if t == 0 {
+                        worker["status"] = json!("running");
+                    } else {
+                        worker["summary"] = json!(b.corpus.take(&mut b.rng, 4608));
+                    }
+                }
+                snapshot = team.to_string();
+            }
+            store.save_team(&lead, &snapshot, status).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+
+    let markdown = (0..64).map(|i| format!(
+        "## Run {i}\n\n**Status** {} [source](https://example.org/{i})\n\n- Check `cache`\n- Run tests\n\n\
+         | key | value |\n| --- | --- |\n| task | {i} |\n\n```rust\nlet task = {i};\n```\n\n",
+        b.corpus.take(&mut b.rng, 256)
+    )).collect();
+    LoomFixture { store, streams, history, markdown }
+}
+
+// LedgerCache is private and its public callers discover real logs. Use a standalone
+// save model with the same on-disk entry fields and per-file DEFLATE codec.
+#[derive(serde::Serialize)]
+pub(super) struct LedgerEntry {
+    agent: crate::usage_ledger::Agent,
+    pub modified: i64,
+    length: u64,
+    offset: u64,
+    session: bool,
+    records: Vec<Value>,
+}
+
+impl LedgerEntry {
+    pub fn deflate(&self) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&serde_json::to_vec(self).unwrap()).unwrap();
+        encoder.finish().unwrap()
+    }
+}
+
+pub(super) fn ledger_files() -> std::collections::BTreeMap<String, LedgerEntry> {
+    let mut rng = Rng(SEED);
+    (0..1024).map(|i| {
+        let records = (0..16).map(|j| json!({
+            "key": rng.next(), "hour": 500000 + j, "model": "claude-opus", "class": 0,
+            "input": rng.below(20000), "cache_read": rng.below(80000), "cache_write": rng.below(5000),
+            "cache_write_1h": 0, "output": rng.below(4096)
+        })).collect();
+        (format!("session-{i:04}.jsonl"), LedgerEntry {
+            agent: crate::usage_ledger::Agent::Claude, modified: i, length: 65536, offset: 65536, session: true, records,
+        })
+    }).collect()
+}

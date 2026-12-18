@@ -64,7 +64,7 @@ import { mountThreadTiles } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
 import { TASK_DESCRIPTION_PREVIEW_LENGTH, type AgentEvent, type BranchList, type BrowserAttachment, type ContextUsage, type FileEntry, type GitCompare, type GitStatus, type LiveTextSnapshot, type Message, type MessagePage, type Mode, type OpenThreadPayload, type Project, type Provider, type ProviderId, type ProviderModel, type Session, type TaskLink, type TaskStage, type ToolActivity, type TurnChanges, type TurnChangeDiff, type WorktreeRemoval, type WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
-import { call, chooseFolder, nativeDesktop, preview, subscribe, webMode } from './bridge';
+import { call, chooseFolder, getToolOutput, loomSetObservedSessions, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
 if (webMode) void import('./web-bridge');
 /** Opens a link for the person at this screen; in a browser tab `call` opens it there (bridge.ts). */
@@ -72,7 +72,7 @@ function openExternalUrl(url: string): Promise<void> {
   return call<void>('open_external_url', { url });
 }
 import { bindToolImages, hydrateToolImages, isNetworkPath, MAX_RETRIES, NETWORK_PATH_ERROR, retryLater, toolImageCache, type ToolImageLoader } from './tool-images';
-import { jjChip, showJjPanel, type JjStatus } from './jj';
+import type { JjStatus } from './jj';
 import { createBootPrompt, type BootCaret, type BootPrompt } from './boot-prompt';
 import { bootMark, canSendStartupPrompt, markStartupFrame, runStartup } from './startup-coordination';
 import { launchComposition } from './startup/launch-input';
@@ -141,7 +141,7 @@ import { changeUiScale, initializeUiSizing, setUiScale } from './ui-size';
 import './reading-width';
 import { approvalBarHtml, focusApprovalDetails, hasReviewedApproval, recordVisibleApprovalRows, updateApprovalBar, type ApprovalReview } from './approval-bar';
 import { createThreadFind } from './thread-find';
-import { captureAccountSwitches, captureTools, fillMatchingToolBodies, fillToolBody as fillDrawnToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
+import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
 import type { RemoteStart } from './remote-progress';
@@ -212,7 +212,7 @@ import type { ChangesView } from './changes-view';
 import { COMMIT_PROVIDERS, includeUnstaged, readChoice, supportsCommitMessages } from './commit-message';
 import { INSPECTOR_VIEWS, closeTab, closedViews, loadTabs, openTab, sameTabs, saveTabs, threadDefault, type InspectorView } from './inspector-tabs';
 import { TailText } from './tail-text';
-import { noteChangedPaths, preloadDiffsAfterPaint, preloadDiffsWhenWanted } from './diff-prefetch';
+import { noteChangedPaths, noteDiffThread, preloadDiffsAfterPaint, preloadDiffsWhenWanted } from './diff-prefetch';
 import { applyRestoredDraft } from './composer-restore';
 import { errorText } from './error-text';
 import { escapeClosesToast, globalErrorText, isBenignGlobalError, nextToastCount, queueToast, shouldShowGlobalError, shouldToastLiveError, toastTitle, type ToastTone } from './toast-model';
@@ -1976,7 +1976,7 @@ transcriptScroller.addEventListener('click', event => {
   const target = event.target as Element;
   // Before the fold opens, so it opens at its full height.
   const tool = target.closest('details[data-tool-key] > summary')?.parentElement;
-  if (tool) fillToolBody(tool as HTMLDetailsElement);
+  if (tool && !(tool as HTMLDetailsElement).open) fillToolBody(tool as HTMLDetailsElement);
   const holdFold = stickToBottom && target.closest('summary');
   if (target.closest('summary, .turn-card-more, .team-progress-toggle')) stickToBottom = false;
   if (target.closest('.turn-card-more, .team-progress-toggle')) resumeFollow = false;
@@ -2109,7 +2109,7 @@ const tiles = mountThreadTiles({
   notify,
 });
 wallpapers.subscribe(() => tiles.refreshScenes());
-showThreadScene = id => { sky.setThread(id); tiles.sync(id); };
+showThreadScene = id => { noteDiffThread(id); sky.setThread(id); tiles.sync(id); };
 showThreadScene(session()?.draft ? null : session()?.id ?? null);
 wallpapers.subscribe(() => sky.refresh());
 // The accent follows the scene on screen; a VS Code theme keeps its own colors.
@@ -3244,6 +3244,7 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     const switches = captureAccountSwitches(rows);
     rows.dataset.key = key;
     const thread = { messages: page.messages, provider: taskOf(id)?.provider ?? state.defaultProvider };
+    tileMessages.set(rows, messages);
     const turns = cardTurns(messages);
     const { saved, earlier } = live ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
     const env = markupEnv(id, false, thread);
@@ -3340,6 +3341,7 @@ function refreshCheckoutDesign(projectId?: string): void {
   design.refresh();
 }
 /** What each tile view has drawn, and the steps that draw more of it (transcript-view.ts). */
+const tileMessages = new WeakMap<HTMLElement, readonly Message[]>();
 const tileWindows = mountTileWindows<TranscriptTurn>({
   redraw: (id, rows, scroller) => drawTile(id, rows, scroller), turnIds, messagesOf: turns => turnsMessages(turns), fillToolBody: tool => fillToolBody(tool), report,
 });
@@ -4048,11 +4050,11 @@ function savedActivityHtml(messages: Message[], expanded = activityExpanded(), t
       return renderToolGroup(run.items.map(message => ({ key: savedToolKey(message), content: message.content, id: String(message.id) })), expanded, false, lazy);
     }).join('');
 }
-/** Draws a saved tool's body the first time it is needed, from the messages of the view it is in: the open thread's
- *  `state.messages` in the transcript, the turns a tile drew in a tile. */
 function fillToolBody(tool: HTMLDetailsElement): void {
   const rows = tool.closest<HTMLElement>('.thread-mirror-rows');
-  fillDrawnToolBody(tool, rows ? tileWindows.of(rows)?.turns.flatMap(turn => turn.activity) ?? [] : state.messages);
+  const messages = rows ? tileMessages.get(rows) ?? [] : state.messages;
+  // Click prepares the lazy preview. Only the open toggle needs the full output.
+  void hydrateToolBody(tool, messages, tool.open ? getToolOutput : undefined, findCounts.setToolOutput);
 }
 /** Find's in-memory counts (transcript-host.ts findCounter). */
 const findCounts = findCounter({ userHtml: message => messageHtml(message, false, false), version: schedulesVersion });
@@ -4143,7 +4145,7 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
   if (m.role === 'coordination') return renderCoordination(m);
   if (m.role === 'tool') {
     const tool = decodeToolActivity(m.content);
-    return renderToolActivity(tool ?? m.content, tool ? 'tool:' + tool.id : 'message:' + m.id);
+    return renderToolActivity(tool ?? m.content, tool ? 'tool:' + tool.id : 'message:' + m.id, undefined, String(m.id));
   }
   if (m.role === 'status') return renderToolStatus(m.content);
   if (m.role === 'error') return errorRowHtml({ key: errorKey(m.content), content: errorRowText(m.content), count: 1, ids: [m.id] }, 'message:' + m.id, m.sessionId);
@@ -6571,6 +6573,12 @@ function reportVisibleSessions(force = false): Promise<unknown> | undefined {
   try { sessionStorage.setItem(VISIBLE_SESSION_GEN_KEY, String(visibleSessionGen)); } catch { /* Keep reporting in memory. */ }
   const payload: Record<string, unknown> = { sessionId, secondarySessionId, generation: visibleSessionGen, viewerId: webSocketViewerId ?? webViewerId };
   if (extras.length) payload.extraSessionIds = extras;
+  // Web viewers report separately and cannot change desktop observation.
+  // Loom is optional, so its IPC never holds up opening a live thread.
+  if (!webMode) {
+    const visibleIds = [sessionId, secondarySessionId, ...extras].filter(id => id !== null);
+    void loomSetObservedSessions(visibleIds, sessionId).catch(() => undefined);
+  }
   // A failed report is sent again by the next change: Rust still holds the old set and drops this one's live events.
   return visibleSessionRequest = call('set_visible_session', payload).catch(error => {
     if (visibleSessionReport === key) visibleSessionReport = '';
@@ -9224,10 +9232,15 @@ function drawInspector(): void {
     return;
   }
   if (state.jj?.isRepo && !state.jj.colocated) {
-    showJjPanel(target, state.jj, {
-      call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
-      openDiff: (path, patch) => { selectedFileContext = workspaceContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
-    });
+    const jj = state.jj;
+    target.innerHTML = '<p class="inspector-hint" role="status">Loading changes…</p>';
+    void import('./jj').then(({ showJjPanel }) => {
+      if (diffEpoch !== inspectorDiffEpoch || state.jj !== jj) return;
+      showJjPanel(target, jj, {
+        call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
+        openDiff: (path, patch) => { selectedFileContext = workspaceContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
+      });
+    }).catch(error => { if (diffEpoch === inspectorDiffEpoch) target.textContent = errorText(error); });
     return;
   }
   if (!state.git?.isRepo) { target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>'; return; }
