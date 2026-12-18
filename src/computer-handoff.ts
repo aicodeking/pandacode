@@ -31,13 +31,15 @@ const detail = (request: ComputerHandoffRequest, task: string, waiting: number) 
 
 function requestHtml(request: ComputerHandoffRequest, line: string): string {
   const agent = escape(agentName(request));
+  // The agent's name and reason are its own text: isolated so a right-to-left one keeps the line in order.
+  const named = `<bdi>${agent}</bdi>`;
   return `<div class="computer-approval-glass computer-handoff-glass" aria-hidden="true"></div>
-    <button type="button" class="computer-handoff-chip" data-handoff="expand" aria-expanded="false" aria-label="${agent} needs you. Show the request" aria-keyshortcuts="${SHORTCUT}"><span class="computer-handoff-chip-dot" aria-hidden="true"></span><span aria-hidden="true">${agent} needs you</span><span class="computer-handoff-chip-clock" aria-hidden="true"></span></button>
-    <div class="computer-handoff-body"><div class="dialog-heading"><h2 id="computer-handoff-title">${agent} needs you</h2><button type="button" class="icon-button computer-handoff-collapse" data-handoff="collapse" aria-expanded="true" aria-label="Collapse" data-tip="Collapse">${icon('minimize')}</button></div>
+    <button type="button" class="computer-handoff-chip" data-handoff="expand" aria-expanded="false" aria-label="${agent} needs you. Show the request" aria-keyshortcuts="${SHORTCUT}"><span class="computer-handoff-chip-dot" aria-hidden="true"></span><span aria-hidden="true">${named} needs you</span><span class="computer-handoff-chip-clock" aria-hidden="true"></span></button>
+    <div class="computer-handoff-body"><div class="dialog-heading"><h2 id="computer-handoff-title">${named} needs you</h2><button type="button" class="icon-button computer-handoff-collapse" data-handoff="collapse" aria-expanded="true" aria-label="Collapse" data-tip="Collapse">${icon('minimize')}</button></div>
     <p class="dialog-description" id="computer-handoff-detail">${escape(line)}</p>
-    <p class="computer-handoff-reason" id="computer-handoff-reason"><span class="computer-handoff-reason-label">Its stated reason: </span><q>${escape(request.reason)}</q></p>
+    <p class="computer-handoff-reason" id="computer-handoff-reason"><span class="computer-handoff-reason-label">Its stated reason: </span><q dir="auto">${escape(request.reason)}</q></p>
     ${countdownHtml('computer-handoff-countdown')}
-    <p class="computer-approval-note">It waits while you work${request.app ? ` in ${escape(request.app)}` : ''}. Hand back when you’re done.</p>
+    <p class="computer-approval-note">It waits while you work${request.app ? ` in <bdi>${escape(request.app)}</bdi>` : ''}. Hand back when you’re done.</p>
     <p class="settings-embed-error computer-handoff-error" role="alert" hidden></p>
     <div class="dialog-footer computer-approval-actions"><button type="button" class="secondary-button" data-done="false" data-tip="${CANT_HELP}" aria-description="${CANT_HELP}">Can’t do it</button><button type="button" class="primary-button" data-done="true" aria-keyshortcuts="${SHORTCUT}">Done — hand back</button></div></div>`;
 }

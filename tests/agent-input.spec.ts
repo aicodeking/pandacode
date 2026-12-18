@@ -46,7 +46,7 @@ test('agent input preserves typed answers while tools and tokens stream and acro
   await expect(input).toHaveValue('Amber and forest green');
   await form(page).getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(form(page)).toBeHidden();
-  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Amber and forest green'] } } }]);
+  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Amber and forest green'] } }, attended: true }]);
 });
 
 test('agent input sends choices and secret answers and clears native cancellations', async ({ page }) => {
@@ -316,7 +316,7 @@ test('questions step one at a time and number keys pick only while focus is in t
   expect(await answers(page)).toEqual([]);
   await panel.getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(panel).toBeHidden();
-  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Green'], size: ['Large'], tags: ['fast', 'safe'] } } }]);
+  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Green'], size: ['Large'], tags: ['fast', 'safe'] } }, attended: true }]);
 });
 
 test('Other is an inline last row and Skip sends no answers', async ({ page }) => {
@@ -334,5 +334,5 @@ test('Other is an inline last row and Skip sends no answers', async ({ page }) =
   await panel.getByRole('button', { name: 'Skip', exact: true }).click();
   await expect(panel).toBeHidden();
   await expect(page.locator('#stream-region .agent-input-marker')).toHaveCount(0);
-  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: {} } }]);
+  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: {} }, attended: true }]);
 });

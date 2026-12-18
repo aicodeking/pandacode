@@ -47,8 +47,8 @@ const ISOLATE = 'Agent CLIs start without the Accessibility and Screen Recording
 const listen = subscribe as (name: string, callback: () => void) => Promise<() => void>;
 
 /** A switch whose save is in flight stays focusable (aria-disabled, not disabled) so focus and its knob slide stay put. */
-const toggle = (id: string, label: string, checked: boolean, disabled: boolean, pending = false) =>
-  `<input type="checkbox" role="switch" class="settings-switch" id="${id}" aria-label="${label}" ${checked ? 'checked' : ''}${disabled ? ' disabled' : ''}${pending ? ' aria-disabled="true"' : ''}>`;
+const toggle = (id: string, label: string, checked: boolean, disabled: boolean, pending = false, describedBy = '') =>
+  `<input type="checkbox" role="switch" class="settings-switch" id="${id}" aria-label="${label}"${describedBy ? ` aria-describedby="${describedBy}"` : ''} ${checked ? 'checked' : ''}${disabled ? ' disabled' : ''}${pending ? ' aria-disabled="true"' : ''}>`;
 
 function permissionRow({ kind, title, why }: typeof PERMISSIONS[number], granted: boolean, busy: boolean): string {
   const tone = granted ? 'ready' : 'near';
@@ -71,8 +71,10 @@ function hotkeyRow(hotkey: ComputerHotkey | undefined, enabled: boolean): string
 }
 
 /** Who runs isolated while computer use is on, in the words the native refusal uses (“not started at this Mac”). */
-export const FORCED_TEXT = 'While it’s on, work from schedules, bots, Connect, web tabs and agents, and board Start (a task’s text may not be yours), runs isolated and can’t open ~/Documents, ~/Desktop or ~/Downloads.';
+export const FORCED_TEXT = 'While it’s on, work from schedules, bots, Connect, web tabs, agents and board Start runs isolated. Board Start counts because a task’s text may not be yours. Isolated work can’t open ~/Documents, ~/Desktop or ~/Downloads.';
 type Project = { name?: unknown; path?: unknown };
+/** Class and id of each protected-projects note; a switch's aria-describedby names it. */
+const FORCED_PROJECTS = 'computer-forced-projects', ISOLATE_PROJECTS = 'computer-isolate-projects';
 /** macOS's protected user folders: an isolated agent can't read a project inside them. */
 const PROTECTED = /^(?:~|\/Users\/[^/]+)\/(?:Documents|Desktop|Downloads)(?:\/|$)/;
 /** Names of the open projects inside a protected folder. */
@@ -84,11 +86,11 @@ export function protectedProjectNames(projects: unknown): string[] {
  *  does. `who` names the agents it cuts off: every agent for Isolate, unattended work for computer use (`forced`), shown only while Isolate is off. */
 const protectedNote = (names: readonly string[], on: boolean, forced = false) => {
   if (!names.length) return '';
-  const many = names.length > 1, list = escape(names.join(', ')), cls = forced ? 'computer-forced-projects' : 'computer-isolate-projects';
+  const many = names.length > 1, list = escape(names.join(', ')), cls = forced ? FORCED_PROJECTS : ISOLATE_PROJECTS;
   const read = `${many ? 'their folders' : 'its folder'}`;
   const lead = forced ? (on ? `Isolated work can’t open ${list} while this is on.` : `Turning this on would stop isolated work from opening ${list}.`)
     : on ? `Agents in ${list} can’t read ${read} while this is on.` : `Turning this on would stop agents in ${list} from reading ${read}.`;
-  return `<small class="ds-warn ${cls}" role="note">${lead} Move ${many ? 'them' : 'it'} out of ~/Documents, ~/Desktop or ~/Downloads${on ? ', or turn this off' : ' first'}.</small>`;
+  return `<small class="ds-warn ${cls}" id="${cls}" role="note">${lead} Move ${many ? 'them' : 'it'} out of ~/Documents, ~/Desktop or ~/Downloads${on ? ', or turn this off' : ' first'}.</small>`;
 };
 
 function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: readonly string[], pending: ReadonlySet<string> = new Set()): string {
@@ -97,21 +99,26 @@ function statusHtml(status: ComputerStatus, busy: boolean, protectedProjects: re
   // Native refuses every change while the organization has it off, so all controls lock with the switch. A Grant or
   // Remove call (busy) locks only the buttons; each switch saves on its own.
   const managed = status.managed === true, locked = busy || managed;
-  const sw = (id: string, label: string, checked: boolean) => toggle(id, label, checked, managed, pending.has(id));
+  const sw = (id: string, label: string, checked: boolean, describedBy = '') => toggle(id, label, checked, managed, pending.has(id), describedBy);
+  const forcedNote = status.managed || status.isolateAgents === true ? '' : protectedNote(protectedProjects, status.enabled === true, true);
+  const isolateNote = protectedNote(protectedProjects, status.isolateAgents === true);
+  // Each switch is described by its visible warning (and the protected-projects note when one shows).
+  const enabledDesc = status.managed ? '' : `computer-forced-isolation${forcedNote ? ` ${FORCED_PROJECTS}` : ''}`;
+  const isolateDesc = `computer-isolate-warn${isolateNote ? ` ${ISOLATE_PROJECTS}` : ''}`;
   const fileError = status.settingsError
     ? `<p class="settings-embed-error computer-settings-file-error" role="note">${escape(status.settingsError)} Until then computer use stays off and agents stay isolated.</p>` : '';
   return `<div class="settings-group">
       ${fileError}
-      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small>${status.managed ? '' : `<small class="computer-forced-isolation">${FORCED_TEXT}</small>${status.isolateAgents === true ? '' : protectedNote(protectedProjects, status.enabled === true, true)}`}<span class="sr-only">${escape(ABOUT)}</span></div>${sw('computer-enabled', 'Enable computer use', status.enabled)}${infoMark(ABOUT, 'About Computer use')}</div>
+      <div class="setting-row"><div><strong>Computer use</strong><small${status.managed ? ' class="computer-managed"' : ''}>${status.managed ? MANAGED_TEXT : 'Agents work in Mac apps in the background.'}</small>${status.managed ? '' : `<small class="computer-forced-isolation" id="computer-forced-isolation">${FORCED_TEXT}</small>${forcedNote}`}</div>${sw('computer-enabled', 'Enable computer use', status.enabled, enabledDesc)}${infoMark(ABOUT, 'About Computer use')}</div>
       ${hotkeyRow(status.hotkey, status.enabled)}
     </div>
     <h3 class="settings-heading" id="computer-permissions-heading" tabindex="-1">Permissions</h3>
     <div class="settings-group">${PERMISSIONS.map(item => permissionRow(item, status[item.kind], locked)).join('')}</div>
     <h3 class="settings-heading">Safety</h3>
     <div class="settings-group">
-      <div class="setting-row"><div><strong>Allow terminal apps</strong><small class="ds-warn">Terminals, code editors, launchers, AI apps and remote desktops. Agents could run any command.</small><span class="sr-only">${TERMINALS}</span></div>${sw('computer-terminals', 'Allow terminal apps', status.allowTerminals)}${infoMark(TERMINALS, 'About Allow terminal apps')}</div>
-      <div class="setting-row"><div><strong>Isolate agents from PandaCode’s permissions</strong><small>Agent CLIs stop inheriting Accessibility and Screen Recording, so their scripts can’t drive apps. <span class="ds-warn">macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.</span> Applies to agents started after you turn it on.</small>${protectedNote(protectedProjects, status.isolateAgents === true)}<span class="sr-only">${ISOLATE}</span></div>${sw('computer-isolate', 'Isolate agents from PandaCode’s permissions', status.isolateAgents === true)}${infoMark(ISOLATE, 'About Isolate agents')}</div>
-      <div class="setting-row"><div><strong>Allow screenshots</strong><small>Agents can see app windows as images.</small><span class="sr-only">${SCREENSHOTS}</span></div>${sw('computer-screenshots', 'Allow screenshots', status.allowScreenshots !== false)}${infoMark(SCREENSHOTS, 'About Allow screenshots')}</div>
+      <div class="setting-row"><div><strong>Allow terminal apps</strong><small class="ds-warn" id="computer-terminals-warn">Terminals, code editors, launchers, AI apps and remote desktops. Agents could run any command.</small></div>${sw('computer-terminals', 'Allow terminal apps', status.allowTerminals, 'computer-terminals-warn')}${infoMark(TERMINALS, 'About Allow terminal apps')}</div>
+      <div class="setting-row"><div><strong>Isolate agents from PandaCode’s permissions</strong><small>Agent CLIs stop inheriting Accessibility and Screen Recording, so their scripts can’t drive apps. <span class="ds-warn" id="computer-isolate-warn">macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.</span> Applies to agents started after you turn it on.</small>${isolateNote}</div>${sw('computer-isolate', 'Isolate agents from PandaCode’s permissions', status.isolateAgents === true, isolateDesc)}${infoMark(ISOLATE, 'About Isolate agents')}</div>
+      <div class="setting-row"><div><strong>Allow screenshots</strong><small>Agents can see app windows as images.</small></div>${sw('computer-screenshots', 'Allow screenshots', status.allowScreenshots !== false)}${infoMark(SCREENSHOTS, 'About Allow screenshots')}</div>
     </div>
     <h3 class="settings-heading" id="computer-apps-heading" tabindex="-1">Always-allowed apps</h3>
     <div class="settings-group computer-apps">${status.enabled && status.stoppedSince ? `<p class="computer-apps-paused">${STOP_LATCH_TEXT}</p>` : ''}${appsHtml(status.allowedApps, locked)}</div>`;

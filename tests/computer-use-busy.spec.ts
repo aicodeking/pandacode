@@ -545,3 +545,31 @@ test('at 1440×940 a busy or held chip that clips a long app name carries the fu
   await page.getByRole('group', { name: 'Computer use' }).getByRole('button', { name: /^Take over/ }).click();
   await readable('You have control of Google Chrome');
 });
+
+test('a batch that starts while Stop is in flight keeps Stop and Take over disabled until the call settles', async ({ page }) => {
+  await openComputerApp(page);
+  const chip = page.getByRole('group', { name: 'Computer use' });
+  const busy = (event: Record<string, unknown>) => page.evaluate(e => (window as any).__previewComputerBusy(e), event);
+  // The preview holds computer_stop on a timer with this delay: the test captures that timer and releases it by hand.
+  await page.evaluate(() => {
+    const w = window as any, real = w.setTimeout.bind(w);
+    w.__computerDelay = { computer_stop: 987_654 };
+    w.setTimeout = (fn: () => void, ms?: number, ...rest: unknown[]) => ms === 987_654 ? (w.__releaseStop = fn, 0) : real(fn, ms, ...rest);
+  });
+  await busy({ app: 'Safari', agent: 'Codex', busy: true, id: 1 });
+  const stop = chip.getByRole('button', { name: /^Stop:/ });
+  const takeOver = chip.getByRole('button', { name: /^Take over:/ });
+  await stop.click();
+  await expect.poll(() => page.evaluate(() => typeof (window as any).__releaseStop)).toBe('function');
+  await expect(stop).toBeDisabled();
+  await busy({ app: 'Notes', agent: 'Claude Code', busy: true, id: 2 });
+  await expect(chip.locator('.computer-busy-text')).toHaveText('Codex is using Safari and 1 more app');
+  await expect(stop).toBeDisabled();
+  await expect(takeOver).toBeDisabled();
+  await page.evaluate(() => (window as any).__releaseStop());
+  await expect(page.locator('#toast')).toContainText('Stopped computer actions.');
+  await expect(chip).toBeHidden();
+  await busy({ app: 'Safari', agent: 'Codex', busy: true, id: 3 });
+  await expect(stop).toBeEnabled();
+  await expect(takeOver).toBeEnabled();
+});

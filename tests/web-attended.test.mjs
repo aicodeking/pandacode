@@ -1,4 +1,4 @@
-// Native code runs a web-allowed checkout command (web_server.rs `WEB_CHECKOUT_COMMANDS`,
+// Native code runs a web-allowed checkout command (web_server/gate.rs `WEB_CHECKOUT_COMMANDS`,
 // `WEB_READ_COMMANDS`, which include the Codex, slash command and model catalog commands), a terminal command (`WEB_TERMINAL_COMMANDS`) and an approval or answer
 // (`FAIL_CLOSED_TURN_COMMANDS`) unattended unless its caller sent `attended: true` (fail closed). Only the
 // window calls these over IPC, so every src/ invoke of one passes that literal, or goes through a
@@ -17,7 +17,7 @@ const FAIL_CLOSED_TURN_COMMANDS = ['respond_approval', 'respond_user_input'];
 export function commands(rust) {
   return ['WEB_CHECKOUT_COMMANDS', 'WEB_READ_COMMANDS', 'WEB_TERMINAL_COMMANDS', 'WEB_TURN_COMMANDS'].flatMap(list => {
     const body = rust.match(new RegExp(`const ${list}: &\\[&str\\] = &\\[([^\\]]*)\\];`))?.[1];
-    assert.ok(body, `${list} is in web_server.rs`);
+    assert.ok(body, `${list} is in web_server/gate.rs`);
     const names = [...body.matchAll(/"(\w+)"/g)].map(match => match[1]);
     return list === 'WEB_TURN_COMMANDS' ? names.filter(name => FAIL_CLOSED_TURN_COMMANDS.includes(name)) : names;
   });
@@ -80,7 +80,7 @@ export function problems(sources, names, wrappers = WRAPPERS) {
 }
 
 test('every window invoke of a web checkout, read, terminal or reply command sends `attended: true`', () => {
-  const names = commands(readFileSync('src-tauri/src/web_server.rs', 'utf8'));
+  const names = commands(readFileSync('src-tauri/src/web_server/gate.rs', 'utf8'));
   assert.ok(names.includes('jj_log') && names.includes('git_status'), 'both lists are read');
   const sources = Object.fromEntries(files('src').map(path => [path, readFileSync(path, 'utf8')]));
   assert.deepEqual(problems(sources, names), []);

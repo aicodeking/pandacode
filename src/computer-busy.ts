@@ -62,9 +62,11 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   const stop = chip.querySelector<HTMLButtonElement>('.computer-busy-stop:not(.computer-busy-takeover, .computer-busy-handback)')!;
   const handBack = chip.querySelector<HTMLButtonElement>('.computer-busy-handback')!;
   const takeOver = chip.querySelector<HTMLButtonElement>('.computer-busy-takeover')!;
+  /** A `computer_stop` call is in flight: a batch that starts meanwhile must not re-enable Stop or Take over. */
+  let stopping = false;
   /** Both off while a Stop or Take over call is in flight. In the grace period only Take over is off: native's Stop
    *  works between batches, Take over needs a running one. */
-  const enable = (on: boolean) => { stop.disabled = takeOver.disabled = !on; };
+  const enable = (on: boolean) => { stop.disabled = takeOver.disabled = !on || stopping; };
   const help = chip.querySelector<HTMLElement>('#computer-busy-help')!;
   /** One entry per running batch (an app may run two at once); a `busy: false` drops one. */
   let busy: readonly Busy[] = [];
@@ -243,9 +245,13 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   async function onStop(): Promise<void> {
     if (stop.disabled) return;
     release();
+    stopping = true;
     enable(false);
     try { await call('computer_stop', {}); }
-    catch (err) { enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); }
+    catch (err) { stopping = false; enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); return; }
+    stopping = false;
+    // A batch that started while the call ran is still listed: its controls come back.
+    if (!chip.hidden && busyText(busy)) enable(true);
   }
   /** Ends the running batches without Stop's latch and holds their apps: the chip turns to `You have control of <app>`
    *  with Let agents back in (each batch's own `busy: false` follows). Focus that was on Take over moves to it.

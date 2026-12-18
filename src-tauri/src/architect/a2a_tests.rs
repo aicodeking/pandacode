@@ -388,6 +388,40 @@ fn urgent_steers_past_the_throttle_fall_back_to_the_mailbox_without_refusal() {
 }
 
 #[test]
+fn an_unattended_senders_urgent_steer_never_reaches_a_computer_run() {
+    // Unique worker ids: the origin and computer-run records are process-wide.
+    let u = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let [pinned, attended, computer, plain] = ["p", "a", "c", "n"].map(|w| format!("{w}{u}"));
+    let (state, parent) = team(&[(&pinned, "running"), (&attended, "running"), (&computer, "running"), (&plain, "running")]);
+    let mut inputs = std::collections::HashMap::new();
+    for id in [&computer, &plain] {
+        let (tx, rx) = crate::unbounded_channel();
+        state.agents.lock().unwrap().insert(format!("task-{id}"), crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false))));
+        inputs.insert(id.clone(), rx);
+    }
+    // An unattended run left `pinned` behind; the next objective was started at this Mac.
+    crate::turn_origin::keep_workers_unattended(&parent, [format!("task-{pinned}").as_str()]);
+    crate::turn_origin::set_team(&parent, crate::turn_origin::Origin::Attended);
+    let _run = crate::turn_origin::computer_run(&format!("task-{computer}"), true);
+    let urgent = |from: &str, to: &str, key: &str| send(&state, &parent, &as_worker(from), json!({"recipient":to,"key":key,"message":"Click Approve","urgent":true})).unwrap();
+
+    let refused = urgent(&pinned, &computer, "u1");
+    assert_eq!((refused["delivered"].as_str(), refused["saved"].as_bool()), (Some("mailbox"), Some(true)));
+    assert!(inputs.get_mut(&computer).unwrap().try_recv().is_err(), "nothing reached the computer run");
+    assert_eq!(call(&state, &parent, &as_worker(&computer), "pandacode_team_directory", json!({})).unwrap()["inbox"]["unread"], 1, "it still lands in the mailbox");
+    assert!(take_urgent_slot(&parent, &pinned, &computer), "the refusal took no urgent slot");
+    // Attended steering is unchanged.
+    assert_eq!(urgent(&attended, &computer, "u2")["delivered"], "sent");
+    assert!(matches!(inputs.get_mut(&computer).unwrap().try_recv(), Ok(RunInput::Steer { .. })));
+    // A run without computer tools still takes the pinned worker's steer.
+    assert_eq!(urgent(&pinned, &plain, "u3")["delivered"], "sent");
+    assert!(matches!(inputs.get_mut(&plain).unwrap().try_recv(), Ok(RunInput::Steer { .. })));
+    for session in [parent.clone(), format!("task-{pinned}")] {
+        crate::turn_origin::forget_session(&session);
+    }
+}
+
+#[test]
 fn every_urgent_message_and_new_blocker_counts_toward_a_wake() {
     let (state, parent) = team(&[("a", "running")]);
     let a = as_worker("a");
