@@ -217,31 +217,36 @@ pub fn extension_url(url: &str) -> bool {
     }
 }
 
-/// The web-access server's walls, read live from its status: its default, configured and bound
-/// ports, whether it binds beyond loopback (0.0.0.0 included), and its trusted `Host` names. Before the app
-/// is set up (tests) only the default port.
+/// The web-access server's walls, read live (`WebServer::walls`); before the app is set up
+/// (tests) only the default port.
 fn web_access() -> (Vec<u16>, bool, Vec<String>) {
     use tauri::Manager;
-    let default = vec![crate::web_server::DEFAULT_PORT];
-    let Some(server) = crate::cloud_agents::app().and_then(|app| app.try_state::<crate::web_server::WebServer>()) else {
-        return (default, false, Vec::new());
-    };
-    let status = server.status();
-    let ports = default.into_iter().chain([status.configured_port, status.port]).filter(|port| *port != 0).collect();
-    let exposed = [&status.host, &status.configured_host].iter().any(|host| host.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.to_canonical().is_loopback()));
-    (ports, exposed, status.allowed_hosts)
+    let server = crate::cloud_agents::app().and_then(|app| app.try_state::<crate::web_server::WebServer>());
+    walls_of(server.map(|server| server.walls()).as_ref())
+}
+
+/// The walls `web_access_served` takes: the default, configured and bound ports (0, a stopped
+/// server's bound port, is skipped), whether either bind address is beyond loopback
+/// (0.0.0.0 included; an IPv4-mapped loopback is not), and the trusted `Host` names.
+fn walls_of(server: Option<&crate::web_server::WebAccessWalls>) -> (Vec<u16>, bool, Vec<String>) {
+    let default = crate::web_server::DEFAULT_PORT;
+    let Some(server) = server else { return (vec![default], false, Vec::new()) };
+    let ports = [default, server.configured_port, server.bound_port].into_iter().filter(|port| *port != 0).collect();
+    let exposed = [server.configured_host, server.bound_host].iter().any(|ip| !ip.to_canonical().is_loopback());
+    (ports, exposed, server.allowed_hosts.clone())
 }
 
 /// Whether `url` is a page of PandaCode's web-access server: loopback on one of `ports`; any host
 /// on them while it binds a non-loopback address (`exposed`: this Mac's LAN or Tailscale address
 /// reaches it); and a trusted `Host` name in `names` on any port (a proxy such as Tailscale Serve
-/// fronts it on 443).
+/// fronts it on 443). A loopback name (`localhost`, `*.localhost`, 127.0.0.0/8, ::1) is walled
+/// only on `ports`, so trusting `localhost` leaves other local dev servers (localhost:1420) allowed.
 // ponytail: `exposed` walls every host on those ports, not only this Mac's addresses; listing
 // the Mac's interfaces would narrow it.
 pub fn web_access_served(url: &str, ports: &[u16], exposed: bool, names: &[String]) -> bool {
     let Some((host, port)) = host_port(url) else { return false };
     (ports.contains(&port) && (exposed || loopback(&host)))
-        || names.iter().any(|name| name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.') == host)
+        || names.iter().any(|name| name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.') == host && !loopback(&host))
 }
 
 /// The hosts (lowercase, with their port) a tunnel serves PandaCode's bot server on: the
@@ -702,6 +707,41 @@ mod tests {
         }
         assert!(web_access_served("http://192.168.1.5:47322/", &[47322], true, &[]), "a LAN bind walls its port on any host");
         assert!(!extension_url("http://localhost:47323/"), "an unrelated localhost port stays allowed");
+    }
+
+    #[test]
+    fn web_access_walls_follow_the_live_server() {
+        use crate::web_server::WebAccessWalls;
+        let walls = |configured_host: &str, bound_host: &str, configured_port, bound_port, names: &[&str]| WebAccessWalls {
+            configured_port,
+            bound_port,
+            configured_host: configured_host.parse().unwrap(),
+            bound_host: bound_host.parse().unwrap(),
+            allowed_hosts: names.iter().map(|name| name.to_string()).collect(),
+        };
+        let served = |url: &str, server: &WebAccessWalls| {
+            let (ports, exposed, names) = walls_of(Some(server));
+            web_access_served(url, &ports, exposed, &names)
+        };
+        let lan = walls("0.0.0.0", "0.0.0.0", 50000, 50000, &[]);
+        assert!(served("http://192.168.1.5:50000/", &lan), "a 0.0.0.0 bind walls its port on any host");
+        assert!(!served("http://192.168.1.5:3000/", &lan));
+        let tailnet = walls("127.0.0.1", "127.0.0.1", 47322, 47322, &["mac.tail1234.ts.net"]);
+        for url in ["https://mac.tail1234.ts.net/", "http://mac.tail1234.ts.net:9999/"] {
+            assert!(served(url, &tailnet), "a trusted name is walled on any port: {url}");
+        }
+        let local = walls("127.0.0.1", "127.0.0.1", 47322, 47322, &["localhost", "127.0.0.1", "[::1]", "dev.localhost"]);
+        for url in ["http://localhost:1420/", "http://127.0.0.1:1420/", "http://[::1]:1420/", "http://dev.localhost:1420/"] {
+            assert!(!served(url, &local), "a trusted loopback name walls only web access's ports: {url}");
+        }
+        assert!(served("http://localhost:47322/", &local) && served("http://dev.localhost:47322/", &local));
+        let mapped = walls("::ffff:127.0.0.1", "::ffff:127.0.0.1", 47322, 47322, &[]);
+        assert!(!walls_of(Some(&mapped)).1, "an IPv4-mapped loopback bind is not beyond loopback");
+        assert!(!served("http://192.168.1.5:47322/", &mapped));
+        let stopped = walls("127.0.0.1", "127.0.0.1", 50001, 0, &[]);
+        assert_eq!(walls_of(Some(&stopped)).0, vec![crate::web_server::DEFAULT_PORT, 50001], "port 0 while stopped is ignored");
+        assert!(!served("http://localhost:0/", &stopped) && served("http://localhost:50001/", &stopped));
+        assert_eq!(walls_of(None), (vec![crate::web_server::DEFAULT_PORT], false, Vec::new()));
     }
 
     #[test]

@@ -65,9 +65,11 @@ function valid(event: unknown): event is ComputerApprovalRequest {
   return Boolean(value) && typeof value!.id === 'string' && !!value!.id && typeof value!.app === 'string' && typeof value!.sessionId === 'string';
 }
 
+/** First-strong isolates around a name in a plain-text line, so an RTL name doesn't reorder the words around it. */
+export const isolate = (name: string) => name.trim() ? `\u2068${name.trim()}\u2069` : '';
 /** The line under the title: task, and how many more requests wait (the bundle id has its own line under the app). */
 function detail(task: string, waiting: number): string {
-  return [task, waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
+  return [isolate(task), waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
 }
 
 /** The stop sentence, only while the hotkey is registered (its label comes from `computer_status`). */

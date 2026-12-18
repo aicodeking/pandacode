@@ -3,7 +3,7 @@ import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { escape, icon, isImeKey } from './dom';
 import { errorText } from './error-text';
-import { NATIVE_TIMEOUT_SLACK_MS, SWAP_GUARD_MS, TIMED_OUT_MS, countdownHtml, noLongerPending, paintCountdown, withDeadline } from './computer-approval';
+import { NATIVE_TIMEOUT_SLACK_MS, SWAP_GUARD_MS, TIMED_OUT_MS, countdownHtml, isolate, noLongerPending, paintCountdown, withDeadline } from './computer-approval';
 
 /** `computer-handoff` event: an agent asks the user to take over (sign in, solve a CAPTCHA…) (docs/computer-use.md). */
 export type ComputerHandoffRequest = { id: string; sessionId: string; taskTitle?: string; app?: string; reason: string; agent?: string; expiresAt?: number };
@@ -25,9 +25,9 @@ function valid(event: unknown): event is ComputerHandoffRequest {
   return Boolean(value) && typeof value!.id === 'string' && !!value!.id && typeof value!.sessionId === 'string' && typeof value!.reason === 'string';
 }
 
-/** The line under the title: task, app, and how many more requests wait. Plain text. */
+/** The line under the title: task, app, and how many more requests wait. Plain text, names isolated. */
 const detail = (request: ComputerHandoffRequest, task: string, waiting: number) =>
-  [task, request.app, waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
+  [isolate(task), isolate(request.app ?? ''), waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
 
 function requestHtml(request: ComputerHandoffRequest, line: string): string {
   const agent = escape(agentName(request));

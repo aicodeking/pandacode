@@ -140,8 +140,30 @@ fn latest(store: &Store, parent: &str, actor: &str, after: i64, limit: usize) ->
     Ok(messages)
 }
 /// Messages as a brief lists them: id, sender and a preview; the mailbox tool has the text.
-fn previews(messages: &[Message]) -> Vec<Value> {
-    messages.iter().map(|m| json!({"id":m.id,"sender":m.sender,"preview":notes::preview(&m.message)})).collect()
+/// An unattended sender's text never rides into a recipient that can use computer tools (the
+/// rule `steer` follows): its entry keeps the id and sender, and the agent reads it only by
+/// asking the mailbox.
+fn previews(store: &Store, team: &TeamSnapshot, recipient: &str, messages: &[Message]) -> Vec<Value> {
+    let session = if recipient == "architect" { Some(team.session_id.as_str()) } else { team.workers.iter().find(|w| w.id == recipient).map(|w| w.session_id.as_str()) };
+    // Asked once, only when some message's sender is unattended.
+    let mut computer = None;
+    messages.iter().map(|m| {
+        let withheld = sender_origin(team, &m.sender).is_unattended()
+            && *computer.get_or_insert_with(|| session.is_some_and(|session| can_use_computer(store, team, session)));
+        if withheld {
+            json!({"id":m.id,"sender":m.sender,"withheld":"unattended sender: read_team_mailbox has it"})
+        } else {
+            json!({"id":m.id,"sender":m.sender,"preview":notes::preview(&m.message)})
+        }
+    }).collect()
+}
+/// Whether `session`'s run has computer tools now, or its next launch would (the admission
+/// gate, as `lead_gets_computer_tools`); an unreadable cloud column counts as cloud.
+fn can_use_computer(store: &Store, team: &TeamSnapshot, session: &str) -> bool {
+    crate::turn_origin::has_computer_run(session)
+        || crate::computer::tools::admission_marks_with(crate::turn_origin::team_launch_origin(&team.session_id, session), || {
+            !matches!(crate::cloud_agents::load(store, session), Ok(None))
+        })
 }
 /// One page of the mailbox after `after`, oldest first: whole messages up to `PAGE_BYTES`
 /// serialized, at least one; a message larger than a page is cut (`truncated`, `nextOffset`) and
@@ -245,7 +267,7 @@ pub(super) fn context(
     let messages = latest(store, &team.session_id, actor.id(), if full { 0 } else { seen }, 6)?;
     let newest = messages.last().map_or(0, |m| m.id).max(seen);
     let unread = unread(store, &team.session_id, actor.id(), seen)?;
-    let inbox = serde_json::to_string(&previews(&messages)).map_err(|e| e.to_string())?;
+    let inbox = serde_json::to_string(&previews(store, team, actor.id(), &messages)).map_err(|e| e.to_string())?;
     let shared = notes::context(store, &team.session_id, actor.id(), full)?;
     if !full {
         if messages.is_empty() {
@@ -443,7 +465,7 @@ pub(super) fn dispatch_state(
         }
         _ => return Err("This team role cannot use that tool.".into()),
     };
-    if let Some(inbox) = digest(&store, parent, actor.id())? {
+    if let Some(inbox) = digest(&store, parent, actor.id(), Some(&team))? {
         result["inbox"] = inbox;
         if name == "pandacode_read_team_mailbox"
             && MAILBOX_FITS
@@ -465,7 +487,7 @@ pub(super) fn dispatch_state(
     transaction.commit().map_err(|e| e.to_string())?;
     drop(store);
     if !steers.is_empty() {
-        let delivered = steer(state, parent, actor.id(), sender_origin(&team, actor), steers);
+        let delivered = steer(state, parent, actor.id(), sender_origin(&team, actor.id()), steers);
         result["delivered"] = if result["recipient"] == "all" { json!(delivered) } else { delivered.into_values().next().map_or(json!("mailbox"), Value::String) };
     } else if result.get("recipient").is_some() {
         result["delivered"] = json!("mailbox");
@@ -554,7 +576,7 @@ fn advance(store: &Store, parent: &str, actor: &str, id: i64) -> Result<()> {
 pub(super) fn add_inbox(state: &AppState, parent: &str, actor: &str, result: &mut Value) {
     let inbox = state.store.lock().map_err(|e| e.to_string()).and_then(|store| {
         notes::ensure(&store)?;
-        digest(&store, parent, actor)
+        digest(&store, parent, actor, None)
     });
     match inbox {
         Ok(Some(inbox)) if result.is_object() => result["inbox"] = inbox,
@@ -567,14 +589,23 @@ fn unread(store: &Store, parent: &str, actor: &str, after: i64) -> Result<i64> {
         .and_then(|mut query| query.query_row(params![parent, actor, after], |r| r.get(0)))
         .map_err(|e| e.to_string())
 }
-/// Unread count and the three newest unread previews, or nothing when all is read.
-fn digest(store: &Store, parent: &str, actor: &str) -> Result<Option<Value>> {
+/// Unread count and the three newest unread previews, or nothing when all is read. `team` is
+/// loaded here when the caller has none and there is something to list.
+fn digest(store: &Store, parent: &str, actor: &str, team: Option<&TeamSnapshot>) -> Result<Option<Value>> {
     let after = cursor(store, parent, actor)?;
     let unread = unread(store, parent, actor, after)?;
     if unread == 0 {
         return Ok(None);
     }
-    let mut newest = previews(&latest(store, parent, actor, after, 3)?);
+    let loaded;
+    let team = match team {
+        Some(team) => team,
+        None => {
+            loaded = load(store, parent)?.ok_or("Team unavailable.")?;
+            &loaded
+        }
+    };
+    let mut newest = previews(store, team, actor, &latest(store, parent, actor, after, 3)?);
     newest.reverse();
     Ok(Some(json!({"unread":unread,"newest":newest})))
 }
@@ -701,11 +732,8 @@ fn take_urgent_slot(parent: &str, sender: &str, recipient: &str) -> bool {
 /// The origin of the sender's turns (`turn_origin::team_launch_origin`): unattended for the
 /// whole team when nobody at this Mac started it, and for a worker an unattended run left
 /// (`UNATTENDED_WORKERS`) even after an attended objective.
-fn sender_origin(team: &TeamSnapshot, actor: &Actor) -> crate::turn_origin::Origin {
-    let session = match actor {
-        Actor::Architect => Some(team.session_id.as_str()),
-        Actor::Worker { id, .. } => team.workers.iter().find(|w| w.id == *id).map(|w| w.session_id.as_str()),
-    };
+fn sender_origin(team: &TeamSnapshot, sender: &str) -> crate::turn_origin::Origin {
+    let session = if sender == "architect" { Some(team.session_id.as_str()) } else { team.workers.iter().find(|w| w.id == sender).map(|w| w.session_id.as_str()) };
     // A sender not on the roster has no known origin: fails closed.
     session.map_or(crate::turn_origin::Origin::Unattended, |session| crate::turn_origin::team_launch_origin(&team.session_id, session))
 }
@@ -713,7 +741,8 @@ fn sender_origin(team: &TeamSnapshot, actor: &Actor) -> crate::turn_origin::Orig
 /// Injects urgent messages into running workers' current turns, like `steer_task` but
 /// in process only. The message is already in the mailbox, so a failure only means the
 /// worker reads it there. An unattended sender's steer never reaches a run with computer tools
-/// (`refuse_unattended_into_computer_run`, as for any agent's steer). Returns `sent` (handed to
+/// (`refuse_unattended_into_computer_run`, as for any agent's steer), and `previews` keeps its
+/// text out of that run's digests and briefs too. Returns `sent` (handed to
 /// the run, which may still refuse it) or `mailbox` per recipient.
 fn steer(state: &AppState, parent: &str, sender: &str, origin: crate::turn_origin::Origin, targets: Vec<SteerTarget>) -> std::collections::BTreeMap<String, String> {
     let agents = crate::run_requests::lock_agents(&state.agents).ok();

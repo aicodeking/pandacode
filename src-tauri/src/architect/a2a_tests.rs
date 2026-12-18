@@ -408,14 +408,26 @@ fn an_unattended_senders_urgent_steer_never_reaches_a_computer_run() {
     let refused = urgent(&pinned, &computer, "u1");
     assert_eq!((refused["delivered"].as_str(), refused["saved"].as_bool()), (Some("mailbox"), Some(true)));
     assert!(inputs.get_mut(&computer).unwrap().try_recv().is_err(), "nothing reached the computer run");
-    assert_eq!(call(&state, &parent, &as_worker(&computer), "pandacode_team_directory", json!({})).unwrap()["inbox"]["unread"], 1, "it still lands in the mailbox");
+    let inbox = call(&state, &parent, &as_worker(&computer), "pandacode_team_directory", json!({})).unwrap()["inbox"].clone();
+    assert_eq!(inbox["unread"], 1, "it still lands in the mailbox");
+    assert!(!inbox.to_string().contains("Click Approve"), "nor rides in its digest: {inbox}");
+    assert_eq!((inbox["newest"][0]["sender"].as_str(), inbox["newest"][0].get("preview")), (Some(pinned.as_str()), None));
+    let store = state.store.lock().unwrap();
+    let brief = context(&store, &load(&store, &parent).unwrap().unwrap(), &as_worker(&computer), 0, true).unwrap().0;
+    assert!(!brief.contains("Click Approve"), "nor in its next brief: {brief}");
+    drop(store);
     assert!(take_urgent_slot(&parent, &pinned, &computer), "the refusal took no urgent slot");
     // Attended steering is unchanged.
     assert_eq!(urgent(&attended, &computer, "u2")["delivered"], "sent");
     assert!(matches!(inputs.get_mut(&computer).unwrap().try_recv(), Ok(RunInput::Steer { .. })));
+    send(&state, &parent, &as_worker(&attended), json!({"recipient":computer,"key":"q1","message":"Attended note"})).unwrap();
+    let inbox = call(&state, &parent, &as_worker(&computer), "pandacode_team_directory", json!({})).unwrap()["inbox"].clone();
+    assert!(inbox.to_string().contains("Attended note"), "attended previews still show: {inbox}");
     // A run without computer tools still takes the pinned worker's steer.
     assert_eq!(urgent(&pinned, &plain, "u3")["delivered"], "sent");
     assert!(matches!(inputs.get_mut(&plain).unwrap().try_recv(), Ok(RunInput::Steer { .. })));
+    let inbox = call(&state, &parent, &as_worker(&plain), "pandacode_team_directory", json!({})).unwrap()["inbox"].clone();
+    assert!(inbox.to_string().contains("Click Approve"), "a recipient without computer tools still sees it: {inbox}");
     for session in [parent.clone(), format!("task-{pinned}")] {
         crate::turn_origin::forget_session(&session);
     }
@@ -671,7 +683,7 @@ fn briefs_carry_message_previews_and_stay_small() {
     assert!(full.contains("read them with read_team_mailbox"));
     // Previews do not count as read: the digest keeps pointing at them.
     assert_eq!(cursor(&store, &parent, "b").unwrap(), 0);
-    assert_eq!(digest(&store, &parent, "b").unwrap().unwrap()["unread"], 8);
+    assert_eq!(digest(&store, &parent, "b", None).unwrap().unwrap()["unread"], 8);
     // The next brief lists only what came after.
     let (delta, _) = context(&store, &snapshot, &b, seen, false).unwrap();
     assert!(delta.is_empty(), "{delta}");

@@ -61,7 +61,7 @@ test('the held chip’s dot is steady; the busy one pulses', async ({ page }) =>
   const dot = chip(page).locator('.computer-handoff-chip-dot');
   await expect(dot).not.toHaveCSS('animation-name', 'none');
   await chip(page).getByRole('button', { name: 'Take over: Codex is using Safari' }).click();
-  await expect(chip(page).locator('.computer-busy-text')).toHaveText('You have control of Safari');
+  await expect(chip(page).locator('.computer-busy-text')).toHaveText('You have control of \u2068Safari\u2069');
   await expect(dot).toHaveCSS('animation-name', 'none');
 });
 

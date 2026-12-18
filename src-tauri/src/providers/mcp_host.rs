@@ -1383,6 +1383,29 @@ mod tests {
         let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
         assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
     }
+    /// PandaDive drives apps like the computer tools, so a caller outside the run is refused too.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn pandadive_tool_answers_only_the_runs_process_tree() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let caller = |root| Caller { port, server_port, root };
+        let tools = ToolHost {
+            tools: vec![json!({"type":"function","name":crate::pandadive::TOOL,"description":"drive","inputSchema":{"type":"object"}})],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
+        let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":crate::pandadive::TOOL,"arguments":{}}})).unwrap();
+        let refused = context.respond(request(), Some(&caller(0))).await;
+        assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
+        let unknown = context.respond(request(), None).await;
+        assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
+        let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
+        assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
     /// A run's end forgets its agent's pid, so a process that later gets the same pid is refused.
     #[cfg(target_os = "macos")]
     #[tokio::test]

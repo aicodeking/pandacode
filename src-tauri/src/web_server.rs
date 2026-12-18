@@ -557,6 +557,18 @@ impl State {
     }
 }
 
+/// The web-access server's ports, bind addresses and trusted names (`WebServer::walls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAccessWalls {
+    pub configured_port: u16,
+    /// 0 while stopped.
+    pub bound_port: u16,
+    pub configured_host: IpAddr,
+    /// The bound address, or the address it would bind while stopped.
+    pub bound_host: IpAddr,
+    pub allowed_hosts: Vec<String>,
+}
+
 pub struct WebServer {
     dir: PathBuf,
     state: Mutex<State>,
@@ -718,6 +730,23 @@ impl WebServer {
 
     pub fn status(&self) -> WebServerStatus {
         status_of(&lock(&self.state), None)
+    }
+
+    /// What computer use walls (`computer::policy::web_access`), read per web-area check, so
+    /// it formats no URL and never touches the token.
+    pub fn walls(&self) -> WebAccessWalls {
+        let state = lock(&self.state);
+        let running = state.running.as_ref();
+        WebAccessWalls {
+            configured_port: state.config.port,
+            bound_port: running.map_or(0, |running| running.bound_addr.port()),
+            configured_host: state.config.bind_host(),
+            bound_host: running.map_or(state.host, |running| running.bound_addr.ip()),
+            allowed_hosts: match running {
+                Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+                None => state.config.allowed_hosts.clone(),
+            },
+        }
     }
 
     pub(crate) fn is_viewing(&self, session_id: &str) -> bool {
@@ -3656,6 +3685,19 @@ mod tests {
         }
         let unique = |list: &[&str]| list.iter().collect::<BTreeSet<_>>().len() == list.len();
         assert!(unique(WEB_ASYNC_NO_SPAWN) && unique(WEB_SYNC_COMMANDS) && unique(WEB_ALLOWED_COMMANDS) && unique(WEB_ISOLATED_BY_ORIGIN));
+        // Every web-allowed async command is in exactly one list, so a new one (or one a merge
+        // dropped from a list) fails here instead of silently getting a 403 from a tab.
+        let gate_lists = [
+            WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS,
+            WEB_ISOLATED_BY_ORIGIN, WEB_ASYNC_NO_SPAWN, WEB_REFUSED_WHILE_COMPUTER_USE,
+        ];
+        for command in WEB_REFUSED_WHILE_COMPUTER_USE {
+            assert!(web_allowed_command(command) && is_async.contains(*command), "{command}");
+        }
+        for command in WEB_ALLOWED_COMMANDS.iter().filter(|command| is_async.contains(**command)) {
+            let lists = gate_lists.iter().filter(|list| list.contains(command)).count();
+            assert_eq!(lists, 1, "{command} is in {lists} gate lists: review it into exactly one");
+        }
         // The async commands left to the gate: they reach a program a tab or the checkout names
         // (finding r20), or were not proven to start none.
         crate::disclaim::set_computer_use(Some(true));

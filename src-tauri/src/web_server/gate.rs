@@ -158,6 +158,47 @@ pub(super) const WEB_ISOLATED_BY_ORIGIN: &[&str] = &[
     "remote_cancel_start",
 ];
 
+/// Web-allowed async commands in no gate list above, so refused from a tab while computer use
+/// is on. Test-only: the gate refuses whatever is in no list; this inventory makes
+/// `web_gate_sets_cover_every_async_web_command` fail on a new async command until someone puts
+/// it in exactly one list (here, or a reviewed one).
+#[cfg(test)]
+pub(super) const WEB_REFUSED_WHILE_COMPUTER_USE: &[&str] = &[
+    "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",
+    "remote_relay_reset", "remote_relay_host_key_scan", "remote_relay_host_key_trust",
+    "remote_relay_host_key_replace", "remote_relay_setup_key", "remote_relay_setup_install",
+    "remote_relay_setup_relay", "remote_relay_setup_grant", "pandaos_load", "pandaos_save_target",
+    "pandaos_delete_target", "pandaos_probe_ssh", "pandaos_probe_boat", "voice_local_test_model",
+    "local_models_overview", "local_models_refresh_catalog", "local_models_install",
+    "local_models_remove", "local_models_load", "local_models_unload", "local_models_set_default",
+    "local_models_delete_host", "local_models_test_host", "local_monitor_snapshot",
+    "local_monitor_refresh", "local_monitor_save_preferences", "model_routing_status",
+    "model_routing_configure", "model_routing_prepare", "model_routing_route", "crash_recovery_shown",
+    "set_crash_restart_enabled", "check_agent_updates", "update_agent", "remote_sign_in_finish",
+    "remote_sign_out", "remote_devices", "remote_revoke_device", "remote_start_task",
+    "orchestration_set_enabled", "remote_reconnect", "remote_agent_sign_in", "cloud_agent_start",
+    "cloud_agent_action", "account_sign_in_start", "account_sign_in_code", "account_sign_in_cancel",
+    "agent_usage", "agent_usage_asking_claude", "capabilities_inventory", "cache_alignment",
+    "bot_channel_add", "bot_channel_set_enabled", "bot_web_link", "bot_web_new_link",
+    "list_importable_conversations", "import_conversations", "provider_claude_status",
+    "list_opencode_models", "set_task_preference", "relink_project", "prewarm_claude", "cancel_prewarm",
+    "set_visible_session", "list_agent_integrations", "list_providers", "simulator_status",
+    "simulator_select", "simulator_create_duo", "simulator_pose", "simulator_power", "simulator_frame",
+    "simulator_input", "simulator_appearance", "simulator_capture", "android_setup", "vm_status",
+    "vm_show", "vm_create", "vm_power", "vm_frame", "vm_input", "vm_desktop", "vm_setup",
+    "cloud_connections", "cloud_connect", "cloud_colab_config", "cloud_colab_runtime_action",
+    "cloud_colab_set_config", "cloud_colab_sign_in_cancel", "cloud_colab_sign_in_start",
+    "cloud_colab_sign_in_status", "cloud_colab_thread_runtimes", "cloud_colab_usage",
+    "cloud_digitalocean_catalog", "cloud_digitalocean_set_options", "cloud_disconnect",
+    "cloud_setup_sandboxes", "cloud_instabox_images", "cloud_instabox_set_image", "cloud_machines",
+    "cloud_create", "cloud_power", "cloud_frame", "cloud_input", "token_saver_tools",
+    "token_saver_install", "skill_manager_restore", "skill_manager_uninstall",
+    "skill_manager_undo_uninstall", "skill_manager_preview", "skill_manager_add",
+    "skill_manager_add_library", "skills_import_github", "skills_activate", "skills_deactivate",
+    "skills_deactivate_all", "read_document", "get_terminal_activity", "get_metrics",
+    "list_local_servers", "jev_doctor", "jev_install_runtime", "web_server_configure",
+];
+
 /// The dispatch gate: while computer use is on, a tab may run only a sync command, a forced
 /// command (its handler isolates whatever it starts), an agent run isolated by its origin, or a
 /// reviewed no-spawn async command.

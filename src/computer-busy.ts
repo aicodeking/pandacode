@@ -25,6 +25,9 @@ export const BUSY_GRACE_MS = 1800;
 /** Moves focus to the chip's first button and back, like the toast's and the handoff panel's F6 (they win while they show). */
 const SHORTCUT = 'F6';
 
+/** First-strong isolates around a name in visible text, so an RTL name doesn't reorder the words around it. */
+const isolate = (name: string) => name.trim() ? `\u2068${name.trim()}\u2069` : name;
+
 function valid(event: unknown): event is ComputerBusyEvent {
   const value = event as Partial<ComputerBusyEvent> | null;
   return Boolean(value) && typeof value!.app === 'string' && typeof value!.agent === 'string' && typeof value!.busy === 'boolean';
@@ -62,11 +65,15 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   const stop = chip.querySelector<HTMLButtonElement>('.computer-busy-stop:not(.computer-busy-takeover, .computer-busy-handback)')!;
   const handBack = chip.querySelector<HTMLButtonElement>('.computer-busy-handback')!;
   const takeOver = chip.querySelector<HTMLButtonElement>('.computer-busy-takeover')!;
-  /** A `computer_stop` call is in flight: a batch that starts meanwhile must not re-enable Stop or Take over. */
-  let stopping = false;
-  /** Both off while a Stop or Take over call is in flight. In the grace period only Take over is off: native's Stop
-   *  works between batches, Take over needs a running one. */
-  const enable = (on: boolean) => { stop.disabled = takeOver.disabled = !on || stopping; };
+  /** A `computer_stop` or `computer_take_over` call is in flight: a batch that starts meanwhile must not re-enable
+   *  Stop or Take over before the reply. */
+  let pending = false;
+  /** Both off while a call is in flight. With nothing running only Take over is off: native's Stop works between
+   *  batches, Take over needs a running one. */
+  const enable = (on: boolean) => {
+    stop.disabled = !on || pending;
+    takeOver.disabled = !on || pending || !busyText(busy);
+  };
   const help = chip.querySelector<HTMLElement>('#computer-busy-help')!;
   /** One entry per running batch (an app may run two at once); a `busy: false` drops one. */
   let busy: readonly Busy[] = [];
@@ -91,9 +98,12 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const holding = heldApps.length > 0 && !busyText(named);
     // Held apps while another app's batch runs: both lines show, the buttons wrap below (`computer-busy-mixed`).
     const mixed = heldApps.length > 0 && !holding && !notice;
-    const full = holding ? heldText(heldApps) : notice || (mixed ? `${busyText(named)}. ${heldText(heldApps)}.` : busyText(named));
+    // Names are isolated on screen (an RTL name keeps the line's order); the buttons' names stay plain text.
+    const busyNames = named.map(entry => ({ ...entry, app: isolate(entry.app), agent: isolate(entry.agent) }));
+    const heldNames = heldApps.map(isolate);
+    const full = holding ? heldText(heldNames) : notice || (mixed ? `${busyText(busyNames)}. ${heldText(heldNames)}.` : busyText(busyNames));
     fullLine = full;
-    text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldApps) : mixed ? `${busyShortText(named)} · ${heldShortText(heldApps)}` : busyShortText(named)) : full;
+    text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldNames) : mixed ? `${busyShortText(busyNames)} · ${heldShortText(heldNames)}` : busyShortText(busyNames)) : full;
     if ((narrow || short) && text.textContent !== full) text.dataset.tip = full; else delete text.dataset.tip;
     chip.classList.toggle('computer-busy-narrow', narrow);
     chip.classList.toggle('computer-busy-mixed', mixed && !narrow);
@@ -245,11 +255,11 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   async function onStop(): Promise<void> {
     if (stop.disabled) return;
     release();
-    stopping = true;
+    pending = true;
     enable(false);
     try { await call('computer_stop', {}); }
-    catch (err) { stopping = false; enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); return; }
-    stopping = false;
+    catch (err) { pending = false; if (!chip.hidden) enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); return; }
+    pending = false;
     // A batch that started while the call ran is still listed: its controls come back.
     if (!chip.hidden && busyText(busy)) enable(true);
   }
@@ -261,19 +271,23 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const focused = chip.contains(document.activeElement);
     release();
     const parked = document.activeElement;
+    pending = true;
     enable(false);
     try {
       const names = await call<unknown>('computer_take_over', {});
+      pending = false;
       heldApps = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
-      busy = [];
+      // A batch in another app that started while the call ran is not held: it keeps running.
+      busy = heldApps.length ? busy.filter(entry => !heldApps.includes(entry.app.trim())) : [];
       if (!heldApps.length) return nothingHeld(focused && document.activeElement === parked);
-      showHeld();
+      if (busyText(busy)) paint(); else showHeld();
       live.textContent = `${heldText(heldApps)}. Agents stay out until you let them back in.`;
       if (focused && document.activeElement === parked) handBack.focus({ preventScroll: true });
     }
     catch (err) {
-      enable(true);
-      if (focused && document.activeElement === parked) takeOver.focus({ preventScroll: true });
+      pending = false;
+      if (!chip.hidden) enable(true);
+      if (focused && document.activeElement === parked && !takeOver.disabled) takeOver.focus({ preventScroll: true });
       onError(`Couldn’t take over: ${errorText(err)}`);
     }
   }
