@@ -1701,6 +1701,7 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
                 }
             }
             StartState::Failed(error) => {
+                let error = start_error(&device, error);
                 remote(&app).lock().viewer.starts.remove(&local);
                 not_started(&app, &state, &local, created, &error);
                 super::diagnostics::record("start.failed", error.chars().take(200).collect::<String>());
@@ -1825,16 +1826,31 @@ fn abandon(state: &AppState, local: &str, created: bool) {
         return;
     }
     let changed = if created {
-        crate::task_deletion::delete_state(state, local).is_ok()
+        drop_unstarted(state, local).map(|()| true)
     } else {
-        lock(state).is_ok_and(|store| store.db.execute(
+        lock(state).and_then(|store| store.db.execute(
             "UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL",
             [local],
-        ).is_ok_and(|rows| rows != 0))
+        ).map(|rows| rows != 0).map_err(|e| e.to_string()))
     };
+    let changed = changed.unwrap_or_else(|error| {
+        eprintln!("PandaCode Connect: could not put back task {local} whose start failed: {error}");
+        false
+    });
     if changed {
         crate::agents_dock::notify_activity();
     }
+}
+
+/// Deletes a mirror row that never got its host task. `start_turn` marked it running, which
+/// `task_deletion` refuses; that guard is for local work, which this row never had, so its
+/// turn is ended first. Every other deletion guard still applies.
+fn drop_unstarted(state: &AppState, local: &str) -> Result<()> {
+    lock(state)?
+        .db
+        .execute("UPDATE sessions SET status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL AND status IN ('running','waiting')", [local])
+        .map_err(|e| e.to_string())?;
+    crate::task_deletion::delete_state(state, local).map(|_| ())
 }
 
 /// `{repo, branch, ahead, dirty, pushed}` for a checkout, from git's own output.
@@ -2062,7 +2078,7 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
             Ok(())
         }
         AfterStart::Link { session, stop_now } => linked(&app, &state, &local, &session, stop_now),
-        AfterStart::Failed(error) => Err(error),
+        AfterStart::Failed(error) => Err(start_error(&device_id, error)),
     };
     if let Err(error) = linked {
         not_started(&app, &state, &local, created, &error);
@@ -2074,6 +2090,12 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
     }
     let _ = app.emit("sessions-changed", ());
     Ok((local, note))
+}
+
+/// A failed start's error as shown: an older host sends gh's own sign-in error, explained
+/// here without its user (a newer host names it).
+fn start_error(device: &str, error: String) -> String {
+    super::start::gh_sign_in(&error, &super::device_label(device), None).unwrap_or(error)
 }
 
 /// Whether a mirror is a machine thread (docs/machine-orchestration.md).
@@ -2132,6 +2154,52 @@ fn load_starts(app: &tauri::AppHandle) {
         }
         Err(error) => eprintln!("Machine orchestration: could not read starting threads: {error}"),
     }
+    let starting: HashSet<String> = remote(app).lock().viewer.starts.keys().cloned().collect();
+    if sweep_orphans(&app.state::<AppState>(), &starting, crate::storage::now()) {
+        crate::agents_dock::notify_activity();
+        let _ = app.emit("sessions-changed", ());
+    }
+}
+
+/// Mirror rows a failed start left running before `abandon` could delete them: never linked,
+/// no messages, not a machine thread or part of a team, not starting now (`starting`), and
+/// last prompted longer ago than any start may take (`now` in ms). Anything else stays.
+fn orphans(store: &Store, starting: &HashSet<String>, now: i64) -> Result<Vec<String>> {
+    let before = now - START_TIMEOUT.as_millis() as i64;
+    let mut statement = store
+        .db
+        .prepare(
+            "SELECT s.id FROM sessions s WHERE s.remote_device IS NOT NULL AND s.remote_session IS NULL AND s.status='running'
+             AND COALESCE(s.last_prompt_at,s.updated_at)<?1
+             AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.session_id=s.id)
+             AND NOT EXISTS(SELECT 1 FROM machine_threads t WHERE t.session_id=s.id)
+             AND NOT EXISTS(SELECT 1 FROM architect_workers w WHERE w.session_id=s.id OR w.parent_session_id=s.id)
+             AND NOT EXISTS(SELECT 1 FROM architect_teams a WHERE a.session_id=s.id)",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([before], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let ids: Vec<String> = rows.collect::<std::result::Result<_, _>>().map_err(|e| e.to_string())?;
+    Ok(ids.into_iter().filter(|id| !starting.contains(id)).collect())
+}
+
+/// Deletes the [`orphans`] older builds left behind; true if any went. Once per run, from
+/// `load_starts`.
+fn sweep_orphans(state: &AppState, starting: &HashSet<String>, now: i64) -> bool {
+    let ids = match lock(state).and_then(|store| orphans(&store, starting, now)) {
+        Ok(ids) => ids,
+        Err(error) => {
+            eprintln!("PandaCode Connect: could not look for tasks whose start failed: {error}");
+            return false;
+        }
+    };
+    let mut removed = false;
+    for id in ids {
+        match drop_unstarted(state, &id) {
+            Ok(()) => removed = true,
+            Err(error) => eprintln!("PandaCode Connect: could not remove task {id} whose start failed: {error}"),
+        }
+    }
+    removed
 }
 
 /// Machine threads still starting: (local id, device).
@@ -2587,6 +2655,60 @@ mod tests {
         let (fresh, created) = mirror_row(&store, &launch("claude", &other.id)).unwrap();
         assert!(created && fresh != other.id);
         assert_eq!(store.session(&other.id).unwrap().remote_device, None, "the worktree draft stays local");
+    }
+
+    #[test]
+    fn a_failed_start_from_a_worktree_draft_leaves_no_orphan_row() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (draft, local) = {
+            let store = state.store.lock().unwrap();
+            let draft = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.mark_draft(&draft).unwrap();
+            store.attach_worktree(&draft, &std::env::temp_dir(), "pandacode/x").unwrap();
+            let launch = Launch { device: "host".into(), project_id: project.clone(), provider: "claude".into(), model: "sonnet".into(), draft: Some(draft.clone()), ..Default::default() };
+            let (local, created) = mirror_row(&store, &launch).unwrap();
+            assert!(created && local != draft, "a worktree draft gets a fresh mirror row");
+            assert_eq!(store.session(&local).unwrap().status, "running");
+            (draft, local)
+        };
+        abandon(&state, &local, true);
+        let store = state.store.lock().unwrap();
+        assert!(store.session(&local).is_err(), "the row the start made is gone");
+        let kept = store.session(&draft).unwrap();
+        assert!(kept.draft && kept.worktree_path.is_some() && kept.remote_device.is_none(), "the draft is untouched");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_unlinked_empty_running_mirrors() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let make = |store: &Store, sql: &str| {
+            let id = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session=NULL,status='running',last_prompt_at=1 WHERE id=?1", [&id]).unwrap();
+            if !sql.is_empty() {
+                store.db.execute(sql, [&id]).unwrap();
+            }
+            id
+        };
+        let (orphan, kept) = {
+            let store = state.store.lock().unwrap();
+            let orphan = make(&store, "");
+            let kept = vec![
+                make(&store, "INSERT INTO messages(session_id,role,content,created_at) VALUES (?1,'user','hi',1)"),
+                make(&store, "UPDATE sessions SET remote_session='h1' WHERE id=?1"),
+                make(&store, "UPDATE sessions SET status='idle' WHERE id=?1"),
+                make(&store, "UPDATE sessions SET remote_device=NULL WHERE id=?1"),
+                make(&store, "UPDATE sessions SET last_prompt_at=9e15 WHERE id=?1"),
+                make(&store, "INSERT INTO machine_threads(session_id,parent_session_id,created_at) SELECT ?1,id,1 FROM sessions WHERE id<>?1 LIMIT 1"),
+            ];
+            (orphan, kept)
+        };
+        let starting = make(&state.store.lock().unwrap(), "");
+        sweep_orphans(&state, &HashSet::from([starting.clone()]), crate::storage::now());
+        let store = state.store.lock().unwrap();
+        assert!(store.session(&orphan).is_err(), "the orphan is gone");
+        for id in kept.iter().chain([&starting]) {
+            assert!(store.session(id).is_ok(), "{id} may be real and stays");
+        }
     }
 
     #[test]

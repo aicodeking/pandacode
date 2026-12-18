@@ -386,8 +386,26 @@ fn supervise(mut command: Command, repo: &str, destination: &Path, timeout: Dura
     if status.success() {
         return Ok(());
     }
-    Err(if tail.is_empty() { format!("Could not clone {repo}.") } else { tail })
+    Err(if tail.is_empty() { format!("Could not clone {repo}.") } else { gh_sign_in(&tail, &super::config::device_name(), service_user().as_deref()).unwrap_or(tail) })
 }
+
+/// The OS user this PandaCode runs as: gh keeps its sign-in per user.
+fn service_user() -> Option<String> {
+    std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok()
+}
+
+/// gh's "not signed in" error (it ends with `gh auth login`) as what to do about it on
+/// `host`: gh signs in per OS user, and a host often runs as a service user of its own.
+/// `user` is that user when known. None for any other error, or one already explained.
+pub(crate) fn gh_sign_in(error: &str, host: &str, user: Option<&str>) -> Option<String> {
+    if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) {
+        return None;
+    }
+    let user = user.map(str::trim).filter(|user| !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    Some(format!("{GH_SIGN_IN} {host} as the user PandaCode runs as: sudo -u {} -i gh auth login", user.unwrap_or("<that user>")))
+}
+
+const GH_SIGN_IN: &str = "Sign in to GitHub on";
 
 /// Whether a progress update is worth a frame: a new stage always, a new percent at most
 /// every [`PROGRESS_EVERY`] (100 % always).
@@ -432,7 +450,8 @@ pub(crate) fn progress_payload(from: &str, data: &Value) -> Option<Value> {
     let percent = data["percent"].as_u64().filter(|percent| *percent <= 100);
     let start = data["startId"].as_str().filter(|id| super::host::valid_id(id).is_ok());
     let repo = data["repo"].as_str().and_then(|repo| github_hub::valid_repo(repo).ok());
-    let detail = data["detail"].as_str().filter(|_| stage == "error" || stage == "starting").map(|detail| detail.chars().take(300).collect::<String>());
+    // An older host sends gh's own sign-in error; it is explained here without its user.
+    let detail = data["detail"].as_str().filter(|_| stage == "error" || stage == "starting").map(|detail| gh_sign_in(detail, &super::device_label(from), None).unwrap_or_else(|| detail.to_owned()).chars().take(300).collect::<String>());
     Some(json!({"deviceId": from, "startId": start, "repo": repo, "stage": stage, "percent": percent, "detail": detail}))
 }
 
@@ -912,6 +931,17 @@ mod tests {
         let claim = body.find("images::claim(app, from, &start.image_ids)?").expect("claimed first");
         let restore = body.find("if started.is_err() {\n        super::images::restore(app, from, &image_ids);").expect("restored on failure");
         assert!(restore > claim);
+    }
+
+    #[test]
+    fn a_signed_out_gh_says_who_to_sign_in_as() {
+        let gh = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.";
+        assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u agent -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u <that user> -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", Some("a; rm -rf /")), gh_sign_in(gh, "AX42", None), "an odd user name is not shown as a command");
+        let explained = gh_sign_in(gh, "AX42", Some("agent")).unwrap();
+        assert_eq!(gh_sign_in(&explained, "another computer", None), None, "the viewer keeps the host's explanation");
+        assert_eq!(gh_sign_in("fatal: repository not found", "AX42", Some("agent")), None, "other errors stay as they are");
     }
 
     fn project(id: &str) -> Project {
