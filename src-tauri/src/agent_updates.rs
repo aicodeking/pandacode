@@ -204,8 +204,19 @@ fn parse_version(input: &str) -> Option<Version> {
 /// Every harness PandaCode can start, so a new one is checked without touching this file.
 use crate::providers::PROVIDERS;
 
-/// Families with a verified release feed and updater; every other agent is listed as manual.
-const UPDATABLE: [&str; 6] = ["claude", "codex", "kimi", "opencode", "grok", "cline"];
+/// Families with a verified release feed and update route; every other agent is listed as manual.
+const UPDATABLE: [&str; 10] = [
+    "claude",
+    "codex",
+    "kimi",
+    "opencode",
+    "grok",
+    "cline",
+    "pi",
+    "antigravity",
+    "muse",
+    "hermes",
+];
 
 fn family(provider: &str) -> &str {
     if matches!(provider, "glm" | "mimo" | "alibaba") {
@@ -346,12 +357,33 @@ fn metadata_endpoint(source: &str) -> Option<(&'static str, &'static str)> {
             "https://registry.npmjs.org/@openai%2fcodex/latest",
             "version",
         )),
-        "opencode" => Some((
-            "https://api.github.com/repos/anomalyco/opencode/releases/latest",
+        // OpenCode v1 and v2 are separate release lines and npm packages. Feeds
+        // are versioned so a v1 installation is never offered a v2 release.
+        "opencode-v1" | "npm:opencode-v1" => {
+            Some(("https://registry.npmjs.org/opencode-ai/latest", "version"))
+        }
+        "opencode-v2" | "npm:opencode-v2" => Some((
+            "https://registry.npmjs.org/@opencode%2fcli/latest",
+            "version",
+        )),
+        "npm:cline" => Some(("https://registry.npmjs.org/cline/latest", "version")),
+        "pi" | "npm:pi" => Some(("https://pi.dev/api/latest-version", "version")),
+        "antigravity" => Some((
+            "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest",
             "tag_name",
         )),
-        "npm:opencode" => Some(("https://registry.npmjs.org/opencode-ai/latest", "version")),
-        "npm:cline" => Some(("https://registry.npmjs.org/cline/latest", "version")),
+        "hermes" => Some((
+            "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest",
+            "tag_name",
+        )),
+        "muse:muse-stable" => Some((
+            "https://api.meta.ai/muse-code/channels/muse-stable",
+            "muse-version",
+        )),
+        "muse:muse-canary" => Some((
+            "https://api.meta.ai/muse-code/channels/muse-canary",
+            "muse-version",
+        )),
         "kimi" => Some(("https://cdn.kimi.com/kimi-code/latest", "text")),
         "kimi-python" => Some(("https://pypi.org/pypi/kimi-cli/json", "info.version")),
         "grok" => Some((
@@ -396,6 +428,24 @@ fn latest_version(bytes: &[u8], format: &str) -> Option<Version> {
             _ => value["version"].as_str()?,
         }
     };
+    if format == "muse-version" {
+        // Muse's channel manifest adds a build tag (1.5.0-R11039.1) while the
+        // CLI reports the public version (1.5.0). Compare that base version only.
+        let (base, build) = raw.split_once('-')?;
+        let suffix = build.strip_prefix('R')?;
+        if build.len() > 32
+            || suffix.is_empty()
+            || suffix.starts_with('.')
+            || suffix.ends_with('.')
+            || suffix.contains("..")
+            || !suffix.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        {
+            return None;
+        }
+        let mut parsed = parse_version(base)?;
+        parsed.text = base.to_owned();
+        return Some(parsed);
+    }
     let parsed = parse_version(raw)?;
     let normalized = raw
         .strip_prefix("rust-v")
@@ -473,32 +523,21 @@ async fn inspect(installation: Installation) -> Checked {
             source: None,
         };
     }
-    if family(&installation.provider) == "antigravity" {
-        if installation
+    let agent_family = family(&installation.provider);
+    let antigravity_agy = agent_family == "antigravity"
+        && installation
             .path
             .file_stem()
-            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
-        {
-            row.message = Some(
-                "PandaCode starts agy with auto-updates paused. Run `agy update` in a terminal outside PandaCode, or use its official installer.".into(),
-            );
-            let local = installation.clone();
-            if let Ok(Ok(version)) =
-                tokio::task::spawn_blocking(move || install::version(&local.path, "antigravity"))
-                    .await
-            {
-                row.installed_version = Some(version.text);
-            }
-        } else {
-            row.message = Some("Antigravity's ACP server is maintained separately from the agy CLI. Use its official installer to update this server.".into());
-        }
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("agy"));
+    if agent_family == "antigravity" && !antigravity_agy {
+        row.message = Some("Antigravity's ACP server is maintained separately from the agy CLI. Use its official installer to update this server.".into());
         return Checked {
             install: installation,
             row,
             source: None,
         };
     }
-    if !UPDATABLE.contains(&family(&installation.provider)) {
+    if !UPDATABLE.contains(&agent_family) {
         row.message = Some(
             "PandaCode cannot update this agent. Use its own updater or package manager.".into(),
         );
@@ -1005,7 +1044,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn antigravity_update_check_reads_agy_cli_version_but_leaves_acp_server_manual() {
+    async fn antigravity_reads_agy_cli_version_and_leaves_acp_server_manual() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "pandacode-update-antigravity-{}",
@@ -1016,6 +1055,10 @@ mod tests {
         let agy_path = dir.join("agy");
         std::fs::write(&agy_path, "#!/bin/sh\necho '1.5.13'\n").unwrap();
         std::fs::set_permissions(&agy_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The agy CLI is an updatable native row now; proving its version probe
+        // stays local avoids a live release-feed request in unit tests.
+        let version = super::install::version(&agy_path, "antigravity").unwrap();
+        assert_eq!(version.text, "1.5.13");
 
         let acp_marker = dir.join("acp-ran");
         let acp_path = dir.join("agy_acp_server.par");
@@ -1025,22 +1068,6 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&acp_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let agy_group = group_installations(vec![(
-            "antigravity".into(),
-            "Antigravity".into(),
-            agy_path,
-        )])
-        .pop()
-        .unwrap();
-        let agy_row = inspect(agy_group).await.row;
-        assert_eq!(agy_row.status, "unsupported");
-        assert!(!agy_row.can_update);
-        assert_eq!(agy_row.installed_version.as_deref(), Some("1.5.13"));
-        assert_eq!(
-            agy_row.message.as_deref(),
-            Some("PandaCode starts agy with auto-updates paused. Run `agy update` in a terminal outside PandaCode, or use its official installer.")
-        );
 
         let acp_group = group_installations(vec![(
             "antigravity".into(),
@@ -1057,6 +1084,68 @@ mod tests {
         assert!(!acp_marker.exists());
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_agent_release_feeds_are_fixed_and_parse_cleanly() {
+        assert_eq!(
+            latest_version(
+                br#"{"ok":true,"version":"1.10.0","packageName":"@earendil-works/pi-coding-agent"}"#,
+                "version"
+            )
+            .unwrap()
+            .text,
+            "1.10.0"
+        );
+        assert_eq!(
+            latest_version(br#"{"tag_name":"1.6.0"}"#, "tag_name")
+                .unwrap()
+                .numbers,
+            [1, 6, 0]
+        );
+        assert_eq!(
+            latest_version(br#"{"tag_name":"v1.0.6"}"#, "tag_name")
+                .unwrap()
+                .text,
+            "1.0.6"
+        );
+        let muse = latest_version(
+            br#"{"channel":"muse-stable","version":"1.5.0-R11039.1"}"#,
+            "muse-version",
+        )
+        .unwrap();
+        assert_eq!(muse.text, "1.5.0");
+        assert_eq!(muse.numbers, [1, 5, 0]);
+        assert!(muse.pre.is_none());
+        for body in [
+            br#"{"version":"1.5.0-bad"}"#.as_slice(),
+            br#"{"version":"1.5.0-R"}"#,
+            br#"{"version":"not-a-version"}"#,
+        ] {
+            assert!(latest_version(body, "muse-version").is_none());
+        }
+        for source in [
+            "opencode-v1",
+            "opencode-v2",
+            "npm:opencode-v1",
+            "npm:opencode-v2",
+            "pi",
+            "npm:pi",
+            "antigravity",
+            "hermes",
+            "muse:muse-stable",
+            "muse:muse-canary",
+        ] {
+            assert!(metadata_endpoint(source).is_some(), "{source}");
+        }
+        assert_ne!(
+            metadata_endpoint("opencode-v1"),
+            metadata_endpoint("opencode-v2")
+        );
+        assert_ne!(
+            metadata_endpoint("muse:muse-stable"),
+            metadata_endpoint("muse:muse-canary")
+        );
     }
 
     #[tokio::test]
