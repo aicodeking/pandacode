@@ -522,6 +522,33 @@ html[data-theme="dark"] .choice-menu-option[aria-checked="true"]>.icon:last-chil
 .toast-secondary:hover{background:var(--ds-row-hover);color:var(--text)}
 html[data-theme=dark] .toast-secondary{color:var(--accent)}
 
+/* Status rows (DESIGN.md "Status rows"): one quiet row for the cloud, remote-start and wake-up strips and the
+ * composer's inline notes (main.ts markup, styled by class). Tone lives on the leading icon (data-state-tone);
+ * trailing buttons are compact .ds-btn or a quiet .ds-status-row-icon. Rows stacked above #composer share one hairline. */
+:is(.ds-status-row,.composer-inline-note){display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;box-sizing:border-box;min-width:0;min-height:36px;margin:0 0 6px;padding:3px 4px 3px var(--ds-row-pad-x);border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner);color:var(--text);font-size:var(--type-body);line-height:var(--type-body-leading)}
+:is(.ds-status-row,.composer-inline-note,.limit-banner):has(+:is(.ds-status-row,.composer-inline-note,.limit-banner)){margin-bottom:0;border-end-start-radius:0;border-end-end-radius:0}
+:is(.ds-status-row,.composer-inline-note,.limit-banner)+:is(.ds-status-row,.composer-inline-note,.limit-banner){border-top:0;border-start-start-radius:0;border-start-end-radius:0}
+.ds-status-row-main{flex:1 1 auto;display:flex;align-items:center;gap:8px;min-width:0}
+.ds-status-row-main>:is(.icon,.support-spinner){flex:none;width:16px;height:16px;--icon-size:16px;color:var(--state-tone,var(--muted))}
+.ds-status-row-main>.support-spinner{width:14px;height:14px;margin:1px}
+.ds-status-row-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ds-status-row .ds-btn{flex:none;height:28px;padding:0 10px;gap:5px;border-radius:var(--ds-control-radius);font-size:var(--type-meta)}
+.ds-status-row .ds-btn>.icon{width:14px;height:14px;--icon-size:14px}
+.ds-status-row-icon{flex:none;display:inline-grid;place-items:center;width:28px;height:28px;border-radius:var(--ds-control-radius);color:var(--muted);transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+.ds-status-row-icon:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
+.ds-status-row-icon>.icon{width:16px;height:16px}
+/* Inside the composer card (the wake-up strip) the row sits on the card's own fill: no plate of its own. */
+#composer .ds-status-row{margin:0;padding:0 2px;border:0;border-radius:0;background:none}
+/* A note has no icon in its markup: an info circle drawn in muted ink. */
+.composer-inline-note::before{content:"";flex:none;width:16px;height:16px;background:var(--muted);-webkit-mask:var(--ds-status-note) center/contain no-repeat;mask:var(--ds-status-note) center/contain no-repeat}
+.composer-inline-note{--ds-status-note:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 8h.01'/%3E%3C/svg%3E")}
+.composer-inline-note:not(:has(button)){padding-top:7px;padding-bottom:7px}
+/* Actions that no longer fit move to a second line, at its end; a note wraps its own text beside its icon. */
+.ds-status-row{justify-content:flex-end}
+.composer-inline-note:not(:has(>*)){flex-wrap:nowrap}
+@media(prefers-contrast:more){:is(.ds-status-row,.composer-inline-note):not(#composer *){border-color:var(--text);box-shadow:none}}
+@media(forced-colors:active){:is(.ds-status-row,.composer-inline-note):not(#composer *){border-color:CanvasText;background:Canvas}.ds-status-row-main>:is(.icon,.support-spinner){color:CanvasText}.composer-inline-note::before{background:CanvasText}}
+
 .dialog-heading h2{font-size:var(--type-title);font-weight:var(--type-title-weight);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight);color:var(--ds-title-ink)}
 
 @media(prefers-reduced-transparency:reduce){

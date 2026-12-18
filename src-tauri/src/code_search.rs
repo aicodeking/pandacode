@@ -78,6 +78,25 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// Shadows `super::search_with`: on Linux a parallel test's fork can briefly inherit the
+    /// fake script's write fd, so exec fails with ETXTBSY until that child execs. Retry it.
+    fn search_with(
+        binary: Option<&Path>,
+        root: &Path,
+        query: &str,
+        symbols: bool,
+    ) -> Result<Value, String> {
+        for _ in 0..50 {
+            match super::search_with(binary, root, query, symbols) {
+                Err(error) if error.contains("os error 26") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                result => return result,
+            }
+        }
+        super::search_with(binary, root, query, symbols)
+    }
+
     /// A private scratch directory per test; no tempfile dependency.
     struct Scratch(PathBuf);
     impl Scratch {

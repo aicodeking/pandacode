@@ -336,7 +336,10 @@ test.describe('Design mode', () => {
     // 1. philosophy stage
     await expect(strip(page)).toHaveAttribute('data-stage', 'philosophy');
     await expect(strip(page).locator('.design-mode-strip-state')).toHaveText('Authoring DESIGN.md & tokens');
+    await expect(strip(page).locator('.design-mode-steps')).toBeHidden();
+    await drawerToggle(page).click();
     await expect(strip(page).locator('[data-step="philosophy"]')).toHaveAttribute('data-step-state', 'active');
+    await drawerToggle(page).click();
     await expect(strip(page).locator('[data-action="design-mode-open-doc"]')).toHaveCount(0);
 
     // 2. exploring stage with multi-model workers & distinct model badge
@@ -344,14 +347,15 @@ test.describe('Design mode', () => {
     await expect(strip(page)).toHaveAttribute('data-stage', 'exploring');
     await expect(strip(page).locator('.design-mode-strip-state')).toHaveText('Round 1 of 2 · exploring 2/3 variations');
     await expect(strip(page).locator('.design-mode-chip')).toHaveText(['3 models', '2 boards']);
+    await expect(strip(page).locator('.design-mode-steps')).toBeHidden();
+    await expect(strip(page).locator('[data-action="design-mode-open-doc"]')).toBeVisible();
+    await drawerToggle(page).click();
+    await expect(drawer(page).locator('.design-mode-steps')).toBeVisible();
     await expect(strip(page).locator('[data-step="philosophy"]')).toHaveAttribute('data-step-state', 'done');
     await expect(strip(page).locator('[data-step="exploring"]')).toHaveAttribute('data-step-state', 'active');
     await expect(strip(page).locator('[aria-current="step"]')).toHaveAttribute('data-step', 'exploring');
     await expect(strip(page).locator('.design-mode-step .sr-only')).toHaveText([', done', ', in progress', ', pending', ', pending']);
-    await expect(strip(page).locator('[data-action="design-mode-open-doc"]')).toBeVisible();
-
-    // Expand drawer: workers grouped by round & phase with distinct model chips
-    await drawerToggle(page).click();
+    // Workers grouped by round & phase with distinct model chips
     await expect(drawerToggle(page)).toHaveAttribute('aria-expanded', 'true');
     await expect(drawer(page)).toBeVisible();
     await expect(drawer(page).locator('.design-mode-group-title')).toHaveText([
@@ -1029,14 +1033,19 @@ test.describe('Design mode', () => {
     await expect(button(page)).toHaveAccessibleName('Design mode: on (4 variations · 3 rounds · Design only)');
     await expect(strip(page)).toBeVisible();
     await expect(strip(page)).toHaveAttribute('data-stage', 'waiting');
+    await expect(strip(page).getByRole('button', { name: 'Open Studio' })).toBeVisible();
+    await expect(strip(page).locator('[data-action="design-mode-open-doc"]')).toHaveCount(0);
+    await drawerToggle(page).click();
+    await expect(drawer(page)).toBeVisible();
+    await expect(strip(page).locator('[data-action="design-mode-advance"], [data-action="design-mode-accept"]')).toHaveCount(0);
   });
 
   test('early Skip from foundation with no DESIGN.md marks DESIGN.md step as skipped rather than done', async ({ page }) => {
     await open(page, '/?designMode=philosophy');
     await expect(strip(page)).toHaveAttribute('data-stage', 'philosophy');
+    await drawerToggle(page).click();
     await expect(strip(page).locator('[data-step="philosophy"]')).toHaveAttribute('data-step-state', 'active');
 
-    await drawerToggle(page).click();
     await drawer(page).locator('[data-action="design-mode-advance"]').click();
 
     await expect(strip(page)).toHaveAttribute('data-stage', 'implementing');
@@ -1156,7 +1165,7 @@ test.describe('Design mode', () => {
     if (layoutNarrow.chipsWrappedLeftOffset !== null) {
       expect(layoutNarrow.chipsWrappedLeftOffset).toBeLessThanOrEqual(12);
     }
-    const narrowWorkerLabelWidth = await drawer(page).locator('.design-mode-worker-label').first().evaluate(
+    const narrowWorkerLabelWidth = await drawer(page).locator('.design-mode-worker-label:visible').first().evaluate(
       el => el.getBoundingClientRect().width,
     );
     expect(narrowWorkerLabelWidth).toBeGreaterThanOrEqual(80);
@@ -1364,6 +1373,293 @@ test.describe('Design mode', () => {
     await expect(page.locator('#action-dock')).toHaveCSS('outline-width', '0px');
   });
 
+  test('settled Design uses one aligned summary and discloses history without overrides', async ({ page }) => {
+    await page.setViewportSize({ width: 1800, height: 900 });
+    await open(page, '/?designMode=complete');
+    const summary = strip(page);
+    await expect(summary).toHaveCount(1);
+    await expect(drawerToggle(page)).toHaveAttribute('aria-expanded', 'false');
+    await expect(summary.locator('.design-mode-steps')).toBeHidden();
+    await expect(summary.locator('.design-mode-chip')).toHaveText(['4 models', '6 boards']);
+    for (const name of ['Open Studio', 'Open DESIGN.md', 'Dismiss Design mode status']) {
+      await expect(summary.getByRole('button', { name })).toBeInViewport({ ratio: 1 });
+    }
+    const layout = await summary.evaluate(el => {
+      const form = el.closest('form')!.getBoundingClientRect();
+      const mark = el.querySelector('.design-mode-status-mark')!.getBoundingClientRect();
+      const end = el.querySelector('[data-action="design-mode-dismiss"]')!.getBoundingClientRect();
+      return [el.getBoundingClientRect().height, mark.left - form.left, form.right - end.right].map(Math.round);
+    });
+    expect(layout).toEqual([36, 24, 18]);
+    await drawerToggle(page).press('Enter');
+    await expect(drawer(page)).toHaveAttribute('id', (await drawerToggle(page).getAttribute('aria-controls'))!);
+    await expect(drawer(page).locator('.design-mode-steps')).toBeVisible();
+    await expect(summary.locator('[data-action="design-mode-advance"], [data-action="design-mode-accept"]')).toHaveCount(0);
+  });
+
+  async function sizeComposer(page: Page, width: number) {
+    // Keep the tray's container queries in sync with the real form.
+    await page.locator('#composer-area').evaluate((area, width) => {
+      const style = getComputedStyle(area);
+      area.style.width = `${width + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)}px`;
+    }, width);
+    expect((await page.locator('#composer').boundingBox())!.width).toBe(width);
+  }
+
+  async function waitingWorker(page: Page, label: string) {
+    await page.evaluate(async label => {
+      const { invoke } = await import('/src/preview.ts' as string);
+      const team = await invoke('architect_get', { sessionId: 'session-1' });
+      (window as any).__previewEmit('architect-event', {
+        ...team, status: 'running', revision: team.revision + 1,
+        workers: team.workers.map((worker: any) => worker.name === label ? { ...worker, status: 'waiting' } : worker),
+      });
+    }, label);
+    await expect(drawer(page).locator('.design-mode-worker', { hasText: label })).toContainText('Needs attention');
+  }
+
+  // Hit-test without scrolling. A Playwright click would bring a clipped control into view.
+  async function checkFrame(page: Page, focused = false) {
+    await expect.poll(() => page.evaluate(focused => {
+      const problems: string[] = [];
+      const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+      const dock = rect('#action-dock');
+      for (const selector of ['#prompt', '#composer .stop-button', '.composer-tray', ...(focused ? ['#composer :focus'] : [])]) {
+        const el = document.querySelector(selector);
+        if (!el) { problems.push(`missing ${selector}`); continue; }
+        const r = el.getBoundingClientRect();
+        if (r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight ||
+            ![r.top + 2, r.bottom - 2].every(y => el.contains(document.elementFromPoint(r.left + r.width / 2, y)))) {
+          problems.push(`${selector} clipped or covered at ${r.top}–${r.bottom}`);
+        }
+        if (dock.left < r.right && dock.right > r.left && dock.top < r.bottom && dock.bottom > r.top) {
+          problems.push(`dock overlaps ${selector}`);
+        }
+      }
+      const thread = rect('#transcript');
+      if (thread.height < 40 || thread.bottom > rect('#composer').top + 1) problems.push('transcript squeezed');
+      if (Math.round(rect('.composer-tray').height) !== 36) problems.push('tray height');
+      return problems;
+    }, focused)).toEqual([]);
+  }
+
+  for (const scale of [1, 1.6]) {
+    for (const width of [617, 420, 360, 298]) {
+      const theme = width === 617 || width === 360 ? 'dark' : 'light';
+      test(`queue and expanded history share 860×540 at ${width}px, ${scale * 100}%, ${theme}`, async ({ page, browserName }) => {
+        const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+        await page.setViewportSize({ width: 860, height: 540 });
+        await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+        await page.addInitScript(({ scale, theme }) => {
+          localStorage.setItem('pandacode.uiScale', String(scale));
+          localStorage.setItem('pandacode.theme', theme);
+          if (theme === 'light') Object.assign(window, { __schedules: [], __scheduleRuns: [] });
+        }, { scale, theme });
+        await open(page, '/?designMode=exploring');
+        await expect(page.locator('#wake-strip')).toBeVisible({ visible: theme === 'dark' });
+        if (width !== 617) await sizeComposer(page, width);
+        const prompt = page.locator('#prompt');
+        const original = await prompt.elementHandle();
+        const draft = 'Keep the editor aligned.';
+        await prompt.fill(draft);
+        await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.draft:session-1'))).toContain(draft);
+        expect(await prompt.evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(16 * scale, 1);
+        await drawerToggle(page).click();
+        await waitingWorker(page, 'Warm paper variation');
+        await page.evaluate(async () => {
+          const { invoke } = await import('/src/preview.ts' as string);
+          for (let i = 1; i <= 6; i++) {
+            await invoke('queue_add', {
+              sessionId: 'session-1', text: `Follow-up ${i}`,
+              attachments: i === 3 ? [{ kind: 'path', path: 'src/main.ts' }] : [],
+            });
+          }
+          await document.fonts.ready;
+        });
+        const rows = page.locator('#composer .queue-row');
+        await expect(rows).toHaveCount(6);
+        await expect(rows.nth(2).locator('.queue-attachments')).toHaveText('1');
+        await expect(rows.getByRole('button', { name: /^Send now/ })).toHaveCount(6);
+        await expect(page.locator('#composer [data-action="queue-steer"], #composer [data-action="steer"]')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeEnabled();
+        const form = page.locator('#composer');
+        expect((await form.boundingBox())!.width).toBe(width);
+        const queue = (await form.locator('.queue-panel').boundingBox())!;
+        const history = (await form.locator('.design-mode-strip-slot').boundingBox())!;
+        if (width > 614 && scale === 1) {
+          expect(queue.x + queue.width).toBeLessThanOrEqual(history.x + 1);
+          expect(queue.y).toBeCloseTo(history.y, 0);
+        } else {
+          expect(queue.y + queue.height).toBeLessThanOrEqual(history.y + 1);
+        }
+        await checkFrame(page);
+        await expect(rows.nth(0)).toBeInViewport({ ratio: 0.99 });
+        await expect(rows.nth(1)).toBeInViewport({ ratio: 0.99 });
+        const notice = strip(page).locator('.design-mode-strip-notice');
+        await expect(notice).toContainText(/Needs attention/i);
+        await expect(notice).toContainText('Warm paper variation');
+        await expect(notice).toBeInViewport({ ratio: 0.99 });
+        await rows.first().focus();
+        for (let i = 0; i < 6; i++) {
+          if (i) await page.keyboard.press(tab);
+          await expect(rows.nth(i)).toBeFocused();
+          for (const action of ['queue-send-now', 'queue-edit', 'queue-remove']) {
+            await page.keyboard.press(tab);
+            await expect(rows.nth(i).locator(`[data-action="${action}"]`)).toBeFocused();
+            if (i === 5) await checkFrame(page, true);
+          }
+        }
+        await page.keyboard.press(tab);
+        await expect(drawerToggle(page)).toBeFocused();
+        await checkFrame(page, true);
+        // A waiting worker leaves these actions in history, unlike a paused pipeline.
+        for (const end of [
+          drawer(page).locator('.design-mode-worker', { hasText: 'Warm paper variation' }),
+          drawer(page).locator('[data-action="design-mode-advance"]'),
+          drawer(page).locator('[data-action="design-mode-accept"]'),
+          prompt, form.locator('.stop-button'), form.locator('.model-picker'), button(page), form.locator('.branch-chip'),
+        ]) {
+          for (let i = 0; i < 12 && !await end.evaluate(el => el === document.activeElement); i++) {
+            await page.keyboard.press(tab);
+            await checkFrame(page, true);
+          }
+          await expect(end).toBeFocused();
+        }
+        expect(await original.evaluate(el => el === document.querySelector('#prompt'))).toBe(true);
+        await expect(prompt).toHaveValue(draft);
+      });
+    }
+  }
+
+  for (const width of [420, 360, 298, 890]) {
+    // A 890px form needs a wider window than the 860px default.
+    const viewport = width > 617 ? 1800 : 860;
+    test(`expanded history keeps actions visible at ${width}px, 160%, ${viewport}×540`, async ({ page, browserName }) => {
+      const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+      await page.setViewportSize({ width: viewport, height: 540 });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.addInitScript(() => {
+        localStorage.setItem('pandacode.uiScale', '1.6');
+        Object.assign(window, { __schedules: [], __scheduleRuns: [] });
+      });
+      await open(page, '/?designMode=exploring');
+      await expect(page.locator('#wake-strip')).toBeHidden();
+      await sizeComposer(page, width);
+      const prompt = page.locator('#prompt');
+      await prompt.fill('Keep my draft.');
+      await page.evaluate(async () => {
+        const { invoke } = await import('/src/preview.ts' as string);
+        for (const text of ['Follow-up 1', 'Follow-up 2']) await invoke('queue_add', { sessionId: 'session-1', text, attachments: [] });
+        await document.fonts.ready;
+      });
+      const rows = page.locator('#composer .queue-row');
+      await expect(rows).toHaveCount(2);
+      await drawerToggle(page).click();
+      await expect(drawer(page)).toBeVisible();
+      await waitingWorker(page, 'Warm paper variation');
+      const advance = drawer(page).locator('[data-action="design-mode-advance"]');
+      const accept = drawer(page).locator('[data-action="design-mode-accept"]');
+      await expect(advance).toHaveAccessibleName(/\S/);
+      await expect(accept).toHaveAccessibleName(/\S/);
+      // Measure before anything focuses or scrolls the actions: every target must be fully on screen and on top.
+      const hidden = await page.evaluate(() => {
+        const problems: string[] = [];
+        const targets = [
+          '#composer .design-mode-strip-notice',
+          '#composer .design-mode-details [data-action="design-mode-advance"]',
+          '#composer .design-mode-details [data-action="design-mode-accept"]',
+          '#composer .queue-row:nth-child(1)', '#composer .queue-row:nth-child(2)',
+        ];
+        for (const selector of targets) {
+          const el = document.querySelector(selector)!;
+          const r = el.getBoundingClientRect();
+          // Every scrolling ancestor must show the whole box.
+          let clip = { top: 0, bottom: innerHeight, left: 0, right: innerWidth };
+          for (let p = el.parentElement; p; p = p.parentElement) {
+            if (getComputedStyle(p).overflowY === 'visible') continue;
+            const b = p.getBoundingClientRect();
+            clip = { top: Math.max(clip.top, b.top), bottom: Math.min(clip.bottom, b.bottom), left: Math.max(clip.left, b.left), right: Math.min(clip.right, b.right) };
+          }
+          const shown = Math.max(0, Math.min(r.bottom, clip.bottom) - Math.max(r.top, clip.top)) *
+            Math.max(0, Math.min(r.right, clip.right) - Math.max(r.left, clip.left));
+          if (shown / (r.width * r.height) < 0.99) problems.push(`${selector} ${Math.round(shown / (r.width * r.height) * 100)}% shown at ${r.top}–${r.bottom}`);
+          const label = el.matches('button') ? el.textContent!.trim() : 'x';
+          if (!label) problems.push(`${selector} lost its label`);
+          for (const [x, y] of [[r.left + 3, r.top + 3], [r.right - 3, r.bottom - 3], [r.left + r.width / 2, r.top + r.height / 2]]) {
+            if (!el.contains(document.elementFromPoint(x, y))) problems.push(`${selector} covered at ${x},${y}`);
+          }
+          if (el.matches('button') && r.height < 28) problems.push(`${selector} ${r.height}px tall`);
+        }
+        return problems;
+      });
+      expect(hidden).toEqual([]);
+      await expect(strip(page).locator('.design-mode-strip-notice')).toContainText('Warm paper variation');
+      await checkFrame(page);
+      // History stays a real, nonzero, keyboard-reachable list ahead of the decisions.
+      const groups = drawer(page).locator('.design-mode-groups');
+      const room = await groups.evaluate(el => [el.clientHeight, el.scrollHeight, parseFloat(getComputedStyle(el).getPropertyValue('--type-meta')) * parseFloat(getComputedStyle(document.documentElement).fontSize)]);
+      expect(room[0]).toBeGreaterThanOrEqual(room[2] - 1);
+      expect(room[1]).toBeGreaterThan(room[0]);
+      await drawerToggle(page).focus();
+      for (let i = 0; i < 4 && !await groups.evaluate(el => el === document.activeElement); i++) await page.keyboard.press(tab);
+      await expect(groups).toBeFocused();
+      const workers = groups.locator('button:visible');
+      const count = await workers.count();
+      expect(count).toBeGreaterThan(0);
+      await page.keyboard.press(tab);
+      for (let i = 0; i < count; i++) {
+        await expect(workers.nth(i)).toBeFocused();
+        await checkFrame(page, true);
+        await page.keyboard.press(tab);
+      }
+      await expect(advance).toBeFocused();
+      await checkFrame(page, true);
+      await page.keyboard.press(tab);
+      await expect(accept).toBeFocused();
+      await checkFrame(page, true);
+      await expect(prompt).toHaveValue('Keep my draft.');
+      await expect(rows).toHaveText([/Follow-up 1/, /Follow-up 2/]);
+    });
+  }
+
+  test('a waiting setup worker reopens setup without stealing variation focus at 298px', async ({ page, browserName }) => {
+    const tab = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
+    await page.setViewportSize({ width: 860, height: 540 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await open(page, '/?designMode=exploring');
+    await sizeComposer(page, 298);
+    await drawerToggle(page).press('Enter');
+    const setup = drawer(page).locator('.design-mode-setup-toggle');
+    const first = drawer(page).locator('.design-mode-worker', { hasText: 'Author DESIGN.md' });
+    const second = drawer(page).locator('.design-mode-worker', { hasText: 'Seed design tokens' });
+    const variation = drawer(page).locator('.design-mode-worker', { hasText: 'Editorial grid variation' });
+    await expect(first).toBeHidden();
+    await setup.press('Enter');
+    await page.keyboard.press(tab);
+    await expect(first).toBeFocused();
+    expect((await first.locator('.design-mode-worker-label').boundingBox())!.width).toBeGreaterThanOrEqual(80);
+    await page.keyboard.press(tab);
+    await expect(second).toBeFocused();
+    await checkFrame(page, true);
+    await setup.press('Enter');
+    await expect(second).toBeHidden();
+    await page.keyboard.press(tab);
+    await expect(variation).toBeFocused();
+    const id = await variation.getAttribute('data-worker-id');
+    await waitingWorker(page, 'Author DESIGN.md');
+    await expect(variation).toHaveAttribute('data-worker-id', id!);
+    await expect(variation).toBeFocused();
+    await checkFrame(page, true);
+    for (const row of [second, first]) {
+      await page.keyboard.press(`Shift+${tab}`);
+      await expect(row).toBeFocused();
+      await checkFrame(page, true);
+    }
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.architect-worker-detail')).toBeVisible();
+    await expect(page.locator('.architect-assignment p')).toContainText('Author DESIGN.md');
+  });
+
   test('narrow 298px composer worker rows keep marks, Needs attention, and model pills unclipped and readable', async ({ page }) => {
     await page.setViewportSize({ width: 680, height: 760 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -1371,17 +1667,7 @@ test.describe('Design mode', () => {
     await drawerToggle(page).click();
     await expect(drawer(page)).toBeVisible();
 
-    // Put the deepseek-v4-pro variation worker into waiting ("Needs attention") on the active team
-    await page.evaluate(async () => {
-      const { invoke } = await import('/src/preview.ts' as string);
-      const team = await invoke('architect_get', { sessionId: 'session-1' });
-      (window as any).__previewEmit('architect-event', {
-        ...team,
-        status: 'running',
-        revision: team.revision + 1,
-        workers: team.workers.map((w: any) => w.model === 'deepseek-v4-pro' ? { ...w, status: 'waiting' } : w),
-      });
-    });
+    await waitingWorker(page, 'Warm paper variation');
 
     const attentionRow = drawer(page).locator('.design-mode-worker', { hasText: 'Needs attention' });
     await expect(attentionRow).toBeVisible();

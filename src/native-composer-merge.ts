@@ -2,16 +2,28 @@
  * edit onto the other's draft, and placing keys WebKit delivers after AppKit took over. Offsets are UTF-16, like both
  * editors. */
 
-export type Snapshot = { text: string; selectionStart: number; selectionEnd: number; rev: number };
+export type Snapshot = { text: string; selectionStart: number; selectionEnd: number; rev: number;
+  /** Local diff hint when the user moved the caret after a pending edit. Never used for positioning the editor. */
+  editCaret?: number };
 export type Edit = { start: number; end: number; text: string };
+export type SelectedRange = Pick<Edit, 'start' | 'end'>;
 /** WebKit's caret when AppKit took over. AppKit text typed there goes after `start` and `end` (keys WebKit still
  * delivers were typed first) and before `next`, where WebKit's own text after its caret resumes. */
-export type Late = { start: number; end: number; next: number };
+export type Late = { start: number; end: number; next: number; selectionReplaced?: boolean };
 
 /** How long WebKit may go without delivering a key it queued before the takeover before its queue counts as drained. */
 export const LATE_KEY_MS = 1_000;
 
-export function textEdit(base: string, { text, selectionStart }: Pick<Snapshot, 'text' | 'selectionStart'>): Edit {
+export function textEdit(base: string, snapshot: Snapshot, selected?: SelectedRange, sameTextEdited = false): Edit {
+  const { text, editCaret } = snapshot;
+  const selectionStart = editCaret ?? snapshot.selectionStart, selectionEnd = editCaret ?? snapshot.selectionEnd;
+  // A minimal diff loses the inserted 'b' when typing 'b' over 'bc', or an identical replacement of the selection.
+  // Prefer the actual selection when both the surrounding text and the resulting caret match a replacement.
+  if (selected && (text !== base || sameTextEdited) && selectionStart === selectionEnd
+    && selectionStart === selected.end + text.length - base.length && selectionStart >= selected.start
+    && text.startsWith(base.slice(0, selected.start)) && text.endsWith(base.slice(selected.end))) {
+    return { start: selected.start, end: selected.end, text: text.slice(selected.start, selectionStart) };
+  }
   // Walk whole code points but keep offsets in UTF-16, like both editors.
   let start = 0, end = base.length, textEnd = text.length;
   while (start < end && start < textEnd && base.codePointAt(start) === text.codePointAt(start)) {
@@ -45,15 +57,17 @@ export function shiftOffset(offset: number, edit: Edit): number {
 
 export function spliceSnapshot(snapshot: Snapshot, start: number, end: number, text: string): Snapshot {
   const shift = (offset: number) => offset < start ? offset : Math.max(start, offset - (end - start)) + text.length;
-  return { ...snapshot, text: snapshot.text.slice(0, start) + text + snapshot.text.slice(end),
-    selectionStart: shift(snapshot.selectionStart), selectionEnd: shift(snapshot.selectionEnd) };
+  return { text: snapshot.text.slice(0, start) + text + snapshot.text.slice(end),
+    selectionStart: shift(snapshot.selectionStart), selectionEnd: shift(snapshot.selectionEnd), rev: snapshot.rev };
 }
 
 /** Rebase `rebased`'s change onto the draft `onto`, keeping `onto`'s selection. Where the two changes meet, the
  * rebased one goes first if it was typed first (`rebasedFirst`), else after `onto`'s. */
-export function mergeHandoff(base: string, rebased: Snapshot, onto: Snapshot, rebasedFirst = true): Snapshot {
-  if (base === rebased.text) return onto;
-  const first = textEdit(base, rebased), second = textEdit(base, onto);
+export function mergeHandoff(base: string, rebased: Snapshot, onto: Snapshot, rebasedFirst = true, selected?: SelectedRange,
+  rebasedEdited = false, ontoEdited = false): Snapshot {
+  if (base === rebased.text && !rebasedEdited) return onto;
+  const first = textEdit(base, rebased, selected, rebasedEdited), second = textEdit(base, onto, selected, ontoEdited);
+  if (first.start === first.end && !first.text) return onto;
   if (first.end < second.start || first.end === second.start && (rebasedFirst || first.start < first.end)) {
     return spliceSnapshot(onto, first.start, first.end, first.text);
   }
@@ -72,14 +86,20 @@ export function mergeHandoff(base: string, rebased: Snapshot, onto: Snapshot, re
  * page edits from before the hide meet AppKit's last keys by `pageFirst` (see `editsFirst` below), and
  * edits WebKit made since the hide follow them, its caret staying where the user is now typing. Without one, a pending
  * activation or IME write (`held`) is rebased onto AppKit's text, else AppKit's edit onto the page's. */
-export function detachMerge(base: string, native: Snapshot, web: Snapshot, atHide: Snapshot | undefined, pageFirst: boolean, held: boolean): Snapshot {
+export function detachMerge(base: string, native: Snapshot, web: Snapshot, atHide: Snapshot | undefined, pageFirst: boolean, held: boolean,
+  selected?: SelectedRange, webEdited = false, nativeEdited = false): Snapshot {
   if (atHide) {
-    const older = atHide.text === base ? native : mergeHandoff(base, atHide, native, pageFirst);
+    const older = atHide.text === base && !webEdited ? native
+      : mergeHandoff(base, atHide, native, pageFirst, selected, webEdited, nativeEdited);
     const edited = web.text !== atHide.text || web.selectionStart !== atHide.selectionStart || web.selectionEnd !== atHide.selectionEnd;
-    return edited ? mergeHandoff(atHide.text, older, web) : older;
+    if (!edited) return older;
+    const hideSelected = atHide.text === base && !webEdited && atHide.selectionStart < atHide.selectionEnd
+      ? { start: atHide.selectionStart, end: atHide.selectionEnd } : undefined;
+    return mergeHandoff(atHide.text, older, web, true, hideSelected, Boolean(hideSelected && nativeEdited));
   }
-  if (web.text === base) return native;
-  return held ? mergeHandoff(base, web, native, pageFirst) : mergeHandoff(base, native, web, !pageFirst);
+  if (web.text === base && !webEdited) return native;
+  return held ? mergeHandoff(base, web, native, pageFirst, selected, webEdited, nativeEdited)
+    : mergeHandoff(base, native, web, !pageFirst, selected, nativeEdited, webEdited);
 }
 
 export function removeSubmittedText(submitted: { text: string; rev: number }, native: Snapshot): Snapshot {
@@ -100,7 +120,11 @@ export function editsFirst(entry: { pageFirst?: boolean; activation?: { keepDraf
 /** Carries WebKit's takeover caret through an AppKit edit mirrored into the textarea. */
 export function shiftLate(late: Late, edit: Edit): Late {
   const { next } = late, delta = edit.text.length - (edit.end - edit.start);
-  return { start: shiftOffset(late.start, edit), end: shiftOffset(late.end, edit),
+  // AppKit already consumed the selection. Keep all its new text after WebKit's queued keys.
+  if (late.start < late.end && edit.start === late.start && edit.end === late.end) {
+    return { start: late.start, end: late.start, next: next + delta, selectionReplaced: true };
+  }
+  return { ...late, start: shiftOffset(late.start, edit), end: shiftOffset(late.end, edit),
     next: next < edit.start ? next : next >= edit.end ? next + delta : edit.start + edit.text.length };
 }
 

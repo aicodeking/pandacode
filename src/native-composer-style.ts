@@ -2,7 +2,7 @@
  * resolved to opaque sRGB, type metrics, padding), whether it can be drawn over, its text and accessibility help, the
  * next focus stop for a Tab handed back, the workspace host, and the IPC and editor shapes. */
 import { FLAT_FADE_MS } from './flat-look-fade.ts';
-import type { Late, Snapshot } from './native-composer-merge.ts';
+import type { Late, SelectedRange, Snapshot } from './native-composer-merge.ts';
 
 export type Rgba = [number, number, number, number];
 export type Style = {
@@ -37,7 +37,7 @@ export interface NativeComposerSync {
   /** How long AppKit fades to a new `style`'s colours, in ms (see `fadeMs`). */
   fadeMs?: number;
 }
-export type NativeSnapshot = Snapshot & { mergeId?: number };
+export type NativeSnapshot = Snapshot & { mergeId?: number; nativeEdit?: boolean };
 export type Change = NativeSnapshot & { composing: boolean };
 export type Action = { action: 'submit' | 'new-task' | 'escape' | 'paste' | 'key';
   text?: string; key?: string; steer?: boolean; paths?: string[]; rev: number; mergeId?: number };
@@ -70,6 +70,9 @@ export type Editor = {
   /** Where WebKit's caret was when AppKit took over, in textarea offsets (see `relocateLateKey`). `null` once WebKit's
    * queue has drained: no key for `LATE_KEY_MS` since the takeover or the last late key. */
   late?: Late | null;
+  /** The selection a trusted WebKit edit replaced before AppKit's first mirror. `edited` is set once WebKit commits
+   * the resulting `input` event, distinguishing a same-value replacement from navigation or a cancelled `beforeinput`. */
+  webSelection?: SelectedRange & { edited?: boolean };
   /** The page edits AppKit has not accepted yet came before its unmirrored keys (see `editsFirst`). */
   pageFirst?: boolean;
   /** The newest text AppKit reported, with its revision. A stale one is still a safe rebase base: AppKit refuses it. */

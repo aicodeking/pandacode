@@ -2418,7 +2418,7 @@ test('the approval bar settles in when it goes from empty to filled, and not on 
   expect(await settles()).toBe(1);
 });
 
-test('approvals wait in one slim bar above the prompt and its context bar, one line each and grouped when there are several', async ({ page }) => {
+test('approvals wait in a panel docked in the composer above the prompt, one request each and grouped when there are several', async ({ page }) => {
   const sessionId = await startControlledStatusStream(page);
   const bar = page.locator('#composer-area .approval-bar');
   // The sample harness holds each answer until the test lets it through.
@@ -2431,10 +2431,14 @@ test('approvals wait in one slim bar above the prompt and its context bar, one l
   await expect(bar).toBeVisible();
   await expect(bar.locator('.approval-summary')).toHaveText('Run npm test');
   expect((await lineHeights()).every(height => height <= 36)).toBe(true);
-  // It leads the composer area, above the context bar that rides on the prompt.
-  await expect(page.locator('#composer-area > :first-child')).toHaveAttribute('id', 'approval-bar');
+  // It docks in the composer, directly above the questions slot and the prompt; neutral primary, never the accent.
+  await expect(page.locator('#composer > #approval-bar + .composer-questions')).toHaveCount(1);
+  await expect(bar).toHaveAttribute('role', 'region');
+  await expect(bar.locator('.approval-head')).toHaveText('Approval needed');
+  await expect(bar.getByRole('button', { name: 'Approve', exact: true })).toHaveClass(/ds-btn-primary/);
+  await expect(bar.getByRole('button', { name: 'Deny', exact: true })).toHaveClass(/\bds-btn\b/);
   const barBox = (await bar.boundingBox())!;
-  expect((await page.locator('#composer').boundingBox())!.y).toBeGreaterThanOrEqual(barBox.y + barBox.height);
+  expect((await page.locator('#composer .composer-input').boundingBox())!.y).toBeGreaterThanOrEqual(barBox.y + barBox.height);
   await expect(page.locator('#transcript .approval-bar')).toHaveCount(0);
   await expectApprovalInBounds(page);
   // The full request is one click away.
@@ -2459,6 +2463,35 @@ test('approvals wait in one slim bar above the prompt and its context bar, one l
   await bar.getByRole('button', { name: 'Approve', exact: true }).click();
   await resolveApproval();
   await expect(bar).toHaveCount(0);
+  await page.getByRole('button', { name: 'Stop task', exact: true }).click();
+  await expect(prompt(page)).toBeEnabled();
+});
+
+test('the approval panel is inside #composer and keeps its expanded group, details and focus across a composer re-render', async ({ page }) => {
+  const sessionId = await startControlledStatusStream(page);
+  await emitStatusEvents(page, sessionId, [{ kind: 'approval', requestId: 'one', text: 'Run `npm test`\nin the project folder' }, { kind: 'approval', requestId: 'two', text: 'Write src/main.ts' }]);
+  const bar = page.locator('#composer #approval-bar .approval-bar');
+  await expect(bar).toHaveAttribute('aria-label', '2 approvals needed');
+  await expect(bar.getByRole('button', { name: 'Approve all', exact: true })).toBeVisible();
+  const toggle = bar.getByRole('button', { name: /2 approvals needed/ });
+  // A second request opens the group on its own (upstream); open it here either way.
+  if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(bar.locator('.approval-full')).toContainText('in the project folder');
+  await toggle.focus();
+  const host = await page.locator('#approval-bar').elementHandle(), sibling = await page.locator('#composer #attachments').elementHandle();
+  // A limit notice redraws the composer's contents; the panel's node goes back in open, with its details and focus.
+  await emitStatusEvents(page, sessionId, [{ kind: 'limited', data: { resetsAt: null } }]);
+  await expect.poll(() => sibling!.evaluate(element => element.isConnected)).toBe(false);
+  expect(await host!.evaluate(element => element.isConnected && element.matches('#composer > #approval-bar'))).toBe(true);
+  await expect(page.locator('#composer > #approval-bar + .composer-questions')).toHaveCount(1);
+  await expect(bar.locator('.approval-row')).toHaveCount(2);
+  await expect(bar.locator('.approval-full')).toContainText('in the project folder');
+  await expect(toggle).toBeFocused();
+  // Escape in the panel hands the keyboard back to the prompt (and does not stop the task).
+  await page.keyboard.press('Escape');
+  await expect(prompt(page)).toBeFocused();
+  await expect(page.getByRole('button', { name: 'Stop task', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Stop task', exact: true }).click();
   await expect(prompt(page)).toBeEnabled();
 });

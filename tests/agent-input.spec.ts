@@ -44,7 +44,7 @@ test('agent input preserves typed answers while tools and tokens stream and acro
   await expect(form(page)).toBeHidden();
   await page.locator('.task-item[data-id="session-1"]').click();
   await expect(input).toHaveValue('Amber and forest green');
-  await form(page).getByRole('button', { name: 'Submit answers' }).click();
+  await form(page).getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(form(page)).toBeHidden();
   expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Amber and forest green'] } } }]);
 });
@@ -52,11 +52,16 @@ test('agent input preserves typed answers while tools and tokens stream and acro
 test('agent input sends choices and secret answers and clears native cancellations', async ({ page }) => {
   await emit(page, 'input_request', { kind: 'questions', questions: [question.questions[0], { id: 'secret', header: 'Token', question: 'Enter a private token', isSecret: true }] });
   await form(page).getByRole('radio', { name: 'Yellow Warm accents' }).check();
+  await form(page).getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(form(page).locator('.agent-input-counter')).toHaveText('2 of 2');
+  await expect(form(page).getByText('Not saved')).toBeVisible();
   const secret = form(page).locator('input[type=password]');
   await secret.fill('test-secret-value');
   expect(await page.evaluate(() => Object.values(localStorage).some(value => value.includes('test-secret-value')))).toBe(false);
   const secretNode = await secret.elementHandle();
-  await form(page).getByRole('button', { name: 'Submit answers' }).click();
+  await form(page).getByRole('button', { name: 'Show', exact: true }).click();
+  await expect(form(page).getByRole('textbox', { name: 'Token' })).toHaveValue('test-secret-value');
+  await form(page).getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(form(page)).toBeHidden();
   expect(await secretNode!.evaluate(node => (node as HTMLInputElement).value)).toBe('');
   expect((await answers(page))[0].response.answers).toEqual({ theme: ['Yellow'], secret: ['test-secret-value'] });
@@ -70,18 +75,18 @@ test('agent input retries failed replies and keeps submissions attached to their
   await emit(page, 'input_request', question);
   await form(page).getByRole('radio', { name: 'Green Bamboo accents' }).check();
   await page.evaluate(() => { (window as any).__inputFail = true; });
-  await form(page).getByRole('button', { name: 'Submit answers' }).click();
+  await form(page).getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(form(page).getByRole('alert')).toHaveText('Temporary reply failure');
   await expect(form(page).getByRole('radio', { name: 'Green Bamboo accents' })).toBeChecked();
   await page.evaluate(() => { (window as any).__inputHold = true; });
-  await form(page).getByRole('button', { name: 'Submit answers' }).click();
+  await form(page).getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(form(page).getByRole('button', { name: 'Sending…' })).toBeDisabled();
   await page.locator('.task-item[data-id="session-2"]').click();
   await emit(page, 'input_request', question, 'session-2', 'second:request');
   await expect(form(page)).toHaveAttribute('data-request-id', 'second:request');
   await page.evaluate(() => { (window as any).__inputHold = false; (window as any).__inputRelease(); });
   await expect(form(page)).toHaveAttribute('data-request-id', 'second:request');
-  await form(page).getByRole('button', { name: 'Cancel', exact: true }).click();
+  await form(page).getByRole('button', { name: 'Skip', exact: true }).click();
   await expect(form(page)).toBeHidden();
   const sent = await answers(page);
   expect(sent.map((entry: any) => entry.sessionId)).toEqual(['session-1', 'session-1', 'session-2']);
@@ -96,12 +101,13 @@ test('agent input renders primitive integration forms and refuses unsupported sc
   await form(page).getByRole('spinbutton', { name: 'Retries', exact: true }).fill('3');
   await form(page).getByRole('combobox', { name: 'Color', exact: true }).selectOption({ label: 'green' });
   await form(page).getByRole('group', { name: 'Permissions', exact: true }).getByRole('checkbox', { name: 'read', exact: true }).check();
-  await form(page).getByRole('button', { name: 'Submit answers' }).click();
+  await expect(form(page).getByRole('switch', { name: 'Enabled', exact: true })).toBeChecked();
+  await form(page).getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(form(page)).toBeHidden();
   expect((await answers(page))[0].response).toEqual({ action: 'accept', content: { name: 'Bamboo', count: 3, enabled: true, color: 'green', permissions: ['read'] } });
   await emit(page, 'input_request', { kind: 'form', message: 'Nested settings', schema: { type: 'object', properties: { nested: { type: 'object', properties: {} } } } }, 'session-1', 'unsupported');
   await expect(form(page).getByRole('alert')).toContainText('cannot display yet');
-  await expect(form(page).getByRole('button', { name: 'Submit answers' })).toBeHidden();
+  await expect(form(page).getByRole('button', { name: 'Continue', exact: true })).toBeHidden();
   await form(page).getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(form(page)).toBeHidden();
   expect((await answers(page))[1].response).toEqual({ action: 'cancel', content: null });
@@ -164,11 +170,12 @@ test('questions render Markdown with workspace images, charts, drawings and safe
   expect(await card.locator('.rich-html').evaluate(host => host.shadowRoot!.querySelectorAll('img').length)).toBe(0);
   // An option's label stays on one line with its Markdown inline.
   expect(await card.locator('.agent-input-option').first().locator('strong').first().evaluate(el => el.getClientRects().length > 0 && el.getBoundingClientRect().height < 30)).toBe(true);
+  await card.getByRole('button', { name: 'Show more', exact: true }).click();
   await card.locator('.rich-html').click();
   expect(await page.evaluate(() => Boolean((window as any).__svgRan || (window as any).__htmlRan))).toBe(false);
   // Choosing an option sends its exact label back.
   await card.locator('.agent-input-option').first().click();
-  await card.getByRole('button', { name: 'Submit answers' }).click();
+  await card.getByRole('button', { name: 'Submit', exact: true }).click();
   await expect(card).toBeHidden();
   expect((await answers(page)).at(-1).response).toEqual({ answers: { maps: ['**Move them** (Recommended)'] } });
 });
@@ -209,10 +216,10 @@ test('agent input isolates SVG styles from native controls and host layout', asy
   const internalFill = await svgHost.evaluate(el => getComputedStyle(el.shadowRoot!.querySelector('circle.node')!).fill);
   expect(internalFill).toBe('rgb(12, 134, 88)');
 
-  // (b) Native Submit/Cancel buttons and actions container stay visible with normal computed display.
+  // (b) Native Submit/Skip buttons and actions container stay visible with normal computed display.
   const actions = card.locator('.agent-input-actions');
-  const submit = card.getByRole('button', { name: 'Submit answers' });
-  const cancel = card.getByRole('button', { name: 'Cancel', exact: true });
+  const submit = card.getByRole('button', { name: 'Submit', exact: true });
+  const cancel = card.getByRole('button', { name: 'Skip', exact: true });
   await expect(actions).toBeVisible();
   await expect(submit).toBeVisible();
   await expect(cancel).toBeVisible();
@@ -237,4 +244,95 @@ test('agent input isolates SVG styles from native controls and host layout', asy
   await submit.click();
   await expect(card).toBeHidden();
   expect((await answers(page)).at(-1).response).toEqual({ answers: { diagram: ['Looks good'] } });
+});
+
+test('the open thread answers in the composer: the docked panel survives composer renders and the transcript keeps a marker', async ({ page }) => {
+  await emit(page, 'input_request', question);
+  const panel = page.locator('#composer .composer-questions .agent-input');
+  await expect(panel).toBeVisible();
+  await expect(page.locator('#stream-region .agent-input')).toHaveCount(0);
+  expect(await page.evaluate(() => Boolean(document.querySelector('#composer .agent-input')!.compareDocumentPosition(document.querySelector('#composer .composer-input')!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+  const marker = page.locator('#stream-region .agent-input-marker');
+  await expect(marker).toHaveText('Waiting for your answer ↓');
+  const green = panel.getByRole('radio', { name: 'Green Bamboo accents' });
+  await green.check();
+  await expect(green).toBeFocused();
+  const node = await panel.elementHandle(), sibling = await page.locator('#composer #attachments').elementHandle();
+  // A limit notice redraws the composer's contents; the retained panel goes back in with its choice and focus.
+  await emit(page, 'limited', { resetsAt: null });
+  await expect.poll(() => sibling!.evaluate(element => element.isConnected)).toBe(false);
+  expect(await node!.evaluate(element => element.isConnected && Boolean(element.closest('#composer .composer-questions')))).toBe(true);
+  await expect(green).toBeChecked();
+  await expect(green).toBeFocused();
+  await page.getByRole('textbox', { name: 'Message your coding agent' }).focus();
+  await marker.click();
+  await expect(green).toBeFocused();
+});
+
+test('questions step one at a time and number keys pick only while focus is in the panel', async ({ page }) => {
+  await emit(page, 'input_request', { kind: 'questions', questions: [question.questions[0],
+    { id: 'size', header: 'Size', question: 'How big?', options: [{ label: 'Small' }, { label: 'Large' }], isOther: false },
+    { id: 'tags', question: 'Which tags?', multiSelect: true, options: [{ label: 'fast' }, { label: 'safe' }] }] });
+  const panel = page.locator('#composer .agent-input'), counter = panel.locator('.agent-input-counter');
+  const yellow = panel.getByRole('radio', { name: 'Yellow Warm accents' }), green = panel.getByRole('radio', { name: 'Green Bamboo accents' });
+  await expect(counter).toHaveText('1 of 3');
+  await expect(panel.locator('.agent-input-progress i')).toHaveCount(3);
+  await expect(panel.getByRole('button', { name: 'Back' })).toBeHidden();
+  // With an idle prompt the question takes the keyboard on arrival.
+  await expect(yellow).toBeFocused();
+  const prompt = page.getByRole('textbox', { name: 'Message your coding agent' });
+  await prompt.focus();
+  await page.keyboard.press('2');
+  await expect(prompt).toHaveValue('2');
+  await expect(green).not.toBeChecked();
+  await prompt.fill('');
+  await yellow.focus();
+  await page.keyboard.press('2');
+  await expect(green).toBeChecked();
+  await expect(green).toBeFocused();
+  // No auto-advance: Enter is Next.
+  await expect(counter).toHaveText('1 of 3');
+  await page.keyboard.press('Enter');
+  await expect(counter).toHaveText('2 of 3');
+  await expect(panel.getByRole('radio', { name: 'Small' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(panel.getByRole('alert')).toHaveText('Answer “Size” before continuing.');
+  await page.keyboard.press('ArrowDown');
+  await expect(panel.getByRole('radio', { name: 'Large' })).toBeFocused();
+  await expect(panel.getByRole('radio', { name: 'Large' })).not.toBeChecked();
+  await page.keyboard.press(' ');
+  await expect(panel.getByRole('radio', { name: 'Large' })).toBeChecked();
+  await panel.getByRole('button', { name: 'Back' }).click();
+  await expect(counter).toHaveText('1 of 3');
+  await expect(green).toBeChecked();
+  await panel.getByRole('button', { name: 'Next', exact: true }).click();
+  await panel.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(counter).toHaveText('3 of 3');
+  await expect(panel.getByRole('checkbox', { name: 'fast' })).toBeFocused();
+  await page.keyboard.press('1');
+  await page.keyboard.press('2');
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeFocused();
+  expect(await answers(page)).toEqual([]);
+  await panel.getByRole('button', { name: 'Submit', exact: true }).click();
+  await expect(panel).toBeHidden();
+  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: { theme: ['Green'], size: ['Large'], tags: ['fast', 'safe'] } } }]);
+});
+
+test('Other is an inline last row and Skip sends no answers', async ({ page }) => {
+  await emit(page, 'input_request', question);
+  const panel = page.locator('#composer .agent-input');
+  const other = panel.getByRole('textbox', { name: 'Theme', exact: true });
+  await expect(other).toHaveAttribute('placeholder', 'Other…');
+  await expect(panel.locator('.agent-input-option')).toHaveCount(3);
+  await panel.getByRole('radio', { name: 'Yellow Warm accents' }).focus();
+  await page.keyboard.press('3');
+  await expect(other).toBeFocused();
+  await page.keyboard.type('Teal');
+  await expect(panel.getByRole('radio', { name: 'Use other answer' })).toBeChecked();
+  await expect(panel.getByRole('radio', { name: 'Yellow Warm accents' })).not.toBeChecked();
+  await panel.getByRole('button', { name: 'Skip', exact: true }).click();
+  await expect(panel).toBeHidden();
+  await expect(page.locator('#stream-region .agent-input-marker')).toHaveCount(0);
+  expect(await answers(page)).toEqual([{ sessionId: 'session-1', requestId: 'run:request-1', response: { answers: {} } }]);
 });

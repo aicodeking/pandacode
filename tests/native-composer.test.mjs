@@ -863,6 +863,446 @@ test('a key WebKit delivers after the takeover goes before newer AppKit keys and
   assert.ok(h.sent.every(state => !state.forceText));
 });
 
+test('a queued WebKit key preserves AppKit typing over the takeover selection during resize', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'XoldY';
+  h.prompt.setSelectionRange(1, 4);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { ...snapshot('XoldY', 1), selectionStart: 1, selectionEnd: 4 });
+
+  // WebKit accepted "a" before takeover. AppKit takes "b" over the same selection,
+  // then sync_active flushes its pending change before replying to a geometry-only update.
+  const resize = Promise.withResolvers(), invoke = h.ipc.invoke;
+  h.native({ ...snapshot('XbY', 2), selectionStart: 2, selectionEnd: 2 });
+  h.ipc.invoke = async (command, args) => {
+    if (args.state && args.state.text == null) {
+      h.emit('change', { ...h.nativeSnapshot(), composing: false });
+      const result = await invoke(command, args);
+      await resize.promise;
+      return result;
+    }
+    return invoke(command, args);
+  };
+  h.resize({ ...rect, width: 260 });
+  await h.flush();
+  assert.equal(h.prompt.value, 'XbY');
+  assert.equal(webKey(h, 'insertText', 'a'), true);
+  h.native({ ...snapshot('XbcY', 3), selectionStart: 3, selectionEnd: 3 });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  resize.resolve();
+  await h.flush();
+  await h.flush();
+
+  assert.deepEqual(h.nativeSnapshot(), { ...snapshot('XabcY', 4), selectionStart: 4, selectionEnd: 4 });
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['XabcY', 4, 4]);
+  assert.equal(h.sent.at(-1).baseRev, 3);
+  assert.ok(h.sent.every(state => !state.forceText));
+});
+
+for (const [key, letter, expected, caret] of [
+  ['deleteContentBackward', 'o', 'oY', 1],
+  ['deleteContentForward', 'd', 'Xd', 2],
+]) {
+  test(`a queued ${key} consumes the replaced selection only once`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'XoldY';
+    h.prompt.setSelectionRange(1, 4);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    // Even a replacement sharing a prefix or suffix with the selection belongs to AppKit.
+    const replacement = { ...snapshot(`X${letter}Y`, 2), selectionStart: 2, selectionEnd: 2 };
+    h.native(replacement);
+    h.emit('change', { ...replacement, composing: false });
+    webKey(h, key);
+    await h.flush();
+    assert.deepEqual(h.nativeSnapshot(), replacement);
+    assert.equal(h.prompt.value, replacement.text);
+    webKey(h, key);
+    await h.flush();
+    assert.deepEqual(h.nativeSnapshot(), { ...snapshot(expected, 3), selectionStart: caret, selectionEnd: caret });
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, caret, caret]);
+  });
+}
+
+for (const order of ['before', 'after']) {
+  for (const [native, web] of [['b', 'y'], ['X', 'b']]) {
+    test(`queued replacement preserves repeated letters (${web} ${order} native change to ${native})`, async t => {
+      const h = fixture(t);
+      h.prompt.value = 'abcd';
+      h.prompt.setSelectionRange(1, 3);
+      await installNativeComposer(h.host, false, h.ipc);
+      await h.flush();
+      h.native({ ...snapshot(`a${native}d`, 2), selectionStart: 2, selectionEnd: 2 });
+      if (order === 'before') webKey(h, 'insertText', web);
+      h.emit('change', { ...h.nativeSnapshot(), composing: false });
+      if (order === 'after') webKey(h, 'insertText', web);
+      await h.flush();
+      const expected = `a${web}${native}d`;
+      assert.deepEqual(h.nativeSnapshot(), { ...snapshot(expected, 3), selectionStart: 3, selectionEnd: 3 });
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, 3, 3]);
+    });
+  }
+
+  test(`a queued replacement delivered ${order} a native caret move keeps the subsequent insertion separate`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 3);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    if (order === 'before') webKey(h, 'insertReplacementText', 'y');
+    h.native({ ...snapshot('abcd', 2), selectionStart: 3, selectionEnd: 3 });
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    h.native({ ...snapshot('abcXd', 3), selectionStart: 4, selectionEnd: 4 });
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    if (order === 'after') webKey(h, 'insertReplacementText', 'y');
+    await h.flush();
+    assert.deepEqual(h.nativeSnapshot(), { ...snapshot('ayXd', 4), selectionStart: 3, selectionEnd: 3 });
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['ayXd', 3, 3]);
+  });
+}
+
+for (const order of ['before', 'after']) {
+  for (const [start, end, native, web, inputType, expected, caret] of [
+    [1, 2, 'b', 'y', 'insertText', 'aybcd', 3],
+    [1, 2, 'X', 'b', 'insertText', 'abXcd', 3],
+    [1, 2, 'b', 'b', 'insertText', 'abbcd', 3],
+    [1, 3, 'bc', 'y', 'insertText', 'aybcd', 4],
+    [1, 3, 'X', 'bc', 'insertReplacementText', 'abcXd', 4],
+    [1, 3, 'bc', 'bc', 'insertReplacementText', 'abcbcd', 5],
+  ]) {
+    test(`identical typed replacement (${web} ${order} native ${native} over [${start},${end})) preserves both insertions`, async t => {
+      const h = fixture(t);
+      h.prompt.value = 'abcd';
+      h.prompt.setSelectionRange(start, end);
+      await installNativeComposer(h.host, false, h.ipc);
+      await h.flush();
+      const nativeText = `abcd`.slice(0, start) + native + `abcd`.slice(end);
+      const nativeCaret = start + native.length;
+      h.native({ ...snapshot(nativeText, 2), selectionStart: nativeCaret, selectionEnd: nativeCaret, nativeEdit: true });
+      if (order === 'before') webKey(h, inputType, web);
+      h.emit('change', { ...h.nativeSnapshot(), composing: false });
+      if (order === 'after') webKey(h, inputType, web);
+      await h.flush();
+      await h.flush();
+      assert.deepEqual(h.nativeSnapshot(), { ...snapshot(expected, 3), selectionStart: caret, selectionEnd: caret });
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, caret, caret]);
+      assert.ok(h.sent.every(state => !state.forceText));
+    });
+  }
+}
+
+for (const [timing, native, nativeEdit, expected, caret, extraSyncs] of [
+  ['before reply with native X', 'X', true, 'abXcd', 3, 1],
+  ['before reply with native b', 'b', true, 'abbcd', 3, 1],
+  ['after reply with native X', 'X', true, 'abXcd', 3, 1],
+  ['without native edit', null, false, 'abcd', 2, 0],
+  ['before native caret move only', 'b', false, 'abcd', 2, 0],
+]) {
+  test(`identical typed replacement before activation reply (${timing})`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 2);
+    const reply = Promise.withResolvers();
+    const invoke = h.ipc.invoke;
+    h.ipc.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (h.sent.length === 1) await reply.promise;
+      return result;
+    };
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    assert.equal(h.sent.length, 1);
+
+    webKey(h, 'insertText', 'b');
+    const emitNative = () => {
+      const next = { ...snapshot(`a${native}cd`, 2), selectionStart: 2, selectionEnd: 2, ...(nativeEdit ? { nativeEdit: true } : {}) };
+      h.native(next);
+      h.emit('change', { ...next, composing: false });
+    };
+    if (native && timing.startsWith('before')) emitNative();
+    reply.resolve();
+    await h.flush();
+    await h.flush();
+    if (timing.startsWith('after')) {
+      assert.equal(h.sent.length, 1, 'same-value web edit sends no speculative IPC before a native edit');
+      emitNative();
+      await h.flush();
+      await h.flush();
+    }
+    assert.equal(h.sent.length, 1 + extraSyncs);
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, caret, caret]);
+    if (extraSyncs) assert.deepEqual(h.nativeSnapshot(), { ...snapshot(expected, 3), selectionStart: caret, selectionEnd: caret });
+    assert.ok(h.sent.every(state => !state.forceText));
+  });
+}
+
+for (const order of ['before', 'after']) {
+  test(`identical typed replacement selection movement control (${order} native move to end never duplicates)`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 2);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    h.native({ ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2 });
+    if (order === 'before') webKey(h, 'insertText', 'y');
+    h.emit('change', { ...h.nativeSnapshot(), composing: false });
+    if (order === 'after') webKey(h, 'insertText', 'y');
+    await h.flush();
+    await h.flush();
+    assert.deepEqual(h.nativeSnapshot(), { ...snapshot('aycd', 3), selectionStart: 2, selectionEnd: 2 });
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['aycd', 2, 2]);
+  });
+}
+
+/** AppKit flushes its pending edit at the typing caret, then reports Left before the page can sync. */
+function nativeLeft(h, text, caret, rev, edited = true) {
+  const { mergeId } = h.nativeEventSnapshot();
+  function emit(at, revision, nativeEdit) {
+    const next = { text, selectionStart: at, selectionEnd: at, rev: revision, mergeId, ...(nativeEdit && { nativeEdit }) };
+    h.native(next);
+    h.emit('change', { ...next, composing: false });
+  }
+  if (edited) emit(caret, rev, true);
+  emit(caret - 1, edited ? rev + 1 : rev, false);
+}
+
+for (const order of ['before', 'after']) {
+  for (const [base, end, web, native, expected, caret, edited] of [
+    ['abcd', 2, 'y', 'abcd', 'aybcd', 2, true],
+    ['abcd', 3, 'y', 'abd', 'aybd', 2, true],
+    ['abcd', 2, 'y', 'abcd', 'aycd', 2, false],
+    ['a', 1, 'bc', 'aa', 'abca', 3, true],
+  ]) {
+    test(`native Left before sync with WebKit ${web} ${order} ${edited ? 'typing' : 'navigation only'} at [1,${end})`, async t => {
+      const h = fixture(t);
+      h.prompt.value = base;
+      h.prompt.setSelectionRange(1, end);
+      await installNativeComposer(h.host, false, h.ipc);
+      await h.flush();
+      const type = () => { for (const key of web) webKey(h, 'insertText', key); };
+      if (order === 'before') type();
+      nativeLeft(h, native, 2, 2, edited);
+      if (order === 'after') type();
+      await h.flush();
+      await h.flush();
+      const rev = edited ? 4 : 3;
+      assert.deepEqual(h.nativeSnapshot(), { text: expected, selectionStart: caret, selectionEnd: caret, rev });
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, caret, caret]);
+      assert.deepEqual(h.sent.map(state => state.baseRev), [0, rev - 1]);
+    });
+  }
+}
+
+test('native Left before sync retains the edit position while an accepted merge reply is held', async t => {
+  const h = fixture(t), reply = Promise.withResolvers(), invoke = h.ipc.invoke;
+  h.prompt.value = 'Xa';
+  h.prompt.setSelectionRange(1, 1);
+  h.ipc.invoke = async (command, args) => {
+    const result = await invoke(command, args);
+    if (args.state?.baseRev === 1) await reply.promise;
+    return result;
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  webKey(h, 'insertText', 'a');
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { text: 'Xaa', selectionStart: 2, selectionEnd: 2, rev: 2 });
+  assert.ok(h.nativeEventSnapshot().mergeId);
+  nativeLeft(h, 'Xaaa', 3, 3);
+  webKey(h, 'insertText', 'b');
+  reply.resolve();
+  await h.flush();
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { text: 'Xabaa', selectionStart: 3, selectionEnd: 3, rev: 5 });
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['Xabaa', 3, 3]);
+  assert.deepEqual(h.sent.map(state => state.baseRev), [0, 1, 4]);
+});
+
+test('native Left before sync reported by a conflict before its change event keeps the pending edit', async t => {
+  const h = fixture(t), invoke = h.ipc.invoke;
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  h.ipc.invoke = (command, args) => {
+    if (args.state?.baseRev === 1) {
+      // The pending edit reaches the page first. The refusal already sees the live caret after Left.
+      h.emit('change', { ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2, nativeEdit: true, composing: false });
+      h.native({ ...snapshot('abcd', 3), selectionStart: 1, selectionEnd: 1 });
+    }
+    return invoke(command, args);
+  };
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  webKey(h, 'insertText', 'y');
+  await h.flush();
+  await h.flush();
+  h.emit('change', { ...snapshot('abcd', 3), selectionStart: 1, selectionEnd: 1, composing: false });
+  assert.deepEqual(h.nativeSnapshot(), { text: 'aybcd', selectionStart: 2, selectionEnd: 2, rev: 4 });
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['aybcd', 2, 2]);
+  assert.deepEqual(h.sent.map(state => state.baseRev), [0, 1, 3]);
+});
+
+for (const ending of ['hide', 'submit']) {
+  test(`native Left before sync keeps a pending identical replacement on ${ending}`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 2);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    webKey(h, 'insertText', 'y');
+    nativeLeft(h, 'abcd', 2, 2);
+    if (ending === 'hide') { h.cover(); h.mutate(); }
+    else h.emit('action', { action: 'submit', ...h.nativeEventSnapshot() });
+    await h.flush();
+    if (ending === 'hide') {
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['aybcd', 2, 2]);
+    } else {
+      assert.deepEqual(h.actions.filter(([action]) => action === 'submit'), [['submit', 'aybcd']]);
+      assert.equal(h.nativeSnapshot().text, '');
+    }
+  });
+}
+
+test('identical typed replacement selection movement control without nativeEdit keeps single copy', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const syncs = h.sent.length;
+  // Simple navigation to selection end without typing never duplicates.
+  h.native({ ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2 });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  await h.flush();
+  assert.equal(h.sent.length, syncs);
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['abcd', 2, 2]);
+});
+
+test('identical typed replacement selection movement control clears web same-value edit on caret move before typing', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const syncs = h.sent.length;
+  webKey(h, 'insertText', 'b');
+  // Native moved caret to end without editing, then inserted X there.
+  h.native({ ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2 });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  h.native({ ...snapshot('abXcd', 3), selectionStart: 3, selectionEnd: 3, nativeEdit: true });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  await h.flush();
+  assert.equal(h.sent.length, syncs);
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['abXcd', 3, 3]);
+});
+
+test('identical typed replacement ignores a cancelled beforeinput', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  const cancel = event => event.preventDefault();
+  h.doc.addEventListener('beforeinput', cancel);
+  assert.equal(webKey(h, 'insertText', 'b'), true);
+  h.doc.removeEventListener('beforeinput', cancel);
+  // Even if WebKit later collapses selection without an input event, it is not a replacement.
+  h.prompt.setSelectionRange(2, 2);
+  h.native({ ...snapshot('aXcd', 2), selectionStart: 2, selectionEnd: 2, nativeEdit: true });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  await h.flush();
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['aXcd', 2, 2]);
+});
+
+for (const order of ['before', 'after']) {
+  test(`identical typed replacement preserves Backspace (${order} native b)`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 2);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    const replacement = { ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2, nativeEdit: true };
+    h.native(replacement);
+    if (order === 'before') webKey(h, 'deleteContentBackward');
+    h.emit('change', { ...replacement, composing: false });
+    if (order === 'after') webKey(h, 'deleteContentBackward');
+    await h.flush();
+    await h.flush();
+    assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['abcd', 2, 2]);
+    if (order === 'after') {
+      webKey(h, 'deleteContentBackward');
+      await h.flush();
+      assert.deepEqual(h.nativeSnapshot(), { ...snapshot('bcd', 3), selectionStart: 1, selectionEnd: 1 });
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['bcd', 1, 1]);
+    }
+  });
+}
+
+for (const [end, nativeEdit, expected] of [
+  ['blur', true, 'abbcd'],
+  ['blur', false, 'abcd'],
+  ['hide', true, 'abbcd'],
+  ['hide', false, 'abcd'],
+  ['submit', true, 'abbcd'],
+  ['submit', false, 'abcd'],
+]) {
+  test(`identical typed replacement on ${end} (${nativeEdit ? 'with' : 'without'} nativeEdit)`, async t => {
+    const h = fixture(t);
+    h.prompt.value = 'abcd';
+    h.prompt.setSelectionRange(1, 2);
+    await installNativeComposer(h.host, false, h.ipc);
+    await h.flush();
+    webKey(h, 'insertText', 'b');
+    const next = { ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2, ...(nativeEdit ? { nativeEdit: true } : {}) };
+    h.native(next);
+    if (end === 'blur') {
+      h.emit('blur', { ...next, reason: 'resign' });
+      await h.flush();
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, expected.length - 2, expected.length - 2]);
+    } else if (end === 'hide') {
+      h.cover();
+      h.mutate();
+      await h.flush();
+      assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], [expected, expected.length - 2, expected.length - 2]);
+    } else {
+      h.emit('change', { ...next, composing: false });
+      h.emit('action', { action: 'submit', text: 'abcd', rev: 2 });
+      assert.deepEqual(h.actions.filter(([action]) => action === 'submit'), [['submit', expected]]);
+    }
+  });
+}
+
+test('identical typed replacement preserves batched native b reported through rebase conflict', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  webKey(h, 'insertText', 'y');
+  h.native({ ...snapshot('abcd', 2), selectionStart: 2, selectionEnd: 2, nativeEdit: true });
+  await h.flush();
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { ...snapshot('aybcd', 3), selectionStart: 3, selectionEnd: 3 });
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['aybcd', 3, 3]);
+});
+
+test('identical typed replacement preserves web b across native IME commit', async t => {
+  const h = fixture(t);
+  h.prompt.value = 'abcd';
+  h.prompt.setSelectionRange(1, 2);
+  await installNativeComposer(h.host, false, h.ipc);
+  await h.flush();
+  webKey(h, 'insertText', 'b');
+  h.native({ ...snapshot('axcd', 2), selectionStart: 2, selectionEnd: 2, nativeEdit: true });
+  h.emit('change', { ...h.nativeSnapshot(), composing: true });
+  h.native({ ...snapshot('a漢cd', 3), selectionStart: 2, selectionEnd: 2, nativeEdit: true });
+  h.emit('change', { ...h.nativeSnapshot(), composing: false });
+  await h.flush();
+  await h.flush();
+  assert.deepEqual(h.nativeSnapshot(), { ...snapshot('ab漢cd', 4), selectionStart: 3, selectionEnd: 3 });
+  assert.deepEqual([h.prompt.value, h.prompt.selectionStart, h.prompt.selectionEnd], ['ab漢cd', 3, 3]);
+});
+
 test('a Backspace WebKit delivers after the takeover deletes its own text, not the newest AppKit key', async t => {
   const h = fixture(t);
   h.prompt.value = 'ab';

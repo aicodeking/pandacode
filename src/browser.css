@@ -56,15 +56,16 @@
 .browser-sample h2{font-size:var(--type-title);line-height:var(--type-title-leading);letter-spacing:var(--tracking-tight);font-weight:var(--type-title-weight);margin:20px 0}
 .browser-sample p{font-size:var(--type-body);color:var(--muted);line-height:var(--type-body-leading)}
 .browser-sample-button{background:var(--accent);color:var(--on-accent);padding:11px 17px;border-radius:var(--ds-control-radius);font-weight:var(--weight-medium);font-size:var(--type-body);margin-top:16px}
-.browser-context-attachments{display:flex;gap:8px;flex-wrap:wrap;padding:10px 12px 0}
+.browser-context-attachments{display:grid;grid-template-columns:minmax(0,1fr);padding:2px 11px 2px 17px;min-height:0;max-height:180px;overflow:auto;scroll-padding:3px;scrollbar-width:thin}
 .browser-context-attachments:empty{display:none}
-.browser-context-chip{display:flex;align-items:center;gap:8px;max-width:250px;background:var(--ds-fill);border-radius:var(--radius-chip);padding:6px 8px;font-size:var(--type-meta);min-width:0}
+.browser-context-chip{display:flex;align-items:center;gap:8px;padding-block:4px;font-size:var(--type-meta);min-width:0}
 .browser-context-chip>img{width:48px;height:36px;object-fit:cover;object-position:top;border-radius:var(--radius-hair)}
 .browser-context-chip>.icon{width:18px;height:18px;flex-shrink:0;color:var(--muted)}
-.browser-context-chip>span{display:flex;flex-direction:column;gap:3px;min-width:0}
+.browser-context-chip+.browser-context-chip{border-top:1px solid var(--ds-border)}
+.browser-context-chip>span{display:flex;flex:1;flex-direction:column;gap:3px;min-width:0}
 .browser-context-chip strong{font-weight:var(--weight-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .browser-context-chip small{font-size:var(--type-caption);line-height:var(--type-caption-leading);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
-.browser-context-chip button{padding:4px;display:flex;margin-left:2px;border-radius:var(--radius-hair);color:var(--muted)}
+.browser-context-chip button{display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:var(--ds-control-radius);color:var(--muted)}
 .browser-context-chip button .icon{width:12px;height:12px}
 /* Resizing the inspector can make the browser narrower than the viewport breakpoint. */
 @container browser-panel (max-width:30em){
