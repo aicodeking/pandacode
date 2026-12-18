@@ -1,6 +1,7 @@
 /** Settings → Agents → Providers: the Bambooed card (`src-tauri/src/bambooed.rs`). One Connect button
  * opens bambooed.ai in the browser; the key comes back to the app natively and never reaches this page.
- * Plan and usage are fetched natively by `bambooed_status`, and only while connected. */
+ * Plan, usage and the PandaDive quota are fetched natively by `bambooed_status`, and only while connected; each
+ * PandaDive step's quota then arrives as a `pandadive-quota` event, so the card stays live without polling. */
 import { call, subscribe } from './bridge';
 import { escape } from './dom';
 
@@ -13,7 +14,19 @@ export interface BambooedUsage {
   flagshipWordsRemaining: number;
   creditsUsd: number;
 }
-export interface BambooedStatus { connected: boolean; signingIn: boolean; usage?: BambooedUsage; usageError?: string }
+/** PandaDive steps of the monthly allowance (`GET /v1/pandadive/quota`, or a step's `quota`). */
+export interface PandaDiveQuota {
+  plan: string;
+  metered: boolean;
+  monthlyLimit: number;
+  monthlyUsed: number;
+  monthlyRemaining: number;
+  pricePerStepUsd: number;
+  creditsUsd: number;
+  gpuCapReached: boolean;
+  fast: { available: boolean; metered: boolean; monthlyLimit: number; monthlyUsed: number; monthlyRemaining: number; maxStepsPerTask: number; pricePerStepUsd: number; gpuCapReached: boolean };
+}
+export interface BambooedStatus { connected: boolean; signingIn: boolean; usage?: BambooedUsage; usageError?: string; pandadive?: PandaDiveQuota; pandadiveError?: string }
 /** A `bambooed-sign-in` event. */
 export interface BambooedSignIn { state: 'waiting' | 'done' | 'failed' | 'cancelled'; message?: string }
 
@@ -31,15 +44,31 @@ function planName(plan: string): string {
   return plan ? `${plan[0].toUpperCase()}${plan.slice(1)} plan` : 'Connected';
 }
 
+const row = (title: string, meta: string) => `<div class="ds-row"><span class="ds-row-main"><span class="ds-row-sub">${escape(title)}</span></span><span class="ds-row-meta">${escape(meta)}</span></div>`;
+const note = (text: string, alert = false) => `<div class="ds-row"><span class="ds-row-main"><span class="ds-row-sub"${alert ? ' role="alert"' : ''}>${escape(text)}</span></span></div>`;
+
+/** PandaDive steps used of the monthly allowance, Super Fast when Bambooed offers it, and what happens once spent. */
+function pandaDiveRows(status: BambooedStatus): string {
+  if (status.pandadiveError) return note(`PandaDive steps unavailable: ${status.pandadiveError}`, true);
+  const quota = status.pandadive;
+  if (!quota) return '';
+  const steps = (used: number, limit: number) => `${numbers.format(used)} of ${numbers.format(limit)} steps`;
+  return [
+    row('PandaDive this month', steps(quota.monthlyUsed, quota.monthlyLimit)),
+    quota.fast.available ? row('Super Fast this month', steps(quota.fast.monthlyUsed, quota.fast.monthlyLimit)) : '',
+    quota.gpuCapReached ? note('Monthly compute cap reached') : quota.metered ? note(`Allowance used. Steps now cost ${dollars.format(quota.pricePerStepUsd)} from credit (${dollars.format(quota.creditsUsd)} left)`) : '',
+  ].join('');
+}
+
 function usageRows(status: BambooedStatus): string {
-  const row = (title: string, meta: string) => `<div class="ds-row"><span class="ds-row-main"><span class="ds-row-sub">${escape(title)}</span></span><span class="ds-row-meta">${escape(meta)}</span></div>`;
-  if (status.usageError) return `<div class="ds-row"><span class="ds-row-main"><span class="ds-row-sub" role="alert">Usage unavailable: ${escape(status.usageError)}</span></span></div>`;
+  if (status.usageError) return note(`Usage unavailable: ${status.usageError}`, true) + pandaDiveRows(status);
   const usage = status.usage;
-  if (!usage) return '';
+  if (!usage) return pandaDiveRows(status);
   return [
     usage.flagshipWordsMonthly > 0 ? row('Flagship words this month', `${numbers.format(usage.flagshipWordsUsed)} of ${numbers.format(usage.flagshipWordsMonthly)}`) : '',
     row('Requests this month', numbers.format(usage.requests)),
     row('Credits', dollars.format(usage.creditsUsd)),
+    pandaDiveRows(status),
   ].join('');
 }
 
@@ -68,7 +97,7 @@ function cardHtml(view: View, status: BambooedStatus | undefined, message: strin
 
 export function mountBambooedSettings(host: HTMLElement): () => void {
   let disposed = false, view: View = 'loading', status: BambooedStatus | undefined, message = '';
-  let unlisten: (() => void) | undefined;
+  let unlisten: (() => void) | undefined, unlistenQuota: (() => void) | undefined;
   const draw = () => {
     if (disposed) return;
     const focused = host.contains(document.activeElement);
@@ -112,6 +141,12 @@ export function mountBambooedSettings(host: HTMLElement): () => void {
   });
   draw();
   void subscribe('bambooed-sign-in', onSignIn).then(stop => { if (disposed) stop(); else unlisten = stop; });
+  // Each PandaDive step reports the quota it left: the card follows without polling.
+  void subscribe('pandadive-quota', (quota: PandaDiveQuota) => {
+    if (disposed || view !== 'connected' || !status) return;
+    status = { ...status, pandadive: quota, pandadiveError: undefined };
+    draw();
+  }).then(stop => { if (disposed) stop(); else unlistenQuota = stop; });
   void refresh();
-  return () => { disposed = true; unlisten?.(); };
+  return () => { disposed = true; unlisten?.(); unlistenQuota?.(); };
 }

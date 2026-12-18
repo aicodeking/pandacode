@@ -76,7 +76,7 @@ fn client(base: &str, timeout: Duration) -> Result<reqwest::Client> {
 }
 
 /// One line of gateway text, bounded, with control characters removed.
-fn clean(text: &str, limit: usize) -> String {
+pub(crate) fn clean(text: &str, limit: usize) -> String {
     let text: String = text.chars().filter(|c| !c.is_control()).collect();
     let text = text.trim();
     match text.char_indices().nth(limit) {
@@ -87,7 +87,7 @@ fn clean(text: &str, limit: usize) -> String {
 
 /// The error an agent or Settings sees for a failed reply. 401 means the key is gone;
 /// 402 and 429 carry the gateway's own reason (credit, plan or rate limits).
-pub(super) fn error_message(status: u16, body: Option<&Value>) -> String {
+pub(crate) fn error_message(status: u16, body: Option<&Value>) -> String {
     let gateway = body
         .and_then(|b| b["error"]["message"].as_str().or_else(|| b["error"].as_str()).or_else(|| b["detail"].as_str()))
         .map(|message| clean(message, 300))
@@ -101,7 +101,7 @@ pub(super) fn error_message(status: u16, body: Option<&Value>) -> String {
 }
 
 /// One JSON exchange with the gateway: the status and parsed body, or a short network error.
-async fn exchange(base: &str, key: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Option<Value>)> {
+pub(crate) async fn exchange(base: &str, key: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<(u16, Option<Value>)> {
     let client = client(base, timeout)?;
     let url = format!("{base}{path}");
     let builder = match body {

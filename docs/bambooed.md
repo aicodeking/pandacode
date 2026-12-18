@@ -31,9 +31,14 @@ https, or plain http only to `127.0.0.1`/`localhost`.
 
 ## Settings card
 
-`bambooed_status` returns `{connected, signingIn, usage?, usageError?}`. Only when connected does it
-fetch `GET <base>/v1/billing/usage` (plan, flagship words used of the monthly allowance, requests,
-credits). The card shows Connect (disconnected), Cancel (waiting) or Disconnect plus usage
+`bambooed_status` returns `{connected, signingIn, usage?, usageError?, pandadive?, pandadiveError?}`.
+Only when connected does it fetch `GET <base>/v1/billing/usage` (plan, flagship words used of the
+monthly allowance, requests, credits) and `GET <base>/v1/pandadive/quota` (PandaDive and Super Fast
+steps used of the month's allowance, metering, compute cap), both with the 15 s timeout. The card
+adds "PandaDive this month: 312 of 1,800 steps", "Super Fast this month" when Bambooed offers it,
+and a note once the allowance is spent ("Steps now cost $0.015 from credit ($X left)") or the
+monthly compute cap is reached. Each PandaDive step's `quota` is emitted as `pandadive-quota`, so the
+card follows a running dive without polling. The card shows Connect (disconnected), Cancel (waiting) or Disconnect plus usage
 (connected). Preview mock: `previewBambooed` in `src/preview.ts` (`?bambooed=connected` starts
 connected); spec `tests/settings/bambooed.spec.ts`.
 
@@ -74,6 +79,75 @@ message; others → "Bambooed request failed (HTTP n)." Timeouts: usage 15 s, wr
 the tool host allows 295 s and 348 s (`host_tools::tool_timeout`), under the 360 s Codex gives a
 PandaCode MCP tool, so a pandesign page that needs longer fails cleanly rather than hanging.
 
+## PandaDive
+
+PandaDive (`src-tauri/src/pandadive.rs`, `pandadive/{api,wire,turn}.rs`) is Bambooed's vision agent on
+the user's monthly PandaDive steps. It drives one Mac app by sight: each step takes a screenshot of the
+app's window, posts it to `POST <base>/v1/pandadive/step` and runs the reply's actions. It needs
+computer use on with screenshots allowed (docs/computer-use.md), Bambooed connected, and an
+attended turn on macOS.
+
+Two ways in, one loop:
+
+- `pandacode_pandadive_run {app, goal, window?, mode?: "standard"|"fast", maxSteps?}`: listed with
+  the computer tools (`computer::tools::attach_with`) only when they are offered and a key is saved,
+  so never for unattended, cloud or Plan-mode turns. It is a host-approval tool like `act` (Plan
+  mode refuses it) and declares the handoff's 300 s timeout. A call runs at most 25 steps and stops
+  starting new ones when less than 70 s are left of the 290 s call budget; it then returns
+  `status: "continue"`, and a call with the same app, goal and mode within 15 minutes resumes the
+  kept run (history, step count, prior screenshot, the app `open_app` moved to). A failed request
+  also keeps the run. The gateway request gets what is left of the budget after the snapshot (its
+  approval wait counts) less 15 s for the act, and is not started with under 20 s; a 429/503 is
+  retried once only when there is time. Stop and the switch are polled while it is out. Other statuses: `done`, `failed`, `answer` (text is the answer) and
+  `stuck` (step cap or loop). Results end with "N of M PandaDive steps used this month".
+- The Local harness lists `PandaDive (Bambooed)` (`pandadive`) and `PandaDive Super Fast (Bambooed)`
+  (`pandadive-fast`) while connected on macOS (`list_model_catalog`). A turn on one
+  (`providers::run_inner_with` → `pandadive::turn`) finds the app mentioned with `@` in the message
+  (the longest running app name from `pandacode_computer_app list`), calls the tool through the
+  turn's own host up to 8 times while it says `continue`, shows each step as a status line and the
+  calls as tool rows, and replies with the answer or summary and the quota. Stop ends it at once
+  (also while it looks up the app); steers are refused until it finishes; Plan mode refuses it.
+  Sending the message is the go-ahead, so Ask and Review modes do not add a harness approval; the
+  per-app approval still asks.
+
+Each step:
+
+1. `pandacode_computer_snapshot {app, mode: "screenshot", purpose: "PandaDive: <goal>"}` through
+   `computer::tools::Call::run`, the same entry the agent's own calls take: stop and turned-off
+   checks, the organization lock, the screenshot switch, per-app approval (View, then Act on the
+   first act), leases, policy walls (walled pages refuse the screenshot before it reaches Bambooed),
+   the lock refusal, Take over and the activity log all apply unchanged.
+2. The request: `goal`, `image_b64` (the window JPEG, at most 1280 px), the last 12 history lines
+   (16 kept, "N. thought → label"), `screen` (window points), `active_app`, `step`. Standard adds
+   `max_actions: 3`, `tools: true` (for the server's web search), `actions_v2: true`, a 384×288
+   `prior_image_b64` and the previous `tool_output`. Super Fast sends `mode: "fast"` and a per-run
+   `session_id` instead. A 429 or 503 is retried once after 2 s.
+3. The reply's batch becomes one `pandacode_computer_act` (`wire::plan`; 0..1 fractions × the
+   window's size in points from the snapshot header; the far edge is pulled one point in), with
+   `snapshot: false` and a 400 ms settle wait: `left/double/triple/right/middle_click` (with
+   modifiers) → `click`, `move` → `hover`, `drag` (with path) → `drag`, `type` (+`submit`) → `type`
+   (+`key return`), `key` → `key` (Command → cmd, Option → opt, Enter → return, Delete →
+   forwarddelete in Standard's v2 and Backspace in Super Fast's v1, F1–F12), `scroll` pixels → lines at 10 px a line (negative dy scrolls down),
+   `wait` → waits of at most 30 s. `open_app` → `pandacode_computer_app launch`, then that app is
+   the target; `open_url` types the URL into the address bar (⌘L) only when the target is a known
+   browser and the URL is https with a host and no spaces or control characters (checked here too,
+   since Bambooed does not check Super Fast replies). `answer` and `done` end the run. Local tool kinds (`shell`, `applescript`, file tools,
+   `web_fetch`) never run inside a dive: the next step gets `tool_output {ok: false, "Not available
+   in PandaCode"}`. `web_search` runs on Bambooed's side.
+4. One activity entry per step (`pandadive`, "PandaDive step N: <label>"; labels never carry typed
+   text) beside the act's own entries. The same batch three times adds a Note to the history, five
+   times a Warning, seven ends the run as `stuck` (waits never count).
+
+A denial or stop (`Denied…`, `Not done…`) ends the run with that error; a refusal, a failed
+action or an act cut short by the call's deadline goes back to the model in the history (the latter
+then pauses the run). Step caps per task: 75 for Standard, the plan's `max_steps_per_task` for Super
+Fast (100 until the first step reports it); `maxSteps` can only lower them.
+
+Errors: 429 with `code: "pandadive_limit_reached"` (the month's steps and prepaid credit are spent)
+ends the run with "PandaDive allowance used up: <Bambooed's message>"; other 429s are rate limits,
+retried once. Once the included steps run out Bambooed meters steps from prepaid credit ($0.015
+Standard, $0.008 Super Fast) before it refuses. The WebSocket stream is not used.
+
 ## App instructions
 
 While connected, `app_instructions()` adds one line (`bambooed::instruction`): with the design write
@@ -85,4 +159,7 @@ spare made before the change is not reused (its warm key includes the tools).
 ## Privacy
 
 No request reaches Bambooed before the user clicks Connect. Afterwards PandaCode sends only the usage
-fetch (when Settings → Providers is open) and the prompts or briefs of the tool calls agents make.
+and PandaDive quota fetches (when Settings → Providers is open), the prompts or briefs of the tool
+calls agents make, and, during a PandaDive run, the goal, a screenshot of the target app's window
+(plus a small copy of the previous one), the app's name and the step history. Screenshots of walled
+pages are refused before they are sent.

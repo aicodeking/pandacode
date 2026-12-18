@@ -329,10 +329,21 @@ function previewSignInDone(id: string): void {
 let previewBambooedConnected = new URLSearchParams(location.search).get('bambooed') === 'connected';
 let previewBambooedSignIn: number | undefined;
 const BAMBOOED_PREVIEW_DONE_MS = 1500;
+const PREVIEW_PANDADIVE_MODELS: ProviderModel[] = [
+  { id: 'pandadive', name: 'PandaDive (Bambooed)', description: 'Drives an @app by sight on your monthly PandaDive steps', reasoningEfforts: [], defaultReasoningEffort: null, contextWindow: null },
+  { id: 'pandadive-fast', name: 'PandaDive Super Fast (Bambooed)', description: 'Faster PandaDive on its own monthly allowance', reasoningEfforts: [], defaultReasoningEffort: null, contextWindow: null },
+];
+/** PandaDive's quota on the Bambooed card; `window.__pandadiveStep()` stands in for a step's live `pandadive-quota`. */
+let previewPandaDiveQuota = { plan: 'plus', metered: false, monthlyLimit: 1800, monthlyUsed: 312, monthlyRemaining: 1488, pricePerStepUsd: 0.015, creditsUsd: 4.5, gpuCapReached: false,
+  fast: { available: true, metered: false, monthlyLimit: 2500, monthlyUsed: 40, monthlyRemaining: 2460, maxStepsPerTask: 100, pricePerStepUsd: 0.008, gpuCapReached: false } };
+(window as unknown as { __pandadiveStep: () => void }).__pandadiveStep = () => {
+  previewPandaDiveQuota = { ...previewPandaDiveQuota, monthlyUsed: previewPandaDiveQuota.monthlyUsed + 1, monthlyRemaining: previewPandaDiveQuota.monthlyRemaining - 1 };
+  emit('pandadive-quota', previewPandaDiveQuota);
+};
 // An if chain, not a switch: specs patch the first command switch in this file to record calls.
 function previewBambooed(command: string): unknown {
   if (command === 'bambooed_status') return previewBambooedConnected
-    ? { connected: true, signingIn: false, usage: { plan: 'plus', month: '2026-12', requests: 42, flagshipWordsUsed: 12400, flagshipWordsMonthly: 150000, flagshipWordsRemaining: 137600, creditsUsd: 4.5 } }
+    ? { connected: true, signingIn: false, usage: { plan: 'plus', month: '2026-12', requests: 42, flagshipWordsUsed: 12400, flagshipWordsMonthly: 150000, flagshipWordsRemaining: 137600, creditsUsd: 4.5 }, pandadive: previewPandaDiveQuota }
     : { connected: false, signingIn: previewBambooedSignIn !== undefined };
   if (command === 'bambooed_sign_in_start') {
     if (previewBambooedSignIn !== undefined) throw new Error('A Bambooed sign-in is already running.');
@@ -386,7 +397,8 @@ function remoteCatalog(id: ProviderId): ProviderModel[] {
   return id === 'codex' ? ['gpt-5-codex', 'gpt-5'].map(model => fallbackModel('codex', model)) : [];
 }
 const catalogs: Record<ProviderId, ProviderModel[]> = {
-  get local() { return previewLocalProviderModels(); },
+  // PandaDive rides the Local harness while Bambooed is connected (src-tauri/src/pandadive/turn.rs).
+  get local() { return [...previewLocalProviderModels(), ...(previewBambooedConnected ? PREVIEW_PANDADIVE_MODELS : [])]; },
   // Recorded from `kilo acp` 7.3.41; efforts belong to its current model only.
   kilo: [
     { id: 'kilo/stealth/claude-sonnet-4.6', name: 'Kilo Gateway/Stealth: Claude Sonnet 4.6 (20% off)', description: '', reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'].map(id => ({ id, name: id, description: '' })), defaultReasoningEffort: 'none' },

@@ -4,8 +4,8 @@
 //! in the system browser and waits up to 10 minutes for Bambooed to send the browser back to
 //! `GET /bambooed/callback?state=..&key=..`. The key goes straight to `secret_store`; the webview
 //! only ever hears `bambooed-sign-in` {state, message?}. Nothing talks to Bambooed before the user
-//! clicks Connect: afterwards only the usage fetch in `bambooed_status` and the agent tools in
-//! [`api`] do. `BAMBOOED_BASE_URL` overrides the origin for tests and self-hosting.
+//! clicks Connect: afterwards only the usage and PandaDive quota fetches in `bambooed_status`, the
+//! agent tools in [`api`] and PandaDive runs (`crate::pandadive`) do. `BAMBOOED_BASE_URL` overrides the origin for tests and self-hosting.
 use crate::Result;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -19,7 +19,7 @@ mod api;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use api::{design_catalog, design_summary, host_timeout, with_write, DesignRequest, DESIGN_TOOL};
+pub(crate) use api::{clean, error_message, exchange, design_catalog, design_summary, host_timeout, with_write, DesignRequest, DESIGN_TOOL};
 
 const SERVICE: &str = "app.pandacode.bambooed";
 const ACCOUNT: &str = "api-key";
@@ -265,6 +265,11 @@ pub struct Status {
     usage: Option<api::Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage_error: Option<String>,
+    /// PandaDive steps used of the monthly allowance (`GET /v1/pandadive/quota`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pandadive: Option<crate::pandadive::Quota>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pandadive_error: Option<String>,
 }
 
 /// Connection state, plus plan and usage from `GET /v1/billing/usage` only when connected.
@@ -274,9 +279,15 @@ pub async fn bambooed_status() -> Result<Status> {
     let Some(key) = crate::blocking(|| Ok(key())).await? else {
         return Ok(Status { signing_in, ..Status::default() });
     };
-    let (usage, usage_error) = match api::usage(&base_url()?, &key).await {
+    let base = base_url()?;
+    let (usage, quota) = tokio::join!(api::usage(&base, &key), crate::pandadive::quota(&base, &key));
+    let (usage, usage_error) = match usage {
         Ok(usage) => (Some(usage), None),
         Err(error) => (None, Some(error)),
     };
-    Ok(Status { connected: true, signing_in, usage, usage_error })
+    let (pandadive, pandadive_error) = match quota {
+        Ok(quota) => (Some(quota), None),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(Status { connected: true, signing_in, usage, usage_error, pandadive, pandadive_error })
 }

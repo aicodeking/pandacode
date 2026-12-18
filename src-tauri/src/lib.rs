@@ -59,6 +59,7 @@ mod github_hub;
 mod project_icon;
 mod simulator;
 mod computer;
+mod pandadive;
 mod vm;
 mod secret_store;
 mod voice;

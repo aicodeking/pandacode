@@ -2114,8 +2114,13 @@ pub(crate) async fn list_model_catalog(
     local: Option<&crate::local_models::LocalModelsState>,
 ) -> Result<Vec<ModelInfo>, String> {
     if provider == "local" {
-        return local.map(crate::local_models::list_discovered_provider_models)
-            .ok_or_else(|| "Local Models are unavailable.".into());
+        // PandaDive rides the Local harness while Bambooed is connected (docs/bambooed.md).
+        let dive = crate::blocking(|| Ok(crate::pandadive::models())).await?;
+        return match local.map(crate::local_models::list_discovered_provider_models) {
+            Some(models) => Ok(models.into_iter().chain(dive).collect()),
+            None if !dive.is_empty() => Ok(dive),
+            None => Err("Local Models are unavailable.".into()),
+        };
     }
     let index = model_discovery_index(provider).ok_or("Unknown provider")?;
     let semaphore = &model_discovery_semaphores()[index];
@@ -5610,6 +5615,10 @@ async fn run_inner_with(
         announce();
     }
     check_launch_target(&config, crate::cloud_agents::transport::is_cloud)?;
+    if config.provider == "local" && crate::pandadive::is_model(&config.model) {
+        reached_harness();
+        return crate::pandadive::turn(config, sink, input, host).await;
+    }
     if config.provider == "local" {
         let LocalRun { state, store, turn_message_id } = local.ok_or("Local Models are unavailable.")?;
         let session_id = config.session_id.clone();

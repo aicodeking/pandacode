@@ -26,7 +26,7 @@ const NO_SCREENSHOTS: &str = "Screenshots are turned off in Settings â†’ Tools â
 /// 300 s without data.
 pub(super) fn tool_timeout(name: &str) -> Duration {
     match name {
-        "pandacode_computer_handoff" => Duration::from_secs(300),
+        "pandacode_computer_handoff" | crate::pandadive::TOOL => Duration::from_secs(300),
         "pandacode_computer_snapshot" | "pandacode_computer_act" | "pandacode_computer_app" => Duration::from_secs(150),
         _ => Duration::from_secs(60),
     }
@@ -161,7 +161,9 @@ fn ax_names(name: &str, mut args: Value) -> Value {
 pub fn with_computer(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, stopped: Arc<AtomicBool>, unattended_turn: bool) -> Option<ToolHost> {
     let enabled = offered(super::switches().enabled, unattended_turn, || unattended(&app, &session_id));
     let generation = super::stop_generation();
-    attach(base, enabled, move |base| handler(base, app, session_id, stopped, generation))
+    // PandaDive is offered only with the computer tools, and only while Bambooed is connected.
+    let dive = enabled && crate::bambooed::connected();
+    attach_with(base, enabled, dive, move |base| handler(base, app, session_id, stopped, generation))
 }
 
 /// Attaches computer tools to a run's host (never a cloud agent's: its checkout is on another
@@ -179,17 +181,18 @@ pub(crate) fn attach_run(host: Option<ToolHost>, app: tauri::AppHandle, session_
 /// turn's catalog has no computer tools, so its warm key never matches such a spare. Adoption
 /// rebinds the run's own host; until then the spare's computer calls are refused.
 pub(crate) fn prewarm_catalog(base: Option<ToolHost>, app: &tauri::AppHandle, session_id: &str, cloud: bool) -> Option<ToolHost> {
-    spare_catalog(base, !cloud && offered(super::switches().enabled, false, || unattended(app, session_id)))
+    let enabled = !cloud && offered(super::switches().enabled, false, || unattended(app, session_id));
+    spare_catalog(base, enabled, enabled && crate::bambooed::connected())
 }
 
-fn spare_catalog(base: Option<ToolHost>, enabled: bool) -> Option<ToolHost> {
-    attach(base, enabled, |_| Arc::new(|_, _| Box::pin(async { Err("Computer tools start with the turn.".to_string()) })))
+fn spare_catalog(base: Option<ToolHost>, enabled: bool, dive: bool) -> Option<ToolHost> {
+    attach_with(base, enabled, dive, |_| Arc::new(|_, _| Box::pin(async { Err("Computer tools start with the turn.".to_string()) })))
 }
 
 /// The tool lists of a prewarmed spare and of a turn, `attended` or not, with computer use on.
 #[cfg(test)]
 pub(crate) fn spare_and_turn_tools(base: ToolHost, attended: bool) -> (Vec<Value>, Vec<Value>) {
-    let spare = spare_catalog(Some(base.clone()), true).unwrap().tools;
+    let spare = spare_catalog(Some(base.clone()), true, false).unwrap().tools;
     // Attended and on is `offered`'s macOS answer (`unattended_turns_get_no_computer_tools`);
     // unattended asks the real gate, which refuses on every platform.
     let enabled = attended || offered(true, true, || false);
@@ -265,11 +268,21 @@ fn with_timeout(mut tool: Value) -> Value {
     tool
 }
 
+#[cfg(test)]
 fn attach(base: Option<ToolHost>, enabled: bool, handler: impl FnOnce(Option<ToolHost>) -> ToolHandler) -> Option<ToolHost> {
+    attach_with(base, enabled, false, handler)
+}
+
+/// [`attach`], plus `pandacode_pandadive_run` when `dive` (Bambooed connected).
+fn attach_with(base: Option<ToolHost>, enabled: bool, dive: bool, handler: impl FnOnce(Option<ToolHost>) -> ToolHandler) -> Option<ToolHost> {
     if !enabled {
         return base;
     }
-    let own = crate::design::listed(catalog()).into_iter().map(with_timeout);
+    let mut own = catalog();
+    if dive {
+        own.push(crate::pandadive::spec());
+    }
+    let own = crate::design::listed(own).into_iter().map(with_timeout);
     let mut tools = base.as_ref().map_or_else(Vec::new, |host| host.tools.clone());
     let mut approval_tools = base.as_ref().map_or_else(Default::default, |host| host.approval_tools.clone());
     for tool in own {
@@ -291,43 +304,74 @@ fn handler(base: Option<ToolHost>, app: tauri::AppHandle, session_id: String, st
         Box::pin(async move {
             // Read on the first poll, inside the host's `arrived` scope.
             let arrived = arrival();
+            if name == crate::pandadive::TOOL {
+                let call = Call { app, session: session_id, stopped, generation, arrived };
+                return crate::pandadive::run_tool(&call, args).await;
+            }
             if !name.starts_with(PREFIX) {
                 return match base {
                     Some(base) => (base.handler)(name, args).await,
                     None => Err("Unknown PandaCode tool.".into()),
                 };
             }
-            if stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(Failure::not_done(TASK_STOPPED).message);
-            }
-            latched(generation, super::stop_generation())?;
-            // A host made before the organization's lock came on (the lock also keeps
-            // `settings().enabled` false, so new hosts get no tools).
-            if super::managed::locked() {
-                return Err(Failure::refused(super::managed::LOCKED).message);
-            }
-            let settings = super::settings();
-            if !settings.enabled {
-                return Err(Failure::not_done(TURNED_OFF).message);
-            }
-            let args = ax_names(&name, args);
-            let refused = validate(&name, &args).map_err(|e| (e, super::activity::Outcome::Failed)).and_then(|()| screenshot_refused(&name, &args, settings.allow_screenshots).map_err(|e| (e, super::activity::Outcome::Denied)));
-            if let Err((error, outcome)) = refused {
-                // A refused or invalid action is listed in the activity; a snapshot only read.
-                // Bad arguments are a plain failure, never a refusal: no outcome prefix.
-                let tool = match name.as_str() {
-                    "pandacode_computer_act" => Some("act"),
-                    "pandacode_computer_app" => Some("app"),
-                    _ => None,
-                };
-                if let Some(tool) = tool {
-                    super::activity::record_as(&app, &session_id, tool, args["app"].as_str().unwrap_or_default(), &error, outcome);
-                }
-                return Err(error);
-            }
-            dispatch(app, session_id, stopped, generation, arrived, name, args).await
+            Call { app, session: session_id, stopped, generation, arrived }.run(name, args).await
         })
     })
+}
+
+/// One turn's context for computer calls: its host's app, task, stop flag, stop generation,
+/// and when the call being handled arrived. A PandaDive run makes its snapshots and acts
+/// through [`Call::run`], so they get every check an agent's own calls get.
+#[derive(Clone)]
+pub(crate) struct Call {
+    pub app: tauri::AppHandle,
+    pub session: String,
+    pub stopped: Arc<AtomicBool>,
+    pub generation: u64,
+    pub arrived: std::time::Instant,
+}
+
+impl Call {
+    /// Whether this call must not go on (task stopped, stop hotkey, organization lock,
+    /// switch off): the refusal an agent's own call would get.
+    pub(crate) fn refused(&self) -> Result<super::Settings, String> {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Failure::not_done(TASK_STOPPED).message);
+        }
+        latched(self.generation, super::stop_generation())?;
+        // A host made before the organization's lock came on (the lock also keeps
+        // `settings().enabled` false, so new hosts get no tools).
+        if super::managed::locked() {
+            return Err(Failure::refused(super::managed::LOCKED).message);
+        }
+        let settings = super::settings();
+        if !settings.enabled {
+            return Err(Failure::not_done(TURNED_OFF).message);
+        }
+        Ok(settings)
+    }
+
+    /// A computer tool call (`pandacode_computer_*`) with all of its checks.
+    pub(crate) async fn run(&self, name: String, args: Value) -> Result<Value, String> {
+        let settings = self.refused()?;
+        let (app, session_id) = (&self.app, &self.session);
+        let args = ax_names(&name, args);
+        let refused = validate(&name, &args).map_err(|e| (e, super::activity::Outcome::Failed)).and_then(|()| screenshot_refused(&name, &args, settings.allow_screenshots).map_err(|e| (e, super::activity::Outcome::Denied)));
+        if let Err((error, outcome)) = refused {
+            // A refused or invalid action is listed in the activity; a snapshot only read.
+            // Bad arguments are a plain failure, never a refusal: no outcome prefix.
+            let tool = match name.as_str() {
+                "pandacode_computer_act" => Some("act"),
+                "pandacode_computer_app" => Some("app"),
+                _ => None,
+            };
+            if let Some(tool) = tool {
+                super::activity::record_as(app, session_id, tool, args["app"].as_str().unwrap_or_default(), &error, outcome);
+            }
+            return Err(error);
+        }
+        dispatch(app.clone(), session_id.clone(), self.stopped.clone(), self.generation, self.arrived, name, args).await
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -506,6 +550,23 @@ mod tests {
         // wording; drag paths, scroll/drag modifiers and modifier holds raised the cap to
         // 2600 B, leaving room for a `purpose` param.
         assert!(bytes <= 2600, "computer catalog is {bytes} B");
+    }
+
+    /// PandaDive is listed only with the computer tools and Bambooed connected (`dive`); it acts,
+    /// so it needs the harness's approval and Plan mode refuses it, and it gets the handoff's 300 s.
+    #[test]
+    fn pandadive_rides_the_computer_tools_only_when_connected() {
+        let handler = |_| -> ToolHandler { Arc::new(|_, _| Box::pin(async { Ok(json!("computer")) })) };
+        let off = attach_with(Some(base()), true, false, handler).unwrap();
+        assert!(!off.tools.iter().any(|t| t["name"] == crate::pandadive::TOOL));
+        assert!(attach_with(Some(base()), false, true, |_| panic!("no handler when off")).unwrap().tools.iter().all(|t| t["name"] != crate::pandadive::TOOL));
+        let on = attach_with(Some(base()), true, true, handler).unwrap();
+        let tool = on.tools.iter().find(|t| t["name"] == crate::pandadive::TOOL).expect("listed");
+        assert!(on.approval_tools.contains(crate::pandadive::TOOL) && !READ_ONLY.contains(&crate::pandadive::TOOL));
+        assert_eq!(crate::agent_tools::tool_timeout(tool), Duration::from_secs(300));
+        assert!(Duration::from_secs(300) > CALL_BUDGET, "the run stops inside the call budget");
+        let bytes = wire(std::slice::from_ref(tool));
+        assert!(bytes < 900, "{bytes} B");
     }
 
     #[test]

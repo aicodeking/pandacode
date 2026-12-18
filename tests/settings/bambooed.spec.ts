@@ -58,3 +58,33 @@ test('A connected Bambooed account opens straight to its usage', async ({ page }
   await expect(card).toContainText('Requests this month');
   await expect(card.getByRole('button', { name: 'Disconnect', exact: true })).toBeVisible();
 });
+
+test('The Bambooed card shows PandaDive steps and follows each step live', async ({ page }) => {
+  const { card, errors } = await openProviders(page, '?bambooed=connected');
+  await expect(card).toHaveAttribute('data-bambooed-state', 'connected');
+  const dive = card.locator('.ds-row', { hasText: 'PandaDive this month' });
+  await expect(dive).toContainText('312 of 1,800 steps');
+  await expect(card.locator('.ds-row', { hasText: 'Super Fast this month' })).toContainText('40 of 2,500 steps');
+  await page.evaluate(() => (window as unknown as { __pandadiveStep: () => void }).__pandadiveStep());
+  await expect(dive).toContainText('313 of 1,800 steps');
+  expect(errors).toEqual([]);
+});
+
+test('PandaDive is offered under Local Models only while Bambooed is connected', async ({ page }) => {
+  const picker = page.getByRole('dialog', { name: 'Harness and model', exact: true });
+  const open = async () => {
+    await page.locator('#model-picker-trigger').click();
+    await picker.getByRole('tab', { name: /^Local Models/ }).click();
+  };
+  await page.goto('/');
+  await open();
+  await expect(picker.getByRole('option', { name: /PandaDive/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  await page.goto('/?bambooed=connected');
+  await open();
+  await expect(picker.getByRole('option', { name: /PandaDive Super Fast \(Bambooed\)/ })).toBeVisible();
+  await picker.getByRole('option', { name: /^Local Models · PandaDive \(Bambooed\)/ }).click();
+  await expect(picker).toBeHidden();
+  await expect(page.locator('#model-picker-trigger')).toHaveAccessibleName(/PandaDive \(Bambooed\)/);
+});
