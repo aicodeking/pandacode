@@ -8,6 +8,7 @@ export const nativeDesktop = '__TAURI_INTERNALS__' in window;
 export const webMode = !nativeDesktop && typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="pandacode-web"]'));
 /** The Vite browser preview with sample data (neither desktop nor web server). */
 export const preview = !nativeDesktop && !webMode;
+
 /** One import, shared by every caller until it settles: boot fires dozens of IPC calls at once, and a dynamic
  * `import()` per call makes WebKit fetch the module again for each one that starts before the first resolves. A failed
  * import is forgotten, so the next call tries again instead of failing for the rest of the launch. */
@@ -29,6 +30,46 @@ export async function call<T>(command: string, args: Record<string, unknown> = {
   }
   return (await coreImport()).invoke<T>(command, args);
 }
+
+export interface LoomInterference {
+  path: string;
+  sessionId: string;
+  intent: 'pendingWrite' | 'landedEdit';
+}
+export interface LoomTelemetry {
+  observedSessions: number;
+  foldedText: number;
+  foldedTools: number;
+  writePaths: number;
+  compiledSegments: number;
+}
+export function loomSetObservedSessions(visible: readonly string[], inspector: string | null = null): Promise<void> {
+  return call('loom_set_observed_sessions', { visible, inspector });
+}
+export function getToolOutput(sessionId: string, messageId: number): Promise<string | null> {
+  return call('get_tool_output', { sessionId, messageId });
+}
+/** Native raw IPC uses ArrayBuffer, JSON transports use byte arrays, and the
+ * preview encoder already returns the exact view consumed by decodeRenderSegment. */
+export async function loomCompileSegment(markdown: string): Promise<Uint8Array> {
+  const data = await call<Uint8Array | ArrayBuffer | number[]>('loom_compile_segment', { markdown });
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer || Array.isArray(data)) return new Uint8Array(data);
+  throw new TypeError('Invalid Loom segment response');
+}
+export function loomInterferenceReport(): Promise<LoomInterference[]> {
+  return call('loom_interference_report');
+}
+export function loomSealSessionCold(sessionId: string): Promise<void> {
+  return call('loom_seal_session_cold', { sessionId });
+}
+export function loomSearchCold(query: string, limit?: number): Promise<string[]> {
+  return call('loom_search_cold', { query, limit });
+}
+export function loomTelemetry(): Promise<LoomTelemetry> {
+  return call('loom_telemetry');
+}
+
 export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
 export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;
 export async function subscribe(name: 'local-monitor-changed', callback: (event: LocalMonitorSnapshot) => void): Promise<() => void>;

@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 use tauri::{Manager, State};
@@ -183,18 +184,14 @@ pub(crate) async fn cache_alignment(
     } else {
         (None, None)
     };
-    let handle = app.clone();
-    let providers = tauri::async_runtime::spawn_blocking(move || {
-        let local = handle.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
-        crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref))
+    let (providers, usage_cache) = tauri::async_runtime::spawn_blocking(move || {
+        let local = app.try_state::<std::sync::Arc<crate::local_models::LocalModelsState>>();
+        let providers = crate::providers::discover(local.as_deref().map(std::sync::Arc::as_ref));
+        let cache = app.path().app_data_dir().ok().and_then(|dir| read_usage_cache_dir(&dir));
+        (providers, cache)
     })
-        .await
-        .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
-    let usage_cache = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .and_then(|directory| read_usage_cache(&directory.join("usage-ledger-cache.json")));
+    .await
+    .map_err(|_| "Could not inspect installed harnesses.".to_string())?;
 
     let harnesses = providers
         .into_iter()
@@ -718,12 +715,71 @@ fn instruction_delivery(provider: &str) -> (&'static str, &'static str) {
     }
 }
 
+const USAGE_FILES_SQL: &str =
+    "SELECT CASE WHEN octet_length(path)<=?1 THEN path END,
+            CASE WHEN octet_length(records_z)<=?1 THEN records_z END FROM ledger_files";
+
+fn read_usage_cache_dir(dir: &Path) -> Option<Value> {
+    read_sqlite_usage_cache(dir, MAX_USAGE_CACHE_BYTES)
+}
+
+fn read_sqlite_usage_cache(dir: &Path, mut remaining: u64) -> Option<Value> {
+    // Read one committed generation without opening the ledger writer or importing logs.
+    let path = dir.join("usage-ledger-cache.sqlite3");
+    let legacy = || read_usage_cache(&dir.join("usage-ledger-cache.json"));
+    if !path.try_exists().ok()? {
+        return legacy();
+    }
+    let mut db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
+    let tx = db.transaction().ok()?;
+    let Ok(mut version) = tx.prepare("SELECT value='1' FROM ledger_meta WHERE key='cache_version'") else {
+        return legacy();
+    };
+    use rusqlite::OptionalExtension;
+    if version.query_row([], |row| row.get::<_, bool>(0)).optional().ok()? != Some(true) {
+        return legacy();
+    }
+    let Ok(mut query) = tx.prepare(USAGE_FILES_SQL) else {
+        return legacy();
+    };
+    // A committed v1 cache is authoritative even if a row is damaged or over budget.
+    let mut rows = query.query([i64::try_from(remaining).ok()?]).ok()?;
+    let mut files = serde_json::Map::new();
+    let mut bytes = Vec::new();
+    while let Some(row) = rows.next().ok()? {
+        let path = row.get_ref(0).ok()?.as_str().ok()?;
+        let blob = row.get_ref(1).ok()?.as_blob().ok()?;
+        // Share one decompression budget across all files. Read one extra byte to
+        // reject oversized entries even if their prefix happens to be valid JSON.
+        remaining = remaining.checked_sub(path.len() as u64)?;
+        bytes.clear();
+        flate2::bufread::DeflateDecoder::new(blob)
+            .take(remaining + 1)
+            .read_to_end(&mut bytes).ok()?;
+        remaining = remaining.checked_sub(bytes.len() as u64)?;
+        let entry: Value = serde_json::from_slice(&bytes).ok()?;
+        entry.get("records")?.as_array()?;
+        files.insert(path.to_owned(), entry);
+    }
+    Some(Value::Object(serde_json::Map::from_iter([
+        ("version".into(), Value::from(1)),
+        ("files".into(), Value::Object(files)),
+    ])))
+}
+
 fn read_usage_cache(path: &Path) -> Option<Value> {
-    let metadata = fs::metadata(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_USAGE_CACHE_BYTES {
         return None;
     }
-    let cache: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_USAGE_CACHE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_USAGE_CACHE_BYTES {
+        return None;
+    }
+    let cache: Value = serde_json::from_slice(&bytes).ok()?;
     (cache["version"].as_u64() == Some(1)).then_some(cache)
 }
 
@@ -875,6 +931,51 @@ env = { API_KEY = "secret" }
             .contains("private prompt"));
         fs::remove_dir_all(home).unwrap();
         fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn usage_cache_prefers_sqlite_and_falls_back_to_json() {
+        use std::io::Write;
+        let dir = fixture_home("ledger");
+        let path = dir.join("usage-ledger-cache.sqlite3");
+        let entry = |read| json!({"agent":"claude","records":[{"cache_read":read,"cache_write":3,"cache_write_1h":4}]});
+        fs::write(dir.join("usage-ledger-cache.json"),
+            json!({"version":1,"files":{"one":entry(5)}}).to_string()).unwrap();
+        let tokens = || cache_tokens(&read_usage_cache_dir(&dir).unwrap(), "claude", Some("one")).unwrap();
+        assert_eq!(tokens().read, 5);
+        assert!(!path.exists());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO ledger_meta VALUES('cache_version','1');
+            CREATE TABLE ledger_files(path TEXT PRIMARY KEY, records_z BLOB);").unwrap();
+        let raw = entry(42).to_string();
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let blob = encoder.finish().unwrap();
+        db.execute("INSERT INTO ledger_files VALUES('one',?1),('two',?1)", [&blob]).unwrap();
+        let observed = tokens();
+        assert_eq!((observed.read, observed.created), (42, 7));
+        let budget = 2 * (raw.len() as u64 + 3);
+        assert!(read_sqlite_usage_cache(&dir, budget).is_some());
+        assert!(read_sqlite_usage_cache(&dir, budget - 1).is_none());
+        db.execute("UPDATE ledger_meta SET value='2'", []).unwrap();
+        assert_eq!(tokens().read, 5);
+        db.execute_batch("UPDATE ledger_meta SET value='1'; UPDATE ledger_files SET records_z=x'ff' WHERE path='two'").unwrap();
+        assert!(read_usage_cache_dir(&dir).is_none());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sqlite_usage_guards_text_bytes_before_fetching_either_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE ledger_files(path TEXT, records_z BLOB)").unwrap();
+        db.execute("INSERT INTO ledger_files VALUES(?1, ?1)", ["a\0界"]).unwrap();
+        let guarded = |limit: i64| db.query_row(USAGE_FILES_SQL, [limit], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+        }).unwrap();
+        assert_eq!(guarded(4), (None, None));
+        assert_eq!(guarded(5), (Some("a\0界".into()), Some("a\0界".into())));
     }
 
     #[test]

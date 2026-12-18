@@ -790,3 +790,254 @@ fn db_bench_migration() {
     assert!(!root.exists(), "temp dir must be removed");
     println!("\nstorage_bench migration total {:.1} s", started.elapsed().as_secs_f64());
 }
+
+// Deliberately separate from Table::print and its archived "storage_bench" JSON stream.
+use crate::loom::{cold_strata, ir, observation, render_ir, witness};
+
+fn loom_median_ms<T>(n: usize, mut run: impl FnMut() -> T) -> f64 {
+    let samples: Vec<_> = (0..n).map(|_| {
+        let (_, elapsed) = time(|| std::hint::black_box(run()));
+        elapsed.as_secs_f64() * 1000.0
+    }).collect();
+    stats(&samples).1
+}
+
+fn loom_scheduler(store: &Store) -> serde_json::Value {
+    let (teams, largest, workers): (i64, i64, i64) = store.db.query_row(
+        "SELECT count(*), max(length(CAST(content AS BLOB))), max(json_array_length(content,'$.workers')) FROM architect_teams",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    ).unwrap();
+    assert_eq!((teams, workers), (320, 1320));
+    assert!(largest >= 8 * 1024 * 1024);
+    // Use the paired scheduler queries already exposed to storage benchmarks. Disabling
+    // trackers on this handle forces the full JSON fallback without changing the data.
+    let read = || crate::architect::bench_scheduler_candidates_prod(store).unwrap();
+    assert!(store.team_meta_usable());
+    let expected = read();
+    assert_eq!(expected.len(), 2);
+    assert!(store.team_meta_usable(), "indexed scheduler fell back to a scan");
+    let indexed = loom_median_ms(5, read);
+    store.disable_team_trackers();
+    assert_eq!(expected, read());
+    let scan = loom_median_ms(5, read);
+    println!("| Scheduler, {teams} teams ({workers} workers, {largest} B max) | {scan:.3} ms scan | {indexed:.3} ms indexed |");
+    json!({"teams":teams, "max_workers":workers, "max_team_bytes":largest, "candidates":expected.len(),
+           "scan_p50_ms":scan, "indexed_p50_ms":indexed})
+}
+
+fn loom_ledger(root: &TempRoot) -> serde_json::Value {
+    use rusqlite::Connection;
+    let path = root.0.join("usage-ledger-cache.sqlite3");
+    let legacy = path.with_extension("json");
+    let mut files = fixture::ledger_files();
+    let open = || {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS ledger_files(path TEXT PRIMARY KEY, modified INTEGER NOT NULL,
+                length INTEGER NOT NULL, offset INTEGER NOT NULL, records_z BLOB NOT NULL);").unwrap();
+        db
+    };
+    let upsert = |db: &Connection, name: &str, entry: &fixture::LedgerEntry| {
+        db.prepare_cached("INSERT INTO ledger_files VALUES(?1,?2,65536,65536,?3)
+            ON CONFLICT(path) DO UPDATE SET modified=excluded.modified, length=excluded.length,
+            offset=excluded.offset, records_z=excluded.records_z").unwrap()
+            .execute(params![name, entry.modified, entry.deflate()]).unwrap();
+    };
+    let rewrite = |files: &std::collections::BTreeMap<String, fixture::LedgerEntry>| {
+        #[derive(serde::Serialize)]
+        struct Cache<'a> { version: u32, files: &'a std::collections::BTreeMap<String, fixture::LedgerEntry> }
+        std::fs::write(&legacy, serde_json::to_vec(&Cache { version: 1, files }).unwrap()).unwrap();
+    };
+    {
+        let mut db = open();
+        let tx = db.transaction().unwrap();
+        for (name, entry) in &files {
+            upsert(&tx, name, entry);
+        }
+        tx.commit().unwrap();
+        rewrite(&files);
+    }
+    let name = "session-0000.jsonl";
+    let mut full = Vec::new();
+    let mut single = Vec::new();
+    for _ in 0..3 {
+        let entry = files.get_mut(name).unwrap();
+        entry.modified += 1;
+        let (_, elapsed) = time(|| {
+            let mut db = open();
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            upsert(&tx, name, entry);
+            tx.commit().unwrap();
+        });
+        single.push(elapsed.as_secs_f64() * 1000.0);
+        full.push(time(|| rewrite(&files)).1.as_secs_f64() * 1000.0);
+    }
+    let count = files.len();
+    let db = open();
+    assert_eq!(db.query_row("SELECT count(*) FROM ledger_files", [], |r| r.get::<_, i64>(0)).unwrap(), count as i64);
+    let saved: Vec<u8> = db.query_row("SELECT records_z FROM ledger_files WHERE path=?1", [name], |r| r.get(0)).unwrap();
+    assert_eq!(saved, files[name].deflate());
+    let bytes = std::fs::metadata(legacy).unwrap().len();
+    let (full, single) = (stats(&full).1, stats(&single).1);
+    println!("| Ledger save model, {count} files | {full:.3} ms JSON ({bytes} B) | {single:.3} ms SQLite (1 file) |");
+    json!({"files":count, "json_bytes":bytes, "rewrite_p50_ms":full, "sqlite_one_file_p50_ms":single})
+}
+
+fn loom_streams(streams: &[String]) -> serde_json::Value {
+    let mut engine = observation::ObservationEngine::default();
+    let worlds: Vec<_> = streams.iter().cloned().map(ir::WorldId).collect();
+    engine.observe(ir::Observe {
+        world: worlds[0].clone(), consumer: ir::ConsumerId::Ui("thread".into()),
+        interest: ir::Interest::All, deadline: ir::Deadline(1), authority: ir::Authority::Authoritative,
+    });
+    let mut delivered = 0;
+    // The host serializes puts. Round-robin keeps all twenty streams live with
+    // deterministic interleaving, without measuring OS thread scheduling.
+    let ticks = 500;
+    for tick in 1..=ticks {
+        for world in &worlds {
+            let consumers = engine.put(ir::Put {
+                world: world.clone(), key: "reply".into(), revision: ir::Revision(ir::Epoch(1), tick),
+                delta: ir::Delta::Append("next token ".into()),
+            }).unwrap();
+            delivered += consumers.len();
+        }
+    }
+    let sent = ticks as usize * worlds.len();
+    assert_eq!((sent, delivered), (10000, 500));
+    for world in &worlds {
+        let window = engine.window(world, 1, usize::MAX);
+        assert_eq!(window.rows[0].delta, ir::Delta::Replace("next token ".repeat(ticks as usize)));
+    }
+    let reduction = 100 * (sent - delivered) / sent;
+    println!("| Observation, 1 visible + 19 hidden | {sent} deltas | {delivered} delivered ({reduction}% fewer) |");
+    json!({"workers":worlds.len(), "visible":1, "sent":sent, "delivered":delivered, "reduction_pct":reduction})
+}
+
+fn loom_render(markdown: &str) -> serde_json::Value {
+    let compile = || render_ir::compile(markdown).unwrap();
+    let wire = compile();
+    assert!(wire.starts_with(b"LMRS\x01\0\0\0"));
+    let decode = || render_ir::decode(&wire).unwrap();
+    assert_eq!(decode().encode().unwrap(), wire);
+    let rate = |bytes: usize, ms: f64| bytes as f64 * 1000.0 / (1048576.0 * ms);
+    let compile_rate = rate(markdown.len(), loom_median_ms(11, compile));
+    let decode_rate = rate(wire.len(), loom_median_ms(11, decode));
+    println!("| LMRS v1, input MiB/s | {compile_rate:.2} compile | {decode_rate:.2} decode |");
+    json!({"markdown_bytes":markdown.len(), "wire_bytes":wire.len(), "compile_mib_s":compile_rate, "decode_mib_s":decode_rate})
+}
+
+fn loom_cold(root: &TempRoot, store: &Store, history: &[String]) -> serde_json::Value {
+    use cold_strata::{ColdStrata, Summary};
+    let mut cold = ColdStrata::open(&root.0).unwrap();
+    let mut query = store.db.prepare("SELECT role,content FROM messages WHERE session_id=?1 ORDER BY id").unwrap();
+    let mut raw = 0;
+    let mut tools = 0;
+    for sid in history {
+        let messages = query.query_map([sid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let payload = serde_json::to_vec(&messages).unwrap();
+        raw += payload.len();
+        let summaries: Vec<_> = messages.iter().map(|(role, text)| match role.as_str() {
+            "user" => Summary::User(text),
+            "assistant" => Summary::Assistant(text),
+            "tool" => { tools += 1; Summary::ToolOutput(text) }
+            _ => panic!("unexpected role {role}"),
+        }).collect();
+        let fence = ir::Fence {
+            world: ir::WorldId(sid.clone()), frontier: ir::Revision(ir::Epoch(1), messages.len() as u64),
+            required_observations: vec![], kind: ir::FenceKind::Seal,
+        };
+        cold.seal(&fence, &payload, &summaries).unwrap();
+        assert_eq!(cold.load(sid).unwrap(), payload);
+    }
+    let db = rusqlite::Connection::open(root.0.join("kingcode-cold.sqlite3")).unwrap();
+    let compressed: i64 = db.query_row("SELECT sum(length(payload)) FROM cold_segments", [], |r| r.get(0)).unwrap();
+    assert!(compressed > 0 && compressed < raw as i64);
+    let ratio = raw as f64 / compressed as f64;
+    let search = || cold.search("deploy pipe", 10).unwrap();
+    let hits = search();
+    assert_eq!(hits.len(), 10);
+    assert!(hits.iter().all(|sid| history.contains(sid)));
+    assert!(cold.search("tool_activity", 1).unwrap().is_empty());
+    let ms = loom_median_ms(31, search);
+    let sessions = history.len();
+    println!("| Cold Strata, {sessions} sessions / {tools} tools | {raw} B raw | {compressed} B slabs ({ratio:.2}x) |");
+    println!("| Contentless FTS5, BM25 | top 10 | {ms:.3} ms |");
+    json!({"sessions":sessions, "tools":tools, "raw_bytes":raw, "slab_bytes":compressed, "ratio":ratio, "bm25_top10_p50_ms":ms})
+}
+
+fn loom_witnesses() -> serde_json::Value {
+    use witness::{DependencyWitness, Snapshot, WitnessStore};
+    // Three candidate paths, each absent or at version 1 or 2. Ground truth depends
+    // on both path precedence and contents, independently of witness evaluation.
+    let paths = ["a.ts", "a.js", "a/index.ts"];
+    let worlds: Vec<_> = (0..27).map(|mut n| {
+        let mut snapshot = Snapshot::default();
+        let mut truth = None;
+        for path in paths {
+            let version = n % 3;
+            n /= 3;
+            if version == 0 {
+                snapshot.absent(path);
+            } else {
+                snapshot.file(path, vec![version]);
+                truth.get_or_insert((path, version));
+            }
+        }
+        (snapshot, truth)
+    }).collect();
+    let (mut pairs, mut positive_errors, mut errors, mut hits) = (0, 0, 0, 0);
+    for (i, (source, expected)) in worlds.iter().enumerate() {
+        let mut task = ir::Derive {
+            world: ir::WorldId(i.to_string()), query: "resolve".into(), dependencies: vec![],
+            evaluator: "resolver-v1".into(), effect: ir::EffectClass::ClosedVfs,
+        };
+        let mut cache = WitnessStore::default();
+        let result = cache.certify(&task, source, |r| {
+            paths.into_iter().find_map(|path| r.read(path).map(|bytes| (path, bytes[0])))
+        }).unwrap();
+        assert_eq!(&result.value, expected);
+        let reads: Vec<_> = result.witnesses.iter().filter(|w| matches!(w, DependencyWitness::Read(_))).cloned().collect();
+        for (j, (target, truth)) in worlds.iter().enumerate() {
+            pairs += 1;
+            task.world = ir::WorldId(j.to_string());
+            if reads.iter().all(|read| read.holds(target)) && expected != truth {
+                positive_errors += 1;
+            }
+            if let Some(value) = cache.reuse(&task, target) {
+                hits += 1;
+                if value != truth {
+                    errors += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((pairs, positive_errors, errors, hits), (729, 78, 0, 183));
+    println!("| False reuse, {pairs} world pairs | {positive_errors} read-only | {errors} with absence ({hits} hits) |");
+    json!({"pairs":pairs, "positive_only_false_reuse":positive_errors, "certified_false_reuse":errors, "certified_hits":hits})
+}
+
+#[test]
+#[ignore]
+fn loom_world_scale_bench() {
+    let root = TempRoot::new("loom");
+    let path = root.0.clone();
+    let fixture::LoomFixture { store, streams, history, markdown } = fixture::loom_fixture(&root);
+    println!("\n### Worldline Loom — synthetic workload, median timings\n");
+    println!("| Case | Reference / input | Result |\n|---|---:|---:|");
+    let scheduler = loom_scheduler(&store);
+    let ledger = loom_ledger(&root);
+    let observation = loom_streams(&streams);
+    let render = loom_render(&markdown);
+    let cold = loom_cold(&root, &store, &history);
+    let witnesses = loom_witnesses();
+    drop(store);
+    drop(root);
+    assert!(!path.exists());
+    println!("\n{}", json!({
+        "suite":"loom_world_scale_bench", "scheduler":scheduler,
+        "ledger_save_model":ledger, "observation":observation, "lmrs_v1":render,
+        "cold_strata":cold, "witness":witnesses
+    }));
+}

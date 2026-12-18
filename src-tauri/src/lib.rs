@@ -83,6 +83,7 @@ mod jev_decisions;
 mod local_models;
 mod local_servers;
 mod local_signing;
+pub(crate) mod loom;
 mod message_queue;
 mod turn_origin;
 mod turn_launch;
@@ -1545,6 +1546,781 @@ mod task_agent_tests {
         assert_eq!(store.session(&task.id).unwrap().status, "running");
     }
 }
+// The runtime and its host indexes share one lock. Never hold it across IPC, disk
+// access, or a store/agent lock. Tauri shares this state across all run sinks.
+struct LoomState {
+    live: Mutex<LoomLive>,
+    dir: PathBuf,
+    segments: Arc<loom::render_ir::SegmentCache>,
+    #[cfg(test)]
+    slot_root: PathBuf,
+}
+
+struct LoomLive {
+    observation: loom::observation::ObservationEngine,
+    interference: loom::interference::InterferenceLattice,
+    observed: HashSet<loom::ir::WorldId>,
+    writes: HashMap<loom::ir::WorldId, HashSet<String>>,
+    pending: HashMap<loom::ir::WorldId, HashMap<String, HashSet<String>>>,
+    frontier: u64,
+    stats: LoomTelemetry,
+    #[cfg(test)]
+    last_worker_fence: Option<loom::ir::FenceKind>,
+}
+
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoomTelemetry {
+    observed_sessions: usize,
+    folded_text: u64,
+    folded_tools: u64,
+    write_paths: u64,
+    compiled_segments: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoomConflict {
+    path: String,
+    session_id: String,
+    intent: &'static str,
+}
+
+impl LoomState {
+    fn new(dir: &Path) -> Self {
+        Self {
+            live: Mutex::new(LoomLive {
+                observation: Default::default(),
+                interference: Default::default(),
+                observed: Default::default(),
+                writes: Default::default(),
+                pending: Default::default(),
+                frontier: 0,
+                stats: Default::default(),
+                #[cfg(test)]
+                last_worker_fence: None,
+            }),
+            dir: dir.to_owned(),
+            segments: Arc::default(),
+            #[cfg(test)]
+            slot_root: {
+                let scratch = dir.join(format!("loom-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&scratch).unwrap();
+                scratch
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for LoomState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.slot_root);
+    }
+}
+
+impl LoomLive {
+    fn set_observed(&mut self, visible: Vec<String>, inspector: Option<String>) {
+        use loom::ir::*;
+        let next: HashSet<_> = visible.into_iter().chain(inspector)
+            .filter(|id| !id.is_empty()).map(WorldId).collect();
+        let consumer = ConsumerId::Ui("desktop".into());
+        for world in self.observed.difference(&next) {
+            self.observation.retire(world);
+        }
+        for world in next.difference(&self.observed) {
+            self.observation.observe(Observe {
+                world: world.clone(),
+                consumer: consumer.clone(),
+                interest: Interest::All,
+                #[cfg(test)]
+                deadline: Deadline(0),
+                #[cfg(test)]
+                authority: Authority::Authoritative,
+            });
+        }
+        self.stats.observed_sessions = next.len();
+        self.observed = next;
+    }
+
+    fn fence(&self, world: loom::ir::WorldId, kind: loom::ir::FenceKind) -> loom::ir::Fence {
+        use loom::ir::*;
+        self.observation.fence(Fence {
+            world,
+            kind,
+            frontier: Revision(Epoch(1), self.frontier),
+            required_observations: Vec::new(),
+        }, 0, 0).fence
+    }
+
+    fn filter_worker_event(&mut self, event: &mut CoalescedEvent, visible: bool, reads: &mut HashSet<String>) {
+        // Account for fences even when the desktop already suppressed this event.
+        if let Some(deliver) = self.worker_delivery(&event.0, visible, reads) {
+            event.1 = event.1 && deliver;
+        }
+    }
+
+    // None leaves the existing desktop policy untouched. Only known incremental
+    // updates may fold. Unknown tools, commands (even Some([])), and transitions
+    // are control events. The transcript and LiveCursor remain the catch-up source.
+    fn worker_delivery(&mut self, e: &AgentEvent, visible: bool, reads: &mut HashSet<String>) -> Option<bool> {
+        use loom::ir::*;
+        const MAX_RUNNING_READS: usize = 4096;
+        if let Some(tool) = e.tool.as_ref().filter(|t| e.kind == "tool" && t.status != "running") {
+            reads.remove(&tool.id);
+        }
+        if self.observed.is_empty() {
+            return None;
+        }
+        let world = WorldId(e.session_id.clone());
+        if visible || self.observation.interested(&world, &e.kind) {
+            return Some(true);
+        }
+        let kind = match e.kind.as_str() {
+            "text" if e.tool.is_none() && e.data.is_none() && e.request_id.is_none() => None,
+            "tool" => match e.tool.as_ref() {
+                Some(t) if t.write_paths.as_deref().is_some_and(|p| !p.is_empty()) => Some(FenceKind::Write),
+                Some(t) if t.status != "running" => Some(FenceKind::Completion),
+                Some(t) if matches!(t.name.as_str(), "Read" | "Grep" | "Glob" | "LS" | "NotebookRead")
+                    && !t.id.is_empty() && e.data.is_none() && e.request_id.is_none()
+                    && reads.len() < MAX_RUNNING_READS && !reads.insert(t.id.clone()) => None,
+                _ => Some(FenceKind::SideEffect),
+            },
+            "approval" | "input_request" => Some(FenceKind::Approval),
+            "done" | "error" => Some(FenceKind::Done),
+            "turn_complete" => Some(FenceKind::Completion),
+            "thinking" | "message_start" => return None,
+            _ => Some(FenceKind::SideEffect),
+        };
+        if let Some(kind) = kind {
+            self.fence(world, kind);
+            #[cfg(test)]
+            { self.last_worker_fence = Some(kind); }
+            return Some(true);
+        }
+        // Constant space per active worker even for long tool output or text.
+        self.frontier += 1;
+        let consumers = self.observation.put(Put {
+            world,
+            key: e.kind.clone(),
+            revision: Revision(Epoch(1), self.frontier),
+            delta: Delta::Reduce(1),
+        })?;
+        if !consumers.is_empty() {
+            return Some(true);
+        }
+        if e.kind == "text" {
+            self.stats.folded_text += 1;
+        } else {
+            self.stats.folded_tools += 1;
+        }
+        Some(false)
+    }
+
+    fn record_writes(&mut self, sid: &str, project: &str, cwd: &Path, tool: &providers::ToolActivity) {
+        use loom::interference::IntentKind::*;
+        let world = loom::ir::WorldId(sid.into());
+        // A terminal delta may omit paths. Resolve every key announced by this tool.
+        let intent = if tool.status == "running" {
+            PendingWrite
+        } else {
+            if let Some(tools) = self.pending.get_mut(&world) {
+                if let Some(keys) = tools.remove(&tool.id) {
+                    for key in keys {
+                        if tool.status == "completed" {
+                            self.interference.record(&world, &key, LandedEdit);
+                        } else if !tools.values().any(|other| other.contains(&key))
+                            && self.interference.clear_pending(&world, &key)
+                        {
+                            if let Some(paths) = self.writes.get_mut(&world) {
+                                paths.remove(&key);
+                            }
+                        }
+                    }
+                }
+                if tools.is_empty() {
+                    self.pending.remove(&world);
+                }
+            }
+            if tool.status != "completed" { return; }
+            LandedEdit
+        };
+        for raw in tool.write_paths.iter().flatten() {
+            // Lexical only. Never probe the workspace on the event path.
+            let path = Path::new(raw);
+            let relative = path.strip_prefix(cwd).unwrap_or(path);
+            if !relative.components().all(|p| matches!(p, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                continue;
+            }
+            let path: PathBuf = relative.components().filter(|p| matches!(p, std::path::Component::Normal(_))).collect();
+            let Some(path) = path.to_str().filter(|p| !p.is_empty()) else { continue };
+            // Worktrees of one project share the same logical paths. Unrelated
+            // projects with a src/main.rs must never conflict.
+            let key = format!("{project}\0{path}");
+            if intent == PendingWrite {
+                self.pending.entry(world.clone()).or_default()
+                    .entry(tool.id.clone()).or_default().insert(key.clone());
+            }
+            self.interference.record(&world, &key, intent);
+            if self.writes.entry(world.clone()).or_default().insert(key) {
+                self.stats.write_paths += 1;
+            }
+        }
+    }
+
+    fn conflicts(&self) -> Vec<LoomConflict> {
+        use loom::interference::IntentKind::*;
+        let mut paths = std::collections::BTreeMap::new();
+        for keys in self.writes.values() {
+            for key in keys {
+                *paths.entry(key.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        // An empty id can never be a task. Ask for each bucket exactly once.
+        let observer = loom::ir::WorldId(String::new());
+        let mut result = Vec::new();
+        for (key, count) in paths {
+            if count < 2 { continue; }
+            let Some((_, path)) = key.split_once('\0') else { continue };
+            for (_, world, intent) in self.interference.overlaps(&observer, [key]) {
+                result.push(LoomConflict {
+                    path: path.into(),
+                    session_id: world.0.clone(),
+                    intent: match intent { PendingWrite => "pendingWrite", LandedEdit => "landedEdit" },
+                });
+            }
+        }
+        result
+    }
+
+    fn retire_run(&mut self, sid: &str) {
+        let world = loom::ir::WorldId(sid.into());
+        self.fence(world.clone(), loom::ir::FenceKind::Done);
+        self.interference.retire(&world);
+        self.writes.remove(&world);
+        self.pending.remove(&world);
+        if !self.observed.contains(&world) {
+            self.observation.retire(&world);
+        }
+    }
+}
+
+#[tauri::command]
+fn loom_set_observed_sessions(state: State<'_, LoomState>, visible: Vec<String>, inspector: Option<String>) -> Result<()> {
+    state.live.lock().map_err(|e| e.to_string())?.set_observed(visible, inspector);
+    Ok(())
+}
+
+#[tauri::command]
+async fn loom_compile_segment(state: State<'_, LoomState>, markdown: String) -> Result<tauri::ipc::Response> {
+    let cache = state.segments.clone();
+    let (bytes, compiled) = blocking(move || cache.compile(&markdown).map_err(String::from)).await?;
+    if compiled {
+        state.live.lock().map_err(|e| e.to_string())?.stats.compiled_segments += 1;
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn loom_interference_report(state: State<'_, LoomState>) -> Result<Vec<LoomConflict>> {
+    Ok(state.live.lock().map_err(|e| e.to_string())?.conflicts())
+}
+
+#[tauri::command]
+fn loom_telemetry(state: State<'_, LoomState>) -> Result<LoomTelemetry> {
+    Ok(state.live.lock().map_err(|e| e.to_string())?.stats.clone())
+}
+
+fn loom_open_cold(store: &Store, dir: &Path) -> Result<loom::cold_strata::ColdStrata> {
+    let mut cold = loom::cold_strata::ColdStrata::open(dir).map_err(|e| e.to_string())?;
+    cold.reconcile_orphans(store).map_err(|e| e.to_string())?;
+    Ok(cold)
+}
+
+// Primary deletion has committed. A later cold open retries any missed purge.
+pub(crate) fn loom_reconcile_cold_for_store(store: &Store) {
+    let path = match store.db.query_row(
+        "SELECT file FROM pragma_database_list WHERE name='main'", [], |row| row.get::<_, String>(0),
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("cold storage cleanup deferred: {error}");
+            return;
+        }
+    };
+    let Some(dir) = Path::new(&path).parent() else { return };
+    if dir.join("kingcode-cold.sqlite3").exists() {
+        if let Err(error) = loom_open_cold(store, dir) {
+            eprintln!("cold storage cleanup deferred: {error}");
+        }
+    }
+}
+
+// Enforce the bound during JSON escaping, including the row separator. Checking
+// after serialization could already have allocated several times the budget.
+#[derive(Default)]
+struct ColdPayload(Vec<u8>);
+
+impl std::io::Write for ColdPayload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > loom::cold_strata::MAX_SESSION_BYTES - self.0.len() {
+            return Err(std::io::Error::other("Cold session exceeds 64 MiB."));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn loom_seal_snapshot(store: &Store, dir: &Path, fence: loom::ir::Fence) -> Result<()> {
+    use loom::cold_strata::{Summary, MAX_SESSION_BYTES};
+    use std::io::Write;
+    // Never reconcile against an older transcript snapshot. Avoid creating a
+    // sidecar at all for an ineligible first seal.
+    let cold = dir.join("kingcode-cold.sqlite3").exists().then(|| loom_open_cold(store, dir)).transpose()?;
+    let sid = &fence.world.0;
+    let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let session = store.session(sid)?;
+    if session.draft || matches!(session.status.as_str(), "running" | "waiting") {
+        return Err("Only a settled task can be sealed.".into());
+    }
+    // Follow the same fail-closed team chain as bot routing, including detached
+    // leads. A loop, damaged owner, or excessively deep chain aborts the seal.
+    if bots::owner_through_team(store, sid)?.is_some() {
+        return Err("Bot sessions cannot be sealed into cold storage.".into());
+    }
+    // Read the whole transcript in order, without the UI's truncation or page
+    // limits. Store the full rows, but never index tools or private team prompts.
+    let mut payload = ColdPayload::default();
+    let mut summary = String::new();
+    {
+        // Do not materialize a single oversized field just to reject it.
+        let mut query = tx.prepare(
+            "SELECT id, CASE WHEN octet_length(role)<=?2 THEN role END,
+                CASE WHEN octet_length(content)<=?2 THEN content END,created_at,turn_duration_ms
+             FROM messages WHERE session_id=?1 ORDER BY id"
+        ).map_err(|e| e.to_string())?;
+        let cap = i64::try_from(MAX_SESSION_BYTES).map_err(|e| e.to_string())?;
+        let mut rows = query.query(rusqlite::params![sid, cap]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let id = row.get::<_, i64>(0).map_err(|e| e.to_string())?;
+            let text = |column| row.get_ref(column).map_err(|e| e.to_string())?.as_str()
+                .map_err(|_| "Unreadable message or cold session exceeds 64 MiB.".to_owned());
+            let role = text(1)?;
+            let content = text(2)?;
+            let created = row.get::<_, i64>(3).map_err(|e| e.to_string())?;
+            let duration = row.get::<_, Option<i64>>(4).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut payload, &(id, role, content, created, duration)).map_err(|e| e.to_string())?;
+            payload.write_all(b"\n").map_err(|e| e.to_string())?;
+            let projected;
+            let entry = match role {
+                "user" | "coordination" => {
+                    projected = architect::internal_turns::project_text(store, sid, id, role, content)?.1;
+                    Summary::User(&projected)
+                }
+                "assistant" => Summary::Assistant(content),
+                "worker" => Summary::Worker(content),
+                _ => continue,
+            };
+            entry.append_to(&mut summary).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    let mut cold = match cold {
+        Some(cold) => cold,
+        None => loom_open_cold(store, dir)?,
+    };
+    cold.seal_document(&fence, &payload.0, &summary).map_err(|e| e.to_string())?;
+    // If a deletion raced the read snapshot it may have run before the seal.
+    if let Err(error) = store.require_session(sid) {
+        cold.delete(sid).map_err(|e| e.to_string())?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Internal prompts are projected before FTS indexing. The local cold sidecar
+/// retains the raw session snapshot.
+#[tauri::command]
+async fn loom_seal_session_cold(app: tauri::AppHandle, state: State<'_, LoomState>, session_id: String) -> Result<()> {
+    let fence = state.live.lock().map_err(|e| e.to_string())?
+        .fence(loom::ir::WorldId(session_id), loom::ir::FenceKind::Seal);
+    let dir = state.dir.clone();
+    read_scan(app.state::<AppState>().store.clone(), move |store| loom_seal_snapshot(store, &dir, fence)).await
+}
+
+#[tauri::command]
+async fn loom_search_cold(app: tauri::AppHandle, state: State<'_, LoomState>, query: String, limit: Option<usize>) -> Result<Vec<String>> {
+    let limit = limit.unwrap_or(20).min(storage::MAX_MISSING_IDS);
+    let dir = state.dir.clone();
+    read_scan(app.state::<AppState>().store.clone(), move |store| {
+        let cold = loom_open_cold(store, &dir)?;
+        let mut hits = cold.search(&query, limit as u32).map_err(|e| e.to_string())?;
+        let missing: HashSet<_> = store.missing_sessions(&hits)?.into_iter().collect();
+        hits.retain(|id| !missing.contains(id));
+        Ok(hits)
+    }).await
+}
+
+fn loom_forget_cold(dir: &Path, sessions: &[String]) {
+    if !dir.join("kingcode-cold.sqlite3").exists() {
+        return;
+    }
+    if let Err(error) = loom::cold_strata::ColdStrata::open(dir).and_then(|mut cold| {
+        sessions.iter().try_for_each(|sid| cold.delete(sid).map(|_| ()))
+    }) {
+        eprintln!("Could not clean up sealed tasks: {error}");
+    }
+}
+
+#[cfg(test)]
+mod live_loom {
+    use super::*;
+
+    fn read() -> providers::ToolActivity {
+        providers::ToolActivity {
+            id: "read-1".into(),
+            name: "Read".into(),
+            status: "running".into(),
+            input: String::new(),
+            output: String::new(),
+            write_paths: None,
+        }
+    }
+
+    #[test]
+    fn folds_only_unobserved_worker_deltas_and_never_control_or_write_events() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let mut live = state.live.lock().unwrap();
+        let mut reads = HashSet::new();
+        let text = event("worker", "text", "delta");
+        assert_eq!(live.worker_delivery(&text, false, &mut reads), None);
+        live.set_observed(vec!["lead".into()], Some("worker".into()));
+        assert_eq!(live.worker_delivery(&text, false, &mut reads), Some(true));
+        live.set_observed(vec!["lead".into()], None);
+        assert_eq!(live.worker_delivery(&text, true, &mut reads), Some(true));
+        assert_eq!(live.worker_delivery(&text, false, &mut reads), Some(false));
+        for kind in ["approval", "input_request", "status", "error", "done", "turn_complete", "unknown"] {
+            assert_eq!(live.worker_delivery(&event("worker", kind, ""), false, &mut reads), Some(true), "{kind}");
+        }
+        let mut tool = event("worker", "tool", "");
+        tool.tool = Some(read());
+        assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(true));
+        assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(false));
+        tool.tool.as_mut().unwrap().write_paths = Some(vec![]);
+        assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(false));
+        tool.tool.as_mut().unwrap().write_paths = Some(vec!["file".into()]);
+        assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(true));
+        tool.tool = Some(providers::ToolActivity { status: "completed".into(), ..read() });
+        assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(true));
+        assert_eq!((live.stats.folded_text, live.stats.folded_tools), (1, 2));
+        live.set_observed(vec!["worker".into()], None);
+        assert_eq!(live.worker_delivery(&text, false, &mut reads), Some(true));
+    }
+
+    #[test]
+    fn visible_completions_retire_hidden_reads_and_unfinished_reads_are_bounded() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let mut live = state.live.lock().unwrap();
+        live.set_observed(vec!["lead".into()], None);
+        let mut reads = HashSet::new();
+        let mut tool = event("worker", "tool", "");
+        for i in 0..10_000 {
+            tool.tool = Some(providers::ToolActivity { id: i.to_string(), ..read() });
+            assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(true));
+            assert_eq!(reads.len(), 1);
+            tool.tool.as_mut().unwrap().status = "completed".into();
+            assert_eq!(live.worker_delivery(&tool, true, &mut reads), Some(true));
+        }
+        assert!(reads.is_empty());
+        for i in 0..5000 {
+            tool.tool = Some(providers::ToolActivity { id: i.to_string(), ..read() });
+            assert_eq!(live.worker_delivery(&tool, false, &mut reads), Some(true));
+        }
+        assert_eq!(reads.len(), 4096);
+    }
+
+    #[test]
+    fn hidden_command_never_upgrades_desktop_delivery() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let mut live = state.live.lock().unwrap();
+        live.set_observed(vec!["lead".into()], None);
+        let mut command = event("worker", "tool", "");
+        command.tool = Some(providers::ToolActivity {
+            name: "Command".into(), write_paths: Some(vec![]), ..read()
+        });
+        let desktop = should_emit_to_desktop(&command.kind, false);
+        let mut delta = (command, desktop, None);
+        live.filter_worker_event(&mut delta, false, &mut HashSet::new());
+        assert!(!delta.1);
+        assert_eq!(live.last_worker_fence, Some(loom::ir::FenceKind::SideEffect));
+        delta.0.tool.as_mut().unwrap().write_paths = Some(vec!["file".into()]);
+        live.filter_worker_event(&mut delta, false, &mut HashSet::new());
+        assert!(!delta.1);
+        assert_eq!(live.last_worker_fence, Some(loom::ir::FenceKind::Write));
+    }
+
+    #[test]
+    fn failed_edit_releases_only_its_own_pending_paths() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let mut live = state.live.lock().unwrap();
+        let cwd = std::env::temp_dir();
+        let edit = |id: &str, status: &str| providers::ToolActivity {
+            id: id.into(), name: "Edit".into(), status: status.into(),
+            write_paths: (status == "running").then(|| vec!["file".into()]), ..read()
+        };
+        live.record_writes("a", "project", &cwd, &edit("1", "running"));
+        live.record_writes("b", "project", &cwd, &edit("1", "running"));
+        assert_eq!(live.conflicts().len(), 2);
+        live.record_writes("a", "project", &cwd, &edit("1", "failed"));
+        assert!(live.conflicts().is_empty());
+
+        live.record_writes("a", "project", &cwd, &edit("2", "running"));
+        live.record_writes("a", "project", &cwd, &edit("3", "running"));
+        live.record_writes("a", "project", &cwd, &edit("3", "declined"));
+        assert_eq!(live.conflicts().len(), 2);
+        live.record_writes("a", "project", &cwd, &edit("2", "completed"));
+        live.record_writes("a", "project", &cwd, &edit("4", "running"));
+        live.record_writes("a", "project", &cwd, &edit("4", "failed"));
+        let conflicts = live.conflicts();
+        assert_eq!(conflicts.len(), 2);
+        assert!(conflicts.iter().any(|c| c.session_id == "a" && c.intent == "landedEdit"));
+    }
+
+    #[test]
+    fn reports_project_scoped_pending_and_landed_writes_until_retirement() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let mut live = state.live.lock().unwrap();
+        let cwd = std::env::temp_dir();
+        let mut tool = providers::ToolActivity {
+            name: "Edit".into(),
+            write_paths: Some(vec!["./file".into(), "".into(), "../escape".into()]),
+            ..read()
+        };
+        live.record_writes("a", "project", &cwd, &tool);
+        live.record_writes("b", "another", &cwd, &tool);
+        assert!(live.conflicts().is_empty());
+        tool.write_paths = Some(vec![cwd.join("file").to_str().unwrap().into()]);
+        live.record_writes("c", "project", &cwd, &tool);
+        tool.status = "completed".into();
+        live.record_writes("c", "project", &cwd, &tool);
+        assert_eq!(serde_json::to_value(live.conflicts()).unwrap(), serde_json::json!([
+            {"sessionId":"a", "path":"file", "intent":"pendingWrite"},
+            {"sessionId":"c", "path":"file", "intent":"landedEdit"}
+        ]));
+        live.retire_run("a");
+        assert!(live.conflicts().is_empty());
+    }
+
+    #[test]
+    fn refuses_to_seal_attached_and_detached_bot_threads() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let input = bots::BotInput {
+            name: "Scout".into(), provider: "claude".into(), model: "default".into(),
+            mode: "ask".into(), ..Default::default()
+        };
+        let bot = bots::create(&store, &input, dir).unwrap();
+        let (sid, _) = bots::thread_session(&store, &bot, "web", "thread-1", "Chat").unwrap();
+        store.message(&sid, "user", "private conversation").unwrap();
+        let worker_of = |parent: &str| {
+            let child = store.create_session(&bot.project_id, "claude", "default", "ask").unwrap().id;
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w',?2)",
+                [parent, &child],
+            ).unwrap();
+            child
+        };
+        let worker = worker_of(&sid);
+        let nested_worker = worker_of(&worker);
+        let reader = Store::open_read_only(&path).unwrap();
+        let assert_refused = || for sid in [&sid, &worker, &nested_worker] {
+            let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+            assert_eq!(loom_seal_snapshot(&reader, dir, fence).unwrap_err(), "Bot sessions cannot be sealed into cold storage.");
+            assert!(!dir.join("kingcode-cold.sqlite3").exists());
+        };
+        assert_refused();
+        bots::detach_thread(&store, &sid).unwrap();
+        assert_refused();
+
+        // An older build could already have sealed a descendant of this lead.
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(nested_worker.clone()), loom::ir::FenceKind::Seal);
+        let mut cold = loom::cold_strata::ColdStrata::open(dir).unwrap();
+        cold.seal_document(&fence, b"secret", "secret").unwrap();
+        assert_eq!(cold.search("secret", 1).unwrap().len(), 1);
+        cold.reconcile_orphans(&reader).unwrap();
+        assert!(cold.search("secret", 1).unwrap().is_empty());
+        assert!(cold.load(&nested_worker).is_err());
+    }
+
+    enum BotCleanup { Reset, Delete, FailedLog, LockedDelete }
+
+    fn check_bot_cleanup(action: BotCleanup) {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let input = bots::BotInput {
+            name: "Scout".into(), provider: "claude".into(), model: "default".into(),
+            mode: "ask".into(), ..Default::default()
+        };
+        let bot = bots::create(&store, &input, dir).unwrap();
+        let worker_of = |parent: &str| {
+            let child = store.create_session(&bot.project_id, "claude", "default", "ask").unwrap().id;
+            store.db.execute(
+                "INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,'w',?2)",
+                [parent, &child],
+            ).unwrap();
+            child
+        };
+        let reader = Store::open_read_only(&path).unwrap();
+        let mut cold = loom::cold_strata::ColdStrata::open(dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        let sentinel = "privatebotdescendant";
+        let indexed = || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cold_fts_data WHERE instr(block, ?1)>0)",
+            [sentinel.as_bytes()], |row| row.get::<_, bool>(0),
+        ).unwrap();
+        let slabs = || db.query_row("SELECT count(*) FROM cold_segments", [], |row| row.get::<_, i64>(0)).unwrap();
+        let (lead, _) = bots::thread_session(&store, &bot, "web", "thread-2", "Chat").unwrap();
+        let child = worker_of(&lead);
+        let nested = worker_of(&child);
+        store.message(&nested, "user", sentinel).unwrap();
+        if matches!(action, BotCleanup::Delete | BotCleanup::LockedDelete) {
+            bots::detach_thread(&store, &lead).unwrap();
+        }
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(nested.clone()), loom::ir::FenceKind::Seal);
+        cold.seal_document(&fence, sentinel.as_bytes(), sentinel).unwrap();
+        assert!(indexed());
+        assert_eq!(cold.search(sentinel, 1).unwrap().len(), 1);
+        assert!(slabs() > 0);
+        match action {
+            BotCleanup::Reset => { bots::reset(&store, &bot.id).unwrap(); }
+            BotCleanup::Delete => bots::delete(&store, &bot.id).unwrap(),
+            BotCleanup::FailedLog => {
+                store.db.execute_batch("CREATE TEMP TRIGGER reject_activity BEFORE INSERT ON bot_activity
+                    BEGIN SELECT RAISE(ABORT, 'activity rejected'); END;").unwrap();
+                assert!(bots::reset(&store, &bot.id).unwrap_err().contains("activity rejected"));
+            }
+            BotCleanup::LockedDelete => {
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                bots::delete(&store, &bot.id).unwrap();
+                assert!(reader.session(&nested).is_err());
+                assert!(indexed() && slabs() > 0);
+                db.execute_batch("ROLLBACK").unwrap();
+                cold = loom_open_cold(&reader, dir).unwrap();
+            }
+        }
+        for id in [&lead, &child, &nested] {
+            assert!(reader.session(id).is_err());
+        }
+        assert_eq!(slabs(), 0);
+        assert!(!indexed());
+        assert!(cold.load(&nested).is_err());
+        assert!(cold.search(sentinel, 1).unwrap().is_empty());
+        assert!(loom_seal_snapshot(&reader, dir, fence).is_err());
+    }
+
+    #[test]
+    fn direct_bot_reset_and_delete_purge_nested_snapshots() {
+        check_bot_cleanup(BotCleanup::Reset);
+        check_bot_cleanup(BotCleanup::Delete);
+    }
+
+    #[test]
+    fn bot_reset_purges_before_activity_log_failure() {
+        check_bot_cleanup(BotCleanup::FailedLog);
+    }
+
+    #[test]
+    fn locked_cold_store_defers_cleanup_without_failing_bot_delete() {
+        check_bot_cleanup(BotCleanup::LockedDelete);
+    }
+
+    #[test]
+    fn next_cold_open_purges_missed_deletions_including_slabs_and_fts() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let seal = |word: &str| {
+            let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+            store.message(&sid, "user", word).unwrap();
+            let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+            loom_seal_snapshot(&reader, dir, fence).unwrap();
+            sid
+        };
+        let lost = seal("purgeword");
+        let kept = seal("retainword");
+        let db = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        let counts = || db.query_row(
+            "SELECT (SELECT count(*) FROM cold_sessions), (SELECT count(*) FROM cold_segments),
+                    (SELECT count(*) FROM cold_fts)", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        ).unwrap();
+        // Simulate interruption after the primary commit, before loom_forget_cold.
+        store.db.execute("DELETE FROM sessions WHERE id=?1", [&lost]).unwrap();
+        assert_eq!(counts(), (2, 2, 2));
+        let cold = loom_open_cold(&reader, dir).unwrap();
+        assert_eq!(counts(), (1, 1, 1));
+        assert!(cold.load(&lost).is_err());
+        assert!(cold.search("purgeword", 10).unwrap().is_empty());
+        assert_eq!(cold.search("retainword", 10).unwrap(), std::slice::from_ref(&kept));
+        store.db.execute("DELETE FROM sessions WHERE id=?1", [&kept]).unwrap();
+        seal("replacement");
+        assert_eq!(counts(), (1, 1, 1));
+        assert!(cold.search("retainword", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cold_seal_and_load_enforce_aggregate_byte_limit() {
+        use loom::cold_strata::{ColdStrata, MAX_SESSION_BYTES};
+        use std::io::Write;
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let mut cold = ColdStrata::open(dir).unwrap();
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId("large".into()), loom::ir::FenceKind::Seal);
+        let mut payload = ColdPayload(vec![0; MAX_SESSION_BYTES + 1]);
+        assert!(cold.seal_document(&fence, &payload.0, "").is_err());
+        payload.0.pop();
+        assert!(payload.write_all(b"\n").is_err());
+        assert_eq!(payload.0.len(), MAX_SESSION_BYTES);
+        cold.seal_document(&fence, b"small", "").unwrap();
+        let db = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        db.execute("UPDATE cold_sessions SET byte_len=?1", [i64::try_from(MAX_SESSION_BYTES + 1).unwrap()]).unwrap();
+        assert_eq!(cold.load("large").unwrap_err().to_string(), "cold session too large");
+    }
+
+    #[test]
+    fn seals_full_session_and_only_indexes_displayable_prose() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        store.message(&sid, "user", "openingneedle").unwrap();
+        for _ in 0..storage::PAGE_LIMIT {
+            store.message(&sid, "assistant", "answer").unwrap();
+        }
+        store.message(&sid, "tool", "privatetool").unwrap();
+        store.message(&sid, "coordination", "privateprompt").unwrap();
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+        loom_seal_snapshot(&Store::open_read_only(&path).unwrap(), dir, fence).unwrap();
+        let cold = loom::cold_strata::ColdStrata::open(dir).unwrap();
+        assert_eq!(cold.search("opening", 20).unwrap(), std::slice::from_ref(&sid));
+        assert!(cold.search("private", 20).unwrap().is_empty());
+        assert!(String::from_utf8(cold.load(&sid).unwrap()).unwrap().contains("privatetool"));
+        loom_forget_cold(dir, &[sid]);
+        assert!(cold.search("opening", 20).unwrap().is_empty());
+    }
+}
+
 struct AppState {
     store: Arc<Mutex<Store>>,
     agents: Agents,
@@ -2067,6 +2843,7 @@ pub(crate) async fn delete_session_with_attachment_cleanup(
         Ok(data_dir) => {
             let sessions = deleted.deleted_session_ids.clone();
             if let Err(error) = crate::blocking(move || {
+                loom_forget_cold(&data_dir, &sessions);
                 for sid in sessions {
                     let path = data_dir.join("attachments").join(sid);
                     if let Err(error) = std::fs::remove_dir_all(path) {
@@ -2108,7 +2885,7 @@ async fn add_project(state: State<'_, AppState>, path: String) -> Result<Project
     skill_manager::projects_changed();
     project
 }
-fn remove_project_in(store: &Arc<Mutex<Store>>, agents: &Agents, project_id: &str) -> Result<()> {
+fn remove_project_in(store: &Arc<Mutex<Store>>, agents: &Agents, project_id: &str) -> Result<Vec<String>> {
     let agents = lock_agents(agents).map_err(|e| e.to_string())?;
     let store = store.lock().map_err(|e| e.to_string())?;
     {
@@ -2138,7 +2915,7 @@ fn remove_project_in(store: &Arc<Mutex<Store>>, agents: &Agents, project_id: &st
         cloud::colab::activity::forget_sessions(&session_ids);
     }
     skill_manager::projects_changed();
-    removed
+    removed.map(|_| session_ids)
 }
 
 fn relink_project_in(
@@ -2175,7 +2952,16 @@ fn relink_project_in(
 
 #[tauri::command]
 async fn remove_project(state: State<'_, AppState>, project_id: String) -> Result<()> {
-    remove_project_in(&state.store, &state.agents, &project_id)
+    let sessions = remove_project_in(&state.store, &state.agents, &project_id)?;
+    if let Ok(path) = db_path(&state.store) {
+        let _ = blocking(move || {
+            if let Some(dir) = path.parent() {
+                loom_forget_cold(dir, &sessions);
+            }
+            Ok(())
+        }).await;
+    }
+    Ok(())
 }
 /// Sets a project's in-app display name; an empty value clears it. The folder path and name
 /// never change. The project list is keyed by id, so a removed project's name is not inherited.
@@ -2849,6 +3635,15 @@ pub(crate) async fn update_session(
     Ok(())
 }
 #[tauri::command]
+async fn get_tool_output(
+    state: State<'_, AppState>,
+    session_id: String,
+    message_id: i64,
+) -> Result<Option<String>> {
+    read_scan(state.store.clone(), move |store| store.tool_output(&session_id, message_id)).await
+}
+
+#[tauri::command]
 async fn get_messages(
     state: State<'_, AppState>,
     session_id: String,
@@ -3147,6 +3942,8 @@ fn should_emit_to_desktop(event_kind: &str, desktop_shows: bool) -> bool {
 #[derive(Default)]
 struct DesktopCoalescer {
     inner: providers::Coalescer,
+    team_worker: bool,
+    running_reads: HashSet<String>,
     pending_hidden: bool,
     pending_live: Option<LiveDelta>,
 }
@@ -3224,7 +4021,18 @@ fn emit_coalesced_to_viewers(
     }
 }
 
-fn deliver_coalesced(app: &tauri::AppHandle, event: CoalescedEvent) {
+fn deliver_coalesced(app: &tauri::AppHandle, buffer: &mut DesktopCoalescer, mut event: CoalescedEvent) {
+    // Apply the same decision to immediate, timer and terminal flushes. Connect
+    // and web observers have independent subscriptions and always keep theirs.
+    if buffer.team_worker {
+        if let Some(state) = app.try_state::<LoomState>() {
+            let visible = visible_session::VISIBLE_SESSION.read()
+                .unwrap_or_else(|poison| poison.into_inner()).includes(&event.0.session_id);
+            if let Ok(mut live) = state.live.lock() {
+                live.filter_worker_event(&mut event, visible, &mut buffer.running_reads);
+            }
+        }
+    }
     remote::agent_event(app, &event.0);
     let web_server = if event.1 { None } else { app.try_state::<web_server::WebServer>() };
     emit_coalesced_to_viewers(&event, web_server.as_deref(), |payload| {
@@ -3250,7 +4058,7 @@ fn emit_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<DesktopCoalescer
         },
         visible_session::desktop_shows,
     ) {
-        deliver_coalesced(app, event);
+        deliver_coalesced(app, &mut buffer, event);
     }
     if let Some(window) = window.filter(|_| buffer.started_at() == Some(now)) {
         let (app, coalescer) = (app.clone(), coalescer.clone());
@@ -3259,7 +4067,7 @@ fn emit_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<DesktopCoalescer
             let mut buffer = coalescer.lock().unwrap_or_else(|poison| poison.into_inner());
             if buffer.started_at() == Some(now) {
                 if let Some(event) = buffer.flush(visible_session::desktop_shows) {
-                    deliver_coalesced(&app, event);
+                    deliver_coalesced(&app, &mut buffer, event);
                 }
             }
         });
@@ -3269,7 +4077,7 @@ fn emit_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<DesktopCoalescer
 fn flush_coalesced(app: &tauri::AppHandle, coalescer: &Arc<Mutex<DesktopCoalescer>>) {
     let mut buffer = coalescer.lock().unwrap_or_else(|poison| poison.into_inner());
     if let Some(event) = buffer.flush(visible_session::desktop_shows) {
-        deliver_coalesced(app, event);
+        deliver_coalesced(app, &mut buffer, event);
     }
 }
 
@@ -4040,6 +4848,7 @@ fn retry_turn(resume_id: Option<&str>, saved_text: &str) -> (String, bool) {
 
 struct PreparedRun {
     config: RunConfig,
+    project_id: String,
     previous_auto_title: Option<String>,
     restore_stage: Option<String>,
     turn_message_id: i64,
@@ -4425,6 +5234,7 @@ fn prepare_task_run_locked(
         session.mode.clone()
     };
     let install_lock = pandaos::install_target(store, &session_id).map_err(restore)?;
+    let project_id = session.project_id.clone();
     let mut config = RunConfig {
         mode: effective_mode,
         prompt,
@@ -4472,6 +5282,7 @@ fn prepare_task_run_locked(
     Ok(PreparedRun {
         computer_run,
         config,
+        project_id,
         previous_auto_title,
         restore_stage,
         turn_message_id,
@@ -4553,6 +5364,7 @@ fn prepare_cloud_attach(
     let prepared = PreparedRun {
         computer_run,
         config,
+        project_id: session.project_id,
         previous_auto_title: None,
         restore_stage: None,
         turn_message_id: cloud.turn_message,
@@ -4967,6 +5779,7 @@ async fn start_prepared_run(
     let unattended = origin.is_unattended();
     let PreparedRun {
         mut config,
+        project_id,
         previous_auto_title,
         restore_stage,
         turn_message_id,
@@ -5108,7 +5921,8 @@ async fn start_prepared_run(
             approvals: pending_approvals.clone(),
             requests: pending_requests.clone(),
         };
-        let coalescer = Arc::new(Mutex::new(DesktopCoalescer::default()));
+        let coalescer = Arc::new(Mutex::new(DesktopCoalescer { team_worker, ..Default::default() }));
+        let write_root = config.cwd.clone();
         let coalescer_sink = coalescer.clone();
         let hidden_text_signalled = Arc::new(AtomicBool::new(false));
         let newly_limited = Arc::new(AtomicBool::new(false));
@@ -5179,6 +5993,14 @@ async fn start_prepared_run(
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 tool.id = run_tool_id(&run_id, &turn, &tool.id);
+                drop(turn);
+                if tool.status != "running" || tool.write_paths.as_ref().is_some_and(|paths| !paths.is_empty()) {
+                    if let Some(state) = app_sink.try_state::<LoomState>() {
+                        if let Ok(mut live) = state.live.lock() {
+                            live.record_writes(&e.session_id, &project_id, &write_root, tool);
+                        }
+                    }
+                }
             }
             if let Some(tracker) = tracker_sink.as_ref().filter(|_| e.tool.is_some() || e.kind == "subagent") {
                 blocking_snapshot(|| {
@@ -5367,6 +6189,11 @@ async fn start_prepared_run(
             ).await
         };
         flush_coalesced(&app, &coalescer);
+        if let Some(state) = app.try_state::<LoomState>() {
+            if let Ok(mut live) = state.live.lock() {
+                live.retire_run(&session_id);
+            }
+        }
         if cloud && app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
             // The remote run continues; the next launch re-attaches to it.
             if let Ok(mut registry) = lock_agents(&agents) {
@@ -10496,6 +11323,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         terminals: Arc::new(Mutex::new(HashMap::new())),
         shutdown: AtomicU8::new(0),
     });
+    app.manage(LoomState::new(&dir));
     cloud_agents::init(app.handle());
     remote::setup(app.handle(), &dir);
     app.manage(browser::BrowserState::default());
@@ -10835,6 +11663,12 @@ pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::Webvie
 /// the main webview) and `pandacode serve --port`'s hidden main webview.
 pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        loom_set_observed_sessions,
+        loom_compile_segment,
+        loom_interference_report,
+        loom_seal_session_cold,
+        loom_search_cold,
+        loom_telemetry,
         notifications::notifications_show,
         voice::voice_configuration,
         take_pending_deep_link,
@@ -11143,6 +11977,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         chats::chat_create,
         chats::chat_cleanup,
         get_messages,
+        get_tool_output,
         boot_commands::open_thread,
         boot_commands::bootstrap_state,
         boot_commands::native_boot_read,
@@ -11643,7 +12478,8 @@ pub fn run() {
                     list_provider_models,
                     search_files,
                     open_external_url,
-                    // Thumbnails in the launcher thread's tool rows.
+                    // Deferred output and thumbnails in the launcher thread.
+                    get_tool_output,
                     tool_image,
                 ];
                 return handler(invoke);

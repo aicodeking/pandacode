@@ -353,6 +353,81 @@ pub(super) fn validate_finish_checkout_summary<'a>(
         .map_err(|_| "Checkout changed while validating Design Mode state; retry finish.".into())
 }
 
+fn active_summary_ids(store: &storage::Store) -> Result<Vec<String>> {
+    const CANDIDATES: &str = "session_id IN (SELECT session_id FROM architect_team_meta \
+        WHERE status IN ('running','waiting','paused')) AND ";
+    super::tracker_or_snapshot(store, CANDIDATES, "", |candidates| {
+        // CASE guards the entire snapshot walk. json_each returns bare SQL strings for
+        // text elements, so only object values are safe to pass to json_extract.
+        let sql = format!(
+            "SELECT session_id FROM architect_teams \
+             WHERE {candidates}CASE WHEN json_valid(content, 2) THEN \
+                   json_extract(content,'$.status') IN ('running','waiting','paused') \
+               AND (json_extract(content,'$.config.designMode') IS NOT NULL \
+                    OR json_extract(content,'$.pendingSetup.config.designMode') IS NOT NULL \
+                    OR EXISTS(SELECT 1 FROM json_each(content,'$.workers') AS worker \
+                              WHERE CASE WHEN worker.type='object' THEN \
+                                  json_extract(worker.value,'$.admittedCheckoutToken') END IS NOT NULL)) \
+             END"
+        );
+        let mut query = store.db.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let mut rows = query.query([]).map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Ok(id) = row.get(0) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    })
+}
+
+#[test]
+fn active_summary_ids_keep_healthy_teams_when_workers_are_damaged() {
+    let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        r#"PRAGMA foreign_keys=OFF;
+           INSERT INTO architect_teams(session_id,content) VALUES
+             ('damaged','{"status":"running","workers":["garbage"]}'),
+             ('healthy','{"status":"running","config":{"designMode":{}}}'),
+             ('malformed','{"status":"running"');"#,
+    ).unwrap();
+
+    assert!(store.team_meta_usable());
+    assert_eq!(active_summary_ids(&store).unwrap(), ["healthy"]);
+    store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
+    assert_eq!(active_summary_ids(&store).unwrap(), ["healthy"]);
+    assert!(!store.team_meta_usable());
+}
+
+#[test]
+fn active_summary_ids_skip_history_and_match_snapshot_fallback() {
+    let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for (id, data) in [
+        ("design", json!({"status":"running","config":{"designMode":{}}})),
+        ("pending", json!({"status":"waiting","pendingSetup":{"config":{"designMode":{}}}})),
+        ("paused", json!({"status":"paused","config":{"designMode":{}}})),
+        ("bound", json!({"status":"paused","workers":[{"admittedCheckoutToken":"token"}]})),
+        ("plain", json!({"status":"running","workers":[{"admittedCheckoutToken":null}]})),
+        ("history", json!({"status":"completed","config":{"designMode":{}},"objective":"x".repeat(256 << 10)})),
+    ] {
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", params![id, data.to_string()]).unwrap();
+    }
+    let probe = super::json_probe::JsonParseProbe::install(&store.db, 128 << 10);
+    let check = || {
+        let mut ids = active_summary_ids(&store).unwrap();
+        ids.sort();
+        assert_eq!(ids, ["bound", "design", "paused", "pending"]);
+    };
+    check();
+    assert_eq!(probe.take(), 0);
+    store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
+    check();
+    assert!(!store.team_meta_usable());
+    assert!(probe.take() > 0, "the fallback must examine the large snapshot");
+}
+
 /// Reads `design_workspace_summary` and verifies live checkout tokens for every active Design Mode
 /// team (and any active team with checkout-bound workers) without holding `store` or `agents`,
 /// returning both the set of probed team IDs and the verified summaries for the scheduler pass.
@@ -366,24 +441,7 @@ pub(super) fn read_active_summaries_and_targets(
         let Ok(store) = state.store.lock() else {
             return (HashSet::new(), std::collections::HashMap::new());
         };
-        let Ok(mut query) = store.db.prepare(
-            "SELECT session_id FROM architect_teams \
-             WHERE json_valid(content) \
-               AND json_extract(content,'$.status') IN ('running','waiting','paused') \
-               AND (json_extract(content,'$.config.designMode') IS NOT NULL \
-                    OR json_extract(content,'$.pendingSetup.config.designMode') IS NOT NULL \
-                    OR EXISTS(SELECT 1 FROM json_each(content,'$.workers') \
-                              WHERE json_extract(value,'$.admittedCheckoutToken') IS NOT NULL))",
-        ) else {
-            return (HashSet::new(), std::collections::HashMap::new());
-        };
-        let rows: Vec<String> = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(std::result::Result::ok)
-            .collect();
+        let rows = active_summary_ids(&store).unwrap_or_default();
         let probed: HashSet<String> = rows.iter().cloned().collect();
         let targets = rows
             .into_iter()

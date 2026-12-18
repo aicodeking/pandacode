@@ -4051,6 +4051,53 @@ const SCHEDULER_TEAMS_WHERE: &str = "typeof(content)='text' AND json_valid(conte
          OR (json_extract(content,'$.status')='paused' AND json_extract(content,'$.config.designMode') IS NOT NULL) \
          OR EXISTS(SELECT 1 FROM architect_workers aw JOIN sessions s ON s.id=aw.session_id \
                    WHERE aw.parent_session_id=architect_teams.session_id AND s.status IN ('running','waiting')))";
+// As for ACTIVE_TEAMS, writable open reconciles missing metadata rows and triggers keep them
+// current. A still-running worker also reserves files for an inactive parent, independently
+// of its metadata. Recheck the snapshot below for damaged rows and paused non-design teams.
+const SCHEDULER_CANDIDATES: &str = "session_id IN (\
+    SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting','paused') \
+    UNION SELECT aw.parent_session_id FROM sessions s JOIN architect_workers aw ON aw.session_id=s.id \
+          WHERE s.status IN ('running','waiting')) AND ";
+
+#[derive(Clone, Copy)]
+enum SchedulerRead {
+    SessionIds,
+    Snapshots,
+}
+
+impl SchedulerRead {
+    fn sql(self, candidates: &str) -> String {
+        let (column, order) = match self {
+            Self::SessionIds => ("session_id", ""),
+            Self::Snapshots => ("content", " ORDER BY json_extract(content,'$.updatedAt'),session_id"),
+        };
+        format!("SELECT {column} FROM architect_teams WHERE {candidates}{SCHEDULER_TEAMS_WHERE}{order}")
+    }
+
+    fn read(self, store: &Store) -> Result<Vec<String>> {
+        tracker_or_snapshot(store, SCHEDULER_CANDIDATES, "", |candidates| {
+            let mut query = store.db.prepare_cached(&self.sql(candidates)).map_err(|e| e.to_string())?;
+            // A cached statement can discover a dropped tracker on step, after prepare.
+            // Skip unreadable IDs as before, but let SQL errors reach tracker_or_snapshot.
+            let mut rows = query.query([]).map_err(|e| e.to_string())?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                match row.get(0) {
+                    Ok(value) => values.push(value),
+                    Err(_) if matches!(self, Self::SessionIds) => continue,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(values)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_scheduler_candidates_prod(store: &Store) -> Result<Vec<String>> {
+    SchedulerRead::Snapshots.read(store)
+}
+
 const MAX_SCHEDULER_PROBES: usize = 3;
 
 type WorkspacePaths = (std::path::PathBuf, Option<std::path::PathBuf>);
@@ -4064,17 +4111,9 @@ fn read_scheduler_workspace_roots(state: &AppState) -> ResolvedRoots {
         let Ok(store) = state.store.lock() else {
             return ResolvedRoots::new();
         };
-        let sql = format!("SELECT session_id FROM architect_teams WHERE {SCHEDULER_TEAMS_WHERE}");
-        let Ok(mut query) = store.db.prepare(&sql) else {
+        let Ok(sids) = SchedulerRead::SessionIds.read(&store) else {
             return ResolvedRoots::new();
         };
-        let sids: Vec<String> = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(std::result::Result::ok)
-            .collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for sid in sids {
@@ -4143,17 +4182,7 @@ fn next_scheduled_launch_with(
             return Ok(None);
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let sql = format!(
-            "SELECT content FROM architect_teams WHERE {SCHEDULER_TEAMS_WHERE} ORDER BY json_extract(content,'$.updatedAt'),session_id"
-        );
-        let mut query = store.db.prepare(&sql).map_err(|e| e.to_string())?;
-        let teams = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(query);
-        let teams = teams
+        let teams = SchedulerRead::Snapshots.read(&store)?
             .into_iter()
             .filter_map(|s| match serde_json::from_str::<TeamSnapshot>(&s) {
                 Ok(team) => Some(team),
@@ -5624,6 +5653,107 @@ mod lead_wake_origin_tests {
         let (prompt, left) = wake(Origin::Unattended);
         assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
         assert!(left.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scheduler_selection_tests {
+    use super::*;
+
+    fn fixture() -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = &store.db;
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for (sid, content) in [
+            ("running", r#"{"status":"running","updatedAt":4}"#),
+            ("waiting", r#"{"status":"waiting","updatedAt":2}"#),
+            ("design", r#"{"status":"paused","config":{"designMode":{}},"updatedAt":2}"#),
+            ("paused", r#"{"status":"paused","config":{"designMode":null}}"#),
+            ("busy", r#"{"status":"completed","updatedAt":1}"#),
+            ("idle", r#"{"status":"completed","updatedAt":0}"#),
+            ("bad", r#"{"status":"running""#),
+            ("json5", "{status:'running',updatedAt:3}"),
+        ] {
+            db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [sid, content]).unwrap();
+        }
+        db.execute_batch(r#"INSERT INTO architect_teams(session_id,content) VALUES('blob',CAST('{"status":"running"}' AS BLOB))"#).unwrap();
+        for (parent, status) in [
+            ("busy", "running"), ("busy", "waiting"), ("idle", "idle"),
+            ("running", "waiting"), ("bad", "running"), ("blob", "running"),
+        ] {
+            let sid = format!("{parent}-{status}");
+            db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                        VALUES(?1,'project',?1,'codex','default','full',?2,0,0)", params![sid, status]).unwrap();
+            db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?2)",
+                       params![parent, sid]).unwrap();
+        }
+        store
+    }
+
+    fn check_candidates(store: &Store) {
+        let expected = ["busy", "design", "waiting", "json5", "running"];
+        let mut ids = SchedulerRead::SessionIds.read(store).unwrap();
+        ids.sort();
+        assert_eq!(ids, ["busy", "design", "json5", "running", "waiting"]);
+        let contents = expected.map(|id| {
+            store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).unwrap()
+        });
+        assert_eq!(bench_scheduler_candidates_prod(store).unwrap(), contents);
+    }
+
+    #[test]
+    fn scheduler_skips_large_historical_json_and_falls_back_when_tracker_disappears() {
+        let store = fixture();
+        let history = json!({"status":"completed", "objective":"x".repeat(256 << 10)}).to_string();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES('history',?1)", [&history]).unwrap();
+        // Worker reservations must survive even if the parent's metadata row is gone.
+        store.db.execute("DELETE FROM architect_team_meta WHERE session_id='busy'", []).unwrap();
+        let probe = json_probe::JsonParseProbe::install(&store.db, 128 << 10);
+        check_candidates(&store);
+        assert_eq!(probe.take(), 0, "neither scheduler read should parse the historical team");
+        assert!(store.team_meta_usable());
+
+        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
+        check_candidates(&store);
+        assert!(!store.team_meta_usable());
+        assert!(probe.take() > 0, "control: the fallback examines historical snapshots");
+    }
+
+    #[test]
+    fn scheduler_reads_use_both_status_indexes_and_snapshot_key_lookups() {
+        let store = fixture();
+        for plan in scheduler_plans(&store) {
+            assert!(plan.contains("architect_team_meta_status"), "{plan}");
+            assert!(plan.contains("sessions_active_status"), "{plan}");
+            assert!(plan.contains("SEARCH architect_teams") && !plan.contains("SCAN architect_teams"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn optimized_scheduler_keeps_keyed_snapshot_reads() {
+        let store = fixture();
+        // With only nine teams most are active and SQLite favors a scan.
+        // Reproduce the 320-team workload with a small active subset.
+        store.db.execute_batch(r#"
+            WITH RECURSIVE history(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < 311
+            )
+            INSERT INTO architect_teams(session_id,content)
+            SELECT 'history-' || n, '{"status":"completed"}' FROM history;
+        "#).unwrap();
+        store.db.execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize;").unwrap();
+        for plan in scheduler_plans(&store) {
+            assert!(plan.contains("SEARCH architect_teams") && !plan.contains("SCAN architect_teams"), "{plan}");
+        }
+    }
+
+    fn scheduler_plans(store: &Store) -> [String; 2] {
+        [SchedulerRead::SessionIds, SchedulerRead::Snapshots].map(|read| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", read.sql(SCHEDULER_CANDIDATES));
+            let mut query = store.db.prepare(&sql).unwrap();
+            let rows = query.query_map([], |row| row.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+        })
     }
 }
 #[cfg(test)]
