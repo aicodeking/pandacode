@@ -352,7 +352,7 @@ impl Subagents {
     pub(super) fn route(&mut self, frame: &mut Value, protocol: &Protocol) -> Option<Step> {
         match protocol.config.provider.as_str() {
             "codex" => self.codex(frame, protocol),
-            "kimi" | "opencode" | "antigravity" | "grok" | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "vibe" => {
+            "kimi" | "opencode" | "antigravity" | "grok" | "pi" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "omp" | "github-copilot" | "muse" | "devin" | "hermes" | "cursor" | "vibe" | "a0lite" => {
                 None
             } // ACP providers expose main-session progress; Agent results remain available.
             _ => self.claude(frame, protocol),
