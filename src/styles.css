@@ -1066,7 +1066,7 @@ html[data-native-platform=macos] .github-view .gh-repos-head{padding-left:calc(8
 /* Settings is a full page over the workspace (src/settings.ts). Laid out here so it never flashes in. */
 #settings-page{position:absolute;inset:0;z-index:40}
 #settings-page[hidden]{display:none}
-.workspace.settings-open>:is(.sidebar,.main-pane,.inspector,.sidebar-resize-handle){visibility:hidden}
+.workspace.settings-open>:is(.sidebar,.main-pane,.inspector,.sidebar-resize-handle){visibility:hidden;opacity:0;pointer-events:none}
 
 .settings-metric{font-family:inherit;font-size:var(--type-meta);line-height:var(--type-meta-leading);color:var(--text)}
 .preview-status{color:var(--faint);font-size:var(--type-caption);line-height:var(--type-caption-leading);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}

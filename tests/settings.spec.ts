@@ -16,6 +16,32 @@ const tokenColor = (target: Locator, token: string) => target.evaluate((node, to
   return color;
 }, token);
 
+test('open Settings paints nothing of the workspace underneath and takes it out of the tab order', async ({ page }) => {
+  await page.goto('/?sections');
+  await expect(page.locator('#navigation .task-item.selected')).toHaveCount(1);
+  await page.evaluate(() => document.querySelector('.sidebar')!.insertAdjacentHTML('beforeend', '<div class="folder-row"><button type="button" class="folder-heading" aria-expanded="false">Orbit<span class="folder-count">3</span></button></div>'));
+  const shown = (selector: string) => page.evaluate(selector => [...document.querySelectorAll(selector)].filter(el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true })).length, selector);
+  const panes = '.workspace>:is(.sidebar,.main-pane,.inspector,.sidebar-resize-handle)';
+  const painted = () => page.evaluate(panes => [...document.querySelectorAll(panes)].flatMap(pane => [pane, ...pane.querySelectorAll('*')])
+    .filter(el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true })).map(el => `${el.tagName.toLowerCase()}.${[...el.classList].join('.')}`), panes);
+  const inert = () => page.evaluate(panes => [...document.querySelectorAll<HTMLElement>(`${panes},.sidebar-resize-handle`)].map(pane => pane.closest('[inert]') !== null), panes);
+  expect(await shown('.sidebar .task-age')).toBeGreaterThan(0);
+  expect(await shown('.folder-count')).toBe(1);
+  expect(await inert()).toEqual([false, false, false, false]);
+
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(dialog(page)).toBeVisible();
+  await expect.poll(painted).toEqual([]);
+  expect(await inert()).toEqual([true, true, true, true]);
+
+  await back(page).click();
+  await expect(dialog(page)).toBeHidden();
+  expect(await inert()).toEqual([false, false, false, false]);
+  await expect.poll(() => shown('.sidebar .task-age')).toBeGreaterThan(0);
+  expect(await shown('.folder-count')).toBe(1);
+  await expect(page.locator('.sidebar')).toBeVisible();
+});
+
 test('solid surfaces stops the sky, removes menu glass, and persists across reloads', async ({ page }, testInfo) => {
   await page.goto('/');
   const workspace = page.locator('.workspace');

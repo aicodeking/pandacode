@@ -199,6 +199,30 @@ test('dropping files on the window attaches images and text documents', async ({
   await expect(page.locator('#composer-area')).not.toHaveClass(/drop-active/);
 });
 
+test('attachments send with an empty prompt, and an empty prompt alone sends nothing', async ({ page }) => {
+  await probe(page);
+  const sentBubbles = page.locator('.user-message');
+  const before = await sentBubbles.count();
+  await prompt(page).focus();
+  await page.keyboard.press('Enter');
+  await attachButton(page).click();
+  await attachMenu(page).getByRole('menuitem', { name: /Attach files…/ }).click();
+  await expect(chips(page)).toHaveCount(2);
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await expect(prompt(page)).toHaveValue('');
+  await prompt(page).focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => calls(page, 'send_message')).toHaveLength(1);
+  const sent = (await calls(page, 'send_message'))[0].args;
+  expect(sent.imageIds).toHaveLength(1);
+  expect(sent.text).toContain('Attached image: dashboard-mockup.png');
+  expect(sent.text).toContain('Document context: Product brief.pdf');
+  await expect(chips(page)).toHaveCount(0);
+  await expect(sentBubbles).toHaveCount(before + 1);
+  expect(await calls(page, 'send_message')).toHaveLength(1);
+  expect(await calls(page, 'queue_add')).toHaveLength(0);
+});
+
 test('sending carries image ids and folds documents and folders into context blocks', async ({ page }) => {
   await probe(page);
   await attachButton(page).click();

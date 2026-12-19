@@ -15,12 +15,14 @@ mod pricing;
 #[cfg(test)]
 mod tests;
 
+use flate2::{bufread::DeflateDecoder, write::DeflateEncoder, Compression};
 use parse::{CodexState, Record};
 pub(crate) use parse::unix_seconds;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::Manager;
@@ -28,6 +30,8 @@ use tauri::Manager;
 const HISTORY_DAYS: i64 = 366;
 const RESULT_TTL_MS: i64 = 60_000;
 const CACHE_VERSION: u32 = 1;
+const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Cache saves are coalesced to at most one per this interval.
 const SAVE_EVERY_MS: i64 = 60_000;
 /// An unused cache is dropped from memory after this long.
@@ -55,10 +59,21 @@ struct FileEntry {
     records: Vec<Record>,
 }
 
+/// The legacy JSON snapshot, also the input to both aggregation paths.
 #[derive(Default, Serialize, Deserialize)]
 struct Cache {
     version: u32,
     files: HashMap<String, FileEntry>,
+}
+
+/// Track changes since the last committed transaction independently of the
+/// snapshot. A path can move between sets as logs disappear and reappear.
+#[derive(Default)]
+struct LedgerCache {
+    snapshot: Cache,
+    dirty_paths: HashSet<String>,
+    removed_paths: HashSet<String>,
+    prune_unseen: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -163,24 +178,33 @@ fn modified_ms(metadata: &std::fs::Metadata) -> i64 {
 
 /// `.jsonl` files changed within the history window whose path passes `keep`, without
 /// following links. Names are filtered before the stat, so a narrow `keep` stays cheap.
-fn log_files(root: &Path, since_ms: i64, keep: &dyn Fn(&Path) -> bool, output: &mut Vec<(PathBuf, std::fs::Metadata)>) {
+fn log_files(root: &Path, since_ms: i64, keep: &dyn Fn(&Path) -> bool, output: &mut Vec<(PathBuf, std::fs::Metadata)>) -> bool {
+    let mut complete = true;
     let mut pending = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { complete = false; continue };
+            let Ok(kind) = entry.file_type() else { complete = false; continue };
             let path = entry.path();
             if kind.is_dir() && depth < 8 {
                 pending.push((path, depth + 1));
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") && keep(&path) {
-                if let Ok(metadata) = entry.metadata() {
-                    if modified_ms(&metadata) >= since_ms {
-                        output.push((path, metadata));
-                    }
+                let Ok(metadata) = entry.metadata() else { complete = false; continue };
+                if modified_ms(&metadata) >= since_ms {
+                    output.push((path, metadata));
                 }
             }
         }
     }
+    complete
 }
 
 /// Reads complete lines from `entry.offset`, so an appended log resumes where it
@@ -214,12 +238,15 @@ fn read_file(path: &Path, agent: Agent, entry: &mut FileEntry) -> std::io::Resul
 }
 
 /// Brings one log file's entry up to date; returns whether it changed.
-fn refresh_entry(cache: &mut Cache, key: String, path: &Path, metadata: &std::fs::Metadata, agent: Agent) -> bool {
+fn refresh_entry(cache: &mut LedgerCache, key: &str, path: &Path, metadata: &std::fs::Metadata, agent: Agent) -> bool {
     let (length, modified) = (metadata.len(), modified_ms(metadata));
-    let entry = cache.files.entry(key).or_default();
-    if entry.agent == Some(agent) && entry.length == length && entry.modified == modified {
+    let files = &mut cache.snapshot.files;
+    if files.get(key).is_some_and(|entry| entry.agent == Some(agent) && entry.length == length && entry.modified == modified) {
         return false;
     }
+    let entry = files.entry(key.to_owned()).or_default();
+    cache.removed_paths.remove(key);
+    cache.dirty_paths.insert(key.to_owned());
     // Logs are append-only; anything else (truncated, replaced, first sight) is read from the start.
     if entry.agent != Some(agent) || length < entry.offset {
         *entry = FileEntry {
@@ -231,7 +258,7 @@ fn refresh_entry(cache: &mut Cache, key: String, path: &Path, metadata: &std::fs
     }
     if read_file(path, agent, entry).is_err() {
         *entry = FileEntry::default();
-        return false;
+        return true;
     }
     entry.length = length;
     entry.modified = modified;
@@ -240,36 +267,47 @@ fn refresh_entry(cache: &mut Cache, key: String, path: &Path, metadata: &std::fs
 
 /// Brings the cache entries of every log file passing `keep` up to date with the
 /// logs on disk and forgets those whose files are gone; returns whether it changed.
-fn refresh_matching(cache: &mut Cache, roots: &Roots, since_ms: i64, keep: &dyn Fn(Agent, &Path) -> bool) -> bool {
+fn refresh_matching(cache: &mut LedgerCache, roots: &Roots, since_ms: i64, full: bool, keep: &dyn Fn(Agent, &Path) -> bool) -> bool {
+    let mut complete = true;
     let mut changed = false;
     let mut seen = HashSet::new();
     for (agent, dirs) in roots {
         let mut files = Vec::new();
         for root in dirs {
-            log_files(root, since_ms, &|path| keep(*agent, path), &mut files);
+            complete &= log_files(root, since_ms, &|path| keep(*agent, path), &mut files);
         }
         for (path, metadata) in files {
             let key = path.to_string_lossy().into_owned();
-            seen.insert(key.clone());
-            changed |= refresh_entry(cache, key, &path, &metadata, *agent);
+            changed |= refresh_entry(cache, &key, &path, &metadata, *agent);
+            seen.insert(key);
         }
     }
-    let before = cache.files.len();
-    cache.files.retain(|path, entry| seen.contains(path) || entry.agent.is_some_and(|agent| !keep(agent, Path::new(path))));
-    changed || cache.files.len() != before
+    if !complete {
+        return changed;
+    }
+    cache.prune_unseen |= full;
+    cache.snapshot.files.retain(|path, entry| {
+        if seen.contains(path) || entry.agent.is_some_and(|agent| !keep(agent, Path::new(path))) {
+            return true;
+        }
+        cache.dirty_paths.remove(path);
+        cache.removed_paths.insert(path.clone());
+        changed = true;
+        false
+    });
+    changed
 }
 
-/// Brings the cache up to date with the logs on disk; returns whether it changed.
-fn refresh_cache(cache: &mut Cache, roots: &Roots, since_ms: i64) -> bool {
-    refresh_matching(cache, roots, since_ms, &|_, _| true)
-}
+impl LedgerCache {
+    fn refresh_cache(&mut self, roots: &Roots, since_ms: i64) -> bool {
+        refresh_matching(self, roots, since_ms, true, &|_, _| true)
+    }
 
-/// Like `refresh_cache`, but reads and forgets only the log files of `links`, so a
-/// task's totals match a full scan without reading other logs. Every root is walked
-/// each time (only matching names are stat'ed), so a rollout moved to
-/// `archived_sessions` or a second log of the same session is never missed.
-fn refresh_linked(cache: &mut Cache, roots: &Roots, links: &[String], since_ms: i64) -> bool {
-    refresh_matching(cache, roots, since_ms, &|agent, path| links.iter().any(|link| file_belongs_to(link, agent, path)))
+    /// Read and forget only the log files of `links`. Walk every root so a rollout
+    /// moved to `archived_sessions` or a second log of the same session is never missed.
+    fn refresh_linked(&mut self, roots: &Roots, links: &[String], since_ms: i64) -> bool {
+        refresh_matching(self, roots, since_ms, false, &|agent, path| links.iter().any(|link| file_belongs_to(link, agent, path)))
+    }
 }
 
 /// Adds one record to its hour's row and cost, registering its model once.
@@ -356,38 +394,246 @@ fn aggregate(cache: &Cache, book: &pricing::PriceBook, since_hour: i64, scanned_
     }
 }
 
-fn load_cache(path: &Path) -> Cache {
-    File::open(path)
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, Cache>(BufReader::with_capacity(256 * 1024, file)).ok())
-        .filter(|cache| cache.version == CACHE_VERSION)
-        .unwrap_or(Cache { version: CACHE_VERSION, files: HashMap::new() })
+type CacheResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn open_cache(path: &Path) -> CacheResult<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_millis(2000))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE IF NOT EXISTS ledger_files(
+             path TEXT PRIMARY KEY, modified INTEGER NOT NULL, length INTEGER NOT NULL,
+             offset INTEGER NOT NULL, records_z BLOB NOT NULL
+         );",
+    )?;
+    Ok(db)
 }
 
-/// Streams the cache to disk (no whole-file buffer); returns whether it was written.
-fn save_cache(path: &Path, cache: &Cache) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn current_version(db: &Connection) -> rusqlite::Result<bool> {
+    let version: Option<String> = db.query_row(
+        "SELECT value FROM ledger_meta WHERE key='cache_version' AND value IS NOT NULL", [], |row| row.get(0),
+    ).optional()?;
+    Ok(version.and_then(|s| s.parse::<u32>().ok()) == Some(CACHE_VERSION))
+}
+
+fn read_snapshot(path: &Path) -> CacheResult<Option<Cache>> {
+    read_snapshot_with_budget(path, MAX_TOTAL_CACHE_BYTES)
+}
+
+fn read_snapshot_with_budget(path: &Path, mut remaining: usize) -> CacheResult<Option<Cache>> {
+    let mut db = open_cache(path)?;
+    let tx = db.transaction()?;
+    if !current_version(&tx)? {
+        return Ok(None);
     }
-    let temporary = path.with_extension("tmp");
-    let written = File::create(&temporary).and_then(|file| {
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        serde_json::to_writer(&mut writer, cache)?;
-        writer.flush()
-    });
-    match written.and_then(|_| std::fs::rename(&temporary, path)) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("usage ledger: could not save the log cache: {error}");
-            let _ = std::fs::remove_file(&temporary);
-            false
+    let mut snapshot = Cache { version: CACHE_VERSION, files: HashMap::new() };
+    // Skip oversized compressed rows before SQLite materializes their payload.
+    // Missing entries are rebuilt from their source logs.
+    let mut query = tx.prepare(
+        "SELECT path, modified, length, offset, records_z FROM ledger_files
+         WHERE octet_length(path) <= ?2 AND octet_length(records_z) <= ?1",
+    )?;
+    let mut rows = query.query([MAX_ENTRY_BYTES as i64, remaining.min(MAX_ENTRY_BYTES) as i64])?;
+    let mut bytes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key = row.get_ref(0)?.as_str()?;
+        let Some(available) = remaining.checked_sub(key.len()) else { break };
+        bytes.clear();
+        let blob = row.get_ref(4)?.as_blob()?;
+        let metadata = (row.get::<_, i64>(1)?, u64::try_from(row.get::<_, i64>(2)?)?, u64::try_from(row.get::<_, i64>(3)?)?);
+        let limit = available.min(MAX_ENTRY_BYTES);
+        DeflateDecoder::new(blob)
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
+        }
+        // A full cache is healthy. Leave the unread rows on disk and let
+        // refresh_matching rebuild any entries it needs from the source logs.
+        let Some(left) = available.checked_sub(bytes.len()) else { break };
+        remaining = left;
+        let entry = serde_json::from_slice::<FileEntry>(&bytes).ok()
+            .filter(|entry| (entry.modified, entry.length, entry.offset) == metadata)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        snapshot.files.insert(key.to_owned(), entry);
+    }
+    Ok(Some(snapshot))
+}
+
+/// Stop serialization as soon as the entry exceeds the reader's limit.
+#[derive(Default)]
+struct EntryBuffer(Vec<u8>);
+
+impl Write for EntryBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > MAX_ENTRY_BYTES - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn legacy_snapshot(path: &Path, limit: usize) -> Option<Cache> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > limit as u64 {
+        return None;
+    }
+    // Bound the read even if another process appends after the metadata check.
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl LedgerCache {
+    fn load_cache(path: &Path) -> Self {
+        let empty = || Cache { version: CACHE_VERSION, files: HashMap::new() };
+        match read_snapshot(path) {
+            Ok(Some(snapshot)) => Self { snapshot, ..Self::default() },
+            Ok(None) => {
+                // Import only before the first successful commit of this version.
+                // Keep the JSON intact for older builds and failed imports.
+                let snapshot = legacy_snapshot(&path.with_extension("json"), MAX_TOTAL_CACHE_BYTES)
+                    .filter(|cache| cache.version == CACHE_VERSION)
+                    .unwrap_or_else(empty);
+                let mut cache = Self { snapshot, ..Self::default() };
+                cache.dirty_paths.extend(cache.snapshot.files.keys().cloned());
+                cache.save_cache(path);
+                cache
+            }
+            Err(error) => {
+                // Never replace a locked or temporarily inaccessible database.
+                // Preserve a malformed SQLite file for diagnosis, and let the
+                // next scan rebuild from the logs without replaying stale JSON.
+                let code = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code());
+                let corrupt = matches!(code, Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt))
+                    || error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
+                if corrupt && !path.with_extension("sqlite3-wal").exists() && !path.with_extension("sqlite3-shm").exists()
+                {
+                    let _ = std::fs::rename(path, path.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4())));
+                }
+                Self { snapshot: empty(), ..Self::default() }
+            }
         }
     }
+
+    fn write_changes(&self, path: &Path) -> CacheResult<()> {
+        let mut db = open_cache(path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !current_version(&tx)? {
+            // Replace obsolete rows and install the new version atomically.
+            tx.execute("DELETE FROM ledger_files", [])?;
+            tx.execute("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES ('cache_version',?1)", [CACHE_VERSION])?;
+        }
+        if self.prune_unseen {
+            // A complete walk also covers logs outside the bounded snapshot.
+            // Finish the scan before mutating the table its cursor reads.
+            let mut stale = Vec::new();
+            let mut query = tx.prepare(
+                "SELECT rowid, CASE WHEN octet_length(path) <= ?1 THEN path END FROM ledger_files",
+            )?;
+            let mut rows = query.query([MAX_ENTRY_BYTES as i64])?;
+            while let Some(row) = rows.next()? {
+                let key = row.get_ref(1)?.as_str().ok();
+                if !key.is_some_and(|key| self.snapshot.files.contains_key(key)) {
+                    stale.push(row.get::<_, i64>(0)?);
+                }
+            }
+            let mut delete = tx.prepare("DELETE FROM ledger_files WHERE rowid=?1")?;
+            for id in stale {
+                delete.execute([id])?;
+            }
+        }
+        {
+            let mut delete = tx.prepare("DELETE FROM ledger_files WHERE path=?1")?;
+            for key in &self.removed_paths {
+                delete.execute([key])?;
+            }
+            let mut upsert = tx.prepare(
+                "INSERT INTO ledger_files(path,modified,length,offset,records_z) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(path) DO UPDATE SET modified=excluded.modified, length=excluded.length,
+                     offset=excluded.offset, records_z=excluded.records_z",
+            )?;
+            let mut bytes = EntryBuffer::default();
+            for key in &self.dirty_paths {
+                let entry = &self.snapshot.files[key];
+                // Keep the complete entry, including agent, session, Codex resume
+                // state and every reply in log order. Only aggregation deduplicates.
+                bytes.0.clear();
+                if let Err(error) = serde_json::to_writer(&mut bytes, entry) {
+                    if error.io_error_kind() != Some(std::io::ErrorKind::FileTooLarge) {
+                        return Err(error.into());
+                    }
+                    // Keep it in memory for aggregation, but never resume from an older row.
+                    delete.execute([key])?;
+                    continue;
+                }
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&bytes.0)?;
+                upsert.execute(params![key, entry.modified, i64::try_from(entry.length)?, i64::try_from(entry.offset)?, encoder.finish()?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_cache(&mut self, path: &Path) -> bool {
+        if let Err(error) = self.write_changes(path) {
+            eprintln!("usage ledger: could not save the log cache: {error}");
+            return false;
+        }
+        self.dirty_paths.clear();
+        self.removed_paths.clear();
+        self.prune_unseen = false;
+        true
+    }
+}
+
+// Standalone snapshot helpers for the original parser and aggregation fixtures.
+#[cfg(test)]
+fn refresh_cache(cache: &mut Cache, roots: &Roots, since_ms: i64) -> bool {
+    let mut tracked = LedgerCache { snapshot: std::mem::take(cache), ..Default::default() };
+    let changed = tracked.refresh_cache(roots, since_ms);
+    *cache = tracked.snapshot;
+    changed
+}
+
+#[cfg(test)]
+fn refresh_linked(cache: &mut Cache, roots: &Roots, links: &[String], since_ms: i64) -> bool {
+    let mut tracked = LedgerCache { snapshot: std::mem::take(cache), ..Default::default() };
+    let changed = tracked.refresh_linked(roots, links, since_ms);
+    *cache = tracked.snapshot;
+    changed
+}
+
+#[cfg(test)]
+fn save_cache(path: &Path, cache: &Cache) -> bool {
+    let snapshot = Cache { version: cache.version, files: cache.files.clone() };
+    let dirty_paths = snapshot.files.keys().cloned().collect();
+    LedgerCache { snapshot, dirty_paths, ..Default::default() }.save_cache(&path.with_extension("sqlite3"))
+}
+
+#[cfg(test)]
+fn load_cache(path: &Path) -> Cache {
+    LedgerCache::load_cache(&path.with_extension("sqlite3")).snapshot
 }
 
 #[derive(Default)]
 struct State {
-    cache: Option<Cache>,
+    cache: Option<LedgerCache>,
     last: Option<(i64, std::sync::Arc<Ledger>)>,
     /// The cache has changes not yet saved.
     dirty: bool,
@@ -402,7 +648,7 @@ fn state() -> &'static tokio::sync::Mutex<State> {
 }
 
 fn cache_path(dir: &Path) -> PathBuf {
-    dir.join("usage-ledger-cache.json")
+    dir.join("usage-ledger-cache.sqlite3")
 }
 
 /// Runs `work` on the cache (loaded on demand) off the async runtime. `work` returns
@@ -411,7 +657,7 @@ fn cache_path(dir: &Path) -> PathBuf {
 async fn with_cache<T: Send + 'static>(
     state: &mut State,
     dir: &Path,
-    work: impl FnOnce(&mut Cache) -> (bool, T) + Send + 'static,
+    work: impl FnOnce(&mut LedgerCache) -> (bool, T) + Send + 'static,
 ) -> crate::Result<T> {
     let now = crate::storage::now();
     let path = cache_path(dir);
@@ -422,10 +668,10 @@ async fn with_cache<T: Send + 'static>(
     let (cache, output, dirty, saved) = tokio::time::timeout(
         Duration::from_secs(300),
         tauri::async_runtime::spawn_blocking(move || {
-            let mut cache = cache.unwrap_or_else(|| load_cache(&path));
+            let mut cache = cache.unwrap_or_else(|| LedgerCache::load_cache(&path));
             let (changed, output) = work(&mut cache);
-            let dirty = dirty || changed;
-            let saved = dirty && due && save_cache(&path, &cache);
+            let dirty = dirty || changed || cache.prune_unseen || !cache.dirty_paths.is_empty() || !cache.removed_paths.is_empty();
+            let saved = dirty && due && cache.save_cache(&path);
             (cache, output, dirty && !saved, saved)
         }),
     )
@@ -455,10 +701,10 @@ fn start_janitor(current: &mut State, dir: PathBuf) {
             let now = crate::storage::now();
             let idle = now - state.used_at >= IDLE_DROP_MS;
             if state.dirty {
-                if let Some(cache) = state.cache.take() {
+                if let Some(mut cache) = state.cache.take() {
                     let path = cache_path(&dir);
                     let result = tauri::async_runtime::spawn_blocking(move || {
-                        let saved = save_cache(&path, &cache);
+                        let saved = cache.save_cache(&path);
                         (cache, saved)
                     })
                     .await;
@@ -493,9 +739,9 @@ async fn build(dir: PathBuf, refresh: bool) -> crate::Result<std::sync::Arc<Ledg
     let book = pricing::load(&dir.join("usage-prices.json"), now).await;
     let since_ms = now - HISTORY_DAYS * 86_400_000;
     let ledger = with_cache(&mut state, &dir, move |cache| {
-        let changed = refresh_cache(cache, &agent_roots(), since_ms);
+        let changed = cache.refresh_cache(&agent_roots(), since_ms);
         let local = opencode::scan_window(since_ms);
-        (changed, aggregate(cache, &book, since_ms.div_euclid(3_600_000), now, local))
+        (changed, aggregate(&cache.snapshot, &book, since_ms.div_euclid(3_600_000), now, local))
     })
     .await?;
     let ledger = std::sync::Arc::new(ledger);
@@ -576,9 +822,339 @@ pub(crate) async fn task_usage(dir: PathBuf, links: Vec<String>, since_ms: Optio
     let mut state = state().lock().await;
     let since_scan = crate::storage::now() - HISTORY_DAYS * 86_400_000;
     with_cache(&mut state, &dir, move |cache| {
-        let changed = refresh_linked(cache, &agent_roots(), &links, since_scan);
+        let changed = cache.refresh_linked(&agent_roots(), &links, since_scan);
         let since_hour = since_ms.map_or(0, |ms| ms.div_euclid(3_600_000));
-        (changed, task_usage_from_cache(cache, &links, since_hour))
+        (changed, task_usage_from_cache(&cache.snapshot, &links, since_hour))
     })
     .await
+}
+
+#[cfg(test)]
+mod sqlite_tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        path: PathBuf,
+        roots: Roots,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("pandacode-ledger-db-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            Self { path: cache_path(&root), roots: vec![(Agent::Claude, vec![root.clone()])], root }
+        }
+
+        fn seed(&self) -> LedgerCache {
+            for name in ["a", "b", "c"] {
+                std::fs::write(self.root.join(format!("{name}.jsonl")), "{}\n").unwrap();
+            }
+            let mut cache = LedgerCache::load_cache(&self.path);
+            assert!(cache.refresh_cache(&self.roots, 0));
+            assert!(cache.save_cache(&self.path));
+            cache
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn incremental_save_writes_only_the_changed_path() {
+        let fixture = Fixture::new();
+        let mut cache = fixture.seed();
+        let db = open_cache(&fixture.path).unwrap();
+        assert_eq!(db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
+        assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 2000);
+        db.execute_batch(
+            "CREATE TABLE writes(path TEXT);
+             CREATE TRIGGER updated AFTER UPDATE ON ledger_files BEGIN INSERT INTO writes VALUES(new.path); END;
+             CREATE TRIGGER inserted AFTER INSERT ON ledger_files BEGIN INSERT INTO writes VALUES(new.path); END;
+             CREATE TRIGGER deleted AFTER DELETE ON ledger_files BEGIN INSERT INTO writes VALUES(old.path); END;",
+        ).unwrap();
+        let path = fixture.root.join("b.jsonl");
+        std::fs::write(&path, "{}\n{}\n").unwrap();
+        assert!(cache.refresh_cache(&fixture.roots, 0));
+        assert!(!cache.refresh_cache(&fixture.roots, 0));
+        assert!(cache.save_cache(&fixture.path));
+        assert!(cache.dirty_paths.is_empty());
+        let written: Vec<String> = db.prepare("SELECT path FROM writes").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let key = path.to_string_lossy().into_owned();
+        assert_eq!(written, [key.as_str()]);
+        let loaded = LedgerCache::load_cache(&fixture.path);
+        assert_eq!(loaded.snapshot.files.len(), 3);
+        assert_eq!(loaded.snapshot.files[&key].offset, 6);
+    }
+
+    #[test]
+    fn linked_removal_and_reappearance_coalesce_before_save() {
+        let fixture = Fixture::new();
+        let mut cache = fixture.seed();
+        let path = fixture.root.join("a.jsonl");
+        let key = path.to_string_lossy().into_owned();
+        let links = ["a".to_string()];
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.refresh_linked(&fixture.roots, &links, 0));
+        assert!(cache.removed_paths.contains(&key));
+        std::fs::write(&path, "{}\n{}\n").unwrap();
+        assert!(cache.refresh_linked(&fixture.roots, &links, 0));
+        assert!(cache.removed_paths.is_empty());
+        assert!(cache.dirty_paths.contains(&key));
+        std::fs::remove_file(&path).unwrap();
+        assert!(cache.refresh_linked(&fixture.roots, &links, 0));
+        assert!(cache.dirty_paths.is_empty());
+        assert!(cache.save_cache(&fixture.path));
+        assert!(cache.removed_paths.is_empty());
+        let loaded = LedgerCache::load_cache(&fixture.path);
+        assert_eq!(loaded.snapshot.files.len(), 2);
+        assert!(!loaded.snapshot.files.contains_key(&key));
+    }
+
+    #[test]
+    fn failed_transaction_keeps_both_sets_for_retry() {
+        let fixture = Fixture::new();
+        let mut cache = fixture.seed();
+        std::fs::remove_file(fixture.root.join("a.jsonl")).unwrap();
+        std::fs::write(fixture.root.join("c.jsonl"), "{}\n{}\n").unwrap();
+        assert!(cache.refresh_cache(&fixture.roots, 0));
+        let db = open_cache(&fixture.path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON ledger_files BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(!cache.save_cache(&fixture.path));
+        assert_eq!((cache.dirty_paths.len(), cache.removed_paths.len()), (1, 1));
+        assert_eq!(LedgerCache::load_cache(&fixture.path).snapshot.files.len(), 3);
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(LedgerCache::load_cache(&fixture.path).snapshot.files.len(), 2);
+    }
+
+    #[test]
+    fn legacy_import_preserves_ledger_and_resume_state_once_per_version() {
+        let fixture = Fixture::new();
+        let entry = FileEntry {
+            agent: Some(Agent::Codex), length: 101, modified: 501, offset: 99, session: true,
+            codex: CodexState { model: Some("model".into()), total: Some(777) },
+            records: vec![Record { hour: 42, model: "model".into(), input: 777, ..Default::default() }],
+        };
+        let mut snapshot = Cache { version: CACHE_VERSION, files: HashMap::from([("a".into(), entry)]) };
+        let legacy = fixture.root.join("usage-ledger-cache.json");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        std::fs::write(&legacy, &bytes).unwrap();
+        let book = pricing::PriceBook::bundled();
+        let ledger = |cache: &Cache| serde_json::to_value(aggregate(cache, &book, 0, 1, None)).unwrap();
+        let loaded = LedgerCache::load_cache(&fixture.path);
+        assert_eq!(ledger(&loaded.snapshot), ledger(&snapshot));
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert_eq!(serde_json::to_vec(&read_snapshot(&fixture.path).unwrap().unwrap()).unwrap(), bytes);
+        snapshot.files.clear();
+        std::fs::write(&legacy, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert_eq!(LedgerCache::load_cache(&fixture.path).snapshot.files.len(), 1);
+        open_cache(&fixture.path).unwrap().execute("UPDATE ledger_meta SET value='0'", []).unwrap();
+        assert!(LedgerCache::load_cache(&fixture.path).snapshot.files.is_empty());
+        assert!(read_snapshot(&fixture.path).unwrap().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn failed_import_leaves_json_and_previous_version_intact() {
+        let fixture = Fixture::new();
+        let seeded = fixture.seed();
+        let legacy = fixture.path.with_extension("json");
+        let bytes = serde_json::to_vec(&seeded.snapshot).unwrap();
+        std::fs::write(&legacy, &bytes).unwrap();
+        let db = open_cache(&fixture.path).unwrap();
+        db.execute_batch(
+            "UPDATE ledger_meta SET value='0';
+             CREATE TRIGGER fail BEFORE INSERT ON ledger_files BEGIN SELECT RAISE(ABORT,'test'); END;",
+        ).unwrap();
+        let mut imported = LedgerCache::load_cache(&fixture.path);
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert_eq!(imported.dirty_paths.len(), 3);
+        assert!(!current_version(&db).unwrap());
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM ledger_files", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        assert!(imported.save_cache(&fixture.path));
+        assert!(current_version(&db).unwrap());
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files.len(), 3);
+    }
+
+    #[test]
+    fn duplicate_and_divergent_replies_survive_until_aggregation() {
+        let fixture = Fixture::new();
+        let reply = Record { key: Some(u64::MAX), hour: 7, model: "model".into(), input: 12, ..Default::default() };
+        let other = Record { input: 99, ..reply.clone() };
+        let mut snapshot = Cache { version: CACHE_VERSION, files: HashMap::new() };
+        for (name, records) in [("a", vec![reply.clone(), reply]), ("b", vec![other])] {
+            snapshot.files.insert(name.into(), FileEntry { agent: Some(Agent::Claude), session: true, records, ..Default::default() });
+        }
+        std::fs::write(fixture.path.with_extension("json"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        LedgerCache::load_cache(&fixture.path);
+        let mut loaded = read_snapshot(&fixture.path).unwrap().unwrap();
+        for name in ["a", "b"] {
+            assert_eq!(loaded.files[name].records, snapshot.files[name].records);
+        }
+        let book = pricing::PriceBook::bundled();
+        assert_eq!(aggregate(&loaded, &book, 0, 1, None).rows[0].2, 12);
+        loaded.files.remove("a");
+        assert_eq!(aggregate(&loaded, &book, 0, 1, None).rows[0].2, 99);
+    }
+
+    #[test]
+    fn oversized_save_removes_only_the_stale_row_across_two_reopens() {
+        let fixture = Fixture::new();
+        let mut cache = LedgerCache::load_cache(&fixture.path);
+        let small = FileEntry {
+            agent: Some(Agent::Claude), length: 42, offset: 42, session: true,
+            records: vec![Record { input: 123, model: "model".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        // Share a repeated ASCII model so the fixture itself stays small. Each
+        // added character increases the serialized size by exactly one byte.
+        let mut large = FileEntry { records: vec![Record::default(); 1024], ..small.clone() };
+        let padding = MAX_ENTRY_BYTES - serde_json::to_vec(&large).unwrap().len();
+        let model = "x".repeat(padding / large.records.len());
+        let remainder = padding % large.records.len();
+        for record in &mut large.records {
+            record.model = model.as_str().into();
+        }
+        large.records[0].model = "x".repeat(model.len() + remainder).as_str().into();
+        cache.snapshot.files.insert("large".into(), large);
+        cache.dirty_paths.insert("large".into());
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files["large"].records.len(), 1024);
+
+        let large = cache.snapshot.files.get_mut("large").unwrap();
+        large.records[0].model = "x".repeat(model.len() + remainder + 1).as_str().into();
+        assert_eq!(serde_json::to_vec(large).unwrap().len(), MAX_ENTRY_BYTES + 1);
+        cache.snapshot.files.insert("small".into(), small.clone());
+        cache.dirty_paths.extend(["small".into(), "large".into()]);
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(cache.snapshot.files.len(), 2);
+        drop(cache);
+
+        for _ in 0..2 {
+            let loaded = LedgerCache::load_cache(&fixture.path);
+            assert_eq!(loaded.snapshot.files.len(), 1);
+            assert_eq!(loaded.snapshot.files["small"].records, small.records);
+            assert_eq!(loaded.snapshot.files["small"].offset, small.offset);
+            assert!(std::fs::read_dir(&fixture.root).unwrap().all(|file| {
+                !file.unwrap().file_name().to_string_lossy().contains(".corrupt-")
+            }));
+        }
+    }
+
+    #[test]
+    fn snapshot_budget_stops_between_entries_without_losing_rows() {
+        let fixture = Fixture::new();
+        let cache = fixture.seed();
+        let total: usize = cache.snapshot.files.iter()
+            .map(|(path, entry)| path.len() + serde_json::to_vec(entry).unwrap().len())
+            .sum();
+        let load = |budget| read_snapshot_with_budget(&fixture.path, budget).unwrap().unwrap();
+        assert!(load(0).files.is_empty());
+        assert_eq!(load(total - 1).files.len(), 2);
+        assert_eq!(load(total).files.len(), 3);
+    }
+
+    #[test]
+    fn oversized_path_is_filtered_before_text_decoding() {
+        let fixture = Fixture::new();
+        fixture.seed();
+        let db = open_cache(&fixture.path).unwrap();
+        // A materialized invalid UTF-8 key would fail as_str() before the budget check.
+        db.execute(
+            "UPDATE ledger_files SET path=CAST(zeroblob(4096) || x'ff' AS TEXT)
+             WHERE path=(SELECT min(path) FROM ledger_files)", [],
+        ).unwrap();
+        assert_eq!(read_snapshot_with_budget(&fixture.path, 4096).unwrap().unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn full_refresh_prunes_deleted_log_outside_loaded_prefix() {
+        let fixture = Fixture::new();
+        let seeded = fixture.seed();
+        let total: usize = seeded.snapshot.files.iter()
+            .map(|(path, entry)| path.len() + serde_json::to_vec(entry).unwrap().len()).sum();
+        let snapshot = read_snapshot_with_budget(&fixture.path, total - 1).unwrap().unwrap();
+        assert_eq!(snapshot.files.len(), 2);
+        let missing = seeded.snapshot.files.keys().find(|key| !snapshot.files.contains_key(*key)).unwrap();
+        std::fs::remove_file(missing).unwrap();
+        let mut cache = LedgerCache { snapshot, ..Default::default() };
+        cache.refresh_linked(&fixture.roots, &[], 0);
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files.len(), 3);
+        cache.refresh_cache(&fixture.roots, 0);
+        assert!(cache.prune_unseen);
+        assert!(cache.save_cache(&fixture.path));
+        let db = open_cache(&fixture.path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM ledger_files WHERE path=?1", [missing],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn raw_cache_reads_skip_oversized_blobs_and_legacy_files() {
+        let fixture = Fixture::new();
+        let cache = fixture.seed();
+        let legacy = fixture.path.with_extension("json");
+        let bytes = serde_json::to_vec(&cache.snapshot).unwrap();
+        std::fs::write(&legacy, &bytes).unwrap();
+        assert!(legacy_snapshot(&legacy, bytes.len() - 1).is_none());
+        assert_eq!(legacy_snapshot(&legacy, bytes.len()).unwrap().files.len(), 3);
+
+        let db = open_cache(&fixture.path).unwrap();
+        db.execute(
+            "UPDATE ledger_files SET records_z=zeroblob(?1) WHERE path=(SELECT min(path) FROM ledger_files)",
+            [MAX_ENTRY_BYTES as i64 + 1],
+        ).unwrap();
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn oversized_compressed_row_is_rejected_even_with_valid_json() {
+        let fixture = Fixture::new();
+        let cache = fixture.seed();
+        let (path, entry) = cache.snapshot.files.iter().next().unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let json = serde_json::to_vec(entry).unwrap();
+        encoder.write_all(&json).unwrap();
+        // A truncated read at the limit would still parse as a valid entry.
+        let padding = (MAX_ENTRY_BYTES + 1 - json.len()) as u64;
+        std::io::copy(&mut std::io::repeat(b' ').take(padding), &mut encoder).unwrap();
+        open_cache(&fixture.path).unwrap().execute(
+            "UPDATE ledger_files SET records_z=?1 WHERE path=?2", params![encoder.finish().unwrap(), path],
+        ).unwrap();
+        let error = read_snapshot(&fixture.path).err().expect("oversized entry accepted");
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn broken_compressed_row_discards_the_snapshot_and_allows_a_rescan() {
+        let fixture = Fixture::new();
+        fixture.seed();
+        open_cache(&fixture.path).unwrap().execute(
+            "UPDATE ledger_files SET records_z=x'ff' WHERE path=(SELECT min(path) FROM ledger_files)", [],
+        ).unwrap();
+        let mut cache = LedgerCache::load_cache(&fixture.path);
+        assert!(cache.snapshot.files.is_empty());
+        assert!(cache.refresh_cache(&fixture.roots, 0));
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(read_snapshot(&fixture.path).unwrap().unwrap().files.len(), 3);
+    }
+
+    #[test]
+    fn corrupt_database_starts_empty_and_can_be_rebuilt() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.path, b"not a SQLite database").unwrap();
+        let mut cache = LedgerCache::load_cache(&fixture.path);
+        assert!(cache.snapshot.files.is_empty());
+        std::fs::write(fixture.root.join("a.jsonl"), "{}\n").unwrap();
+        assert!(cache.refresh_cache(&fixture.roots, 0));
+        assert!(cache.save_cache(&fixture.path));
+        assert_eq!(LedgerCache::load_cache(&fixture.path).snapshot.files.len(), 1);
+    }
 }

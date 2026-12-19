@@ -19,7 +19,7 @@ function load(hidden = false) {
   };
   const require = name => {
     if (name === './star-panda.css') return {};
-    assert.equal(name, './about-settings');
+    assert.equal(name, './project-links');
     return { PROJECT_LINKS: { repository } };
   };
   new Function('exports', 'require', 'document', outputText)(exports, require, document);

@@ -10,6 +10,8 @@ use std::path::Path;
 
 use base64::Engine;
 
+pub mod custom;
+
 const LIMIT: u64 = 256 * 1024;
 /// An asset catalog's `Contents.json` lists a few dozen images; anything larger is not one.
 const MANIFEST_LIMIT: u64 = 64 * 1024;
@@ -255,6 +257,15 @@ fn looks_like(path: &str, bytes: &[u8]) -> bool {
         "image/x-icon" => bytes.starts_with(&[0, 0, 1, 0]) || bytes.starts_with(b"\x89PNG"),
         _ => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
     }
+}
+
+/// The media type of an image the user picked, by the same checks `looks_like` applies to a
+/// found icon (PNG first: an ICO check also accepts PNG bytes), or None when it is none of them.
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    ["icon.png", "icon.ico", "icon.svg"].into_iter().find(|name| looks_like(name, bytes)).map(media_type)
 }
 
 #[cfg(test)]

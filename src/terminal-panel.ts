@@ -75,16 +75,17 @@ export class TerminalPanel {
   /** Runs one shell command in this context's terminal, opening the tab first: how a failed turn's Sign in starts
    * a harness login (providers/failure.rs `login_command`) in the task's project. The tab must be up before the
    * line goes in (`add` awaits the PTY); the shell reads it at its prompt, like typed input would. */
-  async runCommand(command: string): Promise<void> {
+  async runCommand(command: string, loginProvider?: TerminalContext['loginProvider']): Promise<void> {
     if (!command || /[\r\n]/.test(command)) throw new Error('The terminal could not run that command.');
-    await this.add();
+    await this.add(undefined, false, undefined, loginProvider);
     const tab = this.active();
     if (!tab || tab.removed) throw new Error('The terminal could not be started.');
     await tab.ready;
     const controller = tab.controller;
     if (!controller || controller.exited) throw new Error('The terminal could not be started.');
     this.focus();
-    await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r`, attended: true });
+    // A Muse sign-in already runs `muse login` as the PTY command with the task's context; do not type it again.
+    if (!loginProvider) await call('write_terminal', { terminalId: controller.terminalId, data: `${command}\r`, attended: true });
   }
   minimize(): void {
     this.cancelClose(); const group = this.group(); if (group) group.open = false;
@@ -100,7 +101,7 @@ export class TerminalPanel {
       terminalId: () => tab.controller?.terminalId ?? null,
     };
   }
-  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string, signIn = false): Promise<{ tab: Tab; started: boolean } | undefined> {
+  async add(harness?: TerminalContext['harness'], runScript = false, requestId?: string, loginProvider?: TerminalContext['loginProvider']): Promise<{ tab: Tab; started: boolean } | undefined> {
     if (!this.context) throw new Error('Open a project before starting a terminal.');
     this.cancelClose();
     const key = this.key;
@@ -117,7 +118,7 @@ export class TerminalPanel {
         if (this.key !== key || group.active !== existing.id || !group.open) return;
         const closing = this.remove(group, existing), epoch = this.epoch;
         await closing;
-        if (this.key === key && this.group() === group && epoch === this.epoch) return this.add(harness, runScript, requestId, signIn);
+        if (this.key === key && this.group() === group && epoch === this.epoch) return this.add(harness, runScript, requestId, loginProvider);
         return;
       }
       existing.controller.offerCommand(harness?.command);
@@ -128,8 +129,8 @@ export class TerminalPanel {
     const id = `terminal-tab-${crypto.randomUUID()}`;
     host.id = id; host.setAttribute('role', 'tabpanel'); host.setAttribute('aria-labelledby', `${id}-label`);
     host.textContent = 'Starting terminal…'; this.host.append(host);
-    const tab: Tab = { id, title: signIn ? 'Sign in' : runScript ? 'Run' : harness ? `${harness.provider} console` : `Terminal ${++group.sequence}`, label: this.label,
-      context: { ...this.context, ...(harness ? { harness } : {}), ...(runScript ? { runScript: true, runRequestId: requestId } : {}), ...(signIn ? { signIn: true } : {}) }, host, removed: false, ready: Promise.resolve() };
+    const tab: Tab = { id, title: runScript ? 'Run' : harness ? `${harness.provider} console` : `Terminal ${++group.sequence}`, label: this.label,
+      context: { ...this.context, ...(loginProvider ? { loginProvider } : {}), ...(harness ? { harness } : {}), ...(runScript ? { runScript: true, runRequestId: requestId } : {}) }, host, removed: false, ready: Promise.resolve() };
     group.tabs.push(tab); group.active = id; group.open = true; this.paint();
     const owner = group;
     ++this.starting;

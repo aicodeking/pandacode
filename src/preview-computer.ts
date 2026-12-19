@@ -24,7 +24,7 @@ import type { ComputerActivity } from './computer-activity';
  *  `computer_status().busy` lists what runs now, kept in step with those events (contract-r15 item 5); a stop keeps
  *  each entry until its own `busy: false`. `computer_status` reads its answer when called, before any `__computerDelay`.
  *  `computer_stop` is the tray Stop: the same sequence as `__previewComputerStop`. `computer_take_over` (the chip's
- *  Take over) emits nothing and latches nothing, like native; it holds the busy apps and answers their names. While an
+ *  Take over) emits nothing and latches nothing, like native; it holds the busy apps (or `window.__computerTakeOverReply`) and answers their names. While an
  *  app is held, `__previewComputerBusy({ app, busy: true })` is refused like native's `run::permit` (no event, returns
  *  undefined) until `computer_hand_back`, a stop or turning computer use off. `__previewComputerApproval({ purpose })` carries the
  *  agent's stated purpose as native does (already cleaned: `approval::purpose`).
@@ -98,7 +98,10 @@ let activity: ComputerActivity[] = [
   { at: Date.now() - 15 * minute, sessionId: 'session-1', agent: 'Claude Code', app: 'Notes', summary: 'Denied by you', ok: false, outcome: 'denied' },
 ];
 
+/** Stops so far: a Take over whose reply trip a stop overtook (`__computerDelay`) answered before that stop. */
+let stopCount = 0;
 function stopAll(): void {
+  stopCount++;
   // Like native: each stopped batch stays listed until its own `busy: false`.
   status = { ...status, stoppedSince: true };
   held = [];
@@ -205,6 +208,7 @@ export function invokeComputer<T>(command: string, args: Record<string, any>): P
   if (command === 'computer_status') readManaged();
   // Native reads the status when the command runs; the delay stands for the reply's trip back.
   const snapshot = { ...shown(), busy: [...busy], held: [...held] };
+  const stopsAtCall = stopCount;
   return (delay ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve()).then(() => {
     if (w.__computerFail === command) {
       w.__computerFail = undefined;
@@ -230,7 +234,7 @@ export function invokeComputer<T>(command: string, args: Record<string, any>): P
         // Like native: turning it off closes every open approval and handoff as stopped (event sequence unchanged).
         // Like native: turning off runs `stop_all` (latches the stop); turning on clears the latch.
         if (wasEnabled !== status.enabled) status = { ...status, stoppedSince: !status.enabled };
-        if (wasEnabled && !status.enabled) { held = []; pendingApprovals.forEach(id => settleApproval(id)); pendingHandoffs.forEach(id => settleHandoff(id)); }
+        if (wasEnabled && !status.enabled) { stopCount++; held = []; pendingApprovals.forEach(id => settleApproval(id)); pendingHandoffs.forEach(id => settleHandoff(id)); }
         status = syncHotkey(status);
         emitEvent('computer-changed', null);
         return shown() as T;
@@ -260,7 +264,16 @@ export function invokeComputer<T>(command: string, args: Record<string, any>): P
       case 'computer_stop': stopAll(); return null as T;
       // Like native `takeover::take_over`: running batches end (each still sends its own `busy: false`); no event,
       // no `stoppedSince`, open prompts stay.
-      case 'computer_take_over': held = [...new Set([...held, ...busy.map(entry => entry.app)])]; return [...held] as T;
+      // `window.__computerTakeOverReply = ['Safari']` holds just those apps (a batch elsewhere keeps running).
+      // Like native `takeover::hold`, it adds to what is already held and returns every held app. A stop during the
+      // reply's trip came after native held: the reply still names the apps, but the stop already ended the hold.
+      case 'computer_take_over': {
+        const only = (window as any).__computerTakeOverReply;
+        const targets: string[] = Array.isArray(only) ? only : busy.map(entry => entry.app);
+        if (stopCount !== stopsAtCall) return [...new Set([...snapshot.held, ...targets])] as T;
+        held = [...new Set([...held, ...targets])];
+        return [...held] as T;
+      }
       case 'computer_hand_back': held = []; return null as T;
       case 'computer_activity': return activity as T;
       case 'computer_apps': return [{ name: 'TextEdit', bundleId: 'com.apple.TextEdit' }, { name: 'Notes', bundleId: 'com.apple.Notes' }, { name: 'Safari', bundleId: 'com.apple.Safari' }] as T;

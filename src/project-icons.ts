@@ -1,29 +1,48 @@
-/* Each project's own app icon (its favicon or app icon, found natively by `project_icon`),
- * loaded once per project and cached for the session. Rows render the default icon until
- * it arrives, then the sidebar redraws. */
+/* Each project's icon (the one chosen in its icon menu, else its favicon or app icon, resolved
+ * natively by `project_icon`), loaded once per project and cached for the session. Rows render
+ * the default icon until it arrives, then the sidebar redraws. */
 import { escape } from './dom';
 
 const icons = new Map<string, string | null>();
 const pending = new Set<string>();
+/** The icon shown while a forgotten one reloads, so a change never flashes the default tile. */
+const previous = new Map<string, string>();
+/** Bumped by `forgetProjectIcon`, so a lookup that started before the change is dropped. */
+const generations = new Map<string, number>();
 
 /** The project's icon markup: its own image when it has one, else a quiet default tile. */
 export function projectIconHtml(projectId: string, name: string, load: (projectId: string) => Promise<string | null>, loaded: () => void): string {
-  const known = icons.get(projectId);
-  if (known === undefined && !pending.has(projectId)) {
+  const known = icons.has(projectId) ? icons.get(projectId) : previous.get(projectId);
+  if (!icons.has(projectId) && !pending.has(projectId)) {
     pending.add(projectId);
+    const generation = generations.get(projectId) ?? 0;
+    const current = () => (generations.get(projectId) ?? 0) === generation;
     load(projectId)
       .then(icon => (icon && icon.startsWith('data:image/') ? trimIcon(icon) : null))
-      .then(icon => { icons.set(projectId, icon); })
-      .catch(() => { icons.set(projectId, null); })
-      .finally(() => { pending.delete(projectId); loaded(); });
+      .then(icon => { if (current()) icons.set(projectId, icon); })
+      .catch(() => { if (current()) icons.set(projectId, null); })
+      .finally(() => {
+        if (!current()) return;
+        pending.delete(projectId);
+        previous.delete(projectId);
+        loaded();
+      });
   }
   if (known) return `<img class="task-app-icon" src="${escape(known)}" alt="" aria-hidden="true" draggable="false" decoding="sync">`;
   const initial = (name.trim()[0] ?? '·').toUpperCase();
   return `<span class="task-app-icon task-app-default" data-initial="${escape(initial)}" aria-hidden="true"></span>`;
 }
 
-/** Forget a project's icon so it is looked up again (after it changes on disk). */
-export function forgetProjectIcon(projectId: string): void { icons.delete(projectId); }
+/** Forget a project's icon so it is looked up again (after it changes on disk or in its icon
+ * menu); the old icon stays on screen until the new one has loaded. */
+export function forgetProjectIcon(projectId: string): void {
+  const old = icons.get(projectId) ?? previous.get(projectId);
+  icons.delete(projectId);
+  pending.delete(projectId);
+  if (old) previous.set(projectId, old);
+  else previous.delete(projectId);
+  generations.set(projectId, (generations.get(projectId) ?? 0) + 1);
+}
 
 /** Below this share of transparent margin on every side, an icon is left as it is. */
 const MIN_MARGIN = 0.04;

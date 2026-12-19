@@ -29,6 +29,9 @@ pub(super) enum Plan {
         executable: PathBuf,
         root: PathBuf,
     },
+    Muse {
+        path: PathBuf,
+    },
 }
 impl Plan {
     pub(super) fn label(&self) -> &'static str {
@@ -37,6 +40,17 @@ impl Plan {
             Self::Npm { .. } => "npm",
             Self::Brew { .. } => "Homebrew",
             Self::Uv { .. } => "uv",
+            Self::Muse { .. } => "Launcher updater",
+        }
+    }
+
+    pub(super) fn timeout(&self) -> Duration {
+        match self {
+            Self::Native { provider, .. } if provider.as_str() == "hermes" => {
+                Duration::from_secs(600)
+            }
+            Self::Muse { .. } => Duration::from_secs(300),
+            _ => Duration::from_secs(180),
         }
     }
 }
@@ -49,7 +63,8 @@ pub(super) fn docs(provider: &str) -> Option<&'static str> {
         "opencode" => "https://opencode.ai/docs/",
         "grok" => "https://docs.x.ai/build",
         "cline" => "https://docs.cline.bot/usage/cli-overview",
-        "antigravity" => "https://antigravity.google/docs/ide/extensions",
+        "antigravity" => "https://antigravity.google/docs/cli/install",
+        "pi" => "https://github.com/earendil-works/pi",
         "devin" => "https://docs.devin.ai/cli",
         "hermes" => "https://hermes-agent.org",
         "cursor" => "https://cursor.com/docs/cli/overview",
@@ -76,6 +91,7 @@ fn command(path: &Path) -> Result<Command> {
     command
         .env("KIMI_CODE_NO_AUTO_UPDATE", "1")
         .env("KIMI_CLI_NO_AUTO_UPDATE", "1")
+        .env("MUSE_NO_AUTO_UPDATE", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
     if path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")) {
         command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
@@ -119,7 +135,26 @@ pub(super) fn version(path: &Path, provider: &str) -> Result<Version> {
     .ok_or("The agent did not report a recognized version.".into())
 }
 
+fn real_home(home: &Path) -> PathBuf {
+    home.canonicalize()
+        .map(|path| crate::providers::external_path(&path))
+        .unwrap_or_else(|_| home.to_path_buf())
+}
+
 fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) -> bool {
+    let real = real_home(home);
+    [home, real.as_path()].iter().any(|launcher_home| {
+        native_layout_owned(provider, selected, canonical, launcher_home, &real)
+    })
+}
+
+fn native_layout_owned(
+    provider: &str,
+    selected: &Path,
+    canonical: &Path,
+    home: &Path,
+    real: &Path,
+) -> bool {
     let bin = if cfg!(windows) {
         format!("{provider}.exe")
     } else {
@@ -128,7 +163,7 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
     match provider {
         "claude" => {
             selected == home.join(".local/bin").join(&bin)
-                && canonical.starts_with(home.join(".local/share/claude/versions"))
+                && canonical.starts_with(real.join(".local/share/claude/versions"))
         }
         "grok" => {
             [
@@ -136,8 +171,8 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
                 home.join(".local/bin").join(&bin),
             ]
             .contains(&selected.to_path_buf())
-                && (canonical.starts_with(home.join(".grok/downloads"))
-                    || canonical == home.join(".grok/bin").join(&bin))
+                && (canonical.starts_with(real.join(".grok/downloads"))
+                    || canonical == real.join(".grok/bin").join(&bin))
         }
         "kimi" => {
             [
@@ -145,9 +180,20 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
                 home.join(".local/bin").join(&bin),
             ]
             .contains(&selected.to_path_buf())
-                && canonical == home.join(".kimi-code/bin").join(&bin)
+                && canonical == real.join(".kimi-code/bin").join(&bin)
         }
-        "opencode" => selected == home.join(".opencode/bin").join(&bin) && canonical == selected,
+        "opencode" => {
+            let relative = Path::new(".opencode/bin").join(&bin);
+            selected == home.join(&relative) && canonical == real.join(&relative)
+        }
+        "antigravity" => {
+            let relative = if cfg!(windows) {
+                Path::new("AppData/Local/agy/bin").join("agy.exe")
+            } else {
+                PathBuf::from(".local/bin/agy")
+            };
+            selected == home.join(&relative) && canonical == real.join(&relative)
+        }
         _ => false,
     }
 }
@@ -215,12 +261,17 @@ fn codex_owned_at(
         })
 }
 
-fn package(provider: &str) -> Option<&'static str> {
+fn package(provider: &str, version: &Version) -> Option<&'static str> {
     match provider {
         "claude" => Some("@anthropic-ai/claude-code"),
         "codex" => Some("@openai/codex"),
-        "opencode" => Some("opencode-ai"),
+        "opencode" => match version.numbers[0] {
+            1 => Some("opencode-ai"),
+            2 => Some("@opencode/cli"),
+            _ => None,
+        },
         "cline" => Some("cline"),
+        "pi" => Some("@earendil-works/pi-coding-agent"),
         _ => None,
     }
 }
@@ -517,15 +568,187 @@ fn uv_owned(installation: &Installation) -> Option<Plan> {
     None
 }
 
+fn pi_managed_root_matches(root: &Path, installation: &Installation) -> bool {
+    let Some(data) = bytes(&root.join("managed-install.json"), 64 * 1024) else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&data) else {
+        return false;
+    };
+    if marker["kind"].as_str() != Some("pi-managed-install")
+        || marker["schemaVersion"].as_u64() != Some(1)
+        || marker["layout"].as_str() != Some("releases-v1")
+    {
+        return false;
+    }
+    let Some(entry) = marker["entrypoint"]["path"].as_str() else {
+        return false;
+    };
+    if entry.is_empty() || entry.contains('\0') {
+        return false;
+    }
+    let entry_path = crate::providers::external_path(Path::new(entry));
+    if entry_path == installation.path {
+        return true;
+    }
+    Path::new(entry)
+        .canonicalize()
+        .is_ok_and(|resolved| crate::providers::external_path(&resolved) == installation.canonical)
+}
+
+fn pi_managed_owned(installation: &Installation, home: &Path) -> bool {
+    let mut roots = Vec::new();
+    if let Some(root) = std::env::var_os("PI_MANAGED_INSTALL_ROOT") {
+        roots.push(PathBuf::from(root));
+    }
+    let agent = std::env::var_os("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".pi/agent"));
+    roots.push(agent.join("install"));
+    if let Some(parent) = installation.path.parent() {
+        roots.push(parent.to_path_buf());
+        if let Some(agent_dir) = parent.parent() {
+            roots.push(agent_dir.join("install"));
+        }
+    }
+    roots
+        .into_iter()
+        .any(|root| pi_managed_root_matches(&root, installation))
+}
+
+fn hermes_owned(installation: &Installation, home: &Path) -> bool {
+    let expected_name = if cfg!(windows) {
+        "hermes.exe"
+    } else {
+        "hermes"
+    };
+    if !installation
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected_name))
+    {
+        return false;
+    }
+    let hermes_home = std::env::var_os("HERMES_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".hermes"));
+    let install_dir = std::env::var_os("HERMES_INSTALL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hermes_home.join("hermes-agent"));
+    let install_dir = crate::providers::external_path(&install_dir);
+    if installation.canonical.starts_with(&install_dir) {
+        return true;
+    }
+    let expected = crate::providers::external_path(
+        &install_dir.join(".hermes").join("bin").join(expected_name),
+    );
+    let wrapper = crate::providers::external_path(&home.join(if cfg!(windows) {
+        ".local/bin/hermes.cmd"
+    } else {
+        ".local/bin/hermes"
+    }));
+    if installation.path != wrapper {
+        return false;
+    }
+    bytes(&installation.path, 8192)
+        .and_then(|data| String::from_utf8(data).ok())
+        .is_some_and(|text| {
+            let expected = expected.to_string_lossy();
+            text.lines().any(|line| {
+                line.trim_start().starts_with("exec ") && line.contains(expected.as_ref())
+            })
+        })
+}
+
+fn muse_owned(installation: &Installation, home: &Path) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    let launcher = crate::providers::external_path(&home.join(".local/bin/muse"));
+    let real_launcher = real_home(home).join(".local/bin/muse");
+    if ![&launcher, &real_launcher].contains(&&installation.path)
+        || installation.canonical != real_launcher
+    {
+        return false;
+    }
+    let Some(text) =
+        bytes(&installation.path, 128 * 1024).and_then(|data| String::from_utf8(data).ok())
+    else {
+        return false;
+    };
+    if !text.contains("muse-code/launcher-")
+        || !text.contains("https://api.meta.ai/muse-code/channels/$channel")
+        || !text.contains("MUSE_SYNC_UPDATE")
+    {
+        return false;
+    }
+    let Some(dir) = installation.path.parent() else {
+        return false;
+    };
+    let Some(version) =
+        bytes(&dir.join(".muse-version"), 256).and_then(|data| String::from_utf8(data).ok())
+    else {
+        return false;
+    };
+    let version = version.trim();
+    !version.is_empty()
+        && version.len() <= 128
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+        && dir.join(format!("muse-bin-{version}")).is_file()
+}
+
+fn muse_channel(installation: &Installation) -> Result<String> {
+    if let Ok(channel) = std::env::var("MUSE_CHANNEL") {
+        if !channel.is_empty() {
+            return match channel.as_str() {
+                "muse-stable" | "muse-canary" => Ok(channel),
+                _ => Err("Muse's release channel is not supported for updates here.".into()),
+            };
+        }
+    }
+    let dir = installation
+        .path
+        .parent()
+        .ok_or("Muse's installation folder is unavailable.")?;
+    if let Some(channel) = bytes(&dir.join(".muse-release-info.json"), 64 * 1024)
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|value| value["channel"].as_str().map(str::to_owned))
+    {
+        if matches!(channel.as_str(), "muse-stable" | "muse-canary") {
+            return Ok(channel);
+        }
+    }
+    Ok("muse-stable".into())
+}
+
+fn muse_source(installation: &Installation) -> Result<String> {
+    let home =
+        crate::agent_usage_providers::home().ok_or("The agent's home directory is unavailable.")?;
+    if !muse_owned(installation, &home) {
+        return Err("This Muse installation is not the official launcher in ~/.local/bin. Follow its official installation guide to update it.".into());
+    }
+    Ok(format!("muse:{}", muse_channel(installation)?))
+}
+
+fn opencode_major_error() -> String {
+    "This OpenCode major version is not supported by PandaCode's updater. Use its official installation guide.".into()
+}
+
 pub(super) fn detect(installation: &Installation, version: &Version) -> Result<Plan> {
     let provider = family(&installation.provider);
     if version.pre.is_some() {
         return Err("Preview versions use their own release channel. Update this installation with its official CLI or package manager.".into());
     }
+    if provider == "opencode" && !matches!(version.numbers[0], 1 | 2) {
+        return Err(opencode_major_error());
+    }
     if let Some(brew) = brew_owned(installation) {
         return Ok(brew);
     }
-    if let Some(package) = package(provider) {
+    if let Some(package) = package(provider, version) {
         if let Some(prefix) = npm_package(installation, package, cfg!(windows))
             .and_then(|root| global_prefix(&root, package, cfg!(windows)))
         {
@@ -554,6 +777,8 @@ pub(super) fn detect(installation: &Installation, version: &Version) -> Result<P
         }
         if native_owned(provider, &installation.path, &installation.canonical, &home)
             || (provider == "codex" && codex_owned(installation, &home))
+            || (provider == "pi" && pi_managed_owned(installation, &home))
+            || (provider == "hermes" && hermes_owned(installation, &home))
         {
             if provider == "kimi" && version.numbers < [2, 0, 2] {
                 return Err("This Kimi version does not support a verified unattended upgrade. Update it once using the official installation guide.".into());
@@ -561,19 +786,33 @@ pub(super) fn detect(installation: &Installation, version: &Version) -> Result<P
             if provider == "codex" && version.numbers < [0, 154, 0] {
                 return Err("This Codex version predates the verified native update command. Use the official installation guide.".into());
             }
-            if provider == "opencode" && version.numbers[0] != 1 {
-                return Err("This OpenCode major version uses a different updater. Use its official installation guide.".into());
-            }
             return Ok(Plan::Native {
                 path: installation.path.clone(),
                 provider: provider.into(),
             });
+        }
+        if provider == "muse" {
+            if muse_owned(installation, &home) {
+                return Ok(Plan::Muse {
+                    path: installation.path.clone(),
+                });
+            }
+            return Err("This Muse installation is not the official launcher in ~/.local/bin. Follow its official installation guide to update it.".into());
         }
     }
     if provider == "kimi" {
         if let Some(uv) = uv_owned(installation) {
             return Ok(uv);
         }
+    }
+    if provider == "pi" {
+        return Err("This Pi installation is not a pi.dev managed install or a recognized global npm package. Update it with the package manager or wrapper that owns it.".into());
+    }
+    if provider == "hermes" {
+        return Err("This Hermes installation is not the official git install under ~/.hermes/hermes-agent. Update it with the method that installed it.".into());
+    }
+    if provider == "antigravity" {
+        return Err("This Antigravity CLI is not in its default install location. Use its official installer to update it.".into());
     }
     Err("This installation is not managed by a supported updater. Follow the official installation guide to update it.".into())
 }
@@ -589,8 +828,45 @@ pub(super) fn source(
     {
         return Err("Claude updates are disabled by this environment. Follow your administrator's update policy.".into());
     }
-    if provider == "opencode" && version.numbers[0] != 1 {
-        return Err("This OpenCode major version uses a different release feed. Use its official installation guide.".into());
+    if provider == "opencode" {
+        let major = version.numbers[0];
+        let source = match plan {
+            Some(Plan::Npm { .. }) => match major {
+                1 => "npm:opencode-v1".to_owned(),
+                2 => "npm:opencode-v2".to_owned(),
+                _ => return Err(opencode_major_error()),
+            },
+            Some(Plan::Brew { .. }) => match major {
+                1 => "brew:formula:opencode".to_owned(),
+                _ => return Err(opencode_major_error()),
+            },
+            Some(Plan::Native { .. }) => match major {
+                1 => "opencode-v1".to_owned(),
+                2 => "opencode-v2".to_owned(),
+                _ => return Err(opencode_major_error()),
+            },
+            _ => {
+                let home = crate::agent_usage_providers::home()
+                    .ok_or("The agent's home directory is unavailable.")?;
+                if !native_owned(
+                    "opencode",
+                    &installation.path,
+                    &installation.canonical,
+                    &home,
+                ) {
+                    return Err("This installation is not managed by a supported updater. Follow the official installation guide to update it.".into());
+                }
+                match major {
+                    1 => "opencode-v1".to_owned(),
+                    2 => "opencode-v2".to_owned(),
+                    _ => return Err(opencode_major_error()),
+                }
+            }
+        };
+        return Ok(source);
+    }
+    if provider == "muse" {
+        return muse_source(installation);
     }
     Ok(match plan {
         Some(Plan::Npm { .. }) => format!("npm:{provider}"),
@@ -598,6 +874,7 @@ pub(super) fn source(
             format!("brew:{}:{package}", if *cask { "cask" } else { "formula" })
         }
         Some(Plan::Uv { .. }) => "kimi-python".into(),
+        Some(Plan::Muse { .. }) => return muse_source(installation),
         _ if provider == "kimi" => {
             let home = crate::agent_usage_providers::home()
                 .ok_or("Kimi's installation family could not be verified.")?;
@@ -711,6 +988,16 @@ fn update_command(plan: &Plan, target: &Version) -> Result<Command> {
                 "opencode" => {
                     cmd.args(["upgrade", &target.text, "--method", "curl"]);
                 }
+                "antigravity" => {
+                    cmd.env_remove("AGY_CLI_DISABLE_AUTO_UPDATE");
+                    cmd.arg("update");
+                }
+                "pi" => {
+                    cmd.args(["update", "--self"]);
+                }
+                "hermes" => {
+                    cmd.args(["update", "--yes"]);
+                }
                 "claude" | "codex" => {
                     cmd.arg("update");
                 }
@@ -764,6 +1051,16 @@ fn update_command(plan: &Plan, target: &Version) -> Result<Command> {
                 .env("UV_TOOL_DIR", crate::providers::external_path(root));
             cmd
         }
+        Plan::Muse { path } => {
+            let mut cmd = command(path)?;
+            // The official launcher performs a synchronous self-update before
+            // handing off, so --version verifies the installed binary and exits.
+            cmd.env("MUSE_SYNC_UPDATE", "1")
+                .env("MUSE_LOGIN", "0")
+                .env_remove("MUSE_NO_AUTO_UPDATE")
+                .arg("--version");
+            cmd
+        }
     };
     cmd.env_remove("DISABLE_AUTOUPDATER");
     Ok(cmd)
@@ -789,11 +1086,7 @@ fn apply_with(
     verifying: impl FnOnce(),
     mut run: impl FnMut(Command, Duration, bool) -> Result<String>,
 ) -> Result<Version> {
-    run(
-        update_command(plan, target)?,
-        Duration::from_secs(180),
-        true,
-    )?;
+    run(update_command(plan, target)?, plan.timeout(), true)?;
     verifying();
     let after = super::parse_version(&run(
         version_command(path, provider)?,
@@ -1116,5 +1409,142 @@ mod tests {
         }
         let claude = version_command(Path::new("/fixture/claude"), "claude").unwrap();
         assert_eq!(env_value(&claude, "AGY_CLI_DISABLE_AUTO_UPDATE"), None);
+    }
+    #[test]
+    fn agent_specific_update_routes_use_fixed_commands_and_environment() {
+        let env_value = |cmd: &Command, key: &str| {
+            cmd.get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let args = |cmd: &Command| {
+            cmd.get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let agy = Plan::Native {
+            path: "/fixture/agy".into(),
+            provider: "antigravity".into(),
+        };
+        let cmd = update_command(&agy, &super::super::parse_version("1.6.1").unwrap()).unwrap();
+        assert_eq!(args(&cmd), ["update"]);
+        assert_eq!(env_value(&cmd, "AGY_CLI_DISABLE_AUTO_UPDATE"), None);
+
+        let pi = Plan::Native {
+            path: "/fixture/pi".into(),
+            provider: "pi".into(),
+        };
+        let cmd = update_command(&pi, &super::super::parse_version("1.10.1").unwrap()).unwrap();
+        assert_eq!(args(&cmd), ["update", "--self"]);
+
+        let hermes = Plan::Native {
+            path: "/fixture/hermes".into(),
+            provider: "hermes".into(),
+        };
+        let cmd = update_command(&hermes, &super::super::parse_version("1.0.6").unwrap()).unwrap();
+        assert_eq!(args(&cmd), ["update", "--yes"]);
+        assert_eq!(hermes.timeout(), Duration::from_secs(600));
+
+        let muse = Plan::Muse {
+            path: "/fixture/muse".into(),
+        };
+        let cmd = update_command(&muse, &super::super::parse_version("1.5.0").unwrap()).unwrap();
+        assert_eq!(args(&cmd), ["--version"]);
+        assert_eq!(env_value(&cmd, "MUSE_SYNC_UPDATE").as_deref(), Some("1"));
+        assert_eq!(env_value(&cmd, "MUSE_LOGIN").as_deref(), Some("0"));
+        assert_eq!(env_value(&cmd, "MUSE_NO_AUTO_UPDATE"), None);
+        assert_eq!(muse.timeout(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn opencode_packages_and_pi_package_are_selected_by_version() {
+        let v1 = super::super::parse_version("1.19.6").unwrap();
+        let v2 = super::super::parse_version("2.6.3").unwrap();
+        let v3 = super::super::parse_version("3.0.0").unwrap();
+        assert_eq!(package("opencode", &v1), Some("opencode-ai"));
+        assert_eq!(package("opencode", &v2), Some("@opencode/cli"));
+        assert_eq!(package("opencode", &v3), None);
+        assert_eq!(package("pi", &v1), Some("@earendil-works/pi-coding-agent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_helpers_accept_only_official_agent_layouts() {
+        let dir = fixture();
+
+        let agy_home = dir.join("home-agy");
+        let agy = agy_home.join(".local/bin/agy");
+        std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+        std::fs::write(&agy, "fixture").unwrap();
+        let agy_canonical = crate::providers::external_path(&agy.canonicalize().unwrap());
+        assert!(native_owned("antigravity", &agy, &agy_canonical, &agy_home));
+        assert!(!native_owned(
+            "antigravity",
+            &agy,
+            &agy_canonical.with_file_name("agy-elsewhere"),
+            &agy_home
+        ));
+        assert!(!native_owned(
+            "antigravity",
+            &agy_home.join(".local/bin/elsewhere"),
+            &agy,
+            &agy_home
+        ));
+
+        let muse_home = dir.join("home-muse");
+        let muse_dir = muse_home.join(".local/bin");
+        std::fs::create_dir_all(&muse_dir).unwrap();
+        let launcher = muse_dir.join("muse");
+        std::fs::write(
+            &launcher,
+            "#!/usr/bin/env bash\n# muse-code/launcher-4\nchannel_url=\"https://api.meta.ai/muse-code/channels/$channel\"\nMUSE_SYNC_UPDATE\n",
+        )
+        .unwrap();
+        std::fs::write(muse_dir.join(".muse-version"), "1.5.0-R11039.1\n").unwrap();
+        std::fs::write(muse_dir.join("muse-bin-1.5.0-R11039.1"), "fixture").unwrap();
+        let muse = installation("muse", &launcher);
+        assert!(muse_owned(&muse, &muse_home));
+        std::fs::remove_file(muse_dir.join("muse-bin-1.5.0-R11039.1")).unwrap();
+        assert!(!muse_owned(&muse, &muse_home));
+
+        let hermes_home = dir.join("home-hermes");
+        let wrapper = hermes_home.join(".local/bin/hermes");
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        let expected = hermes_home.join(".hermes/hermes-agent/.hermes/bin/hermes");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec {} \"$@\"\n", expected.display()),
+        )
+        .unwrap();
+        let hermes = installation("hermes", &wrapper);
+        assert!(hermes_owned(&hermes, &hermes_home));
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /tmp/other/hermes \"$@\"\n").unwrap();
+        assert!(!hermes_owned(&hermes, &hermes_home));
+
+        let pi_home = dir.join("home-pi");
+        let root = pi_home.join(".pi/agent/install");
+        let selected = pi_home.join(".local/bin/pi");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(selected.parent().unwrap()).unwrap();
+        std::fs::write(&selected, "fixture").unwrap();
+        let marker = serde_json::json!({
+            "kind": "pi-managed-install",
+            "schemaVersion": 1,
+            "layout": "releases-v1",
+            "entrypoint": {"type": "symlink", "path": selected.to_string_lossy()}
+        });
+        std::fs::write(root.join("managed-install.json"), marker.to_string()).unwrap();
+        let pi = installation("pi", &selected);
+        assert!(pi_managed_owned(&pi, &pi_home));
+        std::fs::write(
+            root.join("managed-install.json"),
+            r#"{"kind":"other","schemaVersion":1,"layout":"releases-v1","entrypoint":{"path":"x"}}"#,
+        )
+        .unwrap();
+        assert!(!pi_managed_owned(&pi, &pi_home));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

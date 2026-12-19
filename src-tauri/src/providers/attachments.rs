@@ -9,6 +9,38 @@ const MAX_IMAGES: usize = 4;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 12 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const ZCODE_TEXT_ONLY: &str = "This ZCode model does not accept images. Pick an image-capable model such as GLM-5.3-Flash, or describe them and attach documents and folders instead.";
+const ZCODE_UNCONFIRMED: &str = "PandaCode could not confirm that this ZCode model accepts images. Refresh ZCode's models in Settings and try again, or send without images.";
+
+/// ZCode models differ in image input (`properties.inputFormat` in its catalog). The composer
+/// refuses images for a text-only model, but phone, remote and scheduled sends reach the run
+/// without it, so the run checks the same catalog flag before anything is read or sent. Other
+/// providers pass unchecked; `executable` is only resolved for a ZCode run with images.
+pub(super) async fn check_model_input(
+    config: &super::RunConfig,
+    executable: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(), String> {
+    if config.provider != "zcode" || config.images.is_empty() {
+        return Ok(());
+    }
+    let models = match executable() {
+        Some(path) => super::zcode::models(&path).await,
+        None => Err(String::new()),
+    };
+    zcode_image_check(models.as_deref(), &config.model)
+}
+
+/// The composer's rule: the selected id (empty is `default`) must be a catalog entry that
+/// advertises image input. An unknown id, the Default choice and an unreadable catalog refuse.
+fn zcode_image_check(models: Result<&[super::ModelInfo], &String>, model: &str) -> Result<(), String> {
+    let models = models.map_err(|_| ZCODE_UNCONFIRMED.to_owned())?;
+    let id = if model.is_empty() { "default" } else { model };
+    if models.iter().any(|entry| entry.id == id && entry.image_input) {
+        Ok(())
+    } else {
+        Err(ZCODE_TEXT_ONLY.into())
+    }
+}
 
 pub(super) async fn load(provider: &str, paths: &[PathBuf]) -> Result<Vec<Value>, String> {
     if paths.len() > MAX_IMAGES {
@@ -60,6 +92,16 @@ pub(super) async fn load(provider: &str, paths: &[PathBuf]) -> Result<Vec<Value>
             "kimi" | "opencode" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "antigravity" | "grok" | "pi" | "deepseek" | "commandcode" | "omp" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
                 json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(&bytes)})
             }
+            // session/send attachments: array of objects. kind/filename/mimeType/dataBase64
+            // is the image branch of TSr (web-remote replay); the app-server schema is
+            // record<string, unknown>, so this shape is accepted and is what a live
+            // image-capable model understands.
+            "zcode" => json!({
+                "kind": "image",
+                "filename": path.file_name().and_then(|name| name.to_str()).unwrap_or("capture.png"),
+                "mimeType": "image/png",
+                "dataBase64": STANDARD.encode(&bytes),
+            }),
             // MSP TurnInputPart (`muse schema generate-ts`): an inline base64 image part.
             "muse" => json!({"type":"image","mediaType":"image/png","base64Data":STANDARD.encode(&bytes)}),
             _ => return Err("This provider does not support screenshot attachments".into()),
@@ -122,6 +164,14 @@ mod tests {
             STANDARD.decode(kimi[0]["data"].as_str().unwrap()).unwrap(),
             png
         );
+        let zcode = load("zcode", &paths).await.unwrap();
+        assert_eq!(zcode[0]["kind"], "image");
+        assert_eq!(zcode[0]["mimeType"], "image/png");
+        assert_eq!(zcode[0]["filename"], file.0.file_name().unwrap().to_str().unwrap());
+        assert_eq!(
+            STANDARD.decode(zcode[0]["dataBase64"].as_str().unwrap()).unwrap(),
+            png
+        );
     }
 
     #[tokio::test]
@@ -151,6 +201,43 @@ mod tests {
             .await
             .unwrap_err()
             .contains("5 MB"));
+    }
+
+    fn zcode_model(id: &str, image_input: bool) -> crate::providers::ModelInfo {
+        crate::providers::ModelInfo { id: id.into(), name: id.into(), image_input, ..Default::default() }
+    }
+
+    /// #317: the backend enforces ZCode's per-model image input, whatever sent the turn.
+    #[tokio::test]
+    async fn zcode_images_need_an_image_capable_model() {
+        let models = vec![
+            zcode_model("default", false),
+            zcode_model("GLM-5.3-Flash", true),
+            zcode_model("GLM-5.3", false),
+        ];
+        assert_eq!(zcode_image_check(Ok(models.as_slice()), "GLM-5.3-Flash"), Ok(()));
+        for refused in ["GLM-5.3", "default", "", "custom/unknown", "glm-5.3-flash"] {
+            assert_eq!(zcode_image_check(Ok(models.as_slice()), refused).unwrap_err(), ZCODE_TEXT_ONLY, "{refused:?}");
+        }
+        let failed = String::from("discovery failed");
+        assert_eq!(zcode_image_check(Err(&failed), "GLM-5.3-Flash").unwrap_err(), ZCODE_UNCONFIRMED);
+
+        let png = STANDARD.decode(PNG).unwrap();
+        let file = TempImage::new(&png);
+        let mut config = super::super::tests::config("zcode");
+        config.model = "GLM-5.3-Flash".into();
+        config.images = vec![file.0.clone()];
+        // No executable: the catalog cannot be read, so images are refused.
+        assert_eq!(check_model_input(&config, || None).await.unwrap_err(), ZCODE_UNCONFIRMED);
+        // Without images, or on another provider, nothing is looked up.
+        let unreachable = || -> Option<PathBuf> { panic!("no catalog lookup expected") };
+        config.images.clear();
+        assert_eq!(check_model_input(&config, unreachable).await, Ok(()));
+        config.images = vec![file.0.clone()];
+        for provider in ["claude", "codex", "kimi", "antigravity", "muse"] {
+            config.provider = provider.into();
+            assert_eq!(check_model_input(&config, unreachable).await, Ok(()), "{provider}");
+        }
     }
 
     #[tokio::test]

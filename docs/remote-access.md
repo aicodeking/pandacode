@@ -891,6 +891,10 @@ Round 16:
   (`project_icon::tests::ignores_catalog_entries_that_point_outside_their_set`). The file is opened with `O_NOFOLLOW` (a symlinked icon is skipped) and the
   handle must be a regular file with one hard link whose device and inode match the resolved path;
   normal icons are unchanged (`project_icon::tests::never_reads_through_symlinks_or_hard_links`).
+  An icon the user chose on the host (`set_project_icon`) wins over the folder's and reads no file
+  at all: a picked image is a copy checked and stored in the database when it was chosen (the
+  original path is never read again), and an emoji or color tile is an SVG generated natively from
+  validated values (`project_icon::custom::resolve`), so phones and the desktop show the same icon.
 - **Handle-checked reads.** `files.read`, `files.image` and `task.workspaceImage` no longer check
   a path and then reopen it by path. `files::open_checked` resolves the target once (inside the
   canonical root, out of `.git`, and below Full off the secret list, rechecked on the resolved
@@ -1161,7 +1165,7 @@ Round 24:
 |---|---|---|
 | `subscribe` | `{ sessionIds: [...] (≤ 500), epoch?, afterSeq?: { [sessionId]: seq } }` | `{ tasks: [{ sessionId, status, lastId, title, pending, seq, events?, gap?, lastEventAt?, runStartedAt?, subagents?, subagentsTruncated?, team? }], missing: [sessionId], epoch }` for those that exist; `missing` lists requested ids that are not tasks there. `seq`, `events` and `gap` are described in [Events](#events). `status` and `team` follow [Team tasks](#team-tasks). `pending` is the current `[{ kind: "approval" \| "input_request", requestId, text, data, tool? }]` for requests the viewer can still answer; large payloads are cut to fit. Answered, cancelled and ended-run requests are removed. While a host run is active (including waiting for input or approval), `lastEventAt` is the unix-millisecond time of the harness's last event, `runStartedAt` is the latest saved prompt time when known, and `subagents` is a snapshot in the desktop `SubagentActivity` shape: `[{ id, parentId, name, prompt, status, response, tools: [{ id, name, status, input, output, writePaths? }], startedAt, updatedAt }]`. The phone can derive active/total child counts and tool counts from the array and each item's status and tools. `subagentsTruncated: true` appears only when entries or activity text were cut to fit the 40 KiB per-task subagent budget. These live-run fields are absent when the task is not active. Adds the ids to this device's subscription for 10 minutes; the viewer renews every 9 minutes and on every presence frame. An expired subscription starts over. |
 | `tasks.list` | `{ limit?: 0..500 }` (default 200) | `{ tasks: [{ sessionId, title, status, projectId, projectName, provider, model, effort, mode, pinned, updatedAt, lastPromptAt, lastEventAt?, runStartedAt?, branch?, chat?, botId?, botName?, pending, team? }], projects: [{ id, name, repo: "owner/name" \| null }] }`. `pending` has the same shape and meaning as for `subscribe`; `status` and `team` follow [Team tasks](#team-tasks). `lastEventAt` and `runStartedAt` use the same definitions as `subscribe` and are included only for an active host run. Tasks are ordered by latest prompt or response and omit drafts and mirrors. Bot workspace tasks include `botId` and `botName`; other tasks may include chats (`chat: true`). Projects omit bot workspaces. The tail is dropped to keep the reply under 180 KiB. |
-| `projects.icons` | `{ projectIds: string[] }` (1..=50; use project ids from `tasks.list`) | `{ icons: { [projectId]: string \| null } }`. Known non-bot local projects map to their icon `data:` URL, or `null` when no icon exists or it exceeds 64 KiB. Icons reached through a symlink (file or folder) or with more than one hard link are skipped. Unknown ids are omitted. Icons stop being added before the result exceeds 180 KiB, so omitted ids can be requested again. |
+| `projects.icons` | `{ projectIds: string[] }` (1..=50; use project ids from `tasks.list`) | `{ icons: { [projectId]: string \| null } }`. Known non-bot local projects map to their icon `data:` URL (the icon chosen on the host, else the one found in the folder), or `null` when no icon exists or it exceeds 64 KiB (a chosen image above 64 KiB is `null` too, never replaced by the folder icon). Icons reached through a symlink (file or folder) or with more than one hard link are skipped. Unknown ids are omitted. Icons stop being added before the result exceeds 180 KiB, so omitted ids can be requested again. |
 | `providers.list` | `{ force?: boolean }` | the host's `list_providers` result: `[{ id, name, installed, path, version, models }]`, with `path` as `~/…` or a file name (Round 19). `force` drops the same ACP catalog caches. If it would not fit one reply, the longest `models` lists are halved until it does. |
 | `providers.models` | `{ provider, force?: boolean }` | the host's `list_provider_models` result: `[{ id, name, description, reasoningEfforts, defaultReasoningEffort, contextWindow }]`, its tail dropped to fit one reply. `provider` must be a known harness id (`Unknown provider.`). |
 | `task.start` | `{ repo?: "owner/name", projectId?: string, branch?, worktree, prompt, provider, model, mode?, effort?, startId? }` (exactly one of `repo` or `projectId`) | `{ sessionId }`, or `{ sessionId, sent: false, error }` when the task was made but its first message failed. A repeated `startId` from the same device runs nothing new: it waits for (or returns) the first start's result. |
@@ -1383,6 +1387,9 @@ paged replies take `offset` and answer `next`.
 | `bot.pairingDecide` | full | O | `botId, channelId, senderId, decision: approved\|blocked\|removed` |
 | `bot.failoverDecide` | full | O | `sessionId, action: send\|wait, always?` |
 | `machines.list` / `cloud.machines` / `cloudAgents.list` / `routing.status` | view | RO | —. `routing.status` → `{ routing: { enabled, mode, minP, profiler, error, failed } }` with `error` a fixed sentence, never the router's own text. |
+| `host.updateStatus` | view | RO | — → `{ currentVersion, update: null \| { version }, installable, restarting, error }`. Reads the shared update state only: no network. `currentVersion` is the version the desktop updater published, or this build's; `error` is the last check's sentence. |
+| `host.checkUpdate` | full | B | — → the same status object. Makes a real (network) check for the release manifest, coalesced with any other caller's, so two phones never make two requests at once. Needs Full access for remote tasks. A check that finds nothing clears both the pending version and an older error; a failure records the error and leaves no pending update. The manifest request has a 30 s ceiling, so it never holds the background lane longer. |
+| `host.updateAndRestart` | full | B | — → `{ restarting: true }` (sent before the restart). With nothing pending it checks first, then downloads, installs and restarts ~750 ms later so the reply and a `host.restarting` event reach every viewer. Needs Full access for remote tasks. A copy that cannot install over itself (Linux outside an AppImage) is refused instead. A failed install clears `restarting`, records `error` and does **not** restart. The restart is claimed atomically, so two phones (or a retried call) never start two installs. |
 | `vm.frame` | control | RO | `name, frameId?, offset?` (a live picture of the VM's screen) |
 | `vm.start` / `vm.stop` | full | B | `name` |
 | `orchestration.respond` | full | O | `requestId, accept, deviceId?, access?: read\|ask\|full`; `full` also needs Full access for remote tasks. |
@@ -1659,11 +1666,23 @@ Every sign-out and account change (Settings, headless, a relay switch or reset) 
 
 A paired phone can see the computer's PandaCode version and ask it to update and restart, so a
 computer left running does not stay a release behind because nobody is at its keyboard.
+`host.hello` already carries `appVersion`; `host.updateStatus` adds whether an update is waiting,
+whether this copy can install one, and the last check's failure. The automatic check stays where it
+was: `src/app-updates.ts` in the desktop window still checks at launch and every six hours and
+publishes what it found through `app_update_publish`, so a phone reads a check the desktop already
+made without a second request to GitHub. `host.checkUpdate` and `host.updateAndRestart` are the two
+calls that need the network or change the machine; both need **Full access for remote tasks** turned
+on, because installing swaps the program the user runs. The check and the restart share one gate, so
+two phones asking at once make one manifest request and share its answer.
+
 A restart drops every phone's connection: the host answers `{ restarting: true }` first, tells each
 subscribed viewer with a `host.restarting` event, and only then installs and restarts (Windows exits
-into its installer; macOS and Linux relaunch). Clients that do not know the event simply see presence
-drop and re-subscribe when the computer is back — the host remembers subscriptions and hands the
-catch-up out on presence as it always does. Nothing is written to the chat's tasks by the restart
+into its installer; macOS and Linux relaunch). The phone acts on that event: `client.ts` records the
+announced version per host in `restarting`, the hub's card shows the same calm "Restarting to
+update…" the phone that asked shows, and presence clears it once the computer is listed online
+again, when the card reads the version it restarted into. A client that does not know the event
+simply sees presence drop and re-subscribe when the computer is back — the host remembers
+subscriptions and hands the catch-up out on presence as it always does. Nothing is written to the chat's tasks by the restart
 itself; a running agent is stopped by the ordinary clean shutdown, and the update is applied the way
 the desktop's own updater applies it.
 

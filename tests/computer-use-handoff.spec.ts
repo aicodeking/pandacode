@@ -8,7 +8,7 @@ for (const [label, done] of [['Done — hand back', true], ['Can’t do it', fal
     const panel = handoff(page);
     await expect(panel).toContainText('<b>Sign in</b> to your bank');
     await expect(panel.locator('b')).toHaveCount(0);
-    await expect(panel).toContainText('Pay the bill · Safari');
+    await expect(panel).toContainText('\u2068Pay the bill\u2069 · \u2068Safari\u2069');
     // Non-modal: the composer stays usable.
     await prompt(page).fill('still here');
     await expect(prompt(page)).toHaveValue('still here');

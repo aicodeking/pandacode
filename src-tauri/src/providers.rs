@@ -83,7 +83,7 @@ mod letta;
 mod fx;
 mod launch;
 mod pi;
-mod zcode;
+pub(crate) mod zcode;
 #[cfg(not(unix))]
 pub(crate) use launch::pty_command;
 pub(crate) use launch::{command, executable_path, external_path, std_command, widen_process_path};
@@ -877,7 +877,7 @@ pub struct ProviderInfo {
     pub models: Vec<ModelInfo>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
@@ -895,6 +895,13 @@ pub struct ModelInfo {
     /// Faster service tiers beyond the standard speed (Codex `serviceTiers`, Claude fast mode).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speed_tiers: Vec<ReasoningEffortInfo>,
+    /// Catalog-advertised image input. Omitted when unknown or false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_input: bool,
+    /// Present when the catalog marks the entry unusable. The picker keeps the
+    /// row, disabled, with this as the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1096,11 +1103,7 @@ impl ModelInfo {
             id: "default".into(),
             name: "Default".into(),
             description: "Use the model configured in the CLI".into(),
-            reasoning_efforts: Vec::new(),
-            default_reasoning_effort: None,
-            context_window: None,
-            max_output_tokens: None,
-            speed_tiers: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -1662,9 +1665,7 @@ fn selected_opencode_models(catalog: Vec<ModelInfo>, selected: &[String]) -> Vec
             id: id.clone(),
             name: id.clone(),
             description: "Saved OpenCode model".into(),
-            reasoning_efforts: Vec::new(),
-            default_reasoning_effort: None,
-            context_window: None,
+            ..ModelInfo::default()
         }));
     }
     models
@@ -2099,6 +2100,7 @@ fn parse_opencode_v2_models(bytes: &[u8]) -> Result<Vec<ModelInfo>, String> {
                 default_reasoning_effort: None,
                 context_window: entry["limit"]["context"].as_u64().filter(|n| *n > 0 && *n <= 1_000_000_000),
                 id,
+                ..ModelInfo::default()
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -2243,6 +2245,7 @@ fn parse_codex_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
                     // model/list does not report the effective window. Live usage does.
                     context_window: None,
                     speed_tiers: codex_speed_tiers(&entry["serviceTiers"]),
+                    ..ModelInfo::default()
                 });
             }
         }
@@ -2367,6 +2370,7 @@ fn parse_claude_models(result: &Value) -> Result<Vec<ModelInfo>, String> {
             context_window: entry["contextWindow"]
                 .as_u64()
                 .filter(|window| *window > 0 && *window <= 1_000_000_000),
+            ..ModelInfo::default()
         };
         if id == "default" {
             models[0] = model;
@@ -5366,6 +5370,27 @@ fn configure_command_with_skills(
     configure_command_with_agents(command, config, disabled, &agents.unwrap_or_default());
 }
 
+/// The `--settings` value a Claude launch carries, Code Mode included. A warm agent's key
+/// reads this, so it changes with the opt-in and the next turn starts cold.
+pub(super) fn claude_settings(config: &RunConfig, code_mode: bool) -> Option<String> {
+    // Starts from `claude_flag_settings` so fast mode and the install prompt rules ride along.
+    let mut settings = claude_flag_settings(config)
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    // Claude print mode reads this opt-in from the command's settings, not the process environment.
+    if code_mode && config.provider == "claude" {
+        settings.insert("env".into(), json!({"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}));
+    }
+    (!settings.is_empty()).then(|| Value::Object(settings).to_string())
+}
+
+fn configure_claude_settings(command: &mut Command, config: &RunConfig, code_mode: bool) {
+    if let Some(settings) = claude_settings(config, code_mode) {
+        command.args(["--settings", &settings]);
+    }
+}
+
 fn configure_command_with_agents(
     command: &mut Command,
     config: &RunConfig,
@@ -5446,9 +5471,7 @@ fn configure_command_with_agents(
             if let Some(effort) = &config.reasoning_effort {
                 command.args(["--effort", effort]);
             }
-            if let Some(settings) = claude_flag_settings(config) {
-                command.args(["--settings", &settings]);
-            }
+            configure_claude_settings(command, config, crate::provider_settings::claude_code_mode());
             if let Some(id) = &config.resume_id {
                 command.arg(format!("--resume={id}"));
             }
@@ -5599,6 +5622,10 @@ async fn run_inner_with(
     .await?;
     config = prepared;
     if let Some(mut spare) = spare {
+        attachments::check_model_input(&config, || {
+            spare.connection.as_ref().and_then(|connection| connection.executable.clone()).or_else(|| executable(&config.provider))
+        })
+        .await?;
         let images = attachments::load(&config.provider, &config.images).await?;
         let connection = spare.connection.take();
         return run_launched_process(config, sink, input, ProcessLaunch::Warm(Box::new(spare)), images, host)
@@ -5653,6 +5680,7 @@ async fn run_inner_with(
             format!("{} CLI is not installed or is not on PATH", config.provider)
         })?;
     config.cwd = external_path(&config.cwd);
+    attachments::check_model_input(&config, || Some(path.clone())).await?;
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
     let mut command = crate::disclaim::launching(&config.session_id, || provider_command(&config.provider, &path))?;
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();
@@ -7110,6 +7138,7 @@ echo --include-hook-events
             reasoning_efforts: vec![super::effort_info("high", None)],
             default_reasoning_effort: None,
             context_window: Some(200_000),
+            ..super::ModelInfo::default()
         };
         let unused = super::ModelInfo {
             local: None,
@@ -9293,6 +9322,34 @@ echo --include-hook-events
         assert!(args("claude", Some(json!({"serviceTier":"fast"}))).windows(2).any(|pair| pair == fast));
         for (provider, settings) in [("claude", None), ("claude", Some(json!({"serviceTier":null}))), ("glm", Some(json!({"serviceTier":"fast"})))] {
             assert!(!args(provider, settings).iter().any(|arg| arg == "--settings"));
+        }
+    }
+
+    #[test]
+    fn claude_code_mode_combines_with_fast_mode_in_print_settings() {
+        let settings = |provider, fast, code_mode| {
+            let mut config = config(provider);
+            if fast {
+                config.codex_settings = Some(json!({"serviceTier": "fast"}));
+            }
+            let mut command = Command::new("claude");
+            configure_claude_settings(&mut command, &config, code_mode);
+            let args: Vec<_> = command.as_std().get_args().collect();
+            match args.as_slice() {
+                [] => None,
+                [flag, value] if *flag == "--settings" => {
+                    Some(serde_json::from_str::<Value>(value.to_str().unwrap()).unwrap())
+                }
+                _ => panic!("expected one --settings argument, got {args:?}"),
+            }
+        };
+        assert_eq!(settings("claude", false, false), None);
+        assert_eq!(settings("claude", true, false), Some(json!({"fastMode": true})));
+        let env = json!({"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"});
+        assert_eq!(settings("claude", false, true), Some(json!({"env": env})));
+        assert_eq!(settings("claude", true, true), Some(json!({"fastMode": true, "env": env})));
+        for provider in ["glm", "mimo", "alibaba"] {
+            assert_eq!(settings(provider, true, true), None);
         }
     }
 

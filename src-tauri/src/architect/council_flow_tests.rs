@@ -450,6 +450,24 @@ fn resting_asking() -> (AppState, String) {
 }
 
 #[test]
+fn the_stranded_queue_rescue_leaves_a_team_asking_the_user() {
+    let (state, sid) = resting_asking();
+    let mut team = saved(&state, &sid);
+    let mut queued = worker("stranded", "queued", &[], &[]);
+    queued.read_only = true;
+    team.workers.push(queued);
+    store_team(&state, &mut team);
+    let before = saved(&state, &sid);
+    assert_eq!(council::status(&before).unwrap().state, "asking");
+    let mut notifications = 0;
+    assert_eq!(watchdog::rescue_stranded_queued(&state, &mut |_| notifications += 1).unwrap(), 0);
+    let after = saved(&state, &sid);
+    assert_eq!(after.status, "ready", "the user's answer restarts it, not the watchdog");
+    assert_eq!(after.error, before.error, "the question stays on screen");
+    assert_eq!(notifications, 0);
+}
+
+#[test]
 fn lifting_the_refusal_wakes_the_lead_once_to_finish() {
     let (state, sid) = resting_asking();
     council::set(&state, &sid, Some(on(5.0, 0, 0))).unwrap();

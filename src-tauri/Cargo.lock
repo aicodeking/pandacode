@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "pandacode"
-version = "0.3.195"
+version = "0.3.197"
 dependencies = [
  "arboard",
  "base64 0.22.1",

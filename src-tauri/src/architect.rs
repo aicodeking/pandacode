@@ -3318,6 +3318,9 @@ fn dispatch_as_inner(
                     worker_permission_mode(&team, &worker),
                 )?;
                 worker.session_id = session.id;
+                if let Some(me) = &me {
+                    crate::turn_origin::pin_sub_worker(&me.session_id, &worker.session_id);
+                }
                 store.db.execute("UPDATE sessions SET title=?2,task_description=?3,worktree_path=?4,reasoning_effort=?5 WHERE id=?1",params![worker.session_id,worker.name,worker.assignment,parent.worktree_path,worker.reasoning_effort]).map_err(|e|e.to_string())?;
                 store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![sid,worker.id,worker.session_id]).map_err(|e|e.to_string())?;
                 record_request(&store, sid, &request_key(&worker.keys[0]), "dispatch", &request, &worker.id)?;
@@ -3999,12 +4002,25 @@ fn lead_answered(store: &Store, sid: &str) -> Result<bool> {
 
 /// The internal turn that resumes a parked worker with its sub-workers' bounded results it has not
 /// seen. Omitted ones are counted and readable, and count as reported with the rest (see `team_action`),
-/// or the same omitted results would park the parent again forever.
+/// or the same omitted results would park the parent again forever. An unattended child's text is
+/// withheld from a parent that can use computer tools (`coordination::Gate`, as `lead_review`).
+fn gated_child_results(store: &Store, team: &TeamSnapshot, parent: &str) -> Result<String> {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), parent);
+    child_results_in(team, parent, &|id| gate.withholds(id))
+}
+#[cfg(test)]
 fn child_results(team: &TeamSnapshot, parent: &str) -> Result<String> {
+    child_results_in(team, parent, &|_| false)
+}
+fn child_results_in(team: &TeamSnapshot, parent: &str, hidden: &dyn Fn(&str) -> bool) -> Result<String> {
     let mut remaining = 36 * 1024usize;
     let unreported = |w: &&Worker| child_of(w, parent) && !w.reported;
     let mut left = team.workers.iter().filter(unreported).count();
     let mut children = team.workers.iter().filter(unreported).rev().map(|w| {
+        if hidden(&w.id) {
+            left -= 1;
+            return json!({"id":w.id,"name":w.name,"status":w.status,"abandoned":w.abandoned,"withheld":coordination::WITHHELD});
+        }
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         let summary = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summary) + ROW_OVERHEAD);
@@ -4046,11 +4062,62 @@ fn fail_blocked(team: &mut TeamSnapshot, direct: bool) -> bool {
     }
     changed
 }
+/// The reason a queued worker that never started carries when its team is rescued from
+/// `interrupted`: the queue survived a quit or restart that the scheduler never scans.
+pub(crate) const STRANDED_INTERRUPTED_NOTE: &str =
+    "The team was interrupted before this worker started.";
 const SCHEDULER_TEAMS_WHERE: &str = "typeof(content)='text' AND json_valid(content, 2) \
     AND (json_extract(content,'$.status') IN ('running','waiting') \
          OR (json_extract(content,'$.status')='paused' AND json_extract(content,'$.config.designMode') IS NOT NULL) \
          OR EXISTS(SELECT 1 FROM architect_workers aw JOIN sessions s ON s.id=aw.session_id \
                    WHERE aw.parent_session_id=architect_teams.session_id AND s.status IN ('running','waiting')))";
+// As for ACTIVE_TEAMS, writable open reconciles missing metadata rows and triggers keep them
+// current. A still-running worker also reserves files for an inactive parent, independently
+// of its metadata. Recheck the snapshot below for damaged rows and paused non-design teams.
+const SCHEDULER_CANDIDATES: &str = "session_id IN (\
+    SELECT session_id FROM architect_team_meta WHERE status IN ('running','waiting','paused') \
+    UNION SELECT aw.parent_session_id FROM sessions s JOIN architect_workers aw ON aw.session_id=s.id \
+          WHERE s.status IN ('running','waiting')) AND ";
+
+#[derive(Clone, Copy)]
+enum SchedulerRead {
+    SessionIds,
+    Snapshots,
+}
+
+impl SchedulerRead {
+    fn sql(self, candidates: &str) -> String {
+        let (column, order) = match self {
+            Self::SessionIds => ("session_id", ""),
+            Self::Snapshots => ("content", " ORDER BY json_extract(content,'$.updatedAt'),session_id"),
+        };
+        format!("SELECT {column} FROM architect_teams WHERE {candidates}{SCHEDULER_TEAMS_WHERE}{order}")
+    }
+
+    fn read(self, store: &Store) -> Result<Vec<String>> {
+        tracker_or_snapshot(store, SCHEDULER_CANDIDATES, "", |candidates| {
+            let mut query = store.db.prepare_cached(&self.sql(candidates)).map_err(|e| e.to_string())?;
+            // A cached statement can discover a dropped tracker on step, after prepare.
+            // Skip unreadable IDs as before, but let SQL errors reach tracker_or_snapshot.
+            let mut rows = query.query([]).map_err(|e| e.to_string())?;
+            let mut values = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                match row.get(0) {
+                    Ok(value) => values.push(value),
+                    Err(_) if matches!(self, Self::SessionIds) => continue,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(values)
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bench_scheduler_candidates_prod(store: &Store) -> Result<Vec<String>> {
+    SchedulerRead::Snapshots.read(store)
+}
+
 const MAX_SCHEDULER_PROBES: usize = 3;
 
 type WorkspacePaths = (std::path::PathBuf, Option<std::path::PathBuf>);
@@ -4064,17 +4131,9 @@ fn read_scheduler_workspace_roots(state: &AppState) -> ResolvedRoots {
         let Ok(store) = state.store.lock() else {
             return ResolvedRoots::new();
         };
-        let sql = format!("SELECT session_id FROM architect_teams WHERE {SCHEDULER_TEAMS_WHERE}");
-        let Ok(mut query) = store.db.prepare(&sql) else {
+        let Ok(sids) = SchedulerRead::SessionIds.read(&store) else {
             return ResolvedRoots::new();
         };
-        let sids: Vec<String> = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(std::result::Result::ok)
-            .collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for sid in sids {
@@ -4135,6 +4194,10 @@ fn next_scheduled_launch_with(
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<ScheduledLaunch>> {
+    // Resting teams are never scanned, so a lead turn that ends — or a restart — with workers
+    // still queued would strand them: rejoin ready teams to the scan below and settle
+    // interrupted ones first, then launch under the unchanged admission gates.
+    watchdog::rescue_stranded_queued(state, notify)?;
     for attempt in 0..MAX_SCHEDULER_PROBES {
         let (probed_sids, design_summaries) = design_mode::read_active_summaries_and_targets(state);
         let resolved_roots = read_roots(state);
@@ -4143,17 +4206,7 @@ fn next_scheduled_launch_with(
             return Ok(None);
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        let sql = format!(
-            "SELECT content FROM architect_teams WHERE {SCHEDULER_TEAMS_WHERE} ORDER BY json_extract(content,'$.updatedAt'),session_id"
-        );
-        let mut query = store.db.prepare(&sql).map_err(|e| e.to_string())?;
-        let teams = query
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(query);
-        let teams = teams
+        let teams = SchedulerRead::Snapshots.read(&store)?
             .into_iter()
             .filter_map(|s| match serde_json::from_str::<TeamSnapshot>(&s) {
                 Ok(team) => Some(team),
@@ -4390,7 +4443,7 @@ fn team_action<'a>(
             // A parked worker resumes with its sub-workers' results, using no attempt or round.
             if team.workers[index].status == "parked" {
                 let id = team.workers[index].id.clone();
-                team.workers[index].resume_prompt = Some(child_results(&team, &id)?);
+                team.workers[index].resume_prompt = Some(gated_child_results(store, &team, &id)?);
                 for child in team.workers.iter_mut().filter(|w| child_of(w, &id)) {
                     child.reported = true;
                 }
@@ -4468,7 +4521,7 @@ fn team_action<'a>(
     {
         team.round += 1;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         let prompt = format!("{FAILED_PREFIX}{}{}{compact}", objective_quote(&team), failed_body(&team));
@@ -4487,7 +4540,7 @@ fn team_action<'a>(
         team.last_wake_at = storage::now();
         team.reviewed_coordination_revision = team.coordination_revision;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         let prompt = format!("A teammate sent a message or reported a blocker for this objective: {}\n\nRead your addressed messages and these progress checkpoints. Reply through send_team_message. Use read_worker for checkpoints omitted by this context budget. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after coordinating; settled work will trigger review.\n\n{compact}", objective_quote(&team));
         return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerUpdate, notify);
     }
@@ -4605,7 +4658,7 @@ fn team_action<'a>(
         team.round += 1;
         team.status = "running".into();
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, true, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, true, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         // A finish reopened for Council (`reopen_for_council`) keeps its refusal as the team's error.
@@ -4896,15 +4949,22 @@ pub(crate) fn mark_started(store: &Store, sid: &str, admission: Option<&Admissio
 }
 #[cfg(test)]
 fn review_summaries(team: &TeamSnapshot, all: bool) -> Value {
-    review_summaries_in(team, all, None)
+    review_summaries_in(team, all, None, &|_| false)
+}
+/// The lead's worker list, with the text of workers an unattended run left withheld from a lead
+/// that can use computer tools (`coordination::Gate`).
+fn lead_review(store: &Store, team: &TeamSnapshot, all: bool, design_summary: Option<&crate::design::DesignWorkspaceSummary>) -> Value {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), "architect");
+    review_summaries_in(team, all, design_summary, &|id| gate.withholds(id))
 }
 /// The worker list of a lead turn. `all` lists every direct worker (a review needs the whole
 /// set to finish); otherwise only changed or unsettled ones, which is all an update or failure
-/// turn acts on, and the rest are counted.
+/// turn acts on, and the rest are counted. A worker `hidden` names keeps its id, name and status.
 fn review_summaries_in(
     team: &TeamSnapshot,
     all: bool,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    hidden: &dyn Fn(&str) -> bool,
 ) -> Value {
     // The architect keeps its harness context; only changed results need to be repeated.
     // New results get the budget first, newest first, then checkpoints of live or changed
@@ -4914,14 +4974,14 @@ fn review_summaries_in(
     let changed = |w: &Worker| w.result_revision > team.reviewed_revision;
     // A live blocker goes first: it may be why this turn started, and long summaries must not crowd it out.
     let mut checkpoints: Vec<Option<Value>> = vec![None; team.workers.len()];
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status)) {
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status) && !hidden(&w.id)) {
         if let Some(c) = w.checkpoint.as_ref().filter(|c| c.blocker.is_some()) {
             checkpoints[i] = take_checkpoint(c, &mut remaining);
         }
     }
     let mut summaries = vec![String::new(); team.workers.len()];
-    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none()).count();
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none()) {
+    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)).count();
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)) {
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         summaries[i] = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summaries[i]) + ROW_OVERHEAD);
@@ -4930,10 +4990,14 @@ fn review_summaries_in(
     let settled = team.workers.iter().filter(|w| w.parent_worker.is_none() && !changed(w) && !unsettled(&w.status)).count();
     let workers = team.workers.iter().enumerate().filter(|(_, w)| w.parent_worker.is_none() && (all || changed(w) || unsettled(&w.status))).map(|(i, w)| {
         let children = team.workers.iter().filter(|c| child_of(c, &w.id)).map(|c| {
-            let note = c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary);
+            let note = if hidden(&c.id) { coordination::WITHHELD } else { c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary) };
             format!("{} {}: {}{}", c.id, c.name, c.status, if note.is_empty() { String::new() } else { format!(" - {}", bounded(&note.replace('\n', " "), 160)) })
         }).collect::<Vec<_>>();
-        let mut item = review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining);
+        let mut item = if hidden(&w.id) {
+            json!({"id":w.id,"name":w.name,"status":w.status,"attempt":w.attempt,"changed":changed(w),"summary":"","error":null,"abandoned":w.abandoned,"checkpoint":null,"withheld":coordination::WITHHELD})
+        } else {
+            review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining)
+        };
         if !children.is_empty() {
             item["subWorkers"] = json!(children);
         }
@@ -5624,6 +5688,107 @@ mod lead_wake_origin_tests {
         let (prompt, left) = wake(Origin::Unattended);
         assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
         assert!(left.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scheduler_selection_tests {
+    use super::*;
+
+    fn fixture() -> Store {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = &store.db;
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for (sid, content) in [
+            ("running", r#"{"status":"running","updatedAt":4}"#),
+            ("waiting", r#"{"status":"waiting","updatedAt":2}"#),
+            ("design", r#"{"status":"paused","config":{"designMode":{}},"updatedAt":2}"#),
+            ("paused", r#"{"status":"paused","config":{"designMode":null}}"#),
+            ("busy", r#"{"status":"completed","updatedAt":1}"#),
+            ("idle", r#"{"status":"completed","updatedAt":0}"#),
+            ("bad", r#"{"status":"running""#),
+            ("json5", "{status:'running',updatedAt:3}"),
+        ] {
+            db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [sid, content]).unwrap();
+        }
+        db.execute_batch(r#"INSERT INTO architect_teams(session_id,content) VALUES('blob',CAST('{"status":"running"}' AS BLOB))"#).unwrap();
+        for (parent, status) in [
+            ("busy", "running"), ("busy", "waiting"), ("idle", "idle"),
+            ("running", "waiting"), ("bad", "running"), ("blob", "running"),
+        ] {
+            let sid = format!("{parent}-{status}");
+            db.execute("INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+                        VALUES(?1,'project',?1,'codex','default','full',?2,0,0)", params![sid, status]).unwrap();
+            db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?2)",
+                       params![parent, sid]).unwrap();
+        }
+        store
+    }
+
+    fn check_candidates(store: &Store) {
+        let expected = ["busy", "design", "waiting", "json5", "running"];
+        let mut ids = SchedulerRead::SessionIds.read(store).unwrap();
+        ids.sort();
+        assert_eq!(ids, ["busy", "design", "json5", "running", "waiting"]);
+        let contents = expected.map(|id| {
+            store.db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [id], |r| r.get::<_, String>(0)).unwrap()
+        });
+        assert_eq!(bench_scheduler_candidates_prod(store).unwrap(), contents);
+    }
+
+    #[test]
+    fn scheduler_skips_large_historical_json_and_falls_back_when_tracker_disappears() {
+        let store = fixture();
+        let history = json!({"status":"completed", "objective":"x".repeat(256 << 10)}).to_string();
+        store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES('history',?1)", [&history]).unwrap();
+        // Worker reservations must survive even if the parent's metadata row is gone.
+        store.db.execute("DELETE FROM architect_team_meta WHERE session_id='busy'", []).unwrap();
+        let probe = json_probe::JsonParseProbe::install(&store.db, 128 << 10);
+        check_candidates(&store);
+        assert_eq!(probe.take(), 0, "neither scheduler read should parse the historical team");
+        assert!(store.team_meta_usable());
+
+        store.db.execute_batch("DROP TABLE architect_team_meta").unwrap();
+        check_candidates(&store);
+        assert!(!store.team_meta_usable());
+        assert!(probe.take() > 0, "control: the fallback examines historical snapshots");
+    }
+
+    #[test]
+    fn scheduler_reads_use_both_status_indexes_and_snapshot_key_lookups() {
+        let store = fixture();
+        for plan in scheduler_plans(&store) {
+            assert!(plan.contains("architect_team_meta_status"), "{plan}");
+            assert!(plan.contains("sessions_active_status"), "{plan}");
+            assert!(plan.contains("SEARCH architect_teams") && !plan.contains("SCAN architect_teams"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn optimized_scheduler_keeps_keyed_snapshot_reads() {
+        let store = fixture();
+        // With only nine teams most are active and SQLite favors a scan.
+        // Reproduce the 320-team workload with a small active subset.
+        store.db.execute_batch(r#"
+            WITH RECURSIVE history(n) AS (
+                VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < 311
+            )
+            INSERT INTO architect_teams(session_id,content)
+            SELECT 'history-' || n, '{"status":"completed"}' FROM history;
+        "#).unwrap();
+        store.db.execute_batch("PRAGMA analysis_limit=400; PRAGMA optimize;").unwrap();
+        for plan in scheduler_plans(&store) {
+            assert!(plan.contains("SEARCH architect_teams") && !plan.contains("SCAN architect_teams"), "{plan}");
+        }
+    }
+
+    fn scheduler_plans(store: &Store) -> [String; 2] {
+        [SchedulerRead::SessionIds, SchedulerRead::Snapshots].map(|read| {
+            let sql = format!("EXPLAIN QUERY PLAN {}", read.sql(SCHEDULER_CANDIDATES));
+            let mut query = store.db.prepare(&sql).unwrap();
+            let rows = query.query_map([], |row| row.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+        })
     }
 }
 #[cfg(test)]

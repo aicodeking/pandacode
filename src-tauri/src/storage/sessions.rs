@@ -632,6 +632,16 @@ impl Store {
         Ok(())
     }
 
+    /// Clears a thread's usage-limit state. A schedule that switches the thread to another
+    /// harness clears it too: the old harness's limit says nothing about the new one, and the
+    /// queue refuses to drain while a limit is set.
+    pub fn clear_usage_limit(&self, sid: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE sessions SET limited_at=NULL,limited_until=NULL,resume_at_reset=0 WHERE id=?1", [sid])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn configure(
         &self,
         sid: &str,
@@ -641,8 +651,7 @@ impl Store {
     ) -> Result<Session> {
         crate::pandaos::enforce_install_provider_lock(provider, || self.is_pandaos_install_locked(sid))?;
         crate::architect::check_manual(self, sid)?;
-        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider)
-        {
+        if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
             return Err("Unknown provider.".into());
         }
         if model.len() > 200 {

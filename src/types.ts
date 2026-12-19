@@ -36,6 +36,8 @@ export interface ProviderModel {
   maxOutputTokens?: number | null;
   /** Faster service tiers than the standard speed. */
   speedTiers?: ReasoningEffort[];
+  imageInput?: boolean;
+  disabledReason?: string | null;
   localRuntime?: 'mlx' | 'ollama' | 'openai';
   localHostName?: string;
   localHostScope?: 'loopback' | 'lan' | 'external';
@@ -48,7 +50,7 @@ export interface CompareCommit { hash: string; short: string; subject: string; }
 export interface GitCompare { base: string; files: GitFile[]; commits: CompareCommit[]; }
 export interface GitStatus { branch: string; files: GitFile[]; isRepo: boolean; }
 export interface FileEntry { name: string; path: string; isDir: boolean; }
-export interface ToolActivity { id: string; name: string; status: 'running' | 'completed' | 'failed'; input: string; output: string; }
+export interface ToolActivity { id: string; name: string; status: 'running' | 'completed' | 'failed'; input: string; output: string; outputDeferred?: boolean; outputBytes?: number; }
 export interface SubagentActivity { id: string; parentId: string | null; name: string; prompt: string; status: 'running' | 'waiting' | 'completed' | 'failed' | 'stopped'; response: string; tools: ToolActivity[]; startedAt: number; updatedAt: number; }
 export interface AgentQuestion { id: string; header?: string; question: string; options?: { label: string; description?: string }[]; isOther?: boolean; isSecret?: boolean; multiSelect?: boolean; }
 export type AgentInputRequest = { kind: 'questions'; questions: AgentQuestion[] } | { kind: 'form'; message: string; schema: unknown } | { kind: 'url'; message: string; url: string };

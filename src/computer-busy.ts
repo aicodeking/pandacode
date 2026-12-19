@@ -3,6 +3,7 @@ import './computer-use.css';
 import { call, subscribe } from './bridge';
 import { isImeKey } from './dom';
 import { errorText } from './error-text';
+import { isolate } from './computer-approval';
 import { setIsolationActive } from './tool-trace-computer.ts';
 import { type Busy, appList, busyShortText, busyText, busyTitle, HAND_BACK_HELP, handBackHelp, heldShortText, heldText, STOP_HELP, TAKE_OVER_HELP } from './computer-busy-text.ts';
 export { busyText, busyShortText, busyTitle, heldShortText, heldText, HAND_BACK_HELP, STOP_HELP, TAKE_OVER_HELP };
@@ -24,6 +25,9 @@ export const NOTHING_HELD = 'Nothing to take over — the agent already finished
 export const BUSY_GRACE_MS = 1800;
 /** Moves focus to the chip's first button and back, like the toast's and the handoff panel's F6 (they win while they show). */
 const SHORTCUT = 'F6';
+/** A `computer_take_over` with no reply by then counts as failed: Stop and Take over come back (a late reply still applies). */
+export const TAKE_OVER_DEADLINE_MS = 5000;
+const TAKE_OVER_LATE = 'Computer use didn’t answer in time.';
 
 function valid(event: unknown): event is ComputerBusyEvent {
   const value = event as Partial<ComputerBusyEvent> | null;
@@ -62,9 +66,15 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   const stop = chip.querySelector<HTMLButtonElement>('.computer-busy-stop:not(.computer-busy-takeover, .computer-busy-handback)')!;
   const handBack = chip.querySelector<HTMLButtonElement>('.computer-busy-handback')!;
   const takeOver = chip.querySelector<HTMLButtonElement>('.computer-busy-takeover')!;
-  /** Both off while a Stop or Take over call is in flight. In the grace period only Take over is off: native's Stop
-   *  works between batches, Take over needs a running one. */
-  const enable = (on: boolean) => { stop.disabled = takeOver.disabled = !on; };
+  /** A `computer_stop` or `computer_take_over` call is in flight: a batch that starts meanwhile must not re-enable
+   *  Stop or Take over before the reply. */
+  let pending = false;
+  /** Both off while a call is in flight. With nothing running only Take over is off: native's Stop works between
+   *  batches, Take over needs a running one. */
+  const enable = (on: boolean) => {
+    stop.disabled = !on || pending;
+    takeOver.disabled = !on || pending || !busyText(busy);
+  };
   const help = chip.querySelector<HTMLElement>('#computer-busy-help')!;
   /** One entry per running batch (an app may run two at once); a `busy: false` drops one. */
   let busy: readonly Busy[] = [];
@@ -75,6 +85,9 @@ export function installComputerBusy(onError: (message: string) => void): () => v
   let named: readonly Busy[] = [];
   /** The apps the user holds after Take over (native's names), until Let agents back in, a stop or turning computer use off. */
   let heldApps: readonly string[] = [];
+  /** Bumped by every stop (the chip's Stop, `computer-stopped`, computer use turned off): native drops its hold then,
+   *  so a Take over reply that arrives after one is stale. */
+  let stops = 0;
   /** A one-off line (`NOTHING_HELD`) shown until the chip hides or a batch starts. */
   let notice = '';
   /** The line the chip would say in full: the text's tip whenever the shown line is shorter or clipped. */
@@ -89,9 +102,12 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const holding = heldApps.length > 0 && !busyText(named);
     // Held apps while another app's batch runs: both lines show, the buttons wrap below (`computer-busy-mixed`).
     const mixed = heldApps.length > 0 && !holding && !notice;
-    const full = holding ? heldText(heldApps) : notice || (mixed ? `${busyText(named)}. ${heldText(heldApps)}.` : busyText(named));
+    // Names are isolated on screen (an RTL name keeps the line's order); the buttons' names stay plain text.
+    const busyNames = named.map(entry => ({ ...entry, app: isolate(entry.app), agent: isolate(entry.agent) }));
+    const heldNames = heldApps.map(isolate);
+    const full = holding ? heldText(heldNames) : notice || (mixed ? `${busyText(busyNames)}. ${heldText(heldNames)}.` : busyText(busyNames));
     fullLine = full;
-    text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldApps) : mixed ? `${busyShortText(named)} · ${heldShortText(heldApps)}` : busyShortText(named)) : full;
+    text.textContent = (narrow || short) && !notice ? (holding ? heldShortText(heldNames) : mixed ? `${busyShortText(busyNames)} · ${heldShortText(heldNames)}` : busyShortText(busyNames)) : full;
     if ((narrow || short) && text.textContent !== full) text.dataset.tip = full; else delete text.dataset.tip;
     chip.classList.toggle('computer-busy-narrow', narrow);
     chip.classList.toggle('computer-busy-mixed', mixed && !narrow);
@@ -229,7 +245,7 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     }
     paint();
   }
-  function stopped(): void { busy = []; heldApps = []; hide(); }
+  function stopped(): void { stops++; busy = []; heldApps = []; hide(); }
   /** Turning computer use off ends native's hold: the chip forgets it too. Also keeps the trace's Isolate agents hint
    *  in step with native's `isolationActive` and `forcedIsolation`. */
   async function changedSettings(): Promise<void> {
@@ -237,15 +253,21 @@ export function installComputerBusy(onError: (message: string) => void): () => v
       const status = await call<{ enabled?: unknown; isolationActive?: unknown; forcedIsolation?: unknown }>('computer_status', {});
       setIsolationActive(status?.isolationActive === true, status?.forcedIsolation === true);
       setComputerUseOn(status?.enabled === true);
+      if (status?.enabled === false) stops++;
       if (status?.enabled === false && heldApps.length) { heldApps = []; if (busyText(busy)) paint(); else hide(); }
     } catch (err) { console.error('computer busy: status', err); }
   }
   async function onStop(): Promise<void> {
     if (stop.disabled) return;
     release();
+    stops++;
+    pending = true;
     enable(false);
     try { await call('computer_stop', {}); }
-    catch (err) { enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); }
+    catch (err) { pending = false; if (!chip.hidden) enable(true); onError(`Couldn’t stop computer actions: ${errorText(err)}`); return; }
+    pending = false;
+    // A batch that started while the call ran is still listed: its controls come back.
+    if (!chip.hidden && busyText(busy)) enable(true);
   }
   /** Ends the running batches without Stop's latch and holds their apps: the chip turns to `You have control of <app>`
    *  with Let agents back in (each batch's own `busy: false` follows). Focus that was on Take over moves to it.
@@ -255,21 +277,56 @@ export function installComputerBusy(onError: (message: string) => void): () => v
     const focused = chip.contains(document.activeElement);
     release();
     const parked = document.activeElement;
+    pending = true;
     enable(false);
+    const reply = call<unknown>('computer_take_over', {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Error(TAKE_OVER_LATE);
+    const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(late), TAKE_OVER_DEADLINE_MS); });
     try {
-      const names = await call<unknown>('computer_take_over', {});
-      heldApps = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
-      busy = [];
-      if (!heldApps.length) return nothingHeld(focused && document.activeElement === parked);
-      showHeld();
-      live.textContent = `${heldText(heldApps)}. Agents stay out until you let them back in.`;
-      if (focused && document.activeElement === parked) handBack.focus({ preventScroll: true });
+      const names = await Promise.race([reply, deadline]);
+      pending = false;
+      tookOver(names, focused && document.activeElement === parked);
     }
     catch (err) {
-      enable(true);
-      if (focused && document.activeElement === parked) takeOver.focus({ preventScroll: true });
-      onError(`Couldn’t take over: ${errorText(err)}`);
+      pending = false;
+      if (!chip.hidden) enable(true);
+      if (focused && document.activeElement === parked && !takeOver.disabled) takeOver.focus({ preventScroll: true });
+      const message = `Couldn’t take over: ${errorText(err)}`;
+      onError(message);
+      // Past the deadline native may still answer: what it then holds must show, or nothing offers to let agents back in,
+      // and the timeout toast goes. A stop in between ended native's hold: that reply is stale.
+      if (err !== late) return;
+      const since = stops;
+      reply.then(names => {
+        if (since !== stops) return;
+        dismissToast(message);
+        tookOver(names, false);
+      }, failed => console.error('computer busy: late take over', failed));
     }
+    finally { clearTimeout(timer); }
+  }
+  /** Dismisses the app toast (through its own Dismiss button) while it still says `message`. */
+  function dismissToast(message: string): void {
+    const toast = document.querySelector('#toast');
+    if (toast?.querySelector(':scope>.toast-text')?.firstChild?.textContent !== message) return;
+    toast.querySelector<HTMLButtonElement>(':scope>.toast-close')?.click();
+  }
+  /** Applies native's reply (the apps it now holds). A batch in an app it did not hold (one that started while the call
+   *  ran) keeps running and stays on the chip. */
+  function tookOver(names: unknown, refocus: boolean): void {
+    if (disposed) return;
+    heldApps = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [];
+    busy = busy.filter(entry => !heldApps.includes(entry.app.trim()));
+    if (!heldApps.length) {
+      if (!busyText(busy)) return nothingHeld(refocus);
+      paint();
+      if (refocus) takeOver.focus({ preventScroll: true });
+      return;
+    }
+    if (busyText(busy)) paint(); else showHeld();
+    live.textContent = `${heldText(heldApps)}. Agents stay out until you let them back in.`;
+    if (refocus) handBack.focus({ preventScroll: true });
   }
   /** Native held nothing: say so briefly, with Stop alone, and hide after the grace period. */
   function nothingHeld(refocus: boolean): void {

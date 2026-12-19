@@ -11,9 +11,10 @@ export interface TerminalContext {
   projectId: string;
   sessionId?: string;
   harness?: { provider: import('./types').ProviderId; command?: string };
+  /** Run a harness's terminal login instead of a shell command (Muse uses the task's executable/environment). */
+  loginProvider?: 'muse';
   runScript?: boolean;
   runRequestId?: string;
-  signIn?: boolean;
   /** Attach to a running shell another device opened (PandaConnect) instead of starting one. */
   attachTerminalId?: string;
 }
@@ -21,6 +22,100 @@ export interface TerminalContext {
 /** A page of `read_terminal_output` (terminal.rs `OutputChunk`). */
 interface OutputChunk { data: string; next: number; dropped: number; exited: boolean; exitCode?: number }
 type LiveEvent = { terminalId: string; data: string; exit?: boolean; offset?: number };
+type LiveHandler = (event: LiveEvent) => void;
+interface StartupChunk { seq: number; bytes: Uint8Array; next?: StartupChunk }
+interface Startup { first?: StartupChunk; last?: StartupChunk; size: number; exitSeq: number }
+
+/** Register before starting a PTY or reading its replay. Concurrent mounts share
+ * even the in-flight subscription, and the last registration owns teardown. */
+export function createTerminalDemux(listen: (name: 'terminal-event', handler: LiveHandler) => Promise<() => void>) {
+  const live = new Map<string, Set<LiveHandler>>();
+  const pending = new Set<() => void>();
+  const early = new Map<string, Startup>();
+  const encoder = new TextEncoder();
+  let seq = 0;
+  function buffer({ terminalId, data, exit }: LiveEvent) {
+    let tail = early.get(terminalId);
+    if (!tail) early.set(terminalId, tail = { size: 0, exitSeq: 0 });
+    if (exit) tail.exitSeq = ++seq;
+    if (!data) return;
+    const chunk = { seq: ++seq, bytes: encoder.encode(data.slice(-65536)) };
+    if (tail.last) tail.last.next = chunk;
+    else tail.first = chunk;
+    tail.last = chunk;
+    tail.size += chunk.bytes.length;
+    while (tail.size > 65536) {
+      const first: StartupChunk = tail.first!;
+      let cut = Math.min(first.bytes.length, tail.size - 65536);
+      while ((first.bytes[cut] & 192) === 128) cut++;
+      tail.size -= cut;
+      if (cut === first.bytes.length) tail.first = first.next;
+      else first.bytes = first.bytes.subarray(cut);
+    }
+  }
+  let subscription: Promise<() => void> | undefined;
+  let generation = 0;
+
+  function ensureTerminalDemux() {
+    if (subscription) return subscription;
+    const current = ++generation;
+    subscription = listen('terminal-event', event => {
+      // A native unlisten can finish after a new mount subscribed.
+      if (generation !== current) return;
+      // Another window can attach before the start IPC returns its PTY ID.
+      if (pending.size) buffer(event);
+      const handlers = live.get(event.terminalId);
+      if (handlers) for (const handle of handlers) handle(event);
+    });
+    return subscription;
+  }
+
+  return async function register(handle: LiveHandler, attachTerminalId?: string) {
+    let id = '', disposed = false;
+    const startSeq = seq;
+    function finish() {
+      if (pending.delete(finish) && !pending.size) early.clear();
+    }
+    const bind = (terminalId: string) => {
+      if (disposed || id || !terminalId) throw new Error('Invalid terminal binding');
+      const startup = early.get(terminalId);
+      finish();
+      id = terminalId;
+      let handlers = live.get(id);
+      if (!handlers) live.set(id, handlers = new Set());
+      handlers.add(handle);
+      if (startup && (startup.exitSeq > startSeq || (startup.last?.seq ?? 0) > startSeq)) {
+        const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+        let data = '';
+        for (let chunk = startup.first; chunk; chunk = chunk.next) {
+          if (chunk.seq > startSeq) data += decoder.decode(chunk.bytes);
+        }
+        handle({ terminalId, data, exit: startup.exitSeq > startSeq });
+      }
+    };
+    let unlisten: (() => void) | undefined;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      finish();
+      const handlers = live.get(id);
+      handlers?.delete(handle);
+      if (!handlers?.size) live.delete(id);
+      if (!live.size && !pending.size) {
+        subscription = undefined;
+        unlisten?.();
+      }
+    };
+    if (attachTerminalId) bind(attachTerminalId);
+    else pending.add(finish);
+    try {
+      unlisten = await ensureTerminalDemux();
+      return { bind, dispose };
+    } catch (error) { dispose(); throw error; }
+  };
+}
+
+const registerTerminal = createTerminalDemux(subscribe);
 /** Pages read while attaching; the log holds 256 KiB, read in 64 KiB pages. */
 const MAX_REPLAY_PAGES = 16;
 
@@ -93,43 +188,48 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
   const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(surface);
   if (surface.clientWidth && surface.clientHeight) fit.fit();
   let terminalId = '', exited = false, hasOutput = false, disposed = false, inserted = false;
-  // Each pending PTY owns its startup output. A busy existing tab must not
-  // consume another tab's queue before start_terminal returns that tab's ID.
-  const early = new Map<string, { terminalId: string; data: string; exit: boolean }>();
   // While attaching, live events wait here until the recorded output is replayed.
   let replaying: LiveEvent[] | undefined = context.attachTerminalId ? [] : undefined;
+  let replayedUntil = 0;
   const handle = (event: LiveEvent) => {
-    if (replaying) { if (event.terminalId === context.attachTerminalId) replaying.push(event); return; }
-    if (!terminalId) {
-      const previous = early.get(event.terminalId);
-      early.set(event.terminalId, { terminalId: event.terminalId, data: ((previous?.data ?? '') + event.data).slice(-65536), exit: Boolean(previous?.exit || event.exit) });
-      // Bound each native PTY's output independently and retain its exit marker
-      // when its buffer rolls. Other PTYs never evict this terminal's startup.
-      return;
+    if (disposed || exited) return;
+    if (replaying) { replaying.push(event); return; }
+    let { data, offset } = event;
+    if (context.attachTerminalId && offset != null) {
+      // Offsets count UTF-8 bytes through the end of a chunk. A page can
+      // stop partway through that chunk, including for events arriving late.
+      const remaining = offset - replayedUntil;
+      if (remaining <= 0) data = '';
+      else if (remaining < data.length * 3) {
+        if (/[^\x00-\x7f]/.test(data)) {
+          const bytes = new TextEncoder().encode(data);
+          if (remaining < bytes.length) data = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(-remaining));
+        } else data = data.slice(-remaining);
+      }
+      replayedUntil = Math.max(replayedUntil, offset);
     }
-    if (event.terminalId !== terminalId || disposed) return;
-    terminal.write(event.data); hasOutput ||= event.data.length > 0;
+    if (data) { terminal.write(data); hasOutput = true; }
     if (event.exit) { exited = true; terminal.write('\r\n\x1b[90mProcess exited. Close and reopen the terminal to start again.\x1b[0m\r\n'); window.dispatchEvent(new Event('pandacode:terminal-exit')); }
     if (insertButton) insertButton.disabled = !hasOutput || exited || inserted;
   };
-  let unlisten: () => void;
+  let registration: Awaited<ReturnType<typeof registerTerminal>> | undefined;
   try {
-    unlisten = await subscribe('terminal-event', handle);
-  } catch (error) { terminal.dispose(); frame.remove(); throw error; }
-  try {
-    const { harness, runScript, runRequestId, attachTerminalId, signIn, ...workspace } = context;
+    const { harness, runScript, runRequestId, attachTerminalId, loginProvider, ...workspace } = context;
+    registration = await registerTerminal(handle, attachTerminalId);
     if (attachTerminalId) {
       const replayed = await replayOutput(attachTerminalId);
       terminalId = attachTerminalId;
       terminal.write(replayed.data); hasOutput = replayed.data.length > 0;
+      replayedUntil = replayed.next;
       const live = replaying ?? []; replaying = undefined;
-      for (const event of live) if (event.offset === undefined || event.offset > replayed.next) handle(event);
+      for (const event of live) handle(event);
       if (replayed.exited && !exited) handle({ terminalId, data: '', exit: true });
     } else {
-      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : signIn ? 'start_muse_login_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows, attended: true });
+      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), ...(loginProvider && !harness && !runScript ? { loginProvider } : {}), cols: terminal.cols, rows: terminal.rows, attended: true });
+      registration.bind(terminalId);
     }
-  } catch (error) { unlisten(); terminal.dispose(); frame.remove(); throw error; }
-  const pending = early.get(terminalId); early.clear(); if (pending) handle(pending);
+  } catch (error) { registration?.dispose(); terminal.dispose(); frame.remove(); throw error; }
+  const unlisten = registration.dispose;
   if (insertButton) insertButton.addEventListener('click', () => {
     if (exited || disposed || !hasOutput || !command) return;
     const revision = commandRevision, text = command;

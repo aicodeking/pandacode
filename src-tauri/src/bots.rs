@@ -723,14 +723,28 @@ pub(crate) fn set_paused(store: &Store, id: &str, paused: bool) -> Result<Bot> {
     get(store, id)
 }
 
+// Resolve every descendant before deleting leads cascades away the ownership edges.
+// UNION also terminates if a damaged worker graph contains a cycle.
+fn delete_conversations(store: &Store, id: &str) -> Result<()> {
+    store.db.execute(
+        "WITH RECURSIVE bot_tree(sid) AS (
+            SELECT session_id FROM bot_threads WHERE bot_id=?1
+            UNION SELECT session_id FROM bot_detached_threads WHERE bot_id=?1
+            UNION SELECT aw.session_id FROM architect_workers aw
+                  JOIN bot_tree bt ON aw.parent_session_id=bt.sid
+         ) DELETE FROM sessions WHERE id IN (SELECT sid FROM bot_tree)",
+        [id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Reset deletes the bot's conversations (channel threads and detached `/new` ones), memories,
 /// schedules and activity together.
 pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
     let bot = get(store, id)?;
     let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let open = shared_channels::open_posts(store, id)?;
-    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
-    store.db.execute("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_detached_threads WHERE bot_id=?1)", [id]).map_err(|e| e.to_string())?;
+    delete_conversations(store, id)?;
     delete_detached(store, id)?;
     shared_channels::settle_posts(store, &open)?;
     for table in ["bot_memories", "bot_schedules", "bot_activity"] {
@@ -738,6 +752,7 @@ pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
     }
     store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())?;
+    crate::loom_reconcile_cold_for_store(store);
     schedule::notify();
     log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
     get(store, id)
@@ -748,8 +763,7 @@ pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
 pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
     let channels: Vec<String> = store.in_transaction_immediate(|| {
         let open = shared_channels::open_posts(store, id)?;
-        store.db.prepare_cached("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_threads WHERE bot_id=?1)").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
-        store.db.prepare_cached("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_detached_threads WHERE bot_id=?1)").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+        delete_conversations(store, id)?;
         // Nothing cascades from `bots` to the detached rows, so they go explicitly, with the bot.
         delete_detached(store, id)?;
         let channels: Vec<String> = {
@@ -761,6 +775,7 @@ pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
         shared_channels::settle_posts(store, &open)?;
         Ok(channels)
     })?;
+    crate::loom_reconcile_cold_for_store(store);
     // Its channels' public URLs stop being walled for computer use.
     channels::web::channels_changed();
     // Secrets go once the records are: a failed delete leaves the bot whole.

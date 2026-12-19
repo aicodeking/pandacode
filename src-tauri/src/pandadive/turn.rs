@@ -33,6 +33,8 @@ pub(crate) fn models() -> Vec<ModelInfo> {
         context_window: None,
         max_output_tokens: None,
         speed_tiers: Vec::new(),
+        image_input: false,
+        disabled_reason: None,
     };
     vec![
         model(MODEL, "PandaDive (Bambooed)", "Drives an @app by sight on your monthly PandaDive steps"),

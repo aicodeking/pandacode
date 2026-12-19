@@ -313,7 +313,8 @@ jobs:
 
   computer:
     # Host computer use is macOS-only (its native module is not built elsewhere), so its tests and the
-    # turn-origin guards (which attended turns may hold computer tools) run here, on every change.
+    # turn-origin guards (which attended turns may hold computer tools) run here, on every change. Every
+    # test with a `cfg!(target_os = "macos")` isolation assertion must match a filter below.
     name: Computer use tests (macOS)
     runs-on: macos-latest
     timeout-minutes: 90
@@ -330,7 +331,7 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
-      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks::'
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal::'
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the

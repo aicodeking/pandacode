@@ -1306,8 +1306,12 @@ fn prepare(app: &tauri::AppHandle, sid: &str, request: &Request) -> Result<Prepa
         request,
         &browser_reports,
         enabled,
-        // Local Laya runs without a key; a validated loopback URL is its configuration.
-        !key.is_empty() || provider.local(),
+        // Local Laya runs without a key; OpenRouter needs both a key and a selected decision model.
+        match &provider {
+            api::Provider::Laya { .. } => true,
+            api::Provider::OpenRouter { model } => !key.is_empty() && !model.trim().is_empty(),
+            api::Provider::TypeSafe => !key.is_empty(),
+        },
     )?;
     prepared.preview.decision_provider = decision_provider;
     Ok(prepared)
@@ -1932,11 +1936,12 @@ mod tests {
         configure_workers(&store, &task);
         let original = serde_json::to_value(architect::load(&store, &task.id).unwrap()).unwrap();
         for (probability, confidence, selected, recommended) in [
-            (0.95, Some(0.8), "worker_0", true),
-            (0.79, Some(1.0), "worker_0", false),
-            (0.99, Some(0.1), "worker_0", false),
-            (0.99, None, "worker_0", false),
-            (0.99, Some(1.0), "none", false),
+            (Some(0.95), Some(0.8), "worker_0", true),
+            (Some(0.79), Some(1.0), "worker_0", false),
+            (Some(0.99), Some(0.1), "worker_0", false),
+            (Some(0.99), None, "worker_0", false),
+            (None, None, "worker_0", false),
+            (Some(0.99), Some(1.0), "none", false),
         ] {
             let prepared = prepared(&store, &task, "route");
             assert!(
@@ -1947,7 +1952,7 @@ mod tests {
                 answers: vec![api::Answer {
                     id: "worker".into(),
                     selected: Some(selected.into()),
-                    probability: Some(probability),
+                    probability,
                     confidence,
                 }],
                 input_tokens: None,

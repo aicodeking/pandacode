@@ -6,7 +6,7 @@ test('computer use settings render, save and grant', async ({ page }) => {
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
   const enable = panel.getByRole('switch', { name: 'Enable computer use' });
   await expect(enable).not.toBeChecked();
-  await expect(panel.locator('.setting-row').first().locator('.sr-only')).toHaveText('Agents can read and act in Mac apps in the background. The pointer never moves; ⌃⌥⌘⎋ stops them.');
+  await expect(panel.getByRole('img', { name: 'About Computer use' })).toHaveAttribute('aria-description', 'Agents can read and act in Mac apps in the background. The pointer never moves; ⌃⌥⌘⎋ stops them.');
   await expect(panel).not.toContainText('Ctrl+Opt+Cmd+Esc');
   await expect(panel.locator('[data-permission="accessibility"] [data-state-tone="ready"]')).toBeVisible();
   await expect(panel.locator('[data-permission="screenRecording"] [data-state-tone="near"]')).toBeVisible();
@@ -252,7 +252,7 @@ test('computer use settings warn when the stop hotkey is not registered', async 
   await page.evaluate(() => (window as any).__previewComputerStatus({ hotkey: { registered: false, label: '⌃⌥⌘⎋' } }));
   await expect(panel.locator('.computer-hotkey .ds-warn')).toHaveText('Not available');
   // The about text no longer promises a hotkey that does nothing.
-  await expect(panel.locator('.setting-row').first().locator('.sr-only')).toHaveText('Agents can read and act in Mac apps in the background. The pointer never moves.');
+  await expect(panel.getByRole('img', { name: 'About Computer use' })).toHaveAttribute('aria-description', 'Agents can read and act in Mac apps in the background. The pointer never moves.');
 });
 
 test('computer use settings never warn about the stop hotkey while computer use is off', async ({ page }) => {
@@ -262,7 +262,7 @@ test('computer use settings never warn about the stop hotkey while computer use 
   await page.evaluate(() => (window as any).__previewComputerStatus({ enabled: false, hotkey: { registered: false, label: '⌃⌥⌘⎋' } }));
   await expect(panel.locator('.computer-hotkey')).toContainText('Active while computer use is on');
   await expect(panel.locator('.computer-hotkey .ds-warn')).toHaveCount(0);
-  await expect(panel.locator('.setting-row').first().locator('.sr-only')).toContainText('⌃⌥⌘⎋ stops them');
+  await expect(panel.getByRole('img', { name: 'About Computer use' })).toHaveAttribute('aria-description', /⌃⌥⌘⎋ stops them/);
   await panel.getByRole('switch', { name: 'Enable computer use' }).click();
   await expect(panel.locator('.computer-hotkey')).toContainText('Ready');
   await expect(panel.locator('.computer-hotkey .ds-warn')).toHaveCount(0);
@@ -540,4 +540,13 @@ test('an unreadable settings file shows its error and keeps computer use off', a
   await enable.click();
   await expect(panel.getByRole('alert')).toContainText('are invalid');
   await expect(enable).not.toBeChecked();
+});
+
+test('each safety switch is described by its visible warning', async ({ page }) => {
+  await openComputerSettings(page);
+  const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
+  await expect(panel.getByRole('switch', { name: 'Allow terminal apps' })).toHaveAccessibleDescription('Terminals, code editors, launchers, AI apps and remote desktops. Agents could run any command.');
+  await expect(panel.getByRole('switch', { name: 'Isolate agents from PandaCode’s permissions' })).toHaveAccessibleDescription('macOS then blocks them and PandaCode’s Git view from ~/Documents, ~/Desktop and ~/Downloads.');
+  await expect(panel.getByRole('switch', { name: 'Enable computer use' })).toHaveAccessibleDescription(/^While it’s on, work from schedules, .* runs isolated\..*can’t open ~\/Documents, ~\/Desktop or ~\/Downloads\.$/);
+  await expect(panel.locator('.setting-row > div > .sr-only')).toHaveCount(0);
 });

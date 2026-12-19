@@ -53,6 +53,13 @@ async fn watch_loop(
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return;
     }
+    // Rescue queues a restart left behind before the first sleep, so stranded workers are
+    // picked up at startup rather than waiting out the interval.
+    match rescue_stranded_queued(state, &mut notify_team) {
+        Ok(0) => {}
+        Ok(_) => kick_scheduler(),
+        Err(error) => eprintln!("Team watchdog: {error}"),
+    }
     tokio::select! {
         _ = tokio::time::sleep(CHECK_EVERY) => {}
         _ = wake_signal.notified() => {}
@@ -271,6 +278,111 @@ pub(crate) fn reconcile_candidates_in(store: &Store) -> Result<Vec<String>> {
     crate::architect::tracker_or_snapshot(store, RECONCILE_CANDIDATES_SQL, RECONCILE_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
 }
 
+/// The resting teams `rescue_stranded_queued` looks at, in save order: teams the scheduler never
+/// scans because they are neither running nor waiting, yet may still hold queued workers. Reads
+/// the `architect_team_meta_status` index like the candidate queries above.
+const STRANDED_CANDIDATES_SQL: &str = "SELECT session_id FROM architect_teams WHERE session_id IN (SELECT session_id FROM architect_team_meta WHERE status IN ('ready','interrupted')) ORDER BY rowid";
+
+/// The same rows from the snapshots themselves, for a newer schema without a usable
+/// `architect_team_meta`.
+const STRANDED_CANDIDATES_FALLBACK_SQL: &str = "SELECT session_id FROM architect_teams WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') IN ('ready','interrupted') END ORDER BY session_id";
+
+/// The resting teams `rescue_stranded_queued` looks at, through the snapshots when `store`'s
+/// team tracker is unusable.
+fn stranded_candidates_in(store: &Store) -> Result<Vec<String>> {
+    crate::architect::tracker_or_snapshot(store, STRANDED_CANDIDATES_SQL, STRANDED_CANDIDATES_FALLBACK_SQL, |sql| session_ids(&store.db, sql))
+}
+
+/// Queued workers a resting team never launches strand forever: a team rests `ready` when the lead
+/// finishes its turn while workers are still queued, and restarts land it `interrupted` with the
+/// queue intact, yet the scheduler only scans running and waiting teams. A `ready` team with queued
+/// work goes back to `running` so the unchanged admission gates launch it on the same pass, and
+/// queued workers of an `interrupted` team settle as stopped with a reason. Paused teams stay
+/// untouched. Returns how many teams changed, so the caller wakes the scheduler; one snapshot is
+/// emitted per changed team.
+pub(crate) fn rescue_stranded_queued(
+    state: &AppState,
+    notify: &mut impl FnMut(&TeamSnapshot),
+) -> Result<usize> {
+    let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let mut rescued = 0;
+    for sid in stranded_candidates_in(&store)? {
+        // One unreadable team must not cost the others theirs.
+        let mut team = match load(&store, &sid) {
+            Ok(Some(team)) => team,
+            Ok(None) => continue,
+            Err(error) => {
+                eprintln!("Team watchdog: team {sid}: {error}");
+                continue;
+            }
+        };
+        if !matches!(team.status.as_str(), "ready" | "interrupted") {
+            continue;
+        }
+        // A mirror's team runs on its host: this computer only shows it.
+        if super::refuse_mirror(&store, &sid).is_err() {
+            continue;
+        }
+        let queued: Vec<usize> = team
+            .workers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                w.status == "queued" && !w.abandoned && !agents.contains_key(&w.session_id)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if queued.is_empty() {
+            continue;
+        }
+        if team.status == "interrupted" {
+            for index in queued {
+                let worker = &mut team.workers[index];
+                worker.status = "stopped".into();
+                worker.error = Some(super::STRANDED_INTERRUPTED_NOTE.into());
+                worker.updated_at = storage::now();
+                team.dispatch_revision += 1;
+                worker.result_revision = team.dispatch_revision;
+            }
+        } else {
+            // The same gates as Resume: no run may start for a team Resume would refuse.
+            match may_rejoin(&store, &team) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("Team watchdog: team {sid}: {error}");
+                    continue;
+                }
+            }
+            team.status = "running".into();
+            // The rest note (a pause, a stop or an old refusal) no longer describes a working team.
+            team.error = None;
+        }
+        if let Err(error) = save(&store, &mut team) {
+            eprintln!("Team watchdog: team {sid}: {error}");
+            continue;
+        }
+        rescued += 1;
+        notify(&team);
+    }
+    Ok(rescued)
+}
+
+/// Whether a resting `ready` team may go back to `running` on its own, by Resume's rules: never
+/// for a PandaOS OS-install chat, a settled (archived or completed) parent task, or a team whose
+/// lead is asking the user about a Council round (the user's answer restarts it).
+fn may_rejoin(store: &Store, team: &TeamSnapshot) -> Result<bool> {
+    if super::refuse_install_team(store, &team.session_id).is_err() {
+        return Ok(false);
+    }
+    let parent = store.session(&team.session_id)?;
+    if parent.archived || parent.task_stage == "completed" {
+        return Ok(false);
+    }
+    Ok(super::council::status(team).is_none_or(|status| status.state != "asking"))
+}
+
 /// Teams saved by older versions can be failed, paused or completed with workers still saved as
 /// running: `reconcile` never looks at inactive teams, so this runs once at startup and settles
 /// every active worker without a process in such a team as stopped. Returns how many it settled.
@@ -309,14 +421,16 @@ pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapsh
     Ok(settled)
 }
 
-/// Settles what no event will settle. Returns whether any team is active, so the caller runs the
-/// scheduler too: one missed wake never strands a team. Lock order is registry, then mode gate,
-/// then store (acquired without ever waiting on the mode gate while holding `state.agents`).
+/// Settles what no event will settle. Returns whether the scheduler should run too: when any
+/// team is active, or the rescue rejoined a resting team to it. One missed wake never strands a
+/// team. Lock order is registry, then mode gate, then store (acquired without ever waiting on
+/// the mode gate while holding `state.agents`).
 pub(super) fn reconcile(
     state: &AppState,
     now: i64,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<bool> {
+    let rescued = rescue_stranded_queued(state, notify)?;
     let (agents, mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Ok(false);
@@ -325,8 +439,11 @@ pub(super) fn reconcile(
         let store = state.store.lock().map_err(|e| e.to_string())?;
         reconcile_candidates_in(&store)?
     };
-    if teams.is_empty() || state.shutdown.load(Ordering::SeqCst) != 0 {
+    if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Ok(false);
+    }
+    if teams.is_empty() {
+        return Ok(rescued > 0);
     }
     for sid in &teams {
         if let Err(error) = reconcile_team(state, &agents, mode_gate.as_ref(), sid, now, notify) {
@@ -653,7 +770,7 @@ mod query_tests {
         let runnable_plan = plan(db, crate::architect::RUNNABLE_TEAMS_SQL);
         assert!(!runnable_plan.contains("SCAN architect_teams"), "{runnable_plan}");
         assert!(runnable_plan.contains("architect_team_meta_status") && runnable_plan.contains("sessions_active_status"), "{runnable_plan}");
-        for sql in [crate::architect::ACTIVE_TEAMS, STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL] {
+        for sql in [crate::architect::ACTIVE_TEAMS, STALE_CANDIDATES_SQL, RECONCILE_CANDIDATES_SQL, STRANDED_CANDIDATES_SQL] {
             let plan = plan(db, sql);
             assert!(!plan.contains("SCAN architect_teams") && plan.contains("architect_team_meta_status"), "{plan}");
         }

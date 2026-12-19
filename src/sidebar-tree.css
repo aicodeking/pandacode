@@ -61,7 +61,7 @@
 .folder-heading[aria-expanded=false]>.icon{opacity:.6}
 .folder-heading.empty{color:var(--muted)}
 .folder-count{margin-left:auto;flex:none;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-regular);color:var(--faint);font-variant-numeric:tabular-nums;visibility:hidden}
-.folder-heading[aria-expanded=false]>.folder-count,.folder-row:is(:hover,:focus-within) .folder-count{visibility:visible}
+.folder-heading[aria-expanded=false]>.folder-count,.folder-row:is(:hover,:focus-within) .folder-count{visibility:inherit}
 
 /* Wrapper lets the heading button and the hover-reveal new-task icon sit side by side. */
 .folder-row{position:relative;display:flex;align-items:center;border-radius:var(--ds-control-radius)}
@@ -174,6 +174,10 @@
 
 /* The default tile's letter is drawn, so it never joins the text of the label it sits in. */
 .task-app-default::before{content:attr(data-initial)}
+/* Project icon menu (src/project-icon-picker.ts): each color row leads with its swatch, the
+ * user-chosen tile color itself, kept in forced colors so the choice stays visible. */
+.choice-menu .choice-menu-option>.project-icon-swatch{flex:none;width:var(--icon-sm);height:var(--icon-sm);border-radius:var(--radius-chip);background-color:var(--swatch);box-shadow:inset 0 0 0 1px var(--ds-border);forced-color-adjust:none}
+.project-emoji-error{margin:var(--space-2) 0 0;color:var(--danger);font-size:var(--type-meta);line-height:var(--type-meta-leading);overflow-wrap:anywhere}
 
 /* Menus: the shared glass, compact one-line rows, named groups for settings menus. */
 .choice-menu{padding:4px}

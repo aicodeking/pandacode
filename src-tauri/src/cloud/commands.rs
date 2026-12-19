@@ -493,18 +493,28 @@ pub async fn cloud_colab_thread_runtimes(app: AppHandle, session_id: String, ref
 #[tauri::command]
 pub async fn cloud_colab_runtime_action(app: AppHandle, session_id: String, endpoint: String, action: String) -> Result<Vec<ColabThreadRuntime>> {
     let (session_id, endpoint, action) = runtime_request(&session_id, &endpoint, &action)?;
-    if action != "dismiss" {
+    if action != "dismiss" && action != "open_browser" {
         // Only a runtime this thread shows: an arbitrary endpoint must not become an entry.
         let (app, session_id, endpoint) = (app.clone(), session_id.clone(), endpoint.clone());
         if !crate::blocking(move || Ok(activity::shows(&app, &session_id, &endpoint))).await? {
             return Err(NOT_SHOWN.into());
         }
     }
-    if action == "open_browser" {
-        crate::open_external_url(super::colab::browser_url(&endpoint)).await?;
-        return crate::blocking(move || Ok(activity::list_for_session(&app, &session_id))).await;
-    }
     crate::blocking(move || match action.as_str() {
+        "open_browser" => {
+            // Resolve the live runtime at click time: the widget may still show a runtime
+            // that expired or was replaced while the local sessions file moved on.
+            let list = activity::list_for_session(&app, &session_id);
+            if !list.iter().any(|r| r.endpoint == endpoint) {
+                return Err(NOT_SHOWN.into());
+            }
+            let Some(target) = activity::live_open_endpoint(&list, &endpoint) else {
+                activity::emit(&app, &session_id);
+                return Err("That Colab runtime is no longer live. Create a new runtime first.".into());
+            };
+            super::http::block(crate::open_external_url(super::colab::browser_url(&target)))?;
+            Ok(activity::list_for_session(&app, &session_id))
+        }
         "dismiss" => activity::dismiss(&app, &session_id, &endpoint),
         "restart_kernel" => {
             let colab = super::colab::Colab::connected()?;

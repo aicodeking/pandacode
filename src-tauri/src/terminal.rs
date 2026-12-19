@@ -581,6 +581,58 @@ pub fn start_as(
     )
 }
 
+/// Runs Muse's terminal login with the same effective executable, provider environment and named connection
+/// overlays a Muse task launch uses.
+pub fn start_muse_login(
+    app: AppHandle,
+    terms: Terminals,
+    root: &Path,
+    session_id: Option<&str>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let bound = session_id.and_then(|id| crate::connections::for_task(id, "muse"));
+    let connection = bound
+        .map(|connection| crate::connections::launch(&connection))
+        .transpose()?;
+    let executable = connection
+        .as_ref()
+        .and_then(|launch| launch.executable.clone())
+        .or_else(|| crate::providers::executable("muse"));
+    let cmd = muse_login_command(
+        executable,
+        &crate::provider_settings::environment("muse"),
+        connection.as_ref(),
+    )?;
+    #[cfg(unix)]
+    let cmd = TerminalCommand::Pinned(cmd);
+    #[cfg(not(unix))]
+    let cmd = TerminalCommand::Portable(cmd);
+    start_command(app, terms, root, size(cols, rows), cmd, None, None)
+}
+
+fn muse_login_command(
+    executable: Option<PathBuf>,
+    environment: &[(String, String)],
+    connection: Option<&crate::connections::Launch>,
+) -> Result<HarnessCommand, String> {
+    let executable = executable.ok_or("Muse CLI is not installed or is not on PATH")?;
+    #[cfg(unix)]
+    let mut cmd = crate::providers::std_command(&executable)?;
+    #[cfg(not(unix))]
+    let mut cmd = crate::providers::pty_command(&executable)?;
+    cmd.arg("login");
+    for (key, value) in environment
+        .iter()
+        .chain(connection.into_iter().flat_map(|launch| launch.env.iter()))
+    {
+        cmd.env(key, value);
+    }
+    // Serve's noninteractive login guard must never disable an explicit login.
+    cmd.env_remove("MUSE_LOGIN");
+    Ok(cmd)
+}
+
 pub fn start_script(
     app: AppHandle,
     terms: Terminals,
@@ -756,50 +808,6 @@ pub(crate) fn start_reserved_harness(
         size(cols, rows),
         cmd,
         Some(reserved),
-        None,
-    )
-}
-
-/// Starts a terminal that runs Muse's own `login` command with the effective executable and the
-/// provider and named-connection environment overlays a task run would use (saved provider env,
-/// then the connection's env, which can redirect HOME/XDG_CONFIG_HOME and carry META_API_KEY).
-/// Unlike a task run it does not set `MUSE_LOGIN=0`, so Muse may perform its device login.
-/// Builds the command a Muse Sign in terminal runs: Muse's own `login` subcommand with the
-/// effective executable and the saved provider environment followed by the named connection's
-/// environment overrides. Exposed for focused tests; `start_muse_login` runs it in a PTY.
-pub fn muse_login_command(
-    executable: &std::path::Path,
-    connection: Option<&crate::connections::Launch>,
-) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(executable);
-    cmd.arg("login");
-    crate::provider_settings::apply_environment("muse", &mut cmd);
-    if let Some(connection) = connection {
-        for (key, value) in &connection.env {
-            cmd.env(key, value);
-        }
-    }
-    cmd
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn start_muse_login(
-    app: AppHandle,
-    terms: Terminals,
-    root: &Path,
-    executable: &std::path::Path,
-    connection: Option<&crate::connections::Launch>,
-    cols: u16,
-    rows: u16,
-) -> Result<String, String> {
-    let cmd = muse_login_command(executable, connection);
-    start_command(
-        app,
-        terms,
-        root,
-        size(cols, rows),
-        TerminalCommand::Portable(cmd),
-        None,
         None,
     )
 }
@@ -2033,6 +2041,63 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
+    fn muse_login_uses_effective_executable_and_connection_environment() {
+        let environment = vec![
+            ("HOME".into(), "/provider-home".into()),
+            ("XDG_CONFIG_HOME".into(), "/provider-config".into()),
+            ("MUSE_LOGIN".into(), "0".into()),
+        ];
+        let default = muse_login_command(Some("/provider/muse".into()), &environment, None).unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(default.get_program(), std::ffi::OsStr::new("/provider/muse"));
+            assert_eq!(default.get_args().collect::<Vec<_>>(), vec![std::ffi::OsString::from("login")]);
+            let env_of = |cmd: &HarnessCommand, name: &str| cmd.get_envs().find(|(key, _)| *key == std::ffi::OsStr::new(name)).and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string));
+            assert_eq!(env_of(&default, "HOME"), Some(std::ffi::OsString::from("/provider-home")));
+            assert_eq!(env_of(&default, "MUSE_LOGIN"), None);
+            let connection = crate::connections::Launch {
+                executable: Some("/connection/muse".into()),
+                args: vec!["serve-only-option".into()],
+                env: vec![
+                    ("XDG_CONFIG_HOME".into(), "/connection-config".into()),
+                    ("META_API_KEY".into(), "fixture-only".into()),
+                    ("MUSE_LOGIN".into(), "0".into()),
+                ],
+                secrets: vec![],
+            };
+            let cmd = muse_login_command(Some("/connection/muse".into()), &environment, Some(&connection)).unwrap();
+            assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/connection/muse"));
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![std::ffi::OsString::from("login")]);
+            assert_eq!(env_of(&cmd, "HOME"), env_of(&default, "HOME"));
+            assert_eq!(env_of(&cmd, "XDG_CONFIG_HOME"), Some(std::ffi::OsString::from("/connection-config")));
+            assert_eq!(env_of(&cmd, "META_API_KEY"), Some(std::ffi::OsString::from("fixture-only")));
+            assert_eq!(env_of(&cmd, "MUSE_LOGIN"), None);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(default.get_argv(), &[OsString::from("/provider/muse"), OsString::from("login")]);
+            assert_eq!(default.get_env("HOME"), Some(std::ffi::OsStr::new("/provider-home")));
+            assert!(default.get_env("MUSE_LOGIN").is_none());
+            let connection = crate::connections::Launch {
+                executable: Some("/connection/muse".into()),
+                args: vec!["serve-only-option".into()],
+                env: vec![
+                    ("XDG_CONFIG_HOME".into(), "/connection-config".into()),
+                    ("META_API_KEY".into(), "fixture-only".into()),
+                    ("MUSE_LOGIN".into(), "0".into()),
+                ],
+                secrets: vec![],
+            };
+            let cmd = muse_login_command(Some("/connection/muse".into()), &environment, Some(&connection)).unwrap();
+            assert_eq!(cmd.get_argv(), &[OsString::from("/connection/muse"), OsString::from("login")]);
+            assert_eq!(cmd.get_env("HOME"), default.get_env("HOME"));
+            assert_eq!(cmd.get_env("XDG_CONFIG_HOME"), Some(std::ffi::OsStr::new("/connection-config")));
+            assert_eq!(cmd.get_env("META_API_KEY"), Some(std::ffi::OsStr::new("fixture-only")));
+            assert!(cmd.get_env("MUSE_LOGIN").is_none());
+        }
+    }
+
+    #[test]
     fn pty_harness_enters_the_pinned_checkout_before_exec() {
         let root = std::env::temp_dir().join(format!("pandacode-pty-{}", uuid::Uuid::new_v4()));
         let original = root.join("checkout");
@@ -3255,7 +3320,14 @@ mod platform_tests {
         // Connect fail-closes immediately while global locks (the task-mode gate, `terms`,
         // `LIVE_HARNESSES`) are released during PTY spawn and `verify_child_cwd`.
         {
-            let _mode = crate::task_mode_gate::try_read()
+            // Other tests in this process take the gate briefly; a guard kept by reserve_live_harness never frees.
+            let _mode = (0..500)
+                .find_map(|_| {
+                    crate::task_mode_gate::try_read().or_else(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    })
+                })
                 .expect("the task-mode gate must be released after reserve_live_harness");
             let _terms = terms
                 .try_lock()
@@ -3412,44 +3484,5 @@ mod output_tests {
         assert_eq!(read_output(id, 0, 1024).unwrap().data, "ls\r\n");
         output_logs().remove(id);
         assert!(read_output(id, 0, 1024).is_err());
-    }
-}
-
-#[cfg(test)]
-mod muse_login_tests {
-    use super::*;
-
-    #[test]
-    fn muse_sign_in_runs_login_with_effective_executable_and_overlays() {
-        let connection = crate::connections::Launch {
-            executable: None,
-            args: Vec::new(),
-            env: vec![
-                ("HOME".to_owned(), "/tmp/muse-home".to_owned()),
-                ("XDG_CONFIG_HOME".to_owned(), "/tmp/muse-config".to_owned()),
-                ("META_API_KEY".to_owned(), "connection-secret".to_owned()),
-            ],
-            secrets: Vec::new(),
-        };
-        let cmd = muse_login_command(std::path::Path::new("/opt/muse/bin/muse"), Some(&connection));
-        assert_eq!(
-            cmd.get_argv(),
-            &vec![std::ffi::OsString::from("/opt/muse/bin/muse"), std::ffi::OsString::from("login")]
-        );
-        assert_eq!(cmd.get_env("HOME"), Some(std::ffi::OsStr::new("/tmp/muse-home")));
-        assert_eq!(cmd.get_env("XDG_CONFIG_HOME"), Some(std::ffi::OsStr::new("/tmp/muse-config")));
-        assert_eq!(cmd.get_env("META_API_KEY"), Some(std::ffi::OsStr::new("connection-secret")));
-
-        assert!(cmd.get_env("MUSE_LOGIN").is_none(), "sign-in must not set MUSE_LOGIN=0");
-    }
-
-    #[test]
-    fn muse_sign_in_without_connection_still_runs_login() {
-        let cmd = muse_login_command(std::path::Path::new("muse"), None);
-        assert_eq!(
-            cmd.get_argv(),
-            &vec![std::ffi::OsString::from("muse"), std::ffi::OsString::from("login")]
-        );
-        assert!(cmd.get_env("MUSE_LOGIN").is_none());
     }
 }

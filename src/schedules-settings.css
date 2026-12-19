@@ -74,9 +74,11 @@ li.schedule-row:hover,.schedule-flow-head:hover{background:var(--ds-row-hover);t
 .schedule-progress small{font-size:var(--type-meta);color:var(--muted);font-variant-numeric:tabular-nums}
 .schedule-bar{display:block;width:6rem;height:4px;border-radius:var(--radius-hair);background:var(--ds-track-strong);overflow:hidden}
 .schedule-bar>span{display:block;height:100%;border-radius:inherit;background:var(--text)}
-.schedule-origin{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:22px;padding:0 8px;border-radius:var(--radius-chip);background:var(--ds-fill);box-shadow:inset 0 0 0 1px var(--ds-border);color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+.schedule-origin,.schedule-agent{display:inline-flex;align-items:center;gap:4px;flex:none;min-height:22px;padding:0 8px;border-radius:var(--radius-chip);background:var(--ds-fill);box-shadow:inset 0 0 0 1px var(--ds-border);color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+/* The agent a pinned schedule wakes its thread with, beside the origin. */
+.schedule-agent{color:var(--ds-info)}
 .schedule-row[data-origin=agent] .schedule-origin{color:var(--ds-info)}
-.schedule-origin .icon{width:12px;height:12px}
+.schedule-origin .icon,.schedule-agent .icon{width:12px;height:12px}
 .schedule-row .icon-button{width:28px;height:28px;--press:1}
 
 /* Workflows: one header row, steps indented on a single connector. */

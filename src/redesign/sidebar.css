@@ -70,7 +70,7 @@ html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator
   --action-pair:58px;
   --action-single:32px;
 }
-.sidebar .task-age:not(.task-runtime){visibility:var(--action-age,visible)}
+.sidebar .task-age:not(.task-runtime){visibility:var(--action-age,inherit)}
 .sidebar .task-item:not(:has(.task-indicator[role],.task-wake,.task-link,.task-cloud,.task-worktree)) .task-title{padding-inline-end:var(--action-title-pad,0)}
 .sidebar .task-item:has(.task-indicator.unread,.task-wake,.task-link,.task-cloud,.task-worktree){padding-inline-end:var(--action-pair,4px)}
 .sidebar .task-item:has(.task-status,.task-indicator.running){padding-inline-end:var(--action-single,4px)}

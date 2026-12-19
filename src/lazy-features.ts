@@ -92,7 +92,7 @@ export function createLazyTerminalPanel(drawer: HTMLElement, host: HTMLElement, 
     forget: (sessionIds: string[]): void => loadedTerminalPanel?.forget(sessionIds),
     toggle: async (): Promise<void> => { await (await loadTerminalPanel()).toggle(); },
     add: async (...args: Parameters<TerminalPanel['add']>): Promise<void> => { await (await loadTerminalPanel()).add(...args); },
-    runCommand: async (command: string): Promise<void> => (await loadTerminalPanel()).runCommand(command),
+    runCommand: async (command: string, loginProvider?: 'muse'): Promise<void> => (await loadTerminalPanel()).runCommand(command, loginProvider),
     runScript: async (requestId?: string): ReturnType<TerminalPanel['runScript']> => (await loadTerminalPanel()).runScript(requestId),
   };
 }

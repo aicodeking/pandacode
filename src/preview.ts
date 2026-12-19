@@ -1,5 +1,7 @@
 import type { VoiceConfiguration, VoiceProfileInput, VoiceEvent, VoiceFailure, VoiceLocalCatalog, VoiceLocalModel, VoiceMicDevice, VoicePreferences } from './voice-types';
 import { VOICE_CANCELLED } from './voice-types';
+import { encodeRenderSegment, type RenderOp } from './render-segment';
+import type { LoomTelemetry } from './bridge';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
@@ -30,6 +32,7 @@ import { createPreviewSkills } from './preview-skills';
 import { createPreviewSkillManager } from './preview-skill-manager';
 import { previewCapabilities } from './preview-capabilities';
 import { recipesCommand } from './preview-recipes';
+import { hasChosenProjectIcon, invokeProjectIcons } from './preview-project-icons';
 import { openCodePreviewKey, openCodePreviewModels, previewOpenCodeChoices, previewOpenCodeSelection } from './preview-opencode';
 const turnChanges = createPreviewTurnChanges();
 const now = Date.now();
@@ -173,6 +176,7 @@ function previewRoute(text: string, pool: { provider: string; model: string; nam
 }
 let previewClaudeMode: 'inherit' | 'subscription' = 'inherit';
 let previewClaudeRefresh = true;
+let previewClaudeCodeMode = false;
 let previewTelemetryOff = false;
 /** A sample of `providers/privacy.rs` COVERAGE, one row per status. */
 const previewPrivacy = () => ({ off: previewTelemetryOff, harnesses: [
@@ -190,7 +194,7 @@ const previewEnvState = { global: [] as PreviewEnvEntry[], providers: {} as Reco
 const previewEnvEntries = (vars: PreviewEnvEntry[]) => vars.map(entry => entry.secret ? { name: entry.name, secret: true } : { name: entry.name, secret: false, value: entry.value ?? '' });
 function previewProviderConfiguration(): Record<string, unknown> {
   return {
-    executablePaths: {}, claudeConnectionMode: previewClaudeMode, claudeCliRefresh: previewClaudeRefresh,
+    executablePaths: {}, claudeConnectionMode: previewClaudeMode, claudeCliRefresh: previewClaudeRefresh, claudeCodeMode: previewClaudeCodeMode,
     globalEnvironment: previewEnvEntries(previewEnvState.global),
     environment: Object.fromEntries(Object.entries(previewEnvState.providers).map(([provider, vars]) => [provider, previewEnvEntries(vars)])),
     useGlobalEnvironment: previewEnvState.useGlobal,
@@ -503,7 +507,8 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
   ],
   // Mirrors the session/create settings snapshot recorded from zcode app-server 3.16.3.
   zcode: [
-    { id: 'zcproxy/GLM-5.3', name: 'zcproxy/GLM-5.3', description: 'OmniRouter', reasoningEfforts: ['low', 'high', 'max'].map(effort => ({ id: effort, name: effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'max', contextWindow: 200000 },
+    { id: 'zcproxy/GLM-5.3', name: 'zcproxy/GLM-5.3', description: 'OmniRouter', reasoningEfforts: ['low', 'high', 'max'].map(effort => ({ id: effort, name: effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'max', contextWindow: 200000, maxOutputTokens: 131072 },
+    { id: 'zcproxy/GLM-5.3-Flash', name: 'zcproxy/GLM-5.3-Flash', description: 'OmniRouter', reasoningEfforts: ['low', 'high', 'max'].map(effort => ({ id: effort, name: effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'max', contextWindow: 200000, imageInput: true },
   ],
 };
 // `?bench=diff` (or localStorage `pandacode.bench` = `diff`) adds synthetic, deterministic
@@ -1830,6 +1835,22 @@ async function previewVoice(command: string, args: Record<string, any>): Promise
 const botProjectIds = new Set<string>();
 const OPEN_PAGE_LIMIT = 50, PAGE_LIMIT = 100, OPEN_PAGE_MAX_BYTES = 512 * 1024, PAGE_MAX_BYTES = 2 * 1024 * 1024, MIN_PAGE_MAX_BYTES = 160 * 1024;
 const previewEncoder = new TextEncoder();
+const loomStats: LoomTelemetry = { observedSessions: 0, foldedText: 0, foldedTools: 0, writePaths: 0, compiledSegments: 0 };
+const coldSummaries = new Map<string, string>();
+// Literal phrase with a last-token prefix, without a SQLite dependency.
+const coldTokens = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ') ?? '';
+// Exercise the binary transport with a small Markdown subset. Unrecognized
+// syntax (including HTML) stays inert text, just as on the native wire.
+function previewLoomSegment(markdown: string): Uint8Array {
+  const strings: string[] = [], ops: RenderOp[] = [];
+  for (const block of markdown.trim().split(/\r?\n\s*\r?\n/)) {
+    if (!block) continue;
+    const heading = /^(#{1,4}) (.+)$/.exec(block);
+    ops.push({ op: 'OpenAllowedTag', tagId: heading ? 8 + heading[1].length : 0 },
+      { op: 'Text', strIdx: strings.push(heading?.[2] ?? block) - 1 }, { op: 'Close' });
+  }
+  return encodeRenderSegment({ strings, ops });
+}
 function isBotProject(projectList: Project[], projectId: string): boolean {
   return botProjectIds.has(projectId) || Boolean(projectList.find(project => project.id === projectId)?.path.startsWith('/Users/you/PandaCode Bots/'));
 }
@@ -1872,6 +1893,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('notifications_')) return previewNotifications<T>(command, args);
   if (command.startsWith('jj_')) return (await import('./preview-jj')).invokeJj<T>(command, args);
   if (command.includes('moodboard')) return (await import('./preview-moodboards')).invokeMoodboards<T>(command, args);
+  if (command === 'set_project_icon' || command === 'project_icon_choice' || (command === 'project_icon' && hasChosenProjectIcon(args.projectId))) return invokeProjectIcons<T>(command, args, projects);
   if (command === 'bots_list' || command.startsWith('bot_')) return invokeBots<T>(command, args, {
     invoke, emit,
     addProject: name => { const p = { id: crypto.randomUUID(), name, path: `/Users/you/PandaCode Bots/${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }; projects.push(p); botProjectIds.add(p.id); return p; },
@@ -2000,6 +2022,44 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
   if (command.startsWith('recipes_')) { const r = recipesCommand(command, args); if (r.handled) return r.result as T; }
   let result: unknown;
   switch (command) {
+    case 'get_tool_output': {
+      const row = messages[String(args.sessionId)]?.find(m => m.id === args.messageId && m.role === 'tool');
+      result = null;
+      if (row) {
+        try {
+          const output = JSON.parse(row.content)?.output;
+          if (typeof output === 'string') result = output;
+        } catch { /* Legacy tool rows may contain plain text. */ }
+      }
+      break;
+    }
+    case 'loom_set_observed_sessions': {
+      const observed = new Set<string>(args.visible.filter(Boolean));
+      if (args.inspector) observed.add(args.inspector);
+      loomStats.observedSessions = observed.size;
+      break;
+    }
+    case 'loom_compile_segment': {
+      const segment = previewLoomSegment(args.markdown);
+      loomStats.compiledSegments++;
+      return segment as T;
+    }
+    case 'loom_interference_report': result = []; break; // Sample workspaces have no overlapping writes.
+    case 'loom_seal_session_cold': {
+      const { id, draft, status } = session(args.sessionId);
+      if (draft || status === 'running' || status === 'waiting') throw new Error('Only a settled task can be sealed.');
+      if (coldSummaries.has(id)) throw new Error('Task already sealed.');
+      const rows = (messages[id] ?? []).filter(m => ['user', 'assistant', 'worker', 'coordination'].includes(m.role));
+      coldSummaries.set(id, coldTokens(rows.map(m => m.content).join('\n')));
+      break;
+    }
+    case 'loom_search_cold': {
+      const phrase = coldTokens(args.query);
+      result = phrase ? [...coldSummaries].filter(([, text]) => (' ' + text).includes(' ' + phrase))
+        .map(([id]) => id).slice(0, Math.min(args.limit ?? 20, 2000)) : [];
+      break;
+    }
+    case 'loom_telemetry': result = loomStats; break;
     case 'check_agent_updates': result = providers.filter(provider => provider.installed && !['glm', 'mimo', 'alibaba'].includes(provider.id)).map(provider => {
       const version = provider.version?.match(/\d+\.\d+\.\d+/)?.[0] ?? null;
       return { provider: provider.id, name: provider.name, providers: provider.id === 'claude' ? ['claude', 'glm', 'mimo', 'alibaba'] : [provider.id], installedVersion: version, latestVersion: version, status: 'current', method: null, canUpdate: false, message: 'Browser preview · installed agents are checked in the desktop app.', checkedAt: Date.now(), docsUrl: null };
@@ -2008,7 +2068,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'jev_configuration': result = { enabled: false, decisionsEnabled: false, decisionProvider: 'typesafe', decisionModel: '', decisionBaseUrl: 'http://127.0.0.1:8000', openrouterKeySaved: false, pythonPath: '', chromePath: '', textModel: 'inception/mercury-2.5', textBaseUrl: 'https://openrouter.ai/api/v1', typesafeKeySaved: false, textKeySaved: false }; break;
     case 'jev_doctor': result = { ready: false, pythonVersion: '', jevVersion: '', chromePath: '', issues: ['Jev runs in the desktop app. This browser preview does not launch browsers or contact model APIs.'] }; break;
     case 'jev_status': result = { browserTests: 'off', decisions: 'off', runtimeInstalled: false, issues: ['Jev runs in the desktop app. This browser preview does not launch browsers.'] }; break;
-    case 'jev_decision_models': result = args?.provider === 'openrouter' ? [{ id: 'openai/gpt-4o-mini', name: 'OpenAI: GPT-4o mini' }, { id: 'anthropic/claude-haiku-4.5', name: 'Anthropic: Claude Haiku 4.5' }] : args?.provider === 'laya' ? [{ id: 'laya-system-one', name: 'laya-system-one' }] : [{ id: 'jev-1.13.0', name: 'jev-1.13.0' }]; break;
+    case 'jev_decision_models': result = args?.provider === 'openrouter' ? [{ id: 'typesafe/jev-1.14', name: 'TypeSafe: Jev 1.14' }, { id: 'cloudflare/clef-flash', name: 'Cloudflare: Clef Flash' }] : args?.provider === 'laya' ? [{ id: 'laya-system-one', name: 'laya-system-one' }] : [{ id: 'jev-1.13.0', name: 'jev-1.13.0' }]; break;
     case 'jev_list_runs': case 'jev_assist_list': result = []; break;
     case 'jev_watch_run': break; // Preview never starts Chrome or contacts model providers.
     case 'jev_assist_prepare': {
@@ -2028,6 +2088,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       previewTelemetryOff = args.off; result = previewPrivacy(); break;
     }
     case 'provider_set_claude_cli_refresh': previewClaudeRefresh = Boolean(args.enabled); return invoke<T>('provider_configuration', {});
+    case 'provider_set_claude_code_mode': previewClaudeCodeMode = Boolean(args.enabled); return invoke<T>('provider_configuration', {});
     case 'provider_set_claude_connection_mode': {
       if (!['inherit', 'subscription'].includes(args.mode)) throw new Error('Choose a Claude connection mode.');
       previewClaudeMode = args.mode; return invoke<T>('provider_configuration', {});
@@ -2618,7 +2679,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       turnChanges.remove(deletedSessionIds);
       sessions = sessions.filter(task => !deletedSessionIds.includes(task.id));
       saveThreadOrder(sessions.map(threadOrder));
-      for (const id of deletedSessionIds) { delete messages[id]; previewQueueHolds.delete(id); }
+      for (const id of deletedSessionIds) { delete messages[id]; previewQueueHolds.delete(id); coldSummaries.delete(id); }
       emit('sessions-deleted', { sessionIds: deletedSessionIds }); emit('sessions-changed', undefined);
       result = { deletedSessionIds }; break;
     }
@@ -3013,7 +3074,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       result = 'Pixel_9_API_35'; break;
     }
     case 'cloud_connections': result = previewCloud.connections(); break;
-    case 'cloud_connect': result = previewCloud.connect(args.provider, args.key, args.options ?? {}); emit('vm-changed', {}); break;
+    case 'cloud_connect': ((window as any).__cloudConnects ??= []).push({ provider: args.provider, options: args.options ?? {} }); result = previewCloud.connect(args.provider, args.key, args.options ?? {}); emit('vm-changed', {}); break;
     case 'cloud_disconnect': result = previewCloud.disconnect(args.provider); emit('vm-changed', {}); break;
     case 'cloud_set_inherit_environment': result = previewCloud.setInheritEnvironment(args.provider, args.inherit); break;
     case 'cloud_setup_sandboxes': result = previewCloud.setupSandboxes(); emit('vm-changed', {}); break;
@@ -3102,6 +3163,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'design_audit': result = previewDesignFor(args).audit(args.name, args.exact); break;
     case 'skills_list': case 'skills_import_folder': case 'skills_import_github': case 'skills_activate':
     case 'skills_deactivate': case 'skills_deactivate_all': case 'skills_matrix': case 'skills_scan': case 'skills_remove':
+    case 'skills_found':
       result = previewSkills.call(command, args); break;
     case 'skill_manager_list': result = previewSkillManager.list(args); break;
     case 'skill_manager_set': result = previewSkillManager.set(args as { name: string; enabled: boolean; projectId?: string }); break;
@@ -3324,10 +3386,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'get_run_script_preview': result = null; break;
     case 'get_terminal_preferences': result = {}; break;
     case 'start_run_script_terminal':
-    case 'start_muse_login_terminal':
     case 'start_harness_terminal': case 'start_terminal': {
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
-      window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
+      // A Muse login runs `muse login` directly in the PTY, not typed into a shell after it opens.
+      if (args.loginProvider) ((window as any).__terminalWrites ??= []).push('muse login\r');
+      window.setTimeout(() => emit('terminal-event', { terminalId, data: args.loginProvider ? '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\n$ muse login\r\n' : '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
     }
     // Tests: `window.__terminalWrites` records what went into a terminal (a Sign in command, say).
     case 'write_terminal': { ((window as any).__terminalWrites ??= []).push(String(args.data)); emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break; }

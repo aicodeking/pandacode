@@ -62,7 +62,7 @@ pub(crate) fn channels_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The tunnel URLs (`publicUrl`) set on web chat and WhatsApp channels: both reach the same
+/// The tunnel URLs (`publicUrls`, or a legacy `publicUrl`) set on web chat and WhatsApp channels: both reach the same
 /// bot server, so the chat page is served there too. Computer use walls them.
 /// The list read last is reused while no channel was written since (`GENERATION`), so a
 /// computer call takes no store lock normally. Err when it must be read and cannot be: the
@@ -90,8 +90,9 @@ fn kept_or_read(kept: &Mutex<Option<(u64, Vec<String>)>>, generation: &std::sync
     Ok(urls)
 }
 
-/// Every channel's `publicUrl`; a row that cannot be read or parsed fails the whole read (the
-/// walls would be unknown).
+/// Every address a channel saved (each `publicUrls` entry, and a legacy `publicUrl` kept as it
+/// was written); a row that cannot be read or parsed fails the whole read (the walls would be
+/// unknown).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn read_public_urls(db: &rusqlite::Connection) -> crate::Result<Vec<String>> {
     let mut query = db.prepare("SELECT config FROM bot_channels WHERE kind IN ('web','whatsapp')").map_err(|e| e.to_string())?;
@@ -99,8 +100,13 @@ fn read_public_urls(db: &rusqlite::Connection) -> crate::Result<Vec<String>> {
     let mut urls = Vec::new();
     for config in configs {
         let config: Value = serde_json::from_str(&config.map_err(|e| e.to_string())?).map_err(|e| format!("a channel's settings could not be read: {e}"))?;
-        if let Some(url) = config["publicUrl"].as_str().filter(|url| !url.is_empty()) {
-            urls.push(url.to_owned());
+        urls.extend(super::public_urls(&config).into_iter().map(|entry| entry.url));
+        // A legacy value is walled as written even when it no longer validates: walling more
+        // is safe, walling less is not.
+        if let Some(url) = config["publicUrl"].as_str().map(str::trim).filter(|url| !url.is_empty()) {
+            if !urls.iter().any(|known| known == url.trim_end_matches('/')) {
+                urls.push(url.to_owned());
+            }
         }
     }
     Ok(urls)
@@ -217,11 +223,31 @@ async fn events(app: &tauri::AppHandle, channel: &Channel, after: u64) -> Value 
     }
 }
 
+fn host_name(host: &str) -> String {
+    let name = if host == "::1" { host } else if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').filter(|(_, suffix)| suffix.is_empty() || suffix.starts_with(':')).map_or(host, |(name, _)| name)
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn host_allowed(config: &Value, host: &str) -> bool {
+    let host = host_name(host);
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") || super::public_urls(config).iter().any(|entry| {
+        tauri::Url::parse(&entry.url).ok().and_then(|url| url.host_str().map(host_name)).as_deref() == Some(host.as_str())
+    })
+}
+
 pub(crate) async fn api(app: &tauri::AppHandle, channel_id: &str, action: &str, request: &Request) -> Response {
     let Some(channel) = authorized(app, channel_id, request) else { return Response::json(401, &json!({"error": "This link is no longer valid. Copy a fresh one from PandaCode."})) };
     // Other host names mean a tunnel or a rebound domain; allow them only when the owner turned on remote access.
+    let host = request.header("host").unwrap_or_default();
     if !request.loopback_host() && channel.config["remote"].as_bool() != Some(true) {
         return Response::json(403, &json!({"error": "Use from other devices is off for this bot. Turn it on in PandaCode (Bots → Channels → Web chat)."}));
+    }
+    if !host_allowed(&channel.config, host) {
+        return Response::json(403, &json!({"error": "This address is not saved for this channel. Add it in PandaCode (Bots → Channels → Web chat)."}));
     }
     match (request.method.as_str(), action) {
         ("GET", "history") => Response::json(200, &history(app, &channel)),
@@ -497,6 +523,17 @@ mod tests {
         assert_eq!(read_public_urls(&db).unwrap(), vec!["https://t.example"]);
         db.execute("INSERT INTO bot_channels VALUES('web','{not json')", []).unwrap();
         assert!(read_public_urls(&db).is_err());
+    }
+
+    /// The list Settings saves (`publicUrls`) is walled, every entry of it, not only the legacy
+    /// single address (#514).
+    #[test]
+    fn every_saved_public_url_is_read_for_the_wall() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE bot_channels(kind TEXT, config TEXT);
+            INSERT INTO bot_channels VALUES('web','{"publicUrls":[{"id":"tail","kind":"tailscale","url":"https://bot.example.ts.net/","default":true},{"id":"cloud","kind":"cloudflared","url":"https://quiet-river.trycloudflare.com"}]}'),
+            ('whatsapp','{"publicUrl":"https://legacy.example"}'),('telegram','{"publicUrls":[{"url":"https://not-walled.example"}]}');"#).unwrap();
+        assert_eq!(read_public_urls(&db).unwrap(), vec!["https://bot.example.ts.net", "https://quiet-river.trycloudflare.com", "https://legacy.example"]);
     }
 
     /// Deleting a bot through the real delete path moves the generation on, so its channel's

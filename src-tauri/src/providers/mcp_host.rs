@@ -36,8 +36,8 @@ fn listed_tool(spec: &Value) -> Value {
     }
 }
 
-/// Providers that load third-party/project MCP configs dynamically get a per-run
-/// unguessable server name so a user/project MCP server named `pandacode_architect`
+/// Providers that load third-party/project MCP configs dynamically get an
+/// unguessable server name, stable for one task within one app launch, so a user/project MCP server named `pandacode_architect`
 /// cannot spoof host-tool pass-through. Providers that hardcode `pandacode_architect`
 /// or strip colliding keys in isolated settings (`claude`, `glm`, `mimo`, `alibaba`,
 /// `codex`, `cline`) keep `SERVER_NAME`.
@@ -60,8 +60,43 @@ pub(super) fn uses_ephemeral_server_name(provider: &str) -> bool {
     )
 }
 
-fn server_name_for(provider: &str) -> String {
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
+/// A key drawn once per app launch from the OS CSPRNG. It never leaves this process.
+fn server_name_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use chacha20poly1305::aead::{rand_core::RngCore, OsRng};
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        key
+    })
+}
+
+/// The hex suffix of an ephemeral server name: HMAC-SHA256 of `(provider, session_id)` under
+/// `key`. A task's turns reuse one name within an app launch, so the harness's tool
+/// declarations (and the prompt cache behind them) stay byte-identical between turns; other
+/// tasks, other providers and the next launch get different, still unguessable names.
+fn server_name_suffix(key: &[u8; 32], provider: &str, session_id: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    // Length-prefixed so no (provider, session) pair can collide with another.
+    for part in [provider, session_id] {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn server_name_for(provider: &str, session_id: &str) -> String {
+    server_name_with(server_name_key(), provider, session_id)
+}
+
+fn server_name_with(key: &[u8; 32], provider: &str, session_id: &str) -> String {
+    // A run without a task id has nothing to keep stable: it gets a fresh name.
+    let suffix = if session_id.is_empty() {
+        uuid::Uuid::new_v4().simple().to_string()
+    } else {
+        server_name_suffix(key, provider, session_id)
+    };
     if provider == "antigravity" {
         // agy declares each tool as `mcp_<server>_<tool>` and drops any name over 64
         // characters, so this 22-character name leaves room for 37-character tool names.
@@ -122,7 +157,7 @@ impl Server {
         portable: bool,
     ) -> Result<Option<Self>, String> {
         let required = host.tools.iter().any(|tool| !optional_transport_tool(tool["name"].as_str().unwrap_or_default()));
-        match Self::start_with_approvals_named_portable(server_name_for(provider), host, session_id, sink, mode, portable).await {
+        match Self::start_with_approvals_named_portable(server_name_for(provider, &session_id), host, session_id, sink, mode, portable).await {
             Ok(server) => Ok(Some(server)),
             Err(_) if !required => Ok(None),
             Err(error) => Err(error),
@@ -450,6 +485,7 @@ fn write_config(root: &Path, config: &Value) -> Option<AgentTemp> {
 
 /// Who sent a request: the client's port, this server's port and the run's agent pid.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy)]
 struct Caller {
     port: u16,
     server_port: u16,
@@ -977,9 +1013,16 @@ impl Context {
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
                 }
-                // ponytail: scans process tables on the async worker (~1 ms); off-thread if it shows.
-                if (name.starts_with("pandacode_computer_") || name == crate::pandadive::TOOL) && !caller.is_some_and(Caller::in_run) {
-                    return HttpResponse::error(id, -32603, PEER_REFUSED);
+                // The process-table walk (~1 ms) runs on the blocking pool, not this worker. It
+                // starts nothing, so no unattended scope needs carrying; a failed join refuses.
+                if name.starts_with("pandacode_computer_") || name == crate::pandadive::TOOL {
+                    let in_run = match caller.copied() {
+                        Some(caller) => tokio::task::spawn_blocking(move || caller.in_run()).await.unwrap_or(false),
+                        None => false,
+                    };
+                    if !in_run {
+                        return HttpResponse::error(id, -32603, PEER_REFUSED);
+                    }
                 }
                 // A portable listing sent arrays of objects as JSON strings; undo that for every
                 // such parameter before the handler validates against the full catalog.
@@ -1368,6 +1411,29 @@ mod tests {
         };
         let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
         let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pandacode_computer_snapshot","arguments":{}}})).unwrap();
+        let refused = context.respond(request(), Some(&caller(0))).await;
+        assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
+        let unknown = context.respond(request(), None).await;
+        assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
+        let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
+        assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
+    /// PandaDive drives apps like the computer tools, so a caller outside the run is refused too.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn pandadive_tool_answers_only_the_runs_process_tree() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let caller = |root| Caller { port, server_port, root };
+        let tools = ToolHost {
+            tools: vec![json!({"type":"function","name":crate::pandadive::TOOL,"description":"drive","inputSchema":{"type":"object"}})],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
+        let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":crate::pandadive::TOOL,"arguments":{}}})).unwrap();
         let refused = context.respond(request(), Some(&caller(0))).await;
         assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
         let unknown = context.respond(request(), None).await;
@@ -3149,7 +3215,15 @@ mod tests {
             let suffix = first.server_name().strip_prefix(prefix).unwrap_or_else(|| panic!("{provider}"));
             assert_eq!(suffix.len(), if provider == "antigravity" { 12 } else { 16 }, "{provider}");
             assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{provider}");
-            assert_ne!(first.server_name(), second.server_name(), "{provider} must mint fresh name per run");
+            assert_eq!(first.server_name(), second.server_name(), "{provider} must keep one name per task within a launch");
+            let other = Server::start_for_provider(provider, host(), "t".into(), Arc::new(|_| {}), "plan")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(first.server_name(), other.server_name(), "{provider} must name another task differently");
+            if provider == "antigravity" {
+                assert!(first.server_name().len() <= 22, "agy needs room for 37-character tool names");
+            }
             assert_eq!(first.kimi_config()["name"], first.server_name());
             assert_eq!(first.zcode_config()["name"], first.server_name());
             assert_eq!(first.muse_config()["name"], first.server_name());
@@ -3163,6 +3237,38 @@ mod tests {
             assert_eq!(server.server_name(), SERVER_NAME, "{provider}");
             assert_eq!(server.kimi_config()["name"], SERVER_NAME);
         }
+    }
+
+    /// #732: the name is HMAC-SHA256 of `(provider, session_id)` under a per-launch key, so a
+    /// task's turns keep one name (and the harness's prompt cache) while anything else differs.
+    #[test]
+    fn ephemeral_server_names_derive_from_task_provider_and_launch_key() {
+        let launch = [7u8; 32];
+        let next_launch = [8u8; 32];
+        for provider in ["opencode", "antigravity", "kimi", "zcode", "deepseek"] {
+            let name = server_name_with(&launch, provider, "task-1");
+            assert_eq!(name, server_name_with(&launch, provider, "task-1"), "{provider}: same task, same launch");
+            assert_ne!(name, server_name_with(&launch, provider, "task-2"), "{provider}: another task");
+            assert_ne!(name, server_name_with(&next_launch, provider, "task-1"), "{provider}: a new launch");
+            let suffix = name.rsplit('_').next().unwrap();
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        }
+        assert_eq!(server_name_with(&launch, "antigravity", "task-1").len(), 22, "#707: agy keeps its short name");
+        assert_eq!(server_name_with(&launch, "opencode", "task-1").len(), SERVER_NAME.len() + 17);
+        // Different providers get different suffixes for the same task, not only different prefixes.
+        let suffix = |provider: &str| server_name_suffix(&launch, provider, "task-1");
+        assert_ne!(suffix("opencode"), suffix("kilo"));
+        assert_ne!(suffix("opencode"), suffix("antigravity"));
+        // Length-prefixed parts: shifting bytes between provider and task id changes the name.
+        assert_ne!(server_name_suffix(&launch, "ab", "c"), server_name_suffix(&launch, "a", "bc"));
+        // Without a task id there is nothing to keep: every run gets a fresh name.
+        assert_ne!(server_name_with(&launch, "opencode", ""), server_name_with(&launch, "opencode", ""));
+        // Fixed-name providers are unaffected.
+        assert_eq!(server_name_with(&launch, "claude", "task-1"), SERVER_NAME);
+        assert_eq!(server_name_with(&launch, "codex", "task-1"), SERVER_NAME);
+        // The launch key is drawn once and kept.
+        assert!(std::ptr::eq(server_name_key(), server_name_key()));
+        assert_eq!(server_name_for("opencode", "task-1"), server_name_for("opencode", "task-1"));
     }
 
     /// agy declares each MCP tool to Gemini as `mcp_<server>_<tool>` and saves any name

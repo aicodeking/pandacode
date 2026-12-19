@@ -1,6 +1,7 @@
 import './architect.css';
 import { renderTurnChanges, captureChangeCards, restoreChangeCards } from './turn-changes';
-import { call } from './bridge';
+import { call, getToolOutput } from './bridge';
+import { hydrateToolBody } from './transcript-host';
 import { escape, icon, markdown, morph } from './dom';
 import { providerLogo } from './provider-logos';
 import { openModelPicker } from './model-picker';
@@ -473,6 +474,10 @@ export class ArchitectView {
     panel.innerHTML = `<div class="architect-panel-heading"><button class="icon-button architect-back" aria-label="Back to workers" hidden>${icon('back')}</button><strong class="architect-panel-summary"></strong><small class="architect-panel-count"></small><span class="architect-panel-controls"><button class="icon-button" data-team-control="pause" aria-label="Pause team" title="Pause team">${icon('pause')}</button><button class="icon-button" data-team-control="resume" aria-label="Resume team" title="Resume team">${icon('play')}</button><button class="icon-button" data-team-control="stop" aria-label="Stop team" title="Stop team">${icon('stop')}</button><button class="icon-button architect-configure" aria-label="View team setup" title="Team setup">${icon('settings')}</button></span><button class="icon-button architect-close" aria-label="Close workers" title="Close">${icon('close')}</button></div><p class="architect-panel-error" role="status" hidden></p><span class="sr-only architect-panel-live" aria-live="polite"></span><div class="architect-panel-tally" hidden><span class="architect-panel-tally-text"></span><span class="sr-only architect-panel-tally-readable"></span><span class="architect-panel-tally-measure" aria-hidden="true" inert></span><span class="architect-progress" role="progressbar" aria-label="Workers done" aria-valuemin="0"><span class="architect-progress-fill"></span></span></div><p class="architect-panel-tally-hidden" id="architect-tally-hidden" hidden></p><p class="architect-panel-access" hidden>${infoMark(ACCESS_EXCEPTION, 'Deploy and scheduling exception', false, true)}<span class="architect-panel-access-text">Workers have full access; approvals are automatic.</span><button type="button" class="icon-button architect-panel-access-dismiss" aria-label="Dismiss the full-access note" title="Dismiss">${icon('close')}</button></p><div class="architect-panel-scroll"><div class="council-slot"></div><div class="architect-worker-list" aria-label="Workers" aria-describedby="architect-workers-hint"></div><p class="architect-worker-keyhint" aria-hidden="true"><span>↑↓ move</span> · <span>→ shows details</span> · <span>← hides</span> · <span>Enter opens</span></p><span class="sr-only" id="architect-workers-hint">Up and down arrows move between workers; Home and End jump to the first and last. Right arrow shows details, left arrow hides them, Enter opens the transcript.</span><div class="architect-worker-detail" hidden><div class="architect-worker-meta"></div><details class="architect-assignment"><summary>Assignment & file scope</summary><p></p><small></small></details><details class="architect-worker-checkpoint" hidden><summary>Latest checkpoint <time></time></summary><dl><div><dt>Progress</dt><dd data-checkpoint="summary"></dd></div><div><dt>Next</dt><dd data-checkpoint="nextSteps"></dd></div><div class="architect-checkpoint-blocker"><dt>Blocked</dt><dd data-checkpoint="blocker"></dd></div></dl></details><div class="architect-worker-history"></div><div class="architect-worker-live"></div><div class="architect-worker-tools"></div><div class="architect-worker-approvals"></div><div class="architect-worker-inputs"></div><p class="architect-worker-empty" role="status"></p><button class="secondary-button architect-history-retry" hidden>Retry loading worker</button></div></div>`;
     this.panel = panel; this.host.append(panel);
     this.options.onVisibleWorkerChange?.();
+    panel.querySelector('.architect-worker-history')!.addEventListener('toggle', event => {
+      const tool = event.target as HTMLDetailsElement;
+      if (tool.open && tool.dataset.toolMsgId) void hydrateToolBody(tool, [...this.historyMessages.values()], getToolOutput);
+    }, true);
     // Tool rows in a worker's history name that worker's files: thumbnails are stamped with the worker shown when
     // they render, load near the viewport and open the viewer instead of toggling the row.
     this.releaseImages = attachToolImages(panel.querySelector<HTMLElement>('.architect-worker-detail')!, () => this.worker()?.sessionId ?? '');
@@ -790,7 +795,8 @@ export class ArchitectView {
       for (const message of [...this.historyMessages.values()].sort((a, b) => a.id - b.id)) {
         if (message.role === 'user' || message.role === 'coordination') { if (pendingChanges) appendChanges(pendingChanges); pendingChanges = message.turnChanges; }
         const previous = existing.get(message.id), painted = previous && this.historyPaints.get(previous);
-        if (previous && painted?.content === message.content && painted.role === message.role) {
+        if (previous && painted?.content === message.content && painted.role === message.role
+          && (painted === message || message.role !== 'tool' || !message.content.includes('"outputDeferred":true'))) {
           fragment.append(previous);
           if (message.role === 'changes') { if (message.turnChanges) appendChanges(message.turnChanges); pendingChanges = undefined; }
           continue;
@@ -802,7 +808,7 @@ export class ArchitectView {
         else if (message.role === 'tool') { const tool = decodeToolActivity(message.content); if (tool) {
             const current = this.live.get(worker.sessionId);
             if (tool.status !== 'running' && current?.tools.get(tool.id)?.status === 'running') current.tools.set(tool.id, tool);
-            article.dataset.savedToolId = tool.id; article.innerHTML = renderToolActivity(tool, 'tool:' + tool.id); } else article.textContent = message.content; }
+            article.dataset.savedToolId = tool.id; article.innerHTML = renderToolActivity(tool, 'tool:' + tool.id, undefined, String(message.id)); } else article.textContent = message.content; }
         else {
           const label = document.createElement('small'); label.textContent = message.role === 'assistant' ? worker.name : message.role === 'user' ? 'Assignment' : 'Activity';
           const body = document.createElement('div'); body.className = 'markdown';
@@ -863,8 +869,13 @@ export class ArchitectView {
       if (saved) {
         const open = saved.querySelector<HTMLDetailsElement>('details')?.open;
         if (this.paintedTools.get(tool.id) !== tool || saved.dataset.liveVersion !== 'true') {
-          saved.innerHTML = renderToolActivity(tool, 'tool:' + tool.id); saved.dataset.liveVersion = 'true';
-          if (open) saved.querySelector<HTMLDetailsElement>('details')!.open = true;
+          saved.innerHTML = renderToolActivity(tool, 'tool:' + tool.id, undefined, saved.dataset.messageId);
+          saved.dataset.liveVersion = 'true';
+          if (open) {
+            const details = saved.querySelector<HTMLDetailsElement>('details')!;
+            details.open = true;
+            if (tool.outputDeferred) void hydrateToolBody(details, [...this.historyMessages.values()], getToolOutput);
+          }
         }
         const duplicate = [...tools.children].find(element => (element as HTMLElement).dataset.toolSlot === tool.id); duplicate?.remove();
         this.paintedTools.set(tool.id, tool); continue;

@@ -15,12 +15,54 @@ export function preloadDiffs(): Promise<unknown> {
 /** Called by diff-viewer when it retires the engine: the next intent or mount starts a new one. */
 export function forgetDiffPreload(): void { preloaded = undefined; }
 
-let afterPaint = false;
-/** preloadDiffs() right after the next paint, so it never delays the list it belongs to. */
+// Invalidate intent even if the governor import is still in flight.
+let afterPaint: object | undefined;
+let thread: string | null = null;
+let governor: typeof import('./loom-governor') | undefined;
+let predictor: import('./loom-governor').ThreadPredictor | undefined;
+let delay = 0;
+/** The real thread is known before the lazy sky mounts. Its first setThread
+ * must not cancel a hover that began on this very thread during boot. */
+export function noteDiffThread(id: string | null): void {
+  if (id === thread) return;
+  const from = thread;
+  delay = 0;
+  if (from && id) void import('./loom-governor').then(module => {
+    predictor ??= new module.ThreadPredictor();
+    // Give repeat destinations first chance after paint. A new route waits
+    // one extra frame for input before starting speculative work.
+    if (thread === id) delay = predictor.predict(from, [id]) ? 0 : 16;
+    predictor.recordTransition(from, id);
+  }).catch(() => {});
+  thread = id;
+  afterPaint = undefined;
+  governor?.setLoomThread(id);
+}
+
+async function loadViewer(): Promise<() => void> {
+  const viewer = await import('./diff-viewer');
+  return () => {
+    preloaded = viewer.preloadDiffViewer().catch(() => { preloaded = undefined; });
+  };
+}
+
+/** Speculate only after paint. The import itself can't be aborted, so recheck
+ * the same frontier and input budget before starting the expensive worker pool. */
 export function preloadDiffsAfterPaint(): void {
   if (preloaded || afterPaint) return;
-  afterPaint = true;
-  requestAnimationFrame(() => setTimeout(() => { afterPaint = false; void preloadDiffs(); }, 0));
+  const intent = afterPaint = {};
+  requestAnimationFrame(() => setTimeout(() => {
+    if (intent !== afterPaint) return;
+    void import('./loom-governor').then(module => {
+      if (intent !== afterPaint) return;
+      afterPaint = undefined;
+      governor = module;
+      governor.setLoomThread(thread);
+      governor.scheduleDiffPrefetch(() => !!preloaded, loadViewer);
+    }).catch(() => {
+      if (intent === afterPaint) afterPaint = undefined;
+    });
+  }, delay));
 }
 
 /** Pointing at or focusing one of these is a diff about to be opened: change rows, Open diff, the Changes tab. */

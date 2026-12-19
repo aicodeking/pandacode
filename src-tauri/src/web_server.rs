@@ -30,6 +30,9 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
+mod gate;
+use gate::{forced_unattended, refused_while_computer_use, COMPUTER_USE_WEB_ERROR};
+
 /// Port used until the user picks another (next to the bots' web chat on 47321).
 pub(crate) const DEFAULT_PORT: u16 = 47_322;
 const CONFIG_FILE: &str = "web-server.json";
@@ -554,6 +557,20 @@ impl State {
     }
 }
 
+/// The web-access server's ports, bind addresses and trusted names (`WebServer::walls`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAccessWalls {
+    /// The saved "on" setting; with `bound_port` 0 and this false, nothing serves.
+    pub enabled: bool,
+    pub configured_port: u16,
+    /// 0 while stopped.
+    pub bound_port: u16,
+    pub configured_host: IpAddr,
+    /// The bound address, or the address it would bind while stopped.
+    pub bound_host: IpAddr,
+    pub allowed_hosts: Vec<String>,
+}
+
 pub struct WebServer {
     dir: PathBuf,
     state: Mutex<State>,
@@ -715,6 +732,24 @@ impl WebServer {
 
     pub fn status(&self) -> WebServerStatus {
         status_of(&lock(&self.state), None)
+    }
+
+    /// What computer use walls (`computer::policy::web_access`), read per web-area check, so
+    /// it formats no URL and never touches the token.
+    pub fn walls(&self) -> WebAccessWalls {
+        let state = lock(&self.state);
+        let running = state.running.as_ref();
+        WebAccessWalls {
+            enabled: state.config.enabled,
+            configured_port: state.config.port,
+            bound_port: running.map_or(0, |running| running.bound_addr.port()),
+            configured_host: state.config.bind_host(),
+            bound_host: running.map_or(state.host, |running| running.bound_addr.ip()),
+            allowed_hosts: match running {
+                Some(running) => running.allowed.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+                None => state.config.allowed_hosts.clone(),
+            },
+        }
     }
 
     pub(crate) fn is_viewing(&self, session_id: &str) -> bool {
@@ -2072,6 +2107,13 @@ fn web_blocked_command(command: &str) -> bool {
         "dragged_file_paths",
         "configure_window_appearance",
         "agents_dock_pin",
+        // Tabs must not change desktop observation or seal local session snapshots.
+        "loom_set_observed_sessions",
+        "loom_seal_session_cold",
+        // These reads span host sessions without a caller-specific scope.
+        "loom_interference_report",
+        "loom_search_cold",
+        "loom_telemetry",
         // The pinned Local Models monitor is a native window on the host's desktop.
         "local_monitor_pin",
         "local_sign_app",
@@ -2084,6 +2126,9 @@ fn web_blocked_command(command: &str) -> bool {
         "tray_quit",
         // Restarting the host requires the desktop quit confirmation.
         "restart_app",
+        // The desktop updater's report of what it knows, which a paired phone reads: only this
+        // Mac's window may write it (a tab could otherwise fake a pending update or its phase).
+        "app_update_publish",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -2151,6 +2196,8 @@ fn web_blocked_command(command: &str) -> bool {
 /// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
 /// the two lists covering every command.
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
+    // Compiles only caller-supplied Markdown. The bridge delivers raw replies as ArrayBuffer.
+    "loom_compile_segment",
     // PandaOS Connect: the same host-side relay pairing, server setup and SSH probes the desktop
     // Settings dialog runs; a signed-in tab can already start harness terminals on this host.
     "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",
@@ -2201,10 +2248,10 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "bot_schedule_set_enabled", "bot_schedule_delete", "bot_run_schedule_now", "schedules_list",
     "schedule_create", "schedule_update", "schedule_set_enabled", "schedule_delete", "schedule_run_now",
     "schedule_snooze", "schedule_runs", "scheduler_settings", "scheduler_set_settings", "bot_channel_add",
-    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove",
+    "bot_channel_test", "bot_channel_configure", "bot_channel_set_enabled", "bot_channel_remove", "bot_tunnel_candidates",
     "bot_pairing_decide", "bot_web_link", "bot_web_new_link", "bot_rule_add", "bot_rule_delete",
     "list_importable_conversations", "import_conversations", "provider_set_claude_connection_mode",
-    "provider_set_claude_cli_refresh", "harness_privacy", "harness_privacy_set", "provider_claude_status",
+    "provider_set_claude_cli_refresh", "provider_set_claude_code_mode", "harness_privacy", "harness_privacy_set", "provider_claude_status",
     "list_opencode_models", "save_opencode_models", "provider_save_glm_key", "provider_remove_glm_key",
     "provider_save_mimo_key", "provider_remove_mimo_key", "provider_save_alibaba_key",
     "provider_remove_alibaba_key", "provider_save_deepseek_key", "provider_remove_deepseek_key",
@@ -2214,11 +2261,11 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
     "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
-    "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal", "start_muse_login_terminal",
+    "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal",
     "list_projects", "add_project", "remove_project", "rename_project", "relink_project", "list_sessions", "pin_session",
     "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
     "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
-    "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages",
+    "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages", "get_tool_output",
     "open_thread", "bootstrap_state",
     "turn_change_diff", "turn_change_summary", "list_subagents", "get_subagent", "send_message",
     "prewarm_claude", "cancel_prewarm", "set_visible_session",
@@ -2231,7 +2278,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     // Writes no file: one read-only CLI run returns text for the Changes commit box.
     "commit_message_generate",
     "git_switch_branch", "git_push", "create_worktree", "attach_worktree", "worktree_status", "remove_worktree",
-    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "github_repo_pulls",
+    "merge_worktree", "recreate_worktree", "github_status", "github_repos", "project_icon", "project_icon_choice", "set_project_icon", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_create_pull_request",
     "github_pull_request", "github_pull_request_diff", "github_merge_pull_request",
@@ -2251,7 +2298,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "user_stylesheet_read",
     "task_token_usage", "skill_manager_list", "skill_manager_set", "skill_manager_reset",
     "skill_manager_restore", "skill_manager_uninstall", "skill_manager_undo_uninstall", "skill_manager_preview",
-    "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_import_folder",
+    "skill_manager_add", "skill_manager_add_library", "skills_list", "skills_found", "skills_import_folder",
     "skills_import_github", "skills_activate", "skills_deactivate", "skills_deactivate_all", "skills_matrix",
     "skills_scan", "skills_remove", "skills_curate", "skills_set_pinned", "set_task_link", "import_prompt_image", "prompt_image", "read_document",
     "describe_folder", "list_files", "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp",
@@ -2298,7 +2345,7 @@ fn insecure_password_call(command: &str, args: &Value, request: &Request, peer: 
     PASSWORD_COMMANDS.contains(&command) && carries && !secure_tab(request, peer)
 }
 
-/// A [`WEB_TURN_COMMANDS`] call whose args are not a JSON object is refused: [`web_args`] can only
+/// A [`gate::WEB_TURN_COMMANDS`] call whose args are not a JSON object is refused: [`web_args`] can only
 /// force `attended: false` into an object, so null or array args would pass through unforced.
 fn refuse_non_object_turn_args(command: &str, args: &Value) -> std::result::Result<(), &'static str> {
     if forced_unattended(command) && !args.is_object() { Err("Invalid arguments.") } else { Ok(()) }
@@ -2306,7 +2353,7 @@ fn refuse_non_object_turn_args(command: &str, args: &Value) -> std::result::Resu
 
 /// `remote_relay_connect_start` opens the approval page in the system browser, which from a tab would be the host's
 /// desktop, not the person at the tab. Over the web it never opens one (`openBrowser: false`, whatever the tab sent):
-/// the reply's `url` is opened by the tab instead. Every [`WEB_TURN_COMMANDS`] call is forced unattended.
+/// the reply's `url` is opened by the tab instead. Every [`gate::WEB_TURN_COMMANDS`] call is forced unattended.
 pub(crate) fn web_args(command: &str, args: Value) -> Value {
     match (command, args) {
         ("remote_relay_connect_start", Value::Object(mut map)) => {
@@ -2321,180 +2368,19 @@ pub(crate) fn web_args(command: &str, args: Value) -> Value {
     }
 }
 
-/// Nobody at this Mac typed a tab's text, so every command that starts or feeds a turn runs
-/// unattended (no computer tools): `attended: false` is forced, which native code treats as
-/// unattended whatever the queue entry or follow-up records say (`turn_origin::send_origin`,
-/// `message_queue::steer_unattended`, `queue_update`, `turn_origin::goal_origin`). A new turn command goes in this list.
-/// `retry_last_turn` reads it in `turn_origin::retry_origin`, `architect_control`'s Resume in `turn_origin::resume_team`.
-/// `respond_approval` and `respond_user_input` read it in `lib.rs`'s `refuse_unattended_reply`, under the agents lock.
-/// `queue_restore` puts the entry back unattended (`message_queue::with_native_origin`); `clear_usage_limit`
-/// and `set_resume_at_reset` wake a held team unattended, as Connect's do (`turn_origin::resume_team`), and so do
-/// the team settings whose wake may start a lead turn (Council's Accept and setting, Design Mode's Skip and Accept).
-const WEB_TURN_COMMANDS: &[&str] = &[
-    "send_message", "architect_start", "queue_add", "queue_update", "steer_task", "task_goal", "retry_last_turn", "architect_control",
-    "respond_approval", "respond_user_input", "queue_restore", "clear_usage_limit", "set_resume_at_reset", "architect_configure",
-    "architect_set_council", "architect_council_accept", "architect_set_design_mode", "architect_design_mode_advance", "architect_design_mode_accept",
-];
+const HOST_FILE_ICON_ERROR: &str = "Upload the image from this browser. Only PandaCode on the host can read a file by its path.";
 
-/// Terminals a tab opens or types into are unattended too (`attended: false`, as Connect's): while
-/// computer use is on such a shell or harness console starts isolated, and a tab can't type into a
-/// terminal that holds PandaCode's grants (`terminal::start_as`, `write_from`, `task_controls::start_harness_terminal_as`).
-const WEB_TERMINAL_COMMANDS: &[&str] = &["start_terminal", "start_harness_terminal", "write_terminal"];
-
-/// Commands that run programs the checkout names (its check, the run script, Git hooks and
-/// filters, Jujutsu's signing and fsmonitor) are unattended from a tab too (`attended: false`):
-/// while computer use is on they run isolated or not at all (`lib.rs`'s `blocking_as`). Reads
-/// count: a status or diff runs the checkout's `filter.*.clean`, textconv and fsmonitor.
-const WEB_CHECKOUT_COMMANDS: &[&str] = &[
-    "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status", "jj_diff", "remote_repo_check",
-    "run_turn_checks", "start_run_script_terminal", "git_stage", "git_commit", "git_push", "git_switch_branch",
-    "jj_describe", "jj_new", "jj_commit", "create_worktree", "attach_worktree", "recreate_worktree", "merge_worktree",
-    "github_create_pull_request", "commit_message_generate", "remove_worktree", "github_merge_pull_request",
-];
-
-/// Reads that run Git, Jujutsu or `gh` in a checkout (its fsmonitor, clean filters, signing,
-/// `core.sshCommand`) are unattended from a tab too: `attended: false` is forced and the handler
-/// runs its body in `lib.rs`'s `tab_scoped`, so everything it reaches runs isolated while computer
-/// use is on. `jev_start`'s browser-test runner likewise, and the commands that start a harness
-/// CLI (Codex's app-server, a slash command or model catalog probe, Antigravity's connection
-/// check), whose `providers::launch` command is built inside the scope. Stop, delete and
-/// `update_session` too (a Codex rename's app-server; a cloud task's sandbox CLI, which can't
-/// start isolated, is refused instead: `cloud_agents::tasks::sandbox_cli_refused`), and
-/// `architect_get`, whose refresh wake is unattended for a tab (`architect::wake_from_refresh`). A web-allowed handler
-/// that reaches Git, Jujutsu, `gh` or another program it must not start with PandaCode's grants
-/// goes in a list here.
-const WEB_READ_COMMANDS: &[&str] = &[
-    "jj_log", "worktree_status", "git_branches", "github_status", "github_repos", "github_repo_pulls",
-    "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
-    "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_pull_request",
-    "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request", "jev_start",
-    "codex_command", "fork_codex_task", "archive_codex_task", "list_slash_commands", "resolve_slash_command",
-    "list_provider_models", "provider_check_connection", "stop_session", "delete_session", "update_session", "architect_get",
-];
-
-fn forced_unattended(command: &str) -> bool {
-    [WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS].iter().any(|list| list.contains(&command))
-}
-
-/// The web-allowed commands that are plain `fn`s: Tauri runs them on the main thread, inside the
-/// dispatch's `launching_as(true, ..)` (see `invoke` in [`TauriBackend`]), so everything they
-/// start is unattended. `web_gate_sets_cover_every_async_web_command` keeps this list exactly
-/// the sync ones.
-const WEB_SYNC_COMMANDS: &[&str] = &[
-    "support_details", "local_models_cancel_install", "local_monitor_preferences", "model_health_list",
-    "model_health_clear", "app_update_install_supported", "tray_seen", "set_queue_hold", "list_app_tools",
-    "agent_ui_request_active", "resolve_agent_ui_action", "user_stylesheet_read", "web_server_status",
-    "web_server_rotate_token", "app_version",
-];
-
-/// Async web-allowed commands reviewed to start no process (no Git, `gh`, provider CLI,
-/// terminal, script or helper): Tauri runs an async command on a task no dispatch scope
-/// reaches, so these are the only async commands besides the forced lists (whose handlers
-/// read `attended` and isolate) that a tab may run while computer use is on. An agent run one
-/// of these admits (a bot, schedule or orchestration run) launches through `disclaim::launching`
-/// with the origin recorded for it, not on this task. Review a command's whole call path before
-/// adding it.
-const WEB_ASYNC_NO_SPAWN: &[&str] = &[
-    // Threads, projects, files and the composer (DB rows, the app's own files, in-process reads
-    // of the checkout; no Git, no `rg`).
-    "add_project", "remove_project", "rename_project", "list_projects", "reorder_sessions", "list_sessions",
-    "pin_session", "dismiss_error_messages", "get_task", "create_session", "create_board_task",
-    "update_task_details", "configure_session", "set_reasoning_effort", "get_messages", "get_subagent",
-    "list_subagents", "discard_draft", "sessions_missing", "prompt_activity", "set_task_link",
-    "import_prompt_image", "prompt_image", "read_document_file", "describe_folder", "list_files",
-    "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp", "workspace_checkout_id",
-    "workspace_image", "tool_image", "resolve_workspace_files", "prepare_file_preview", "search_files",
-    "search_text", "read_file", "project_icon", "recipes_list", "recipes_save", "recipes_delete",
-    "recipes_dry_run", "get_run_script", "get_run_script_preview", "remote_workspace_image", "remote_resubscribe",
-    "pandaos_create_install_chat", "close_terminal", "resize_terminal", "read_terminal_output",
-    "get_terminal_preferences", "chat_create", "chat_cleanup", "bootstrap_state", "open_thread",
-    "turn_change_diff", "turn_change_summary", "task_token_usage", "usage_ledger",
-    // Task controls, teams and the queue (a running Codex is only asked, never started).
-    "codex_jobs", "fork_session_at_message", "get_message_content", "export_task", "save_task_export",
-    "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
-    "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
-    "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
-    // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
-    "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
-    "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
-    "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
-    "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
-    "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",
-    "bot_shared_channel_create", "bot_shared_channel_detail", "bot_shared_channel_stop",
-    "bot_shared_channel_update", "bot_shared_channels", "schedule_delete", "schedule_runs", "schedule_snooze",
-    "scheduler_settings", "schedules_list",
-    // Design Mode, progress, Jev records and Assist (HTTP only), moodboards.
-    "design_audit", "design_canvas_read", "design_canvas_repack", "design_canvas_save", "design_comments",
-    "design_delete", "design_doc_read", "design_doc_save", "design_list", "design_read", "design_rename",
-    "design_save_comments", "design_system_extract", "design_system_read", "design_system_save", "design_write",
-    "progress_clear", "progress_list", "progress_media", "progress_thumb", "jev_cancel", "jev_configuration",
-    "jev_decision_models", "jev_list_runs", "jev_read_run", "jev_watch_run", "jev_assist_list",
-    "jev_assist_prepare", "jev_assist_run", "jev_assist_save_rules", "add_moodboard_image", "create_moodboard",
-    "delete_moodboard", "import_moodboard_images", "list_moodboards", "moodboard_image", "read_moodboard",
-    "remove_moodboard_image", "rename_moodboard", "update_moodboard_image",
-    // Settings: files, the secret store file and HTTP (voice downloads, themes, sign-in codes).
-    "voice_configuration", "voice_delete_profile", "voice_save_profile", "voice_select_profile",
-    "voice_local_cancel_download", "voice_local_catalog", "voice_local_delete", "voice_local_download",
-    "voice_local_select", "voice_preferences", "voice_update_preferences", "agents_dock_preferences",
-    "agents_dock_save_preferences", "agents_dock_snapshot", "model_routing_exclusions",
-    "model_routing_set_exclusions", "model_routing_set_tiers", "model_routing_tier_models", "model_routing_tiers",
-    "crash_recovery_take", "crash_restart_enabled", "remote_set_host_enabled", "remote_set_notify_enabled",
-    "remote_sign_in_cancel", "remote_sign_in_start", "remote_status", "remote_targets", "remote_device_grants",
-    "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_set_device_grant",
-    "orchestration_children", "orchestration_threads", "orchestration_pending", "orchestration_set_link",
-    "orchestration_status", "remote_team", "remote_worker_messages", "remote_diagnostics",
-    "remote_diagnostics_export", "cloud_agent_targets", "cloud_agent_set_claude_token", "provider_configuration",
-    "connections_list", "connection_assign", "connection_delete", "connection_new_account",
-    "connection_pool_member_set", "connection_pool_set", "account_pool_clear", "account_pool_status",
-    "bambooed_status", "harness_privacy", "harness_privacy_set", "provider_set_claude_connection_mode",
-    "provider_set_claude_cli_refresh", "provider_save_glm_key", "provider_remove_glm_key", "provider_save_mimo_key",
-    "provider_remove_mimo_key", "provider_save_alibaba_key", "provider_remove_alibaba_key",
-    "provider_save_deepseek_key", "provider_remove_deepseek_key", "provider_save_commandcode_key",
-    "provider_remove_commandcode_key", "provider_set_mimo_endpoint", "save_opencode_models", "themes_list",
-    "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list",
-    "skills_matrix", "skills_remove", "skills_scan", "skills_set_pinned", "skill_manager_list",
-    "skill_manager_reset", "skill_manager_set", "cloud_set_inherit_environment", "local_models_save_host",
-];
-
-/// Refusal for an async command [`refused_while_computer_use`] keeps from a tab.
-const COMPUTER_USE_WEB_ERROR: &str = "Computer use is on, so a browser tab can't run this: it could start a program \
-     with PandaCode's Accessibility and Screen Recording access. Use the desktop app, or turn computer use off.";
-
-/// Async commands whose only programs are an agent run they launch, or a bot, schedule or
-/// orchestration wake that launches one, always with `Origin::Unattended` whatever the caller
-/// sent (none takes `attended`): the board's Start (`launch_task_in_project`, or `architect_start`
-/// with `from_task`), bot deliveries (`launch_unattended`, `architect_start_in_project`), schedule
-/// firings (`send_prompt(.., Origin::Unattended)`, or `message_queue::add`, unattended) and
-/// machine-thread wakes (`launch_app_turn`). Such a run's harness starts isolated while computer use
-/// is on (`disclaim::launching`), like a tab's `send_message`. Anything else on the path that may
-/// start a program keeps a command out of this list.
-/// `web_gate_admits_agent_runs_only_with_an_unattended_origin` checks it.
-const WEB_ISOLATED_BY_ORIGIN: &[&str] = &[
-    "start_task", "set_task_stage", "bot_message", "bot_run_schedule_now", "bot_schedule_create",
-    "bot_schedule_set_enabled", "bot_set_paused", "bot_failover_decide", "bot_shared_channel_post",
-    "bot_shared_channel_continue", "bot_shared_channel_reassign", "schedule_create", "schedule_update",
-    "schedule_set_enabled", "schedule_run_now", "scheduler_set_settings", "orchestration_link_respond",
-    "remote_cancel_start",
-];
-
-/// The dispatch gate: while computer use is on, a tab may run only a sync command, a forced
-/// command (its handler isolates whatever it starts), an agent run isolated by its origin, or a
-/// reviewed no-spawn async command.
-/// Everything else is refused before it runs, so an async handler that starts a program
-/// without isolation can't be reached from a tab, and a new async command is refused until
-/// reviewed. With computer use off nothing is refused here.
-fn refused_while_computer_use(command: &str) -> bool {
-    crate::disclaim::forced(true)
-        && !(WEB_SYNC_COMMANDS.contains(&command)
-            || forced_unattended(command)
-            || WEB_ISOLATED_BY_ORIGIN.contains(&command)
-            || WEB_ASYNC_NO_SPAWN.contains(&command))
+/// A tab's `set_project_icon` with an image `path`: the handler would read that file from the host's
+/// disk, which only this Mac's own file dialog may name. A tab uploads the bytes (`data`) instead;
+/// emoji, color and reset still go through.
+fn picks_host_file(command: &str, args: &Value) -> bool {
+    command == "set_project_icon" && args.get("icon").and_then(|icon| icon.get("path")).is_some_and(|path| !path.is_null())
 }
 
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
 /// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
 /// Declining or cancelling still goes through. A fast path only: the handlers check again under
-/// the agents lock (`attended: false`, see [`WEB_TURN_COMMANDS`]), so a mark set after this check still refuses.
+/// the agents lock (`attended: false`, see [`gate::WEB_TURN_COMMANDS`]), so a mark set after this check still refuses.
 fn refuse_into_computer_run(
     command: &str,
     args: &Value,
@@ -2587,6 +2473,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     }
     if call.command == "web_server_configure" && args.get("allowedHosts").is_some_and(|hosts| !hosts.is_null()) {
         return Response::error(403, "The trusted host names can only be changed on the host machine.");
+    }
+    if picks_host_file(&call.command, &args) {
+        return Response::error(403, HOST_FILE_ICON_ERROR);
     }
     // These replies carry a new token: the token check and the change must be one step,
     // and the reply goes straight to the caller that made it.
@@ -2953,6 +2842,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(mut ws: WebSocketStream<S>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::gate::*;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -3813,6 +3703,19 @@ mod tests {
         }
         let unique = |list: &[&str]| list.iter().collect::<BTreeSet<_>>().len() == list.len();
         assert!(unique(WEB_ASYNC_NO_SPAWN) && unique(WEB_SYNC_COMMANDS) && unique(WEB_ALLOWED_COMMANDS) && unique(WEB_ISOLATED_BY_ORIGIN));
+        // Every web-allowed async command is in exactly one list, so a new one (or one a merge
+        // dropped from a list) fails here instead of silently getting a 403 from a tab.
+        let gate_lists = [
+            WEB_TURN_COMMANDS, WEB_TERMINAL_COMMANDS, WEB_CHECKOUT_COMMANDS, WEB_READ_COMMANDS,
+            WEB_ISOLATED_BY_ORIGIN, WEB_ASYNC_NO_SPAWN, WEB_REFUSED_WHILE_COMPUTER_USE,
+        ];
+        for command in WEB_REFUSED_WHILE_COMPUTER_USE {
+            assert!(web_allowed_command(command) && is_async.contains(*command), "{command}");
+        }
+        for command in WEB_ALLOWED_COMMANDS.iter().filter(|command| is_async.contains(**command)) {
+            let lists = gate_lists.iter().filter(|list| list.contains(command)).count();
+            assert_eq!(lists, 1, "{command} is in {lists} gate lists: review it into exactly one");
+        }
         // The async commands left to the gate: they reach a program a tab or the checkout names
         // (finding r20), or were not proven to start none.
         crate::disclaim::set_computer_use(Some(true));
@@ -4940,6 +4843,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn walls_follow_start_configure_stop() {
+        let fake = Arc::new(Fake::default());
+        let server = WebServer::new(temp_dir());
+        let started = server.start(fake.clone(), LOCAL, 0, true).await.unwrap();
+        let walls = server.walls();
+        assert!(walls.enabled);
+        assert_eq!((walls.bound_port, walls.bound_host), (started.port, LOCAL));
+        // Trusted names apply in place on the same port.
+        let names = vec!["mac.tail1234.ts.net".to_owned()];
+        let change = Configure { enabled: true, port: Some(started.port), allowed_hosts: Some(names.clone()), persist: Some(true), ..Default::default() };
+        server.configure(fake.clone(), change, None).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.bound_port, walls.allowed_hosts), (started.port, names));
+        server.stop_and_save(None, true).await.unwrap();
+        let walls = server.walls();
+        assert_eq!((walls.enabled, walls.bound_port), (false, 0), "stopped and off: nothing bound");
+    }
+
+    #[tokio::test]
     async fn port_switches_persistence_and_bind_errors() {
         let fake = Arc::new(Fake::default());
         let dir = temp_dir();
@@ -5211,6 +5133,44 @@ mod tests {
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &call(args.clone())).await;
             assert_eq!(reply.status, 200, "{args}");
         }
+        h.server.stop().await;
+    }
+
+    /// A tab never names a host file for a project icon (#705): it uploads the image instead, and
+    /// emoji, color and reset go through. Nor may it publish the desktop updater's state (#469).
+    #[tokio::test]
+    async fn a_tab_cannot_read_a_host_file_as_a_project_icon_or_publish_update_state() {
+        let h = harness().await;
+        let call = |command: &str, args: Value| serde_json::json!({ "command": command, "args": args }).to_string();
+        let (addr, token) = (h.addr, h.token.clone());
+        let send = |body: String| {
+            let token = token.clone();
+            async move { request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], &body).await }
+        };
+        for icon in [
+            serde_json::json!({ "kind": "image", "path": "/Users/someone/.ssh/id_ed25519" }),
+            serde_json::json!({ "kind": "image", "path": "", "data": "data:image/png;base64,AAAA" }),
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_eq!(reply.status, 403, "{icon}");
+            assert_eq!(reply.text(), serde_json::json!({ "error": HOST_FILE_ICON_ERROR }).to_string());
+        }
+        for icon in [
+            serde_json::json!({ "kind": "image", "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "image", "path": null, "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "emoji", "value": "🐼" }),
+            serde_json::json!({ "kind": "color", "value": "#30a46c" }),
+            Value::Null,
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_ne!(reply.status, 403, "{icon}");
+        }
+        // Only the five allowed calls reached the handler.
+        assert_eq!(lock(&h.fake.invoked).iter().filter(|command| *command == "set_project_icon").count(), 5);
+        let reply = send(call("app_update_publish", serde_json::json!({ "current": "0.3.161", "pending": "9.9.9", "installable": true }))).await;
+        assert_eq!(reply.status, 403);
+        assert!(web_blocked_command("app_update_publish") && !web_allowed_command("app_update_publish"));
+        assert!(!lock(&h.fake.invoked).iter().any(|command| command == "app_update_publish"));
         h.server.stop().await;
     }
 
@@ -5598,6 +5558,10 @@ mod tests {
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
         // Spot checks on the review itself.
+        for name in ["loom_set_observed_sessions", "loom_seal_session_cold", "loom_interference_report", "loom_search_cold", "loom_telemetry"] {
+            assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
+        }
+        assert!(web_allowed_command("loom_compile_segment"));
         for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }

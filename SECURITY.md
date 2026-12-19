@@ -71,7 +71,7 @@ Computer use on the host Mac (off by default; see
   use is on, so a browser tab can't run this": among them agent updates and usage, Codex task
   settings, Skills installs, the Jev runtime install, local
   models, model routing, Connect and relay setup, simulator, VM and cloud control
-  (`docs/computer-use.md` lists them all). The no-spawn list is a manual review, not a proof. A harness's or connection's executable, arguments
+  (`docs/computer-use.md` lists them; the rule, not that list, decides). The no-spawn list is a manual review, not a proof. A harness's or connection's executable, arguments
   and environment, and Jev's program paths, can only be set in the desktop app. An isolated process also loses PandaCode's file
   access: macOS refuses it `~/Documents` and `~/Desktop` without asking, where most
   projects live, and also `~/Downloads`, plus likely iCloud Drive and removable volumes. It
@@ -107,7 +107,10 @@ Computer use on the host Mac (off by default; see
   `edge://`, `vivaldi://`, `opera://`, `arc://`, `devtools://`, `view-source:` and every
   `about:` page except `about:blank`: settings, passwords, payments, history, Firefox's
   `about:logins`), or PandaCode's own webview (`tauri://localhost`,
-  `http(s)://tauri.localhost`), is left out of snapshots with its subtree, and refs and
+  `http(s)://tauri.localhost`), or a page PandaCode serves itself (the bot web chat, and
+  the web access UI walled the same way: its default, configured and bound ports on any
+  loopback address, or on any host when bound beyond loopback, and its allowed host names),
+  is left out of snapshots with its subtree, and refs and
   points that land inside one are refused. So is typing, a key or a paste without a ref
   while the app's focus is inside one (a ref click can move focus into an inline popup). A ref keeps its nearest web area from the
   snapshot, whose URL is read again before each action. A screenshot of a window that
