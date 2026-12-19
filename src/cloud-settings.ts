@@ -45,6 +45,7 @@ const KEYED = {
   freestyle: { name: 'Freestyle', key: 'API key', docs: 'admin.freestyle.sh → API keys', fields: [] },
   boat: { name: 'boat', key: 'API key', docs: 'your boat dashboard', fields: [{ name: 'apiUrl', label: 'API URL', placeholder: 'Optional', optional: true }] },
   instabox: { name: 'InstaBox', key: 'API key', docs: 'instabox.sh → API keys', fields: [] },
+  sandboxplease: { name: 'SandboxPlease', key: 'API key', docs: 'sandboxplease.com/settings/keys', fields: [{ name: 'sandbox', label: 'Sandbox', placeholder: 'Optional, e.g. e2b or e2b/large', optional: true }] },
 } satisfies Record<string, KeyedSpec>;
 type KeyedProvider = keyof typeof KEYED;
 const PROVIDERS: Record<CloudConnection['provider'], { name: string; summary: string; key?: Field; fields: Field[]; note: string; connect: string }> = {

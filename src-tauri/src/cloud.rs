@@ -31,6 +31,7 @@ pub mod railway_sandbox;
 pub mod runloop;
 pub mod runpod;
 pub mod sandbox;
+pub mod sandboxplease;
 pub mod ssh;
 pub mod tensorlake;
 pub mod vercel_sandbox;
@@ -42,7 +43,7 @@ use std::{sync::Mutex, time::Duration};
 use crate::secret_store;
 
 const SERVICE: &str = "app.pandacode.cloud";
-pub const PROVIDERS: [&str; 22] = ["daytona", "docker", "digitalocean", "vultr", "hetzner", "runpod", "cloudflare", "aws", "agentcore", "gcloud", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake", "freestyle", "railway", "boat", "instabox", "colab"];
+pub const PROVIDERS: [&str; 23] = ["daytona", "docker", "digitalocean", "vultr", "hetzner", "runpod", "cloudflare", "aws", "agentcore", "gcloud", "e2b", "modal", "vercel", "codesandbox", "runloop", "blaxel", "tensorlake", "freestyle", "railway", "boat", "instabox", "sandboxplease", "colab"];
 
 /// A cloud machine as the panel and tools see it.
 #[derive(Clone, Debug, Serialize, PartialEq)]
