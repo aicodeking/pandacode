@@ -194,27 +194,48 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
   const provider = () => input('decision-provider') as unknown as HTMLSelectElement;
   const modelSelect = () => query<HTMLSelectElement>('#jev-decision-model');
   const modelCache = new Map<string, { id: string; name: string }[]>();
+  let modelsRevision = 0, loadingModelsFor: string | null = null;
   function renderModels(models: { id: string; name: string }[], selected: string) {
     const select = modelSelect();
     const known = models.some(model => model.id === selected);
-    const options = [...(selected && !known ? [{ id: selected, name: selected }] : []), ...models];
-    select.innerHTML = (provider().value === 'openrouter' ? '<option value="">Choose a model…</option>' : '') + options.map(model => `<option value="${escape(model.id)}">${escape(model.name === model.id ? model.id : `${model.name} (${model.id})`)}</option>`).join('');
+    const stale = Boolean(selected && !known && models.length > 0 && provider().value === 'openrouter');
+    const options = [
+      ...(selected && !known ? [{ id: selected, label: stale ? `${selected} (not a decision model)` : selected }] : []),
+      ...models.map(model => ({ id: model.id, label: model.name === model.id ? model.id : `${model.name} (${model.id})` })),
+    ];
+    select.innerHTML = (provider().value === 'openrouter' ? '<option value="">Choose a model…</option>' : '') + options.map(model => `<option value="${escape(model.id)}">${escape(model.label)}</option>`).join('');
     select.value = selected;
     if (provider().value !== 'openrouter') select.value = options[0]?.id ?? '';
   }
   // TypeSafe's list is built in; OpenRouter's is fetched when the menu opens (or on Refresh), never before.
   async function loadModels(force = false) {
     const name = provider().value, selected = modelSelect().value || (name === config?.decisionProvider ? config?.decisionModel ?? '' : '');
-    if (name === 'openrouter' && modelCache.has(name) && !force) return;
+    if (name === 'openrouter' && !force && (modelCache.has(name) || loadingModelsFor === name)) return;
+    const ticket = ++modelsRevision;
+    if (name === 'openrouter') loadingModelsFor = name;
     try {
-      if (name === 'openrouter') tell('Loading OpenRouter models…');
+      if (name === 'openrouter') tell('Loading OpenRouter decision models…');
       const models = await call<{ id: string; name: string }[]>('jev_decision_models', { provider: name });
-      if (!view.alive() || provider().value !== name) return;
-      modelCache.set(name, models); renderModels(models, selected);
-      if (name === 'openrouter') tell(`${models.length} models support JSON output.`);
-    } catch (error) { if (view.alive() && provider().value === name) tell(errorText(error), true); }
+      if (!view.alive() || ticket !== modelsRevision || provider().value !== name) return;
+      if (models.length) modelCache.set(name, models); else modelCache.delete(name);
+      const current = modelSelect().value || selected;
+      renderModels(models, current);
+      if (name === 'openrouter') {
+        if (!models.length) tell('No OpenRouter decision models were returned. Try Refresh.', true);
+        else {
+          const count = `${models.length} decision ${models.length === 1 ? 'model' : 'models'} available.`;
+          const stale = current && !models.some(model => model.id === current);
+          tell(stale ? `${count} Choose one from the list to replace the saved model.` : count);
+        }
+      }
+    } catch (error) {
+      if (view.alive() && ticket === modelsRevision && provider().value === name) tell(errorText(error), true);
+    } finally {
+      if (ticket === modelsRevision && loadingModelsFor === name) loadingModelsFor = null;
+    }
   }
   function renderProvider() {
+    modelsRevision++; loadingModelsFor = null;
     const openrouter = provider().value === 'openrouter', laya = provider().value === 'laya';
     query('[data-jev-models-refresh]').hidden = !openrouter;
     query('[data-jev-laya-field]').hidden = !laya;
