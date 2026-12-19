@@ -64,7 +64,7 @@ test('privacy policy says PandaCode collects nothing, with a contents rail', asy
   for (const fact of [
     'PandaCode collects nothing.',
     'no accounts, no license checks, no telemetry, no analytics, no crash reporting and no PandaCode servers',
-    'formulae.brew.sh', 'downloads.claude.ai', 'api.github.com', 'cdn.kimi.com', 'about every 6 hours',
+    'formulae.brew.sh', 'downloads.claude.ai', 'api.github.com', 'cdn.kimi.com', 'pi.dev', 'api.meta.ai', 'about every 6 hours',
     'raw.githubusercontent.com', 'at most once a day',
     'It sets no cookies, runs no analytics',
     'our web host may keep standard server logs',
