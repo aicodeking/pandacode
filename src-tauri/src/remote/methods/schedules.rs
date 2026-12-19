@@ -243,20 +243,30 @@ fn input_param(params: &Value) -> Result<ScheduleInput> {
 struct Names {
     workflow: bool,
     chain: bool,
+    agent: bool,
 }
 
 fn names(params: &Value) -> Names {
     let input = &params["input"];
-    Names { workflow: input.get("workflowId").is_some(), chain: input.get("chainFromId").is_some() }
+    Names {
+        workflow: input.get("workflowId").is_some(),
+        chain: input.get("chainFromId").is_some(),
+        agent: input.get("agentProvider").is_some() || input.get("agentModel").is_some(),
+    }
 }
 
-/// `input` with the workflow and chain of the schedule it edits wherever `named` leaves them out.
+/// `input` with the workflow, chain and agent of the schedule it edits wherever `named` leaves
+/// them out, so an edit from a device that does not know about a field keeps it.
 fn keep_chain(mut input: ScheduleInput, named: &Names, before: &desktop::TaskSchedule) -> ScheduleInput {
     if !named.workflow {
         input.workflow_id = before.workflow_id.clone();
     }
     if !named.chain {
         input.chain_from_id = before.chain_from_id.clone();
+    }
+    if !named.agent {
+        input.agent_provider = before.agent_provider.clone();
+        input.agent_model = before.agent_model.clone();
     }
     input
 }
@@ -427,11 +437,14 @@ mod tests {
             kind: "after".into(), interval_minutes: None, time_of_day: None, days: vec![], watch_session_id: Some("t2".into()), watch_session_title: None, only_on_success: false,
             next_run_at: None, last_run_at: None, enabled: true, created_by: "user".into(), created_by_session: None, run_count: 0, max_runs: None,
             workflow_id: Some("wf-1".into()), chain_from_id: Some("s0".into()), created_at: 0, updated_at: 0, created_by_title: None, trigger_ok: None,
+            agent_provider: Some("codex".into()), agent_model: Some("gpt-5.2-codex".into()),
         };
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "watchSessionId": "t2"}});
         let kept = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
         assert_eq!((kept.workflow_id.as_deref(), kept.chain_from_id.as_deref()), (Some("wf-1"), Some("s0")));
         assert_eq!(kept.prompt, "y");
+        // The same for the schedule's agent: an update that does not name one keeps it.
+        assert_eq!((kept.agent_provider.as_deref(), kept.agent_model.as_deref()), (Some("codex"), Some("gpt-5.2-codex")));
         // Named fields win, including an explicit null that clears one.
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "workflowId": "wf-2", "chainFromId": null}});
         let named = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
