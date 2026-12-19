@@ -64,7 +64,7 @@ pub(super) const WEB_SYNC_COMMANDS: &[&str] = &[
     "support_details", "local_models_cancel_install", "local_monitor_preferences", "model_health_list",
     "model_health_clear", "app_update_install_supported", "tray_seen", "set_queue_hold", "list_app_tools",
     "agent_ui_request_active", "resolve_agent_ui_action", "user_stylesheet_read", "web_server_status",
-    "web_server_rotate_token", "app_version", "app_update_publish",
+    "web_server_rotate_token", "app_version",
 ];
 
 /// Async web-allowed commands reviewed to start no process (no Git, `gh`, provider CLI,
@@ -128,7 +128,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "connections_list", "connection_assign", "connection_delete", "connection_new_account",
     "connection_pool_member_set", "connection_pool_set", "account_pool_clear", "account_pool_status",
     "bambooed_status", "harness_privacy", "harness_privacy_set", "provider_set_claude_connection_mode",
-    "provider_set_claude_cli_refresh", "provider_save_glm_key", "provider_remove_glm_key", "provider_save_mimo_key",
+    "provider_set_claude_cli_refresh", "provider_set_claude_code_mode", "provider_save_glm_key", "provider_remove_glm_key", "provider_save_mimo_key",
     "provider_remove_mimo_key", "provider_save_alibaba_key", "provider_remove_alibaba_key",
     "provider_save_deepseek_key", "provider_remove_deepseek_key", "provider_save_commandcode_key",
     "provider_remove_commandcode_key", "provider_set_mimo_endpoint", "save_opencode_models", "themes_list",

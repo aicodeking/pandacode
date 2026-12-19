@@ -48,7 +48,7 @@ fn supports_decision_endpoint(endpoints: &[String]) -> bool {
     endpoints.iter().any(|endpoint| {
         matches!(
             endpoint.as_str(),
-            "/api/alpha/decisions" | "/api/v1/decisions" | "/api/v1/systemone"
+            "/api/alpha/decisions" | "/api/v1/decisions"
         )
     })
 }
@@ -141,6 +141,16 @@ mod tests {
         {"id":"typesafe/jev-1.14","name":"TypeSafe: Jev 1.14","architecture":{"input_modalities":["text","image"],"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],"supported_parameters":[]},
         {"id":"~typesafe/jev-latest","architecture":{"input_modalities":["text","image"],"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions"],"supported_parameters":[]},
         {"id":"antdigital/lingdt-decision-fast-1.0:free","name":"LingDT Fast (free)","architecture":{"input_modalities":["text"],"output_modalities":["decisions"]},"endpoints":["/api/alpha/decisions","/api/alpha/extractions"],"supported_parameters":[]}]}"#;
+
+    #[test]
+    fn only_openrouters_decisions_endpoints_count() {
+        let served = |endpoint: &str| supports_decision_endpoint(&[endpoint.to_owned()]);
+        assert!(served("/api/v1/decisions"));
+        assert!(served("/api/alpha/decisions"));
+        // OpenRouter has no System One route: a model listing only it cannot answer Jev.
+        assert!(!served("/api/v1/systemone"));
+        assert!(!served("/api/alpha/extractions"));
+    }
 
     #[test]
     fn keeps_decision_models_sorted() {

@@ -24,6 +24,18 @@ fn one_emoji_is_accepted_and_text_or_several_are_refused() {
     assert!(emoji(&"🏳\u{FE0F}\u{200D}".repeat(8)).is_err(), "longer than the byte limit");
 }
 
+/// CJK, kana and Hangul are text, not emoji (#705): one such letter is refused, while the emoji
+/// that share the old symbol range (arrows, dingbats, stars, the circled ideographs) still pass.
+#[test]
+fn script_letters_are_not_emoji() {
+    for letter in ["あ", "ア", "ㄅ", "ㄱ", "한", "ｱ", "〇", "々", "「", "⺀", "⼀", "㈀", "Ⅻ", "ⓐ", "→"] {
+        assert!(emoji(letter).is_err(), "{letter:?}");
+    }
+    for symbol in ["⭐", "☀\u{FE0F}", "✅", "⬆\u{FE0F}", "↩\u{FE0F}", "⌚", "▶\u{FE0F}", "㊗\u{FE0F}", "〽\u{FE0F}", "™\u{FE0F}", "#\u{FE0F}\u{20E3}"] {
+        assert_eq!(emoji(symbol).as_deref(), Ok(symbol), "{symbol:?}");
+    }
+}
+
 #[test]
 fn colors_must_be_six_digit_hex_and_are_lowercased() {
     assert_eq!(color("#3E63DD").as_deref(), Ok("#3e63dd"));

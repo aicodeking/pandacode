@@ -196,9 +196,16 @@ fn emoji(value: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-/// Characters that only appear in emoji (and a few emoji-presentation symbols).
+/// Characters that only appear in emoji (and a few emoji-presentation symbols): the symbol and
+/// pictograph blocks, never the CJK, kana, Hangul or other script letters between them.
 fn pictographic(c: char) -> bool {
-    matches!(c, '\u{00A9}' | '\u{00AE}' | '\u{203C}'..='\u{3299}' | '\u{1F000}'..='\u{1FAFF}')
+    matches!(
+        c,
+        '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{20E3}' | '\u{2122}' | '\u{2139}'
+            | '\u{2194}'..='\u{21AA}' | '\u{231A}'..='\u{23FF}' | '\u{24C2}' | '\u{25A0}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}' | '\u{2B00}'..='\u{2BFF}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
 }
 
 /// Visible glyphs, counting a joined, modified or flag sequence once.

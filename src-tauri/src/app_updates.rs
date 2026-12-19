@@ -26,10 +26,11 @@ pub(crate) struct HostUpdateState {
     pub(crate) current: String,
     /// The version an update would install, when one was found.
     pub(crate) pending: Option<String>,
-    /// Whether this copy may install over itself (`install_supported`).
-    pub(crate) installable: bool,
     /// An install-and-restart is under way.
     pub(crate) restarting: bool,
+    /// The desktop's own updater is downloading or installing an update, as the page last said:
+    /// a phone must not start a second install over it.
+    pub(crate) desktop_busy: bool,
     /// The last check's failure, a short sentence.
     pub(crate) error: Option<String>,
     /// Whether the webview (or a remote check) has published anything yet. Until it has, the status
@@ -57,22 +58,14 @@ pub(crate) fn update<R>(f: impl FnOnce(&mut HostUpdateState) -> R) -> R {
 }
 
 impl HostUpdateState {
-    /// Whether this copy may install in place: what a publisher said, else `fallback`.
-    pub(crate) fn installable(&self, fallback: bool) -> bool {
-        if self.published {
-            self.installable
-        } else {
-            fallback
-        }
-    }
-
     /// The wire shape `host.updateStatus` and `host.checkUpdate` answer, with `fallback_version`
-    /// (this build's own) and `fallback_installable` standing in for a state nothing published.
-    pub(crate) fn to_json(&self, fallback_version: &str, fallback_installable: bool) -> Value {
+    /// (this build's own) standing in for a state nothing published. `installable` is how this
+    /// copy was installed ([`install_supported`]): Rust's answer alone, never a publisher's.
+    pub(crate) fn to_json(&self, fallback_version: &str, installable: bool) -> Value {
         json!({
             "currentVersion": if self.current.is_empty() { fallback_version } else { &self.current },
             "update": self.pending.as_ref().map(|version| json!({"version": version})),
-            "installable": self.installable(fallback_installable),
+            "installable": installable,
             "restarting": self.restarting,
             "error": self.error,
         })
@@ -123,10 +116,11 @@ pub(crate) fn apply_up_to_date(state: &mut HostUpdateState) {
 }
 
 /// Atomically takes the restart: `true` for the one caller that got it, `false` when a restart is
-/// already under way. Two callers (two phones, or a retried call) cannot both start an install.
+/// already under way or the desktop's own updater is downloading or installing. Two callers (two
+/// phones, a retried call, or a phone and the desktop) cannot both start an install.
 pub(crate) fn claim_restart() -> bool {
     update(|state| {
-        if state.restarting {
+        if state.restarting || state.desktop_busy {
             return false;
         }
         state.published = true;
@@ -136,16 +130,16 @@ pub(crate) fn claim_restart() -> bool {
     })
 }
 
-/// The wire shape a phone reads, seeding this build's version and installability when nothing has
-/// been published yet, so a fresh host answers sensibly rather than blank.
+/// The wire shape a phone reads, seeding this build's version when nothing has been published yet,
+/// so a fresh host answers sensibly rather than blank.
 pub(crate) fn status_json(version: &str) -> Value {
     read(|state| state.to_json(version, install_supported_now()))
 }
 
-/// Whether this copy may install over itself, from the shared state or, before anything published,
-/// from how it was installed.
+/// Whether this copy may install over itself: decided here from how it was installed, never from
+/// what a page published.
 pub(crate) fn installable_now() -> bool {
-    read(|state| state.installable(install_supported_now()))
+    install_supported_now()
 }
 
 /// Whether the updater may install over this copy. On Linux it replaces `$APPIMAGE`, or
@@ -166,18 +160,26 @@ fn install_supported(linux: bool, appimage: bool) -> bool {
 
 /// What the webview's updater knows, from `src/app-updates.ts`: called after every state change so
 /// a phone's `host.updateStatus` shows a check the desktop already made. `current` is empty until
-/// the page has read its own version; the status then answers this build's.
+/// the page has read its own version; the status then answers this build's. `phase` is the
+/// updater's state kind: `downloading` and `installing` hold off a phone's install. Whether this
+/// copy can install is never taken from the page (an `installable` argument is ignored), and the
+/// command is desktop-only: a browser tab cannot reach it (`web_server::web_blocked_command`).
 #[tauri::command]
-pub fn app_update_publish(current: String, pending: Option<String>, installable: bool, error: Option<String>) {
+pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
         state.published = true;
         if !current.trim().is_empty() {
             state.current = bounded(current.trim(), MAX_VERSION);
         }
         state.pending = pending.filter(|version| !version.trim().is_empty()).map(|version| bounded(version.trim(), MAX_VERSION));
-        state.installable = installable;
+        state.desktop_busy = desktop_busy(phase.as_deref());
         state.error = error.filter(|message| !message.trim().is_empty()).map(|message| bounded(message.trim(), MAX_ERROR));
     });
+}
+
+/// Whether the page's updater phase owns the install: a download or an install in progress.
+fn desktop_busy(phase: Option<&str>) -> bool {
+    matches!(phase, Some("downloading" | "installing"))
 }
 
 /// One updater check at a time. A caller that arrives while another check runs waits for it and
@@ -236,15 +238,15 @@ mod tests {
         let status = state.to_json("0.3.161", false);
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], Value::Null);
-        assert_eq!(status["installable"], false, "the fallback, not the state's default");
+        assert_eq!(status["installable"], false, "how this copy was installed, as Rust decided");
         assert_eq!(status["restarting"], false);
         assert_eq!(status["error"], Value::Null);
     }
 
     #[test]
     fn a_pending_update_is_a_version_object_and_other_fields_survive() {
-        let state = HostUpdateState { current: "0.3.161".into(), pending: Some("0.3.162".into()), installable: true, restarting: true, error: None, published: true };
-        let status = state.to_json("9.9.9", false);
+        let state = HostUpdateState { current: "0.3.161".into(), pending: Some("0.3.162".into()), restarting: true, desktop_busy: false, error: None, published: true };
+        let status = state.to_json("9.9.9", true);
         assert_eq!(status["currentVersion"], "0.3.161", "the published version, not the fallback");
         assert_eq!(status["update"], json!({"version": "0.3.162"}));
         assert_eq!(status["installable"], true);
@@ -254,7 +256,7 @@ mod tests {
 
     #[test]
     fn an_error_status_carries_the_sentence_and_no_update() {
-        let state = HostUpdateState { current: "0.3.161".into(), pending: None, installable: true, restarting: false, error: Some("Couldn’t check: offline.".into()), published: true };
+        let state = HostUpdateState { current: "0.3.161".into(), pending: None, restarting: false, desktop_busy: false, error: Some("Couldn’t check: offline.".into()), published: true };
         let status = state.to_json("0.3.161", true);
         assert_eq!(status["update"], Value::Null);
         assert_eq!(status["error"], "Couldn’t check: offline.");
@@ -263,7 +265,7 @@ mod tests {
     #[test]
     fn a_failed_check_records_the_error_and_leaves_no_pending_update() {
         // A pending version from an earlier check must not survive a failure: it may be gone.
-        let mut state = HostUpdateState { pending: Some("0.3.162".into()), installable: true, ..Default::default() };
+        let mut state = HostUpdateState { pending: Some("0.3.162".into()), ..Default::default() };
         apply_check(&mut state, "0.3.161", Err("Couldn’t check for updates: offline.".into()));
         assert_eq!(state.pending, None);
         assert_eq!(state.error.as_deref(), Some("Couldn’t check for updates: offline."));
@@ -283,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_failed_install_stops_the_restart_and_records_why() {
-        let mut state = HostUpdateState { restarting: true, installable: true, ..Default::default() };
+        let mut state = HostUpdateState { restarting: true, ..Default::default() };
         apply_failure(&mut state, "Couldn’t install PandaCode: disk full.");
         assert!(!state.restarting);
         assert_eq!(state.error.as_deref(), Some("Couldn’t install PandaCode: disk full."));
@@ -335,23 +337,54 @@ mod tests {
         let _tests = test_lock();
         // A page that has not read its version yet publishes an empty `current` first: the status
         // answers this build's version rather than going blank.
-        app_update_publish(String::new(), None, true, None);
+        app_update_publish(String::new(), None, None, None);
         assert_eq!(status_json("9.9.9")["currentVersion"], "9.9.9");
 
-        app_update_publish("0.3.161".into(), Some("0.3.162".into()), true, None);
+        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some("available".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], json!({"version": "0.3.162"}));
-        assert_eq!(status["installable"], true);
+        assert_eq!(status["installable"], install_supported_now());
         assert_eq!(status["error"], Value::Null);
-        assert!(installable_now());
+        assert_eq!(installable_now(), install_supported_now());
 
         // A later publish with a found version cleared and an error records both, and keeps the
         // version it already knew instead of blanking it.
-        app_update_publish(String::new(), None, true, Some("Couldn’t check: offline.".into()));
+        app_update_publish(String::new(), None, Some("Couldn’t check: offline.".into()), Some("error".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], Value::Null);
         assert_eq!(status["error"], "Couldn’t check: offline.");
+    }
+
+    /// A page cannot tell Rust this copy can install (#469): whatever it sends, the status and the
+    /// restart plan read `install_supported` alone.
+    #[test]
+    fn a_publisher_cannot_spoof_installability() {
+        let _tests = test_lock();
+        // The command takes no `installable` argument: a page's extra key binds to nothing.
+        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, None);
+        assert_eq!(status_json("9.9.9")["installable"], install_supported_now());
+        assert_eq!(installable_now(), install_supported_now());
+        assert_eq!(HostUpdateState::default().to_json("1", false)["installable"], false);
+        assert_eq!(HostUpdateState { published: true, ..Default::default() }.to_json("1", true)["installable"], true);
+    }
+
+    /// While the desktop's updater downloads or installs, a phone cannot claim a second install;
+    /// once the page reports it settled (ready, failed or current), it can again.
+    #[test]
+    fn the_desktops_own_download_or_install_holds_off_a_phone_restart() {
+        let _tests = test_lock();
+        for phase in ["downloading", "installing"] {
+            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
+            assert!(read(|state| state.desktop_busy), "{phase}");
+            assert!(!claim_restart(), "{phase}: the desktop owns the install");
+            assert!(!read(|state| state.restarting), "{phase}");
+        }
+        for phase in [None, Some("ready"), Some("error"), Some("available"), Some("current")] {
+            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
+            assert!(!read(|state| state.desktop_busy), "{phase:?}");
+        }
+        assert!(claim_restart());
     }
 }

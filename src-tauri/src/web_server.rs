@@ -2126,6 +2126,9 @@ fn web_blocked_command(command: &str) -> bool {
         "tray_quit",
         // Restarting the host requires the desktop quit confirmation.
         "restart_app",
+        // The desktop updater's report of what it knows, which a paired phone reads: only this
+        // Mac's window may write it (a tab could otherwise fake a pending update or its phase).
+        "app_update_publish",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -2217,7 +2220,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "model_routing_configure", "model_routing_prepare", "model_routing_route", "model_routing_tiers",
     "model_routing_set_tiers", "model_routing_tier_models", "model_health_list", "model_health_clear",
     "crash_recovery_take", "crash_recovery_shown", "crash_restart_enabled", "set_crash_restart_enabled",
-    "sessions_missing", "app_update_install_supported", "app_update_publish", "check_agent_updates", "update_agent",
+    "sessions_missing", "app_update_install_supported", "check_agent_updates", "update_agent",
     "list_moodboards", "create_moodboard", "read_moodboard", "rename_moodboard", "delete_moodboard",
     "add_moodboard_image", "import_moodboard_images", "update_moodboard_image", "remove_moodboard_image",
     "moodboard_image", "remote_status", "remote_sign_in_start", "remote_sign_in_finish",
@@ -2365,6 +2368,15 @@ pub(crate) fn web_args(command: &str, args: Value) -> Value {
     }
 }
 
+const HOST_FILE_ICON_ERROR: &str = "Upload the image from this browser. Only PandaCode on the host can read a file by its path.";
+
+/// A tab's `set_project_icon` with an image `path`: the handler would read that file from the host's
+/// disk, which only this Mac's own file dialog may name. A tab uploads the bytes (`data`) instead;
+/// emoji, color and reset still go through.
+fn picks_host_file(command: &str, args: &Value) -> bool {
+    command == "set_project_icon" && args.get("icon").and_then(|icon| icon.get("path")).is_some_and(|path| !path.is_null())
+}
+
 /// A tab is unattended like a paired device, so its approvals and answers get Connect's
 /// refusals (`remote/host.rs`): no approving in or of a computer run, no answer text into one.
 /// Declining or cancelling still goes through. A fast path only: the handlers check again under
@@ -2461,6 +2473,9 @@ async fn invoke(request: &Request, peer: IpAddr, shared: &Shared) -> Response {
     }
     if call.command == "web_server_configure" && args.get("allowedHosts").is_some_and(|hosts| !hosts.is_null()) {
         return Response::error(403, "The trusted host names can only be changed on the host machine.");
+    }
+    if picks_host_file(&call.command, &args) {
+        return Response::error(403, HOST_FILE_ICON_ERROR);
     }
     // These replies carry a new token: the token check and the change must be one step,
     // and the reply goes straight to the caller that made it.
@@ -5118,6 +5133,44 @@ mod tests {
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &call(args.clone())).await;
             assert_eq!(reply.status, 200, "{args}");
         }
+        h.server.stop().await;
+    }
+
+    /// A tab never names a host file for a project icon (#705): it uploads the image instead, and
+    /// emoji, color and reset go through. Nor may it publish the desktop updater's state (#469).
+    #[tokio::test]
+    async fn a_tab_cannot_read_a_host_file_as_a_project_icon_or_publish_update_state() {
+        let h = harness().await;
+        let call = |command: &str, args: Value| serde_json::json!({ "command": command, "args": args }).to_string();
+        let (addr, token) = (h.addr, h.token.clone());
+        let send = |body: String| {
+            let token = token.clone();
+            async move { request(addr, "POST", "/api/invoke", &[host(addr), bearer(&token)], &body).await }
+        };
+        for icon in [
+            serde_json::json!({ "kind": "image", "path": "/Users/someone/.ssh/id_ed25519" }),
+            serde_json::json!({ "kind": "image", "path": "", "data": "data:image/png;base64,AAAA" }),
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_eq!(reply.status, 403, "{icon}");
+            assert_eq!(reply.text(), serde_json::json!({ "error": HOST_FILE_ICON_ERROR }).to_string());
+        }
+        for icon in [
+            serde_json::json!({ "kind": "image", "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "image", "path": null, "data": "data:image/png;base64,AAAA" }),
+            serde_json::json!({ "kind": "emoji", "value": "🐼" }),
+            serde_json::json!({ "kind": "color", "value": "#30a46c" }),
+            Value::Null,
+        ] {
+            let reply = send(call("set_project_icon", serde_json::json!({ "projectId": "p", "icon": icon }))).await;
+            assert_ne!(reply.status, 403, "{icon}");
+        }
+        // Only the five allowed calls reached the handler.
+        assert_eq!(lock(&h.fake.invoked).iter().filter(|command| *command == "set_project_icon").count(), 5);
+        let reply = send(call("app_update_publish", serde_json::json!({ "current": "0.3.161", "pending": "9.9.9", "installable": true }))).await;
+        assert_eq!(reply.status, 403);
+        assert!(web_blocked_command("app_update_publish") && !web_allowed_command("app_update_publish"));
+        assert!(!lock(&h.fake.invoked).iter().any(|command| command == "app_update_publish"));
         h.server.stop().await;
     }
 

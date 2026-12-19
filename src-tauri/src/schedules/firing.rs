@@ -346,16 +346,21 @@ async fn deliver_message<F: Future<Output = Result<()>>>(
     // queued message cannot be switched (the detail says so).
     let mut agent: Option<String> = None;
     if let (AgentPlan::Switch { provider, model }, false) = (&plan, busy) {
-        match state.store.lock().map_err(|e| e.to_string())?.configure(&schedule.session_id, provider, model, None) {
+        // One guard for the whole switch: the store mutex is not reentrant, so locking it again
+        // while a `match` scrutinee still holds it would deadlock this fire.
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let previous = store.session(&schedule.session_id).ok().map(|session| session.provider);
+        match store.configure(&schedule.session_id, provider, model, None) {
             Ok(_) => {
                 // The old harness's usage limit does not apply to the new one, and a set
-                // limit keeps the queue from draining.
-                state.store.lock().map_err(|e| e.to_string())?.clear_usage_limit(&schedule.session_id)?;
+                // limit keeps the queue from draining. The same harness keeps its own limit.
+                if previous.as_deref() != Some(provider.as_str()) {
+                    store.clear_usage_limit(&schedule.session_id)?;
+                }
                 agent = Some(format!("{provider} · {model}"));
             }
             Err(error) => {
                 let detail = format!("Skipped: could not switch this thread to {provider} · {model}: {error}");
-                let store = state.store.lock().map_err(|e| e.to_string())?;
                 let run = record_run(&store, schedule, now, "skipped", &detail, manual)?;
                 return Ok(Some(run));
             }
@@ -806,6 +811,50 @@ mod tests {
         ).unwrap();
         assert_eq!(failures, 0);
         assert!(get(&store, &schedule.id).unwrap().enabled);
+    }
+
+    /// A pinned-agent fire on an idle thread switches the harness under one store lock (#585): it
+    /// must finish rather than deadlock, and only a real harness change clears the usage limit.
+    #[test]
+    fn a_pinned_agent_switch_on_an_idle_thread_finishes_and_clears_only_a_changed_limit() {
+        for (provider, cleared) in [("claude", true), ("codex", false)] {
+            let (state, project) = crate::concurrent_task_tests::test_state();
+            let now = crate::storage::now();
+            let schedule = {
+                let store = state.store.lock().unwrap();
+                let session = store.create_session(&project, "codex", "default", "ask").unwrap();
+                store.set_limited(&session.id, Some(now + 60_000)).unwrap();
+                create(&store, &ScheduleInput {
+                    session_id: session.id,
+                    prompt: "Check the build".into(),
+                    kind: "interval".into(),
+                    interval_minutes: Some(5),
+                    ..Default::default()
+                }, "user", None, now).unwrap()
+            };
+            let (done, finished) = std::sync::mpsc::channel();
+            let worker = {
+                let (state, schedule) = (state.clone(), schedule.clone());
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    let plan = AgentPlan::Switch { provider: provider.into(), model: "default".into() };
+                    let run = runtime.block_on(deliver_message(&state, &schedule, false, now, false, plan, |_| std::future::ready(Ok(())), || {}));
+                    let _ = done.send(run);
+                })
+            };
+            let run = finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("deliver_message deadlocked switching to {provider}"))
+                .unwrap()
+                .unwrap();
+            worker.join().unwrap();
+            assert_eq!(run.outcome, "started", "{provider}");
+            assert_eq!(run.detail, format!("Started a turn on {provider} · default"));
+            let store = state.store.lock().unwrap();
+            let session = store.session(&schedule.session_id).unwrap();
+            assert_eq!(session.provider, provider);
+            assert_eq!(session.limited_at.is_none(), cleared, "{provider}: the limit is cleared only when the harness changed");
+        }
     }
 
     #[test]

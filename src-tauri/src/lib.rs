@@ -11046,7 +11046,43 @@ async fn start_checked_harness_terminal(
     task_controls::start_harness_terminal_as(app, state, session_id, cols, rows, Origin::from_unattended(unattended(attended))).await
 }
 
+/// A sign-in runs `muse login` with a task's executable, environment and connection: only this
+/// Mac's window may start one, and only for a task that exists and runs on Muse.
+fn check_muse_login(state: &AppState, unattended: bool, session_id: Option<&str>) -> Result<()> {
+    if unattended {
+        return Err("Start Muse sign-in from PandaCode on this Mac.".into());
+    }
+    let session_id = session_id.ok_or("Select a Muse task before signing in.")?;
+    let provider = state.store.lock().map_err(|e| e.to_string())?.session(session_id)?.provider;
+    if provider != "muse" {
+        return Err("Muse sign-in runs only for a Muse task.".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn muse_sign_in_needs_the_window_and_an_existing_muse_task() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let (muse, codex) = {
+        let store = state.store.lock().unwrap();
+        (store.create_session(&project, "muse", "default", "ask").unwrap(), store.create_session(&project, "codex", "default", "ask").unwrap())
+    };
+    assert_eq!(check_muse_login(&state, true, Some(&muse.id)).unwrap_err(), "Start Muse sign-in from PandaCode on this Mac.");
+    assert_eq!(check_muse_login(&state, false, None).unwrap_err(), "Select a Muse task before signing in.");
+    assert!(check_muse_login(&state, false, Some("missing")).is_err());
+    assert_eq!(check_muse_login(&state, false, Some(&codex.id)).unwrap_err(), "Muse sign-in runs only for a Muse task.");
+    assert!(check_muse_login(&state, false, Some(&muse.id)).is_ok());
+    let lib = include_str!("lib.rs");
+    // Split so this test's own source never matches the command it looks for.
+    let start = lib.find(concat!("async fn ", "start_terminal(")).unwrap();
+    let body = &lib[start..start + lib[start..].find("\n}\n").unwrap()];
+    let checked = body.find("check_muse_login(&state, unattended(attended), session_id.as_deref())?").expect("start_terminal checks the sign-in");
+    assert!(checked < body.find("terminal::start_muse_login(").unwrap(), "checked before spawning");
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_terminal(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -11063,6 +11099,9 @@ async fn start_terminal(
     if login_provider.as_deref().is_some_and(|provider| provider != "muse") {
         return Err("Choose a supported login provider.".into());
     }
+    if login_provider.is_some() {
+        check_muse_login(&state, unattended(attended), session_id.as_deref())?;
+    }
     let login_session_id = session_id.clone();
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
@@ -11076,10 +11115,7 @@ async fn start_terminal(
             .map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
         if login_provider.is_some() {
-            // A sign-in runs `muse login` with this task's credentials: only this Mac's window may start one.
-            if unattended(attended) {
-                return Err("Start Muse sign-in from PandaCode on this Mac.".to_string());
-            }
+            // `check_muse_login` refused an unattended caller and any task that is not Muse's.
             terminal::start_muse_login(app.clone(), terms, &root, login_session_id.as_deref(), cols, rows)
         } else {
             // Only the window's own shells send `attended: true`; anything else is unattended.

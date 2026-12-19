@@ -54,6 +54,9 @@ fn public_url(value: &str) -> Result<(String, String)> {
     Ok((url.to_owned(), parsed.host_str().unwrap().trim_end_matches('.').to_ascii_lowercase()))
 }
 
+/// The longest address label kept, in characters: it is shown in the guide and on the phone.
+const MAX_PUBLIC_URL_LABEL: usize = 120;
+
 fn public_url_kind(kind: &str) -> bool {
     matches!(kind, "tailscale" | "cloudflared" | "ngrok" | "custom")
 }
@@ -71,7 +74,7 @@ pub(crate) fn public_urls(config: &Value) -> Vec<PublicUrl> {
             urls.push(PublicUrl {
                 id: entry["id"].as_str().unwrap_or(&host).to_owned(),
                 kind: entry["kind"].as_str().filter(|kind| public_url_kind(kind)).unwrap_or("custom").to_owned(),
-                label: entry["label"].as_str().unwrap_or(&host).to_owned(),
+                label: entry["label"].as_str().unwrap_or(&host).chars().take(MAX_PUBLIC_URL_LABEL).collect(),
                 url,
                 default: entry["default"].as_bool().unwrap_or(false),
             });
@@ -121,7 +124,11 @@ fn validate_public_urls(value: &Value) -> Result<Vec<PublicUrl>> {
         if defaults > 1 {
             return Err("Only one address can be the default.".into());
         }
-        urls.push(PublicUrl { id: id.to_owned(), kind: kind.to_owned(), label: text("label")?.unwrap_or(&host).to_owned(), url, default });
+        let label = text("label")?.unwrap_or(&host);
+        if label.chars().count() > MAX_PUBLIC_URL_LABEL {
+            return Err(format!("Keep each label to at most {MAX_PUBLIC_URL_LABEL} characters."));
+        }
+        urls.push(PublicUrl { id: id.to_owned(), kind: kind.to_owned(), label: label.to_owned(), url, default });
     }
     if defaults == 0 {
         if let Some(first) = urls.first_mut() {

@@ -320,6 +320,10 @@ pub(crate) fn rescue_stranded_queued(
         if !matches!(team.status.as_str(), "ready" | "interrupted") {
             continue;
         }
+        // A mirror's team runs on its host: this computer only shows it.
+        if super::refuse_mirror(&store, &sid).is_err() {
+            continue;
+        }
         let queued: Vec<usize> = team
             .workers
             .iter()
@@ -342,7 +346,18 @@ pub(crate) fn rescue_stranded_queued(
                 worker.result_revision = team.dispatch_revision;
             }
         } else {
+            // The same gates as Resume: no run may start for a team Resume would refuse.
+            match may_rejoin(&store, &team) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    eprintln!("Team watchdog: team {sid}: {error}");
+                    continue;
+                }
+            }
             team.status = "running".into();
+            // The rest note (a pause, a stop or an old refusal) no longer describes a working team.
+            team.error = None;
         }
         if let Err(error) = save(&store, &mut team) {
             eprintln!("Team watchdog: team {sid}: {error}");
@@ -352,6 +367,20 @@ pub(crate) fn rescue_stranded_queued(
         notify(&team);
     }
     Ok(rescued)
+}
+
+/// Whether a resting `ready` team may go back to `running` on its own, by Resume's rules: never
+/// for a PandaOS OS-install chat, a settled (archived or completed) parent task, or a team whose
+/// lead is asking the user about a Council round (the user's answer restarts it).
+fn may_rejoin(store: &Store, team: &TeamSnapshot) -> Result<bool> {
+    if super::refuse_install_team(store, &team.session_id).is_err() {
+        return Ok(false);
+    }
+    let parent = store.session(&team.session_id)?;
+    if parent.archived || parent.task_stage == "completed" {
+        return Ok(false);
+    }
+    Ok(super::council::status(team).is_none_or(|status| status.state != "asking"))
 }
 
 /// Teams saved by older versions can be failed, paused or completed with workers still saved as

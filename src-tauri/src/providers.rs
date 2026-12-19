@@ -5622,6 +5622,10 @@ async fn run_inner_with(
     .await?;
     config = prepared;
     if let Some(mut spare) = spare {
+        attachments::check_model_input(&config, || {
+            spare.connection.as_ref().and_then(|connection| connection.executable.clone()).or_else(|| executable(&config.provider))
+        })
+        .await?;
         let images = attachments::load(&config.provider, &config.images).await?;
         let connection = spare.connection.take();
         return run_launched_process(config, sink, input, ProcessLaunch::Warm(Box::new(spare)), images, host)
@@ -5676,6 +5680,7 @@ async fn run_inner_with(
             format!("{} CLI is not installed or is not on PATH", config.provider)
         })?;
     config.cwd = external_path(&config.cwd);
+    attachments::check_model_input(&config, || Some(path.clone())).await?;
     let image_blocks = attachments::load(&config.provider, &config.images).await?;
     let mut command = crate::disclaim::launching(&config.session_id, || provider_command(&config.provider, &path))?;
     let defer_antigravity_gemini_dir = config.provider == "antigravity" && connection.is_some();

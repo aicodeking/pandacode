@@ -15,7 +15,8 @@ use tokio::sync::Semaphore;
 pub(super) const MODEL: &str = "jev-1.13.0";
 pub(super) const LAYA_MODEL: &str = "laya-system-one";
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
-const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/systemone";
+/// OpenRouter serves decision models at `POST /api/v1/decisions` (its Decisions API).
+const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/decisions";
 const LAYA_PATH: &str = "/v1/systemone";
 /// A local server may load its model on the first request; hosted calls keep the tight deadline.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1078,7 +1079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_posts_systemone_request_with_bearer_key_and_rejects_empty_model() {
+    async fn openrouter_posts_decisions_request_with_bearer_key_and_rejects_empty_model() {
         let _serial = NETWORK_TEST.lock().await;
         let empty_model = Provider::OpenRouter { model: String::new() };
         assert!(
@@ -1103,7 +1104,8 @@ mod tests {
         assert_eq!(parsed["state"], "Synthetic");
         assert_eq!(parsed["questions"]["verified"]["type"], "noul");
         assert!(parsed.get("messages").is_none());
-        assert_eq!(OPENROUTER_ENDPOINT, "https://openrouter.ai/api/v1/systemone");
+        assert_eq!(OPENROUTER_ENDPOINT, "https://openrouter.ai/api/v1/decisions");
+        assert_eq!(openrouter().url(), "https://openrouter.ai/api/v1/decisions");
     }
 
     #[tokio::test]

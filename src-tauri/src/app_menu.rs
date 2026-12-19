@@ -8,11 +8,13 @@
 //! for the next launch and tells the page, which turns the setting off or on.
 //!
 //! For #663 it puts an Open PandaCode item directly above Quit and replaces every predefined
-//! Close Window — File's, which is the canonical Cmd+W slot, and Window's — with a Hide
-//! PandaCode that hides the main window through `tray::close_main`: the native close goes
-//! through `performClose:`, whose route to the window can differ on newer macOS, so the
-//! shortcut hides through the close button's own path instead, and the Open item is an
-//! always-visible way back to a hidden window. Only the first replacement carries CmdOrCtrl+W,
+//! Close Window — File's, which is the canonical Cmd+W slot, and Window's — with our own Close
+//! Window that hides the main window through `tray::close_main` when the main window is the
+//! focused one (another PandaCode window closes instead): the native close goes through
+//! `performClose:`, whose route to the window can differ on newer macOS, so the shortcut hides
+//! through the close button's own path instead, and the Open item is an always-visible way back
+//! to a hidden window. The item keeps the Close Window title, because the app menu's Hide
+//! PandaCode (Cmd+H) already exists (#683). Only the first replacement carries CmdOrCtrl+W,
 //! because macOS shows an accelerator once.
 //! Every other item stays as Tauri makes it.
 //!
@@ -35,7 +37,7 @@ const OPEN_ID: &str = "pandacode-app-open";
 const OPEN_TITLE: &str = "Open PandaCode";
 /// The items replacing every predefined Close Window; the first of them keeps Cmd+W (#663).
 const HIDE_ID: &str = "pandacode-app-hide-window";
-const HIDE_TITLE: &str = "Hide PandaCode";
+const HIDE_TITLE: &str = "Close Window";
 const HIDE_ACCELERATOR: &str = "CmdOrCtrl+W";
 const SOLID_ID: &str = "pandacode-solid-surfaces";
 const SOLID_TITLE: &str = "Solid Surfaces";
@@ -78,7 +80,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     // The default menu carries its predefined Close Window more than once, and File's is the
     // canonical Cmd+W slot: whichever is left keeps going through the native `performClose:`,
     // whose route to the window can differ on newer macOS (#663). Replacing every one of them
-    // with Hide PandaCode routes the shortcut through `tray::close_main`, the close button's
+    // with our Close Window routes the shortcut through `tray::close_main`, the close button's
     // own decision tree, wherever it sits.
     let submenus: Vec<Submenu<Wry>> = menu.items()?.into_iter().filter_map(|item| match item {
         MenuItemKind::Submenu(submenu) => Some(submenu),
@@ -115,7 +117,7 @@ pub(crate) fn install(app: &AppHandle) {
 /// The close replacements a menu needs, in menu order: the submenu's and the item's index to
 /// replace, plus the accelerator the replacement carries. Only the first keeps CmdOrCtrl+W —
 /// File's close is the shortcut's canonical slot, and macOS shows an accelerator once, so the
-/// Window menu's second Hide PandaCode comes without one (#663).
+/// Window menu's second Close Window comes without one (#663).
 fn close_replacements(menus: &[Vec<Option<String>>]) -> Vec<(usize, usize, Option<&'static str>)> {
     let mut accelerator = Some(HIDE_ACCELERATOR);
     menus
@@ -141,14 +143,15 @@ fn texts_of(submenu: &Submenu<Wry>) -> tauri::Result<Vec<Option<String>>> {
 }
 
 /// Quit takes the same exit path as the menu bar item's Quit; Open PandaCode brings the main
-/// window back (`tray::show` rebuilds it if a close left nothing behind) and Hide PandaCode
-/// hides it through `tray::close_main` like the close button does; Solid Surfaces stores the
+/// window back (`tray::show` rebuilds it if a close left nothing behind) and Close Window
+/// hides it through `tray::close_main` like the close button does when it is the focused
+/// window, or closes whichever other PandaCode window has focus; Solid Surfaces stores the
 /// new state for the next launch, then hands it to the page.
 pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         QUIT_ID => app.exit(0),
         OPEN_ID => crate::tray::show(app),
-        HIDE_ID => crate::tray::close_main(app),
+        HIDE_ID => close_focused(app),
         SOLID_ID => {
             let Some(item) = app.try_state::<SolidItem>() else { return };
             let enabled = match item.0.is_checked() {
@@ -166,6 +169,39 @@ pub(crate) fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             }
         }
         _ => {}
+    }
+}
+
+/// What Close Window acts on: the main window only when it has focus (#683), else the focused
+/// other window, else nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseTarget<'a> {
+    Main,
+    Other(&'a str),
+    Nothing,
+}
+
+fn close_target<'a>(focused: impl IntoIterator<Item = (&'a str, bool)>) -> CloseTarget<'a> {
+    match focused.into_iter().find(|(_, focused)| *focused) {
+        Some(("main", _)) => CloseTarget::Main,
+        Some((label, _)) => CloseTarget::Other(label),
+        None => CloseTarget::Nothing,
+    }
+}
+
+fn close_focused(app: &AppHandle) {
+    let windows = app.webview_windows();
+    let focused = windows.iter().map(|(label, window)| (label.as_str(), window.is_focused().unwrap_or(false)));
+    match close_target(focused) {
+        CloseTarget::Main => crate::tray::close_main(app),
+        CloseTarget::Other(label) => {
+            if let Some(window) = windows.get(label) {
+                if let Err(error) = window.close() {
+                    eprintln!("Could not close the {label} window: {error}");
+                }
+            }
+        }
+        CloseTarget::Nothing => {}
     }
 }
 
@@ -208,8 +244,8 @@ fn solid_item_index(texts: &[Option<String>]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        close_item, close_replacements, quit_item, solid_item_index, SolidSurfaces, HIDE_ACCELERATOR,
-        OPEN_TITLE, SOLID_EVENT,
+        close_item, close_replacements, close_target, quit_item, solid_item_index, CloseTarget, SolidSurfaces,
+        HIDE_ACCELERATOR, HIDE_TITLE, OPEN_TITLE, SOLID_EVENT,
     };
 
     fn texts(items: &[Option<&str>]) -> Vec<Option<String>> {
@@ -273,7 +309,7 @@ mod tests {
         assert_eq!(
             replacements,
             vec![(1, 0, Some(HIDE_ACCELERATOR)), (3, 3, None)],
-            "File's close takes the shortcut, Window's second Hide PandaCode does not"
+            "File's close takes the shortcut, Window's second Close Window does not"
         );
         assert_eq!(replacements.len(), 2, "submenus without a close item get no replacement");
     }
@@ -302,5 +338,19 @@ mod tests {
             serde_json::to_value(SolidSurfaces { enabled: false }).unwrap(),
             serde_json::json!({"enabled": false})
         );
+    }
+
+    #[test]
+    fn close_window_keeps_its_title_and_never_duplicates_hide() {
+        assert_eq!(HIDE_TITLE, "Close Window");
+        assert_eq!(HIDE_ACCELERATOR, "CmdOrCtrl+W");
+    }
+
+    #[test]
+    fn close_window_hides_the_main_window_only_when_it_has_focus() {
+        assert_eq!(close_target([("main", true), ("local-monitor", false)]), CloseTarget::Main);
+        assert_eq!(close_target([("main", false), ("local-monitor", true)]), CloseTarget::Other("local-monitor"));
+        assert_eq!(close_target([("main", false), ("local-monitor", false)]), CloseTarget::Nothing);
+        assert_eq!(close_target(std::iter::empty()), CloseTarget::Nothing);
     }
 }

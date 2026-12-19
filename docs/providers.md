@@ -13,6 +13,12 @@ actual path and version. The `default` model delegates model selection to the CL
 Pi's managed Windows installation is supported without a separate global npm
 installation, including launchers that leave the `node` command unquoted.
 
+A one-click update of Pi's managed install runs `pi update --self`, which installs
+the latest version pi.dev serves at that moment. The version the update check
+showed ([agent-updates.md](agent-updates.md)) is not pinned, so the installed
+version can be newer than the one offered. Hermes Agent (`hermes update --yes`) and
+the Antigravity CLI (`agy update`) update the same way.
+
 To use a local Unsloth model, start Unsloth and load the model. In Pi's
 `~/.pi/agent/models.json` (or `models.json` in the Pi connection's config folder),
 add a provider with `api` set to `openai-completions`, `baseUrl` set to the
@@ -875,7 +881,9 @@ opens new sessions in Auto, so running it in agy's own default mode would
 approve more than the task allows. The task reports that and what to do: run
 `agy update` in a terminal outside PandaCode (or use its official installer), or
 select the agy CLI instead of the standalone ACP server, which is older and
-advertises no mode. On the other ACP harnesses, when the server advertises no Plan counterpart, a Plan task
+advertises no mode. A one-click update in Settings also runs `agy update`, which
+installs the latest version Google serves rather than the release the update check
+showed ([agent-updates.md](agent-updates.md)). On the other ACP harnesses, when the server advertises no Plan counterpart, a Plan task
 still runs in the server's current mode, with PandaCode prefixing the read-only
 brief, declining state-changing permission requests and naming that mode in the
 status line; Accept edits and Full access fall back the same way with the same
@@ -1381,7 +1389,10 @@ and is not on the session protocol; the Settings usage card says so.
 
 **Images.** Image input is per model (`properties.inputFormat.supportsImage` on
 the catalog entry). GLM-5.3-Flash reports it; GLM-5.3 does not. The composer
-refuses images on a text-only model with a note, and `session/send` carries
+refuses images on a text-only model with a note, and the run checks the same
+catalog flag before reading any image (`providers/attachments.rs::check_model_input`),
+so a phone, remote or scheduled send cannot bypass it; the Default choice, an
+unknown model id or an unreadable catalog refuse images too. `session/send` carries
 accepted captures as `attachments` (`kind: image`, PNG `dataBase64`). Disabled
 catalog entries stay in the picker, greyed out, with their `disabledReason`.
 
@@ -1487,6 +1498,8 @@ drives it with the shared ACP adapter (`providers/hermes.rs`). Official docs: [h
 **Approvals.** Standard (`ask`) requests approval for shell commands and dangerous actions; Accept edits (`auto`) automatically allows file edits while prompting for commands; Plan mode (`plan`) enforces read-only investigation and declines state-changing actions; Full access (`full`) skips approvals (equivalent to Hermes' `--yolo` flag).
 
 **Interactive console.** Click Open terminal to start `hermes` in an interactive terminal session. PandaCode passes `--resume <session>` when continuing a task, and `--yolo` when the task is in Full access mode.
+
+**Updates.** A one-click update runs `hermes update --yes` for the official git install, which installs the latest version Nous Research serves, not pinned to the release the update check showed ([agent-updates.md](agent-updates.md)).
 
 ## Cursor CLI
 

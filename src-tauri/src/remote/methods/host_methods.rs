@@ -39,6 +39,7 @@ const RESTART_DELAY_MS: u64 = 750;
 
 const NOT_INSTALLABLE: &str = "This copy of PandaCode cannot install updates itself. Update it with its package or a new AppImage.";
 const NOTHING: &str = "PandaCode is up to date.";
+const DESKTOP_BUSY: &str = "PandaCode is already updating on this computer. It restarts on its own when the update is installed.";
 
 /// The release-manifest request's ceiling: the plugin sets none of its own, and a phone's call must
 /// not hold a background slot on a stalled connection for ever.
@@ -119,6 +120,8 @@ impl Run for CheckUpdate {
 enum Plan {
     /// An install-and-restart is already under way.
     AlreadyRestarting,
+    /// The desktop's own updater is downloading or installing: a second install would race it.
+    DesktopBusy,
     /// Nothing to install: up to date (or the last check failed; its error says which).
     Nothing,
     /// This copy cannot install over itself (a Linux run outside an AppImage).
@@ -127,9 +130,11 @@ enum Plan {
     Install(String),
 }
 
-fn restart_plan(restarting: bool, installable: bool, pending: Option<String>) -> Plan {
+fn restart_plan(restarting: bool, desktop_busy: bool, installable: bool, pending: Option<String>) -> Plan {
     if restarting {
         Plan::AlreadyRestarting
+    } else if desktop_busy {
+        Plan::DesktopBusy
     } else if let Some(version) = pending {
         if installable {
             Plan::Install(version)
@@ -163,11 +168,12 @@ async fn install(app: &tauri::AppHandle) -> std::result::Result<(), String> {
 }
 
 /// Starts the install-and-restart if one is not already under way: claims the restart atomically, so
-/// two phones (or a retried call) cannot both start one; tells the page and the viewers; then
-/// installs and restarts in the background so the caller's reply is never held behind the download.
-fn begin_restart(app: &tauri::AppHandle, version: &str) {
+/// two phones (or a retried call, or the desktop's own updater) cannot both start one; tells the page
+/// and the viewers; then installs and restarts in the background so the caller's reply is never held
+/// behind the download. `false` when the claim was refused.
+fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
     if !app_updates::claim_restart() {
-        return;
+        return false;
     }
     let _ = app.emit(RESTARTING_EVENT, json!({"version": version}));
     tell_viewers(app, version);
@@ -185,6 +191,7 @@ fn begin_restart(app: &tauri::AppHandle, version: &str) {
             Err(error) => app_updates::update(|state| app_updates::apply_failure(state, &error)),
         }
     });
+    true
 }
 
 #[derive(Debug)]
@@ -195,7 +202,10 @@ impl Run for UpdateAndRestart {
         Box::pin(async move {
             allow_write(ctx.full_access)?;
             let version = ctx.app.package_info().version.to_string();
-            let decide = || restart_plan(app_updates::read(|state| state.restarting), app_updates::installable_now(), app_updates::read(|state| state.pending.clone()));
+            let decide = || {
+                let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting, state.desktop_busy, state.pending.clone()));
+                restart_plan(restarting, desktop_busy, app_updates::installable_now(), pending)
+            };
             let mut decided = decide();
             if decided == Plan::Nothing {
                 // A phone asked to update without checking first: refresh, then decide again. A
@@ -207,10 +217,15 @@ impl Run for UpdateAndRestart {
                 // `begin_restart` claims the restart atomically, so when two callers both reach
                 // here only one installs; the other answers the same without a second download.
                 Plan::Install(found) => {
-                    begin_restart(ctx.app, &found);
+                    // A refused claim lost to another phone (a restart is coming) or to the desktop's
+                    // own updater, which started between the plan and the claim.
+                    if !begin_restart(ctx.app, &found) && app_updates::read(|state| state.desktop_busy && !state.restarting) {
+                        return Err(DESKTOP_BUSY.into());
+                    }
                     Ok(json!({"restarting": true}))
                 }
                 Plan::AlreadyRestarting => Ok(json!({"restarting": true})),
+                Plan::DesktopBusy => Err(DESKTOP_BUSY.into()),
                 Plan::NotInstallable => Err(NOT_INSTALLABLE.into()),
                 Plan::Nothing => Err(app_updates::read(|state| state.error.clone()).map_or_else(|| NOTHING.to_owned(), |error| format!("Couldn’t check for updates: {error}"))),
             }
@@ -269,15 +284,18 @@ mod tests {
 
     #[test]
     fn a_restart_needs_a_pending_installable_update() {
-        assert_eq!(restart_plan(false, true, Some("0.3.162".into())), Plan::Install("0.3.162".into()));
+        assert_eq!(restart_plan(false, false, true, Some("0.3.162".into())), Plan::Install("0.3.162".into()));
         // Nothing pending: no restart, whatever the copy can do.
-        assert_eq!(restart_plan(false, true, None), Plan::Nothing);
-        assert_eq!(restart_plan(false, false, None), Plan::Nothing);
+        assert_eq!(restart_plan(false, false, true, None), Plan::Nothing);
+        assert_eq!(restart_plan(false, false, false, None), Plan::Nothing);
         // A pending update on a copy that only reports updates is never installed over itself.
-        assert_eq!(restart_plan(false, false, Some("0.3.162".into())), Plan::NotInstallable);
+        assert_eq!(restart_plan(false, false, false, Some("0.3.162".into())), Plan::NotInstallable);
         // A restart already under way answers the same, so a retried call does not start another.
-        assert_eq!(restart_plan(true, true, None), Plan::AlreadyRestarting);
-        assert_eq!(restart_plan(true, true, Some("0.3.162".into())), Plan::AlreadyRestarting);
+        assert_eq!(restart_plan(true, false, true, None), Plan::AlreadyRestarting);
+        assert_eq!(restart_plan(true, true, true, Some("0.3.162".into())), Plan::AlreadyRestarting);
+        // The desktop's own updater downloading or installing: a phone never starts a second install.
+        assert_eq!(restart_plan(false, true, true, Some("0.3.162".into())), Plan::DesktopBusy);
+        assert_eq!(restart_plan(false, true, true, None), Plan::DesktopBusy);
     }
 
     /// The update state is process-global and `test_lock` serialises the tests that touch it. Its

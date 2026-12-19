@@ -482,10 +482,10 @@ fn is_valid_bare_host_tool_name(name: &str) -> bool {
 
 /// Extracts the bare PandaCode host tool name from an ACP or non-ACP permission label
 /// (`mcp__<server>__<tool>` or `<server>__<tool>`, plus OpenCode/Kilo's single-underscore
-/// `<server>_<tool>`, optionally followed by `: <args>`), bound strictly to the active
-/// run's `server_name`. Never matches arbitrary third-party server prefixes, bare
-/// unprefixed titles, or a hardcoded `pandacode_architect` prefix when `server_name` is
-/// an ephemeral per-run name.
+/// `<server>_<tool>` and Antigravity's `mcp_<server>_<tool>` declaration name, optionally
+/// followed by `: <args>`), bound strictly to the active run's `server_name`. Never
+/// matches arbitrary third-party server prefixes, bare unprefixed titles, or a hardcoded
+/// `pandacode_architect` prefix when `server_name` is an ephemeral per-run name.
 pub(super) fn acp_host_tool_for<'a>(
     provider: &str,
     server_name: &str,
@@ -508,6 +508,17 @@ pub(super) fn acp_host_tool_for<'a>(
                 .then(|| {
                     label
                         .strip_prefix(server_name)
+                        .and_then(|s| s.strip_prefix('_'))
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            // agy declares each MCP tool to its model as `mcp_<server>_<tool>`.
+            (provider == "antigravity")
+                .then(|| {
+                    label
+                        .strip_prefix("mcp_")
+                        .and_then(|s| s.strip_prefix(server_name))
                         .and_then(|s| s.strip_prefix('_'))
                 })
                 .flatten()
@@ -1478,16 +1489,28 @@ impl Protocol {
         if !kind_safe {
             return None;
         }
+        let cached = || {
+            self.tools
+                .get(tool_call_id)
+                .or_else(|| self.tools.get(&limited(tool_call_id, 256)))
+                .map(|tool| tool.name.as_str())
+        };
         let label = tool_call["title"]
             .as_str()
             .filter(|title| !title.is_empty())
-            .or_else(|| {
-                self.tools
-                    .get(tool_call_id)
-                    .map(|tool| tool.name.as_str())
-            })
+            .or_else(cached)
             .unwrap_or_default();
-        self.verified_host_tool_name(label)
+        // agy titles its permission requests for display (`MCP Tool <tool>`), which never
+        // verifies on its own. The harness's own `tool_call` frame for the same id names
+        // the declared `mcp_<server>_<tool>`, which must still verify against this run's
+        // server and registered tools; the kind and location gates above already held.
+        self.verified_host_tool_name(label).or_else(|| {
+            (self.config.provider == "antigravity")
+                .then(cached)
+                .flatten()
+                .filter(|name| *name != label)
+                .and_then(|name| self.verified_host_tool_name(name))
+        })
     }
 
     fn acp_plan_read_allowed(&self, kind: &str, tool: &Value) -> bool {
@@ -6909,5 +6932,125 @@ mod tests {
                 "subsequent update for non-MCP execute tool ({title}) must stay visible"
             );
         }
+    }
+
+    #[test]
+    fn acp_host_tool_for_reads_antigravity_declarations_only_for_the_active_server() {
+        let server = "pandacode_0123456789ab";
+        let declared = format!("mcp_{server}_pandacode_checkpoint_worker");
+        assert_eq!(acp_host_tool_for("antigravity", server, &declared), Some("pandacode_checkpoint_worker"));
+        assert_eq!(
+            acp_host_tool_for("antigravity", server, &format!("{declared}: {{\"key\":\"k\"}}")),
+            Some("pandacode_checkpoint_worker")
+        );
+        for rejected in [
+            "MCP Tool pandacode_checkpoint_worker".to_owned(),
+            "pandacode_checkpoint_worker".to_owned(),
+            "mcp_pandacode_architect_pandacode_checkpoint_worker".to_owned(),
+            "mcp_pandacode_fedcba987654_pandacode_checkpoint_worker".to_owned(),
+            format!("mcp_{server}__pandacode_checkpoint_worker"),
+            format!("mcp_{server}pandacode_checkpoint_worker"),
+            format!("mcp_{server}_Pandacode_Checkpoint"),
+            format!("mcp_{server}_"),
+        ] {
+            assert_eq!(acp_host_tool_for("antigravity", server, &rejected), None, "{rejected}");
+        }
+        // The single-underscore declaration form belongs to agy alone.
+        for provider in ["opencode", "kilo", "grok", "hermes", "deepseek", "cursor"] {
+            assert_eq!(acp_host_tool_for(provider, server, &declared), None, "{provider}");
+        }
+        assert_eq!(acp_host_tool_for("antigravity", "", "mcp__pandacode_checkpoint_worker"), None);
+    }
+
+    /// #729: a read-only (Plan mode) Antigravity worker may save its checkpoint, while
+    /// unverified titles, other servers, shell/edit kinds, locations and unsafe tools stay
+    /// declined or wait for the user.
+    #[test]
+    fn antigravity_plan_mode_passes_verified_team_tools_and_keeps_every_block() {
+        let server = "pandacode_0123456789ab";
+        let mut cfg = config("antigravity");
+        cfg.mode = "plan".into();
+        let mut p = Protocol::new(cfg);
+        p.remote_id = "ag-plan".into();
+        p.phase = 1;
+        p.mcp_server = Some(json!({"type":"http","name":server}));
+        p.mcp_tool_names.insert("pandacode_checkpoint_worker".into());
+        p.mcp_tool_names.insert("pandacode_vm_exec".into());
+        let perm = |id: &str, title: &str, kind: Option<&str>| {
+            let mut tool = json!({"toolCallId": id, "title": title});
+            if let Some(kind) = kind {
+                tool["kind"] = json!(kind);
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "ag-plan",
+                    "toolCall": tool,
+                    "options": [
+                        {"optionId": "allow", "kind": "allow_once"},
+                        {"optionId": "deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+        let started = |id: &str, title: &str, kind: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ag-plan",
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": id, "title": title, "kind": kind, "status": "pending"}
+                }
+            })
+        };
+        let allowed = |step: &Step| {
+            step.write.iter().any(|frame| frame["result"]["outcome"]["optionId"] == "allow")
+        };
+        let checkpoint = format!("mcp_{server}_pandacode_checkpoint_worker");
+
+        // The declared name verifies directly, with or without an `other` kind.
+        for kind in [None, Some(""), Some("other")] {
+            assert!(allowed(&p.receive(perm("tc-direct", &checkpoint, kind)).unwrap()), "{kind:?}");
+        }
+        // A bare display title never grants on its own.
+        assert!(!allowed(&p.receive(perm("tc-bare", "MCP Tool pandacode_checkpoint_worker", Some("other"))).unwrap()));
+        // agy's display title is joined to its own `tool_call` frame naming the declared tool.
+        p.receive(started("tc-joined", &checkpoint, "other")).unwrap();
+        assert!(allowed(&p.receive(perm("tc-joined", "MCP Tool pandacode_checkpoint_worker", Some("other"))).unwrap()));
+        // ...but only when that frame names this run's server.
+        for (id, title) in [
+            ("tc-other-server", "mcp_pandacode_fedcba987654_pandacode_checkpoint_worker".to_owned()),
+            ("tc-fixed-server", "mcp_pandacode_architect_pandacode_checkpoint_worker".to_owned()),
+            ("tc-bare-frame", "MCP Tool pandacode_checkpoint_worker".to_owned()),
+        ] {
+            p.receive(started(id, &title, "other")).unwrap();
+            assert!(!allowed(&p.receive(perm(id, "MCP Tool pandacode_checkpoint_worker", Some("other"))).unwrap()), "{title}");
+            assert!(!allowed(&p.receive(perm(&format!("{id}-direct"), &title, Some("other"))).unwrap()), "{title}");
+        }
+        // A shell or edit frame keeps its block even when a later request omits the kind.
+        p.receive(started("tc-exec", &checkpoint, "execute")).unwrap();
+        assert!(!allowed(&p.receive(perm("tc-exec", "MCP Tool pandacode_checkpoint_worker", None)).unwrap()));
+        assert!(!allowed(&p.receive(perm("tc-exec", &checkpoint, None)).unwrap()));
+        for kind in ["execute", "edit", "delete", "move", "fetch"] {
+            assert!(!allowed(&p.receive(perm("tc-kind", &checkpoint, Some(kind))).unwrap()), "kind={kind}");
+        }
+        // File locations block it.
+        let mut located = perm("tc-located", &checkpoint, Some("other"));
+        located["params"]["toolCall"]["locations"] = json!([{"path": "src/main.rs"}]);
+        assert!(!allowed(&p.receive(located).unwrap()));
+        // A registered tool that is not Plan-safe stays declined, joined or direct.
+        let vm = format!("mcp_{server}_pandacode_vm_exec");
+        assert!(!allowed(&p.receive(perm("tc-vm", &vm, Some("other"))).unwrap()));
+        p.receive(started("tc-vm-joined", &vm, "other")).unwrap();
+        assert!(!allowed(&p.receive(perm("tc-vm-joined", "MCP Tool pandacode_vm_exec", Some("other"))).unwrap()));
+        // An unregistered tool under the right server is not verified either.
+        let unregistered = format!("mcp_{server}_pandacode_list_tasks");
+        assert!(!allowed(&p.receive(perm("tc-unregistered", &unregistered, Some("other"))).unwrap()));
+        // Without the attached server nothing verifies.
+        p.mcp_server = None;
+        assert!(!allowed(&p.receive(perm("tc-joined", "MCP Tool pandacode_checkpoint_worker", Some("other"))).unwrap()));
+        assert!(!allowed(&p.receive(perm("tc-direct", &checkpoint, Some("other"))).unwrap()));
     }
 }

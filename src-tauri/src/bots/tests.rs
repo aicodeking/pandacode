@@ -844,6 +844,11 @@ fn more_than_one_external_address_can_be_saved_with_one_default() {
     for invalid in [json!({}), json!([null]), json!([{"url": "https://one.example", "kind": "other"}]), json!([{"url": "https://one.example", "default": "true"}]), json!([{"url": "https://one.example", "id": "x".repeat(65)}]), json!([{"url": "https://one.example", "id": "same"}, {"url": "https://two.example", "id": "same"}]), json!(vec![json!({"url": "https://one.example"}); 11])] {
         assert!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": invalid})).is_err());
     }
+    let longest = "L".repeat(120);
+    let saved = channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example", "label": longest}]})).unwrap();
+    assert_eq!(channels::public_urls(&saved.config)[0].label, longest);
+    assert_eq!(channels::configure(&f.store, &channel.id, &json!({"publicUrls": [{"url": "https://one.example", "label": "L".repeat(121)}]})).unwrap_err(), "Keep each label to at most 120 characters.");
+    assert_eq!(channels::public_urls(&json!({"publicUrls": [{"url": "https://one.example", "label": "é".repeat(500)}]}))[0].label.chars().count(), 120, "a stored label is read back capped");
     let malformed = json!({"publicUrls": [null, {"url": "http://bad.example"}, {"url": "https://one.example"}, {"url": "https://one.example/"}, {"url": "https://two.example", "default": true}]});
     assert_eq!(channels::public_urls(&malformed).len(), 2);
     assert_eq!(channels::default_public_url(&malformed).unwrap().id, "two.example");
