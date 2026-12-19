@@ -135,7 +135,26 @@ pub(super) fn version(path: &Path, provider: &str) -> Result<Version> {
     .ok_or("The agent did not report a recognized version.".into())
 }
 
+fn real_home(home: &Path) -> PathBuf {
+    home.canonicalize()
+        .map(|path| crate::providers::external_path(&path))
+        .unwrap_or_else(|_| home.to_path_buf())
+}
+
 fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) -> bool {
+    let real = real_home(home);
+    [home, real.as_path()].iter().any(|launcher_home| {
+        native_layout_owned(provider, selected, canonical, launcher_home, &real)
+    })
+}
+
+fn native_layout_owned(
+    provider: &str,
+    selected: &Path,
+    canonical: &Path,
+    home: &Path,
+    real: &Path,
+) -> bool {
     let bin = if cfg!(windows) {
         format!("{provider}.exe")
     } else {
@@ -144,7 +163,7 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
     match provider {
         "claude" => {
             selected == home.join(".local/bin").join(&bin)
-                && canonical.starts_with(home.join(".local/share/claude/versions"))
+                && canonical.starts_with(real.join(".local/share/claude/versions"))
         }
         "grok" => {
             [
@@ -152,8 +171,8 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
                 home.join(".local/bin").join(&bin),
             ]
             .contains(&selected.to_path_buf())
-                && (canonical.starts_with(home.join(".grok/downloads"))
-                    || canonical == home.join(".grok/bin").join(&bin))
+                && (canonical.starts_with(real.join(".grok/downloads"))
+                    || canonical == real.join(".grok/bin").join(&bin))
         }
         "kimi" => {
             [
@@ -161,16 +180,19 @@ fn native_owned(provider: &str, selected: &Path, canonical: &Path, home: &Path) 
                 home.join(".local/bin").join(&bin),
             ]
             .contains(&selected.to_path_buf())
-                && canonical == home.join(".kimi-code/bin").join(&bin)
+                && canonical == real.join(".kimi-code/bin").join(&bin)
         }
-        "opencode" => selected == home.join(".opencode/bin").join(&bin) && canonical == selected,
+        "opencode" => {
+            let relative = Path::new(".opencode/bin").join(&bin);
+            selected == home.join(&relative) && canonical == real.join(&relative)
+        }
         "antigravity" => {
-            let expected = if cfg!(windows) {
-                home.join("AppData/Local/agy/bin").join("agy.exe")
+            let relative = if cfg!(windows) {
+                Path::new("AppData/Local/agy/bin").join("agy.exe")
             } else {
-                home.join(".local/bin/agy")
+                PathBuf::from(".local/bin/agy")
             };
-            selected == expected && canonical == selected
+            selected == home.join(&relative) && canonical == real.join(&relative)
         }
         _ => false,
     }
@@ -644,7 +666,10 @@ fn muse_owned(installation: &Installation, home: &Path) -> bool {
         return false;
     }
     let launcher = crate::providers::external_path(&home.join(".local/bin/muse"));
-    if installation.path != launcher || installation.canonical != installation.path {
+    let real_launcher = real_home(home).join(".local/bin/muse");
+    if ![&launcher, &real_launcher].contains(&&installation.path)
+        || installation.canonical != real_launcher
+    {
         return false;
     }
     let Some(text) =
@@ -1455,6 +1480,12 @@ mod tests {
         std::fs::write(&agy, "fixture").unwrap();
         let agy_canonical = crate::providers::external_path(&agy.canonicalize().unwrap());
         assert!(native_owned("antigravity", &agy, &agy_canonical, &agy_home));
+        assert!(!native_owned(
+            "antigravity",
+            &agy,
+            &agy_canonical.with_file_name("agy-elsewhere"),
+            &agy_home
+        ));
         assert!(!native_owned(
             "antigravity",
             &agy_home.join(".local/bin/elsewhere"),

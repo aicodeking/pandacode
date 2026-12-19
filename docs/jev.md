@@ -74,7 +74,7 @@ introduced.
 **OpenRouter (optional).** In **Set up Jev** you can send decisions to OpenRouter
 instead of TypeSafe, which stays the default. The adapter builds the same bounded
 state and typed questions, posts them to OpenRouter's System One / Decisions API
-(`https://openrouter.ai/api/v1/systemone`), and holds the model's typed answers
+(`https://openrouter.ai/api/v1/decisions`), and holds the model's typed answers
 to the same probability validation rules as TypeSafe's (failing closed on refusals
 or malformed distributions). The OpenRouter key is kept in the app secret store
 (never in the webview or `settings.json`). The model menu lists `jev-1.13.0` for
