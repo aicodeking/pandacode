@@ -64,7 +64,7 @@ pub(super) const WEB_SYNC_COMMANDS: &[&str] = &[
     "support_details", "local_models_cancel_install", "local_monitor_preferences", "model_health_list",
     "model_health_clear", "app_update_install_supported", "tray_seen", "set_queue_hold", "list_app_tools",
     "agent_ui_request_active", "resolve_agent_ui_action", "user_stylesheet_read", "web_server_status",
-    "web_server_rotate_token", "app_version",
+    "web_server_rotate_token", "app_version", "app_update_publish",
 ];
 
 /// Async web-allowed commands reviewed to start no process (no Git, `gh`, provider CLI,
@@ -85,7 +85,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "import_prompt_image", "prompt_image", "read_document_file", "describe_folder", "list_files",
     "manage_workspace_entry", "write_workspace_file", "workspace_file_stamp", "workspace_checkout_id",
     "workspace_image", "tool_image", "resolve_workspace_files", "prepare_file_preview", "search_files",
-    "search_text", "read_file", "project_icon", "recipes_list", "recipes_save", "recipes_delete",
+    "search_text", "read_file", "project_icon", "project_icon_choice", "set_project_icon", "recipes_list", "recipes_save", "recipes_delete",
     "recipes_dry_run", "get_run_script", "get_run_script_preview", "remote_workspace_image", "remote_resubscribe",
     "pandaos_create_install_chat", "close_terminal", "resize_terminal", "read_terminal_output",
     "get_terminal_preferences", "chat_create", "chat_cleanup", "bootstrap_state", "open_thread",
@@ -132,7 +132,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "provider_remove_mimo_key", "provider_save_alibaba_key", "provider_remove_alibaba_key",
     "provider_save_deepseek_key", "provider_remove_deepseek_key", "provider_save_commandcode_key",
     "provider_remove_commandcode_key", "provider_set_mimo_endpoint", "save_opencode_models", "themes_list",
-    "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list",
+    "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list", "skills_found",
     "skills_matrix", "skills_remove", "skills_scan", "skills_set_pinned", "skill_manager_list",
     "skill_manager_reset", "skill_manager_set", "cloud_set_inherit_environment", "local_models_save_host",
 ];
@@ -179,7 +179,7 @@ pub(super) const WEB_REFUSED_WHILE_COMPUTER_USE: &[&str] = &[
     "orchestration_set_enabled", "remote_reconnect", "remote_agent_sign_in", "cloud_agent_start",
     "cloud_agent_action", "account_sign_in_start", "account_sign_in_code", "account_sign_in_cancel",
     "agent_usage", "agent_usage_asking_claude", "capabilities_inventory", "cache_alignment",
-    "bot_channel_add", "bot_channel_set_enabled", "bot_web_link", "bot_web_new_link",
+    "bot_channel_add", "bot_channel_set_enabled", "bot_web_link", "bot_web_new_link", "bot_tunnel_candidates",
     "list_importable_conversations", "import_conversations", "provider_claude_status",
     "list_opencode_models", "set_task_preference", "relink_project", "prewarm_claude", "cancel_prewarm",
     "set_visible_session", "list_agent_integrations", "list_providers", "simulator_status",
