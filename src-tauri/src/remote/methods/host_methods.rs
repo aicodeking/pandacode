@@ -178,7 +178,7 @@ fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
     let _ = app.emit(RESTARTING_EVENT, json!({"version": version}));
     tell_viewers(app, version);
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(crate::disclaim::carried(async move {
         tokio::time::sleep(std::time::Duration::from_millis(RESTART_DELAY_MS)).await;
         match install(&handle).await {
             // ExitRequested with the restart code, so the clean shutdown (agents stopped, the page
@@ -190,7 +190,7 @@ fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
             // No restart then: the phone sees the reason on its next `host.updateStatus`.
             Err(error) => app_updates::update(|state| app_updates::apply_failure(state, &error)),
         }
-    });
+    }));
     true
 }
 
