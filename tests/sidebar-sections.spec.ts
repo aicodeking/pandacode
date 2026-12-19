@@ -514,7 +514,7 @@ test.describe('sidebar sections', () => {
     // Finished follows the sidebar sort, so its rows can move.
     await expect(menu(page).getByRole('menuitem', { name: 'Move up', exact: true })).toBeVisible();
     await expect(menu(page).getByRole('menuitem', { name: 'Copy task ID', exact: true })).toBeVisible();
-    expect((await items.allTextContents()).map(text => text.trim())).toEqual(['Pin task', 'Move up', 'Move down', 'Open beside', 'Rename…', 'Schedule a wake-up…', 'Mark as read', 'Copy project path', 'Copy task ID', 'Export debug session…', 'Settle', 'Delete task…']);
+    expect((await items.allTextContents()).map(text => text.trim())).toEqual(['Pin task', 'Move up', 'Move down', 'Open beside', 'Rename…', 'Project icon…', 'Schedule a wake-up…', 'Mark as read', 'Copy project path', 'Copy task ID', 'Export debug session…', 'Settle', 'Delete task…']);
     await page.keyboard.press('Escape');
     // A worktree task offers its branch.
     await showAllFinished(page);
@@ -543,18 +543,62 @@ test.describe('sidebar sections', () => {
     await expect(section(page, 'completed').locator('.task-item')).toHaveCount(11);
   });
 
-  test('while filtering, heading clicks do not save open or closed state', async ({ page }) => {
+  test('while filtering, headings fold for this search only and never save open or closed state', async ({ page }) => {
     await open(page);
-    await page.getByRole('searchbox', { name: 'Filter tasks', exact: true }).fill('the');
+    await page.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      (window as any).__foldWrites = [];
+      Storage.prototype.setItem = function (key: string, value: string) {
+        if (/collapsedSections|completedOpen|collapsedFolders/.test(key)) (window as any).__foldWrites.push(key);
+        return write.call(this, key, value);
+      };
+    });
+    const filter = page.getByRole('searchbox', { name: 'Filter tasks', exact: true });
+    const active = section(page, 'active').locator('.section-fold');
     const orbit = section(page, 'review').locator('.section-fold');
+    const rows = (name: string) => section(page, name).locator('.task-item');
+    await filter.fill('the');
+    for (const heading of [active, orbit, toggle(page)]) await expect(heading).toHaveAttribute('aria-expanded', 'true');
+    for (const name of ['active', 'review', 'completed']) await expect(rows(name)).not.toHaveCount(0);
+
+    await active.click();
+    await orbit.click();
+    await toggle(page).click();
+    for (const heading of [active, orbit, toggle(page)]) await expect(heading).toHaveAttribute('aria-expanded', 'false');
+    for (const name of ['active', 'review', 'completed']) await expect(rows(name)).toHaveCount(0);
+    await filter.press('End');
+    await filter.pressSequentially(' ');
+    await expect(orbit).toHaveAttribute('aria-expanded', 'false');
+
     await orbit.click();
     await toggle(page).click();
     await expect(orbit).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle(page)).toHaveAttribute('aria-expanded', 'true');
-    await page.getByRole('searchbox', { name: 'Filter tasks', exact: true }).fill('');
+    await expect(rows('review').filter({ hasText: 'Fix the flaky filter test' })).toHaveCount(1);
+    await expect(rows('completed').filter({ hasText: 'Remove the old onboarding' })).toHaveCount(1);
+    await orbit.click();
+
+    await filter.fill('');
+    await expect(active).toHaveAttribute('aria-expanded', 'true');
     await expect(orbit).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
-    expect(await page.evaluate(() => localStorage.getItem('pandacode.sidebar.collapsedSections') ?? '')).not.toContain('review');
+    await filter.fill('the');
+    for (const heading of [active, orbit, toggle(page)]) await expect(heading).toHaveAttribute('aria-expanded', 'true');
+    await toggle(page).click();
+    await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
+    await filter.press('Escape');
+    await expect(filter).toHaveValue('');
+    await expect(toggle(page)).toHaveAttribute('aria-expanded', 'false');
+    await filter.fill('the');
+    await expect(toggle(page)).toHaveAttribute('aria-expanded', 'true');
+    await orbit.click();
+    await page.getByRole('button', { name: 'Clear filter', exact: true }).click();
+    await expect(orbit).toHaveAttribute('aria-expanded', 'true');
+    await filter.fill('the');
+    await expect(orbit).toHaveAttribute('aria-expanded', 'true');
+
+    expect(await page.evaluate(() => (window as any).__foldWrites)).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem('pandacode.sidebar.collapsedSections') ?? '')).not.toMatch(/review|active/);
     expect(await page.evaluate(() => localStorage.getItem('pandacode.sidebar.completedOpen'))).not.toBe('true');
   });
 

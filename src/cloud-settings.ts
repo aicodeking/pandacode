@@ -116,6 +116,7 @@ const ENGINES: { id: EngineId; label: string; hint: string; mac?: boolean }[] = 
   { id: 'lxc', label: 'LXC', hint: 'The lxc client (LXD or Incus) manages its own remotes — configure one with `lxc remote add`.' },
 ];
 const ENGINE_BY_ID = new Map(ENGINES.map(engine => [engine.id, engine]));
+const ENGINE_DETAILS: Record<string, EngineId> = { 'this machine (Podman)': 'podman', 'this machine (Apple Containers)': 'apple', "the lxc client's remote": 'lxc' };
 /* Per-engine form: which fields show, and the labels and placeholders each engine's own fields
  * carry. The hidden combinations are the ones cloud/docker.rs refuses (any endpoint for Apple
  * Containers and LXC, tcp:// and TLS for Podman). The Image field is the same for every engine
@@ -260,7 +261,12 @@ export function mountCloudSettings(host: HTMLElement, options: CloudSettingsHost
         box.checked = Boolean(connection?.inheritEnvironment);
         box.disabled = Boolean(busy);
       }
-      if (id === 'docker') paintEngine(root);
+      if (id === 'docker') {
+        const saved = connection?.connected && form.hidden ? ENGINE_DETAILS[connection.detail ?? ''] : undefined;
+        const radio = saved && form.querySelector<HTMLInputElement>(`input[name="engine"][value="${saved}"]`);
+        if (radio) radio.checked = true;
+        paintEngine(root);
+      }
     }
     renderColab();
     arrange();

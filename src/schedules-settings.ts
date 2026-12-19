@@ -176,7 +176,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     let models = agentModels.get(provider);
     if (!models) {
       agentModel.innerHTML = '<option value="">Loading models…</option>';
-      try { models = await call<ProviderModel[]>('list_provider_models', { provider }); }
+      try { models = await call<ProviderModel[]>('list_provider_models', { attended: true, provider }); }
       catch { models = []; }
       if (disposed) return;
       agentModels.set(provider, models);

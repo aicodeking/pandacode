@@ -61,7 +61,7 @@
 .folder-heading[aria-expanded=false]>.icon{opacity:.6}
 .folder-heading.empty{color:var(--muted)}
 .folder-count{margin-left:auto;flex:none;font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--weight-regular);color:var(--faint);font-variant-numeric:tabular-nums;visibility:hidden}
-.folder-heading[aria-expanded=false]>.folder-count,.folder-row:is(:hover,:focus-within) .folder-count{visibility:visible}
+.folder-heading[aria-expanded=false]>.folder-count,.folder-row:is(:hover,:focus-within) .folder-count{visibility:inherit}
 
 /* Wrapper lets the heading button and the hover-reveal new-task icon sit side by side. */
 .folder-row{position:relative;display:flex;align-items:center;border-radius:var(--ds-control-radius)}

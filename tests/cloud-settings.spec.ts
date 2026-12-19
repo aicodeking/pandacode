@@ -502,3 +502,18 @@ test('the container engine picker sends the picked engine when connecting', asyn
   expect(sent.provider).toBe('docker');
   expect(sent.options.engine).toBe('podman');
 });
+
+test('the container engine picker preselects the saved engine', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  await picker(page).locator('label', { hasText: 'Podman' }).click();
+  await settings.getByRole('form', { name: 'Connect Docker' }).locator('[type="submit"]').click();
+  const card = page.locator('.cloud-provider[data-provider="docker"]');
+  await expect(card.locator('.cloud-detail')).toHaveText('Connected · this machine (Podman)');
+  await page.getByRole('button', { name: 'Back to the workspace', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Connections' }).click();
+  await card.getByRole('button', { name: 'Disconnect Docker', exact: true }).click();
+  await card.getByRole('button', { name: 'Connect Docker', exact: true }).click();
+  await expect(picker(page).locator('input[value="podman"]')).toBeChecked();
+  await expect(card.locator('[data-field="endpoint"] span')).toHaveText('Podman host');
+});

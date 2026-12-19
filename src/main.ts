@@ -950,6 +950,8 @@ let projectsListed = false;
 let bootPending: Promise<void> | undefined;
 let sectionHold: { id: string; section: HeldSection } | undefined, completedOpen = readOpen(localStorage, COMPLETED_OPEN_KEY);
 const collapsedSections = readCollapsed(localStorage, COLLAPSED_SECTIONS_KEY);
+const searchFolds = new Set<string>();
+function toggleSearchFold(key: string): void { if (!searchFolds.delete(key)) searchFolds.add(key); renderNavigation(); }
 /** Settled lists its newest rows first, then pages in more on request. */
 const COMPLETED_FIRST = 10, COMPLETED_PAGE = 25;
 let completedShown = COMPLETED_FIRST;
@@ -3013,11 +3015,12 @@ function renderNavigation(): void {
       + `</span></button><span class="task-actions">${tick}${extra}</span></div>`;
   };
   const filtering = Boolean(state.query.trim());
+  if (!filtering) searchFolds.clear();
   // Active and Finished fold independently. Only Finished is capped, in either project scope.
   const section = (key: 'active' | 'review', label: string) => {
     const tasks = sections[key], count = tasks.length;
     if (!count) return '';
-    const open = filtering || !collapsedSections.has(key);
+    const open = filtering ? !searchFolds.has(key) : !collapsedSections.has(key);
     let content = '';
     if (open) {
       const expanded = state.expandedFolders.has(key);
@@ -3029,9 +3032,9 @@ function renderNavigation(): void {
     }
     return `<section class="task-group sidebar-section ${key}-group" data-thread-group="${key}" aria-label="${label} tasks"><button class="group-heading section-heading section-fold" data-action="toggle-section" data-section="${key}" tabindex="-1" aria-expanded="${open}" aria-controls="${key}-tasks">${label}<span class="section-rule" aria-hidden="true"></span><span class="section-count">${count}</span>${icon('chevron')}</button><div id="${key}-tasks" class="task-list" ${open ? '' : 'hidden'}>${content}</div></section>`;
   };
-  // While filtering, every match shows: closed sections open and limits lift, for this draw only
-  // (nothing is saved).
-  const completedVisible = completedOpen || filtering;
+  // While filtering, every match shows: closed sections open and limits lift, and a heading folds
+  // only for this search (nothing is saved).
+  const completedVisible = filtering ? !searchFolds.has('completed') : completedOpen;
   // The open (held) thread always shows, even past the first page, as in a folder.
   const completedRows = filtering ? sections.completed : shownTasks(sections.completed, false, state.sessionId, completedShown);
   const completedMore = sections.completed.length - completedRows.length;
@@ -7835,9 +7838,9 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   const promptItems = intent?.promptItems ?? attachments.list(s.id);
   if (isWake(text)) { await wakeFromComposer(s, text); return; }
   const bot = sidebarBots.find(item => item.desktopSession === s.id);
-  const hasBotAttachments = Boolean(bot && (state.attachments.length || state.browserAttachments.get(s.id)?.length || promptItems.length || state.moodboardAttachments.get(s.id)?.some(item => item.projectId === s.projectId)));
+  const hasAttachments = Boolean(state.attachments.length || state.browserAttachments.get(s.id)?.length || promptItems.length || state.moodboardAttachments.get(s.id)?.some(item => item.projectId === s.projectId));
   if (councilFirstSends.has(s.id) || designModeFirstSends.has(s.id)) return;
-  if ((!text && !hasBotAttachments) || s.archived || taskStage(s) === 'completed' || isRunning() || finishingStreams.has(s.id) || threadLoading() || state.messagesError || taskBusyConfiguring(s.id)) return;
+  if ((!text && !hasAttachments) || s.archived || taskStage(s) === 'completed' || isRunning() || finishingStreams.has(s.id) || threadLoading() || state.messagesError || taskBusyConfiguring(s.id)) return;
   clearComposerNote(s);
   if (remoteOffline(s)) { renderComposer(); return; }
   const fresh = !s.remoteDevice && newTaskView();
@@ -7937,7 +7940,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     const references = hasReferences ? await github.contextFor(s.projectId, s.id, text) : '';
     const brief = hasBotBrief ? await botTaskBrief(s) : '';
     const rawContent = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + references + brief + (typeof saver === 'string' ? saver : await saver);
-    const content = rawContent || (bot ? 'Please review the attached material.' : rawContent);
+    const content = rawContent || 'Please review the attached material.';
     const sentIds = new Set(browserItems.map(item => item.id));
     const remaining = (state.browserAttachments.get(s.id) ?? []).filter(item => !sentIds.has(item.id));
     if (remaining.length) state.browserAttachments.set(s.id, remaining); else state.browserAttachments.delete(s.id);
@@ -10514,6 +10517,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
   settingsReturnFocus = document.activeElement as HTMLElement | null;
   host.hidden = false;
   $('.workspace').classList.add('settings-open');
+  coverWorkspace(true);
   // Settings covers the workspace before its module has loaded: hold focus on the page meanwhile, so a key pressed in
   // that window (Escape) reaches the app's handler instead of a hidden Full View Studio underneath.
   if (!host.contains(document.activeElement)) { host.tabIndex = -1; host.focus({ preventScroll: true }); }
@@ -10650,6 +10654,9 @@ async function showCrashSettings(): Promise<void> {
   group?.scrollIntoView({ block: 'nearest' });
   group?.querySelector<HTMLElement>('#crash-restart-enabled')?.focus({ preventScroll: true });
 }
+function coverWorkspace(covered: boolean): void {
+  for (const pane of document.querySelectorAll<HTMLElement>('.workspace>:is(.sidebar,.main-pane,.inspector)')) pane.inert = covered || pane.dataset.leaving !== undefined;
+}
 function closeSettings(): void {
   settingsView?.dispose(); settingsView = undefined;
   // Embedded settings can change the next Claude launch without a configuration event.
@@ -10660,6 +10667,7 @@ function closeSettings(): void {
   const host = $('#settings-page');
   host.hidden = true; host.replaceChildren(); host.removeAttribute('tabindex');
   $('.workspace').classList.remove('settings-open');
+  coverWorkspace(false);
   // The thread underneath settles back in (opacity only), instead of a hard cut.
   settleIn($('#transcript'), 0);
   (settingsReturnFocus?.isConnected ? settingsReturnFocus : $('#prompt'))?.focus({ preventScroll: true });
@@ -11743,13 +11751,13 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'sidebar-delete': sidebarTaskAction('delete', element.dataset.task!); break;
     case 'sidebar-more': { const row = element.closest('.task-row')?.querySelector<HTMLElement>('.task-item'); if (row) await showSidebarTaskMenu(row, undefined, element); break; }
     case 'toggle-section': {
-      if (state.query.trim()) break;
       const key = element.dataset.section!;
+      if (state.query.trim()) { toggleSearchFold(key); break; }
       if (!collapsedSections.delete(key)) collapsedSections.add(key);
       try { localStorage.setItem(COLLAPSED_SECTIONS_KEY, JSON.stringify([...collapsedSections])); } catch { /* per-launch preference only */ }
       renderNavigation(); break;
     }
-    case 'toggle-completed': if (state.query.trim()) break; completedOpen = !completedOpen; completedShown = COMPLETED_FIRST; try { localStorage.setItem(COMPLETED_OPEN_KEY, String(completedOpen)); } catch { /* per-launch preference only */ } renderNavigation(); break;
+    case 'toggle-completed': if (state.query.trim()) { toggleSearchFold('completed'); break; } completedOpen = !completedOpen; completedShown = COMPLETED_FIRST; try { localStorage.setItem(COMPLETED_OPEN_KEY, String(completedOpen)); } catch { /* per-launch preference only */ } renderNavigation(); break;
     case 'select-project': await selectProject(element.dataset.id!); break;
     case 'toggle-theme': toggleTheme(); break;
     case 'colors-settings': await showColorsSettings(); break;

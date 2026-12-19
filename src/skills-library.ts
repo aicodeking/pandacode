@@ -144,7 +144,7 @@ export function mountSkillsLibrary(host: HTMLElement, options: SkillsLibraryHost
     }).join('');
     return `<h3 class="settings-heading">Found on this computer</h3>
       <ul class="settings-group skills-list" aria-label="Skills found on this computer">${rows}</ul>
-      <p class="skills-note">Skills other harnesses read in their own folders. Copy takes a snapshot into the library; Link points the library at the source folder, which stays the only copy.</p>`;
+      <p class="skills-note">Skills other harnesses read in their own folders. Copy takes a snapshot into the library; Link points the library at the source folder, which stays the only copy. Harnesses read a linked folder live, so later edits there reach them without PandaCode’s safety re-scan.</p>`;
   }
 
   function itemHtml(item: SkillItem): string {
