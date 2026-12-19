@@ -15,6 +15,7 @@ fn main() {
 
     panda_onnx();
     link_compiler_rt();
+    link_linux_cblas();
     tauri_build::build()
 }
 
@@ -51,5 +52,33 @@ fn link_compiler_rt() {
     if dir.join("libclang_rt.osx.a").is_file() {
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static=clang_rt.osx");
+    }
+}
+
+/// Split Netlib BLAS distros (such as Arch/CachyOS) ship `cblas.h` and `libcblas.so` separately
+/// from `libblas.so`. `transcribe-cpp-sys` enables `TRANSCRIBE_HAS_BLAS` whenever `cblas.h` is
+/// present, but only links `-lblas`, leaving `cblas_sgemm`/`cblas_sgemv` unresolved unless
+/// `libcblas` is linked too.
+fn link_linux_cblas() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok(std::env::consts::ARCH)
+    {
+        return;
+    }
+    let Ok(output) = std::process::Command::new("pkg-config")
+        .args(["--libs", "cblas"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    for token in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+        if let Some(dir) = token.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={dir}");
+        } else if let Some(lib) = token.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
     }
 }
