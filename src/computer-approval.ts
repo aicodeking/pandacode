@@ -65,9 +65,11 @@ function valid(event: unknown): event is ComputerApprovalRequest {
   return Boolean(value) && typeof value!.id === 'string' && !!value!.id && typeof value!.app === 'string' && typeof value!.sessionId === 'string';
 }
 
+/** First-strong isolates around a name in a plain-text line, so an RTL name doesn't reorder the words around it. */
+export const isolate = (name: string) => name.trim() ? `\u2068${name.trim()}\u2069` : '';
 /** The line under the title: task, and how many more requests wait (the bundle id has its own line under the app). */
 function detail(task: string, waiting: number): string {
-  return [task, waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
+  return [isolate(task), waiting ? `${waiting} more waiting` : ''].filter(Boolean).join(' · ');
 }
 
 /** The stop sentence, only while the hotkey is registered (its label comes from `computer_status`). */
@@ -87,13 +89,14 @@ export function purposeHtml(purpose: unknown): string {
   const chars = [...full];
   const cut = chars.length > MAX_PURPOSE;
   const text = cut ? `${chars.slice(0, MAX_PURPOSE - 1).join('').trimEnd()}…` : full;
-  const quote = cut ? `<q aria-hidden="true">${escape(text)}</q><span class="sr-only">“${escape(full)}”</span>` : `<q>${escape(text)}</q>`;
+  const quote = cut ? `<q dir="auto" aria-hidden="true">${escape(text)}</q><span class="sr-only" dir="auto">“${escape(full)}”</span>` : `<q dir="auto">${escape(text)}</q>`;
   return `<p class="computer-approval-purpose" id="computer-approval-purpose"${cut ? ` data-tip="${escape(full)}"` : ''}>Its stated reason: ${quote}</p>`;
 }
 
 function requestHtml(request: ComputerApprovalRequest, line: string, hotkey: ComputerHotkey | undefined, noAccess: boolean): string {
-  const app = escape(request.app || request.bundleId || 'this app');
-  const agent = escape(request.agent?.trim() || 'The agent');
+  // Names come from the agent and the app: <bdi> keeps a right-to-left name from reordering the sentence around it.
+  const app = `<bdi>${escape(request.app || request.bundleId || 'this app')}</bdi>`;
+  const agent = `<bdi>${escape(request.agent?.trim() || 'The agent')}</bdi>`;
   const view = request.scope === 'view';
   const hint = request.afterStop ? ALWAYS_PAUSED_HINT : ALWAYS_HINT;
   const can = view ? `It can read windows in ${app}, but not click or type in them.` : `It can read windows in ${app} and click, type and scroll in them, without moving your pointer.`;

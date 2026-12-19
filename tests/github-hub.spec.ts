@@ -61,6 +61,12 @@ test('lists repositories and shows the chosen one’s threads, pull requests and
 });
 
 test('Solve starts a linked thread that works on the issue', async ({ page }) => {
+  // Record the title rename: the window's call must say it is attended (a tab's is forced unattended).
+  await page.route('**/src/preview.ts*', async route => {
+    const response = await route.fetch(), source = await response.text();
+    await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `if (command === 'update_session') (window.__updates ??= []).push(structuredClone(args));
+      switch (command) {`) });
+  });
   await openHub(page);
   await tab(page, /Issues/).click();
   await row(page, 128).hover();
@@ -69,6 +75,8 @@ test('Solve starts a linked thread that works on the issue', async ({ page }) =>
   const sent = page.locator('#transcript .user-message').last();
   await expect(sent).toContainText('Fix issue #128: Search index rebuilds on every keystroke');
   await expect(page.locator('#navigation .task-item.selected')).toContainText('Fix #128: Search index rebuilds on every keystroke');
+  const updates = await page.evaluate(() => (window as any).__updates as { attended?: boolean, title?: string }[]);
+  expect(updates.filter(update => update.title?.startsWith('Fix #128'))).toEqual([expect.objectContaining({ attended: true })]);
   // Closing the side thread leaves GitHub as it was; the issue now links to its thread.
   await side(page).getByRole('button', { name: 'Close task details', exact: true }).click();
   await expect(side(page)).toBeHidden();

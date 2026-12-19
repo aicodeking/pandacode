@@ -682,3 +682,20 @@ test('with computer use off at launch, the prompts load on the first approval ev
   await expect(approval(page).getByRole('button', { name: 'Deny' })).toBeVisible();
   await expect(page.locator('dialog.computer-approval')).toHaveCount(1);
 });
+
+test('agent-written names and reasons are bidi-isolated in the approval prompt', async ({ page }) => {
+  await openComputerApp(page);
+  await page.evaluate(() => (window as any).__previewComputerApproval({ app: 'ملاحظات', agent: 'Codex', purpose: 'احفظ الملاحظة' }));
+  const dialog = page.getByRole('dialog', { name: 'Codex wants to use ملاحظات' });
+  await expect(dialog.locator('#computer-approval-title bdi')).toHaveText(['Codex', 'ملاحظات']);
+  await expect(dialog.locator('.computer-approval-purpose q')).toHaveAttribute('dir', 'auto');
+});
+
+test('the approval detail line isolates an RTL task title', async ({ page }) => {
+  await openComputerApp(page);
+  await page.evaluate(() => [
+    (window as any).__previewComputerApproval({ app: 'Notes', taskTitle: 'כתוב את ההערות' }),
+    (window as any).__previewComputerApproval({ app: 'Safari' }),
+  ]);
+  await expect(approval(page).locator('#computer-approval-detail')).toHaveText('\u2068כתוב את ההערות\u2069 · 1 more waiting');
+});

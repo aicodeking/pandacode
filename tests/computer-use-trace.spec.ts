@@ -130,7 +130,7 @@ test('an unattended queued entry is marked Not started here, with why', async ({
   await expect(rows.nth(1).getByText('Not started here')).toHaveCount(0);
   await expect(rows.nth(0)).toHaveAccessibleName('Queued message 1, not started here: From a schedule');
   await expect(rows.nth(1)).toHaveAccessibleName('Queued message 2: Mine');
-  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', 'Steer message (refused while the agent is using your apps: it was not started at this Mac)');
+  await expect(rows.nth(0).getByRole('button', { name: 'Steer now: From a schedule' })).toHaveAttribute('title', 'Steer message (refused in a run that can use your apps: it was not started at this Mac)');
 });
 
 test('a user-typed steer that fails is queued again attended, even in a run an unattended entry started', async ({ page }) => {

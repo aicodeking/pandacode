@@ -450,6 +450,7 @@ fn write_config(root: &Path, config: &Value) -> Option<AgentTemp> {
 
 /// Who sent a request: the client's port, this server's port and the run's agent pid.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy)]
 struct Caller {
     port: u16,
     server_port: u16,
@@ -977,9 +978,16 @@ impl Context {
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
                 }
-                // ponytail: scans process tables on the async worker (~1 ms); off-thread if it shows.
-                if (name.starts_with("pandacode_computer_") || name == crate::pandadive::TOOL) && !caller.is_some_and(Caller::in_run) {
-                    return HttpResponse::error(id, -32603, PEER_REFUSED);
+                // The process-table walk (~1 ms) runs on the blocking pool, not this worker. It
+                // starts nothing, so no unattended scope needs carrying; a failed join refuses.
+                if name.starts_with("pandacode_computer_") || name == crate::pandadive::TOOL {
+                    let in_run = match caller.copied() {
+                        Some(caller) => tokio::task::spawn_blocking(move || caller.in_run()).await.unwrap_or(false),
+                        None => false,
+                    };
+                    if !in_run {
+                        return HttpResponse::error(id, -32603, PEER_REFUSED);
+                    }
                 }
                 // A portable listing sent arrays of objects as JSON strings; undo that for every
                 // such parameter before the handler validates against the full catalog.
@@ -1368,6 +1376,29 @@ mod tests {
         };
         let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
         let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pandacode_computer_snapshot","arguments":{}}})).unwrap();
+        let refused = context.respond(request(), Some(&caller(0))).await;
+        assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
+        let unknown = context.respond(request(), None).await;
+        assert!(String::from_utf8_lossy(&unknown.body).contains(PEER_REFUSED));
+        let answered = context.respond(request(), Some(&caller(std::process::id()))).await;
+        assert!(!String::from_utf8_lossy(&answered.body).contains(PEER_REFUSED));
+    }
+    /// PandaDive drives apps like the computer tools, so a caller outside the run is refused too.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn pandadive_tool_answers_only_the_runs_process_tree() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let caller = |root| Caller { port, server_port, root };
+        let tools = ToolHost {
+            tools: vec![json!({"type":"function","name":crate::pandadive::TOOL,"description":"drive","inputSchema":{"type":"object"}})],
+            approval_tools: HashSet::new(),
+            handler: Arc::new(|_, args| Box::pin(async move { Ok(args) })),
+        };
+        let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", false);
+        let request = || serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":crate::pandadive::TOOL,"arguments":{}}})).unwrap();
         let refused = context.respond(request(), Some(&caller(0))).await;
         assert!(String::from_utf8_lossy(&refused.body).contains(PEER_REFUSED));
         let unknown = context.respond(request(), None).await;

@@ -208,9 +208,49 @@ const OWN_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "
 /// extension page; a browser's own page (settings, passwords, history, flags: `chrome://` and
 /// the like, `about:` except about:blank, DevTools, page source); PandaCode's own webview; or
 /// a page PandaCode serves itself (the bots' web chat, whose buttons approve tools for an
-/// unattended bot: `own_served`). Ordinary http(s) and file pages are allowed.
+/// unattended bot: `own_served`; the web-access UI, which can pair Connect and answer
+/// approvals: `web_access_served`). Ordinary http(s) and file pages are allowed.
 pub fn extension_url(url: &str) -> bool {
-    builtin_walled(url) || own_served(url, &crate::bots::channels::web::served_ports(), &public_hosts())
+    builtin_walled(url) || own_served(url, &crate::bots::channels::web::served_ports(), &public_hosts()) || {
+        let (ports, exposed, names) = web_access();
+        web_access_served(url, &ports, exposed, &names)
+    }
+}
+
+/// The web-access server's walls, read live (`WebServer::walls`); before the app is set up
+/// (tests) only the default port.
+fn web_access() -> (Vec<u16>, bool, Vec<String>) {
+    use tauri::Manager;
+    let server = crate::cloud_agents::app().and_then(|app| app.try_state::<crate::web_server::WebServer>());
+    walls_of(server.map(|server| server.walls()).as_ref())
+}
+
+/// The walls `web_access_served` takes: the default, configured and bound ports (0, a stopped
+/// server's bound port, is skipped), whether either bind address is beyond loopback
+/// (0.0.0.0 included; an IPv4-mapped loopback is not), and the trusted `Host` names. A server
+/// turned off and stopped walls only the default port, as with no server, so a dev server
+/// later run on its configured port (3000, 5173) stays allowed.
+fn walls_of(server: Option<&crate::web_server::WebAccessWalls>) -> (Vec<u16>, bool, Vec<String>) {
+    let default = crate::web_server::DEFAULT_PORT;
+    let Some(server) = server.filter(|server| server.enabled || server.bound_port != 0) else {
+        return (vec![default], false, Vec::new());
+    };
+    let ports = [default, server.configured_port, server.bound_port].into_iter().filter(|port| *port != 0).collect();
+    let exposed = [server.configured_host, server.bound_host].iter().any(|ip| !ip.to_canonical().is_loopback());
+    (ports, exposed, server.allowed_hosts.clone())
+}
+
+/// Whether `url` is a page of PandaCode's web-access server: loopback on one of `ports`; any host
+/// on them while it binds a non-loopback address (`exposed`: this Mac's LAN or Tailscale address
+/// reaches it); and a trusted `Host` name in `names` on any port (a proxy such as Tailscale Serve
+/// fronts it on 443). A loopback name (`localhost`, `*.localhost`, 127.0.0.0/8, ::1) is walled
+/// only on `ports`, so trusting `localhost` leaves other local dev servers (localhost:1420) allowed.
+// ponytail: `exposed` walls every host on those ports, not only this Mac's addresses; listing
+// the Mac's interfaces would narrow it.
+pub fn web_access_served(url: &str, ports: &[u16], exposed: bool, names: &[String]) -> bool {
+    let Some((host, port)) = host_port(url) else { return false };
+    (ports.contains(&port) && (exposed || loopback(&host)))
+        || names.iter().any(|name| name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.') == host && !loopback(&host))
 }
 
 /// The hosts (lowercase, with their port) a tunnel serves PandaCode's bot server on: the
@@ -657,6 +697,78 @@ mod tests {
         assert!(extension_url("https://wall-test.example.net/chat/x") && !extension_url("https://wall-test.example.org/"));
         set_public_hosts(&[]);
         assert!(!screenshot_allowed(&["https://bank.example/", "http://localhost:47321/chat/abc"], true), "a window showing the web chat is not captured");
+        // PandaCode's web-access UI: loopback on its default port, live and without the app.
+        for url in ["http://127.0.0.1:47322/#token=x", "http://localhost:47322/", "http://[::1]:47322/"] {
+            assert!(extension_url(url), "{url}");
+        }
+        assert!(!screenshot_allowed(&["http://127.0.0.1:47322/#token=x"], true), "a window showing web access is not captured");
+        let names = ["mac.tail1234.ts.net".to_string(), "[fd7a::1]".to_string()];
+        for url in ["http://localhost:47322/", "http://127.0.0.1:50000/#token=x", "https://mac.tail1234.ts.net/", "https://MAC.tail1234.ts.net.:8443/x", "http://[fd7a::1]:47322/"] {
+            assert!(web_access_served(url, &[47322, 50000], false, &names), "{url}");
+        }
+        for url in ["http://localhost:47323/", "http://127.0.0.1:3000/", "http://192.168.1.5:47322/", "https://other.tail1234.ts.net/", "https://ts.net/", "not a url"] {
+            assert!(!web_access_served(url, &[47322, 50000], false, &names), "{url}");
+        }
+        assert!(web_access_served("http://192.168.1.5:47322/", &[47322], true, &[]), "a LAN bind walls its port on any host");
+        assert!(!extension_url("http://localhost:47323/"), "an unrelated localhost port stays allowed");
+    }
+
+    #[test]
+    fn web_access_walls_follow_the_live_server() {
+        use crate::web_server::WebAccessWalls;
+        let walls = |configured_host: &str, bound_host: &str, configured_port, bound_port, names: &[&str]| WebAccessWalls {
+            enabled: true,
+            configured_port,
+            bound_port,
+            configured_host: configured_host.parse().unwrap(),
+            bound_host: bound_host.parse().unwrap(),
+            allowed_hosts: names.iter().map(|name| name.to_string()).collect(),
+        };
+        let served = |url: &str, server: &WebAccessWalls| {
+            let (ports, exposed, names) = walls_of(Some(server));
+            web_access_served(url, &ports, exposed, &names)
+        };
+        let lan = walls("0.0.0.0", "0.0.0.0", 50000, 50000, &[]);
+        assert!(served("http://192.168.1.5:50000/", &lan), "a 0.0.0.0 bind walls its port on any host");
+        assert!(!served("http://192.168.1.5:3000/", &lan));
+        let tailnet = walls("127.0.0.1", "127.0.0.1", 47322, 47322, &["mac.tail1234.ts.net"]);
+        for url in ["https://mac.tail1234.ts.net/", "http://mac.tail1234.ts.net:9999/"] {
+            assert!(served(url, &tailnet), "a trusted name is walled on any port: {url}");
+        }
+        let local = walls("127.0.0.1", "127.0.0.1", 47322, 47322, &["localhost", "127.0.0.1", "[::1]", "dev.localhost"]);
+        for url in ["http://localhost:1420/", "http://127.0.0.1:1420/", "http://[::1]:1420/", "http://dev.localhost:1420/"] {
+            assert!(!served(url, &local), "a trusted loopback name walls only web access's ports: {url}");
+        }
+        assert!(served("http://localhost:47322/", &local) && served("http://dev.localhost:47322/", &local));
+        let mapped = walls("::ffff:127.0.0.1", "::ffff:127.0.0.1", 47322, 47322, &[]);
+        assert!(!walls_of(Some(&mapped)).1, "an IPv4-mapped loopback bind is not beyond loopback");
+        assert!(!served("http://192.168.1.5:47322/", &mapped));
+        let stopped = walls("127.0.0.1", "127.0.0.1", 50001, 0, &[]);
+        assert_eq!(walls_of(Some(&stopped)).0, vec![crate::web_server::DEFAULT_PORT, 50001], "port 0 while stopped is ignored");
+        assert!(!served("http://localhost:0/", &stopped) && served("http://localhost:50001/", &stopped));
+        assert_eq!(walls_of(None), (vec![crate::web_server::DEFAULT_PORT], false, Vec::new()));
+    }
+
+    #[test]
+    fn a_disabled_stopped_server_walls_only_the_default_port() {
+        let off = crate::web_server::WebAccessWalls {
+            enabled: false,
+            configured_port: 3000,
+            bound_port: 0,
+            configured_host: "0.0.0.0".parse().unwrap(),
+            bound_host: "0.0.0.0".parse().unwrap(),
+            allowed_hosts: vec!["mac.tail1234.ts.net".into()],
+        };
+        assert_eq!(walls_of(Some(&off)), walls_of(None), "off and stopped is the no-server fallback");
+        let (ports, exposed, names) = walls_of(Some(&off));
+        assert!(!web_access_served("http://localhost:3000/", &ports, exposed, &names), "a dev server on the old port is allowed");
+        assert!(web_access_served("http://localhost:47322/", &ports, exposed, &names));
+        // A session-only start (saved "off") is still walled while it runs.
+        let cli = crate::web_server::WebAccessWalls { bound_port: 50002, ..off.clone() };
+        assert!(walls_of(Some(&cli)).0.contains(&50002) && walls_of(Some(&cli)).1);
+        // Saved "on" but stopped (a failed bind, starting): the configured port stays walled.
+        let starting = crate::web_server::WebAccessWalls { enabled: true, ..off };
+        assert!(walls_of(Some(&starting)).0.contains(&3000));
     }
 
     #[test]

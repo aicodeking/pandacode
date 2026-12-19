@@ -3318,6 +3318,9 @@ fn dispatch_as_inner(
                     worker_permission_mode(&team, &worker),
                 )?;
                 worker.session_id = session.id;
+                if let Some(me) = &me {
+                    crate::turn_origin::pin_sub_worker(&me.session_id, &worker.session_id);
+                }
                 store.db.execute("UPDATE sessions SET title=?2,task_description=?3,worktree_path=?4,reasoning_effort=?5 WHERE id=?1",params![worker.session_id,worker.name,worker.assignment,parent.worktree_path,worker.reasoning_effort]).map_err(|e|e.to_string())?;
                 store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![sid,worker.id,worker.session_id]).map_err(|e|e.to_string())?;
                 record_request(&store, sid, &request_key(&worker.keys[0]), "dispatch", &request, &worker.id)?;
@@ -3999,12 +4002,25 @@ fn lead_answered(store: &Store, sid: &str) -> Result<bool> {
 
 /// The internal turn that resumes a parked worker with its sub-workers' bounded results it has not
 /// seen. Omitted ones are counted and readable, and count as reported with the rest (see `team_action`),
-/// or the same omitted results would park the parent again forever.
+/// or the same omitted results would park the parent again forever. An unattended child's text is
+/// withheld from a parent that can use computer tools (`coordination::Gate`, as `lead_review`).
+fn gated_child_results(store: &Store, team: &TeamSnapshot, parent: &str) -> Result<String> {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), parent);
+    child_results_in(team, parent, &|id| gate.withholds(id))
+}
+#[cfg(test)]
 fn child_results(team: &TeamSnapshot, parent: &str) -> Result<String> {
+    child_results_in(team, parent, &|_| false)
+}
+fn child_results_in(team: &TeamSnapshot, parent: &str, hidden: &dyn Fn(&str) -> bool) -> Result<String> {
     let mut remaining = 36 * 1024usize;
     let unreported = |w: &&Worker| child_of(w, parent) && !w.reported;
     let mut left = team.workers.iter().filter(unreported).count();
     let mut children = team.workers.iter().filter(unreported).rev().map(|w| {
+        if hidden(&w.id) {
+            left -= 1;
+            return json!({"id":w.id,"name":w.name,"status":w.status,"abandoned":w.abandoned,"withheld":coordination::WITHHELD});
+        }
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         let summary = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summary) + ROW_OVERHEAD);
@@ -4419,7 +4435,7 @@ fn team_action<'a>(
             // A parked worker resumes with its sub-workers' results, using no attempt or round.
             if team.workers[index].status == "parked" {
                 let id = team.workers[index].id.clone();
-                team.workers[index].resume_prompt = Some(child_results(&team, &id)?);
+                team.workers[index].resume_prompt = Some(gated_child_results(store, &team, &id)?);
                 for child in team.workers.iter_mut().filter(|w| child_of(w, &id)) {
                     child.reported = true;
                 }
@@ -4497,7 +4513,7 @@ fn team_action<'a>(
     {
         team.round += 1;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         let prompt = format!("{FAILED_PREFIX}{}{}{compact}", objective_quote(&team), failed_body(&team));
@@ -4516,7 +4532,7 @@ fn team_action<'a>(
         team.last_wake_at = storage::now();
         team.reviewed_coordination_revision = team.coordination_revision;
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, false, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         let prompt = format!("A teammate sent a message or reported a blocker for this objective: {}\n\nRead your addressed messages and these progress checkpoints. Reply through send_team_message. Use read_worker for checkpoints omitted by this context budget. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after coordinating; settled work will trigger review.\n\n{compact}", objective_quote(&team));
         return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerUpdate, notify);
     }
@@ -4634,7 +4650,7 @@ fn team_action<'a>(
         team.round += 1;
         team.status = "running".into();
         let compact =
-            serde_json::to_string(&review_summaries_in(&team, true, design_summary)).map_err(|e| e.to_string())?;
+            serde_json::to_string(&lead_review(store, &team, true, design_summary)).map_err(|e| e.to_string())?;
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         // A finish reopened for Council (`reopen_for_council`) keeps its refusal as the team's error.
@@ -4925,15 +4941,22 @@ pub(crate) fn mark_started(store: &Store, sid: &str, admission: Option<&Admissio
 }
 #[cfg(test)]
 fn review_summaries(team: &TeamSnapshot, all: bool) -> Value {
-    review_summaries_in(team, all, None)
+    review_summaries_in(team, all, None, &|_| false)
+}
+/// The lead's worker list, with the text of workers an unattended run left withheld from a lead
+/// that can use computer tools (`coordination::Gate`).
+fn lead_review(store: &Store, team: &TeamSnapshot, all: bool, design_summary: Option<&crate::design::DesignWorkspaceSummary>) -> Value {
+    let gate = coordination::Gate::new(store, coordination::Roster::Team(team), "architect");
+    review_summaries_in(team, all, design_summary, &|id| gate.withholds(id))
 }
 /// The worker list of a lead turn. `all` lists every direct worker (a review needs the whole
 /// set to finish); otherwise only changed or unsettled ones, which is all an update or failure
-/// turn acts on, and the rest are counted.
+/// turn acts on, and the rest are counted. A worker `hidden` names keeps its id, name and status.
 fn review_summaries_in(
     team: &TeamSnapshot,
     all: bool,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    hidden: &dyn Fn(&str) -> bool,
 ) -> Value {
     // The architect keeps its harness context; only changed results need to be repeated.
     // New results get the budget first, newest first, then checkpoints of live or changed
@@ -4943,14 +4966,14 @@ fn review_summaries_in(
     let changed = |w: &Worker| w.result_revision > team.reviewed_revision;
     // A live blocker goes first: it may be why this turn started, and long summaries must not crowd it out.
     let mut checkpoints: Vec<Option<Value>> = vec![None; team.workers.len()];
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status)) {
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| w.parent_worker.is_none() && unsettled(&w.status) && !hidden(&w.id)) {
         if let Some(c) = w.checkpoint.as_ref().filter(|c| c.blocker.is_some()) {
             checkpoints[i] = take_checkpoint(c, &mut remaining);
         }
     }
     let mut summaries = vec![String::new(); team.workers.len()];
-    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none()).count();
-    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none()) {
+    let mut left = team.workers.iter().filter(|w| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)).count();
+    for (i, w) in team.workers.iter().enumerate().rev().filter(|(_, w)| changed(w) && w.parent_worker.is_none() && !hidden(&w.id)) {
         // A fair share of what is left, so the oldest of many are not cut to nothing.
         summaries[i] = bounded(&w.summary, fair_share(remaining, left));
         remaining = remaining.saturating_sub(wire_len(&summaries[i]) + ROW_OVERHEAD);
@@ -4959,10 +4982,14 @@ fn review_summaries_in(
     let settled = team.workers.iter().filter(|w| w.parent_worker.is_none() && !changed(w) && !unsettled(&w.status)).count();
     let workers = team.workers.iter().enumerate().filter(|(_, w)| w.parent_worker.is_none() && (all || changed(w) || unsettled(&w.status))).map(|(i, w)| {
         let children = team.workers.iter().filter(|c| child_of(c, &w.id)).map(|c| {
-            let note = c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary);
+            let note = if hidden(&c.id) { coordination::WITHHELD } else { c.error.as_deref().filter(|_| c.status != "completed").unwrap_or(&c.summary) };
             format!("{} {}: {}{}", c.id, c.name, c.status, if note.is_empty() { String::new() } else { format!(" - {}", bounded(&note.replace('\n', " "), 160)) })
         }).collect::<Vec<_>>();
-        let mut item = review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining);
+        let mut item = if hidden(&w.id) {
+            json!({"id":w.id,"name":w.name,"status":w.status,"attempt":w.attempt,"changed":changed(w),"summary":"","error":null,"abandoned":w.abandoned,"checkpoint":null,"withheld":coordination::WITHHELD})
+        } else {
+            review_item(team, w, &summaries[i], checkpoints[i].take(), &mut remaining)
+        };
         if !children.is_empty() {
             item["subWorkers"] = json!(children);
         }

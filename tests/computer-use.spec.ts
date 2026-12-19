@@ -61,7 +61,7 @@ test('the held chip’s dot is steady; the busy one pulses', async ({ page }) =>
   const dot = chip(page).locator('.computer-handoff-chip-dot');
   await expect(dot).not.toHaveCSS('animation-name', 'none');
   await chip(page).getByRole('button', { name: 'Take over: Codex is using Safari' }).click();
-  await expect(chip(page).locator('.computer-busy-text')).toHaveText('You have control of Safari');
+  await expect(chip(page).locator('.computer-busy-text')).toHaveText('You have control of \u2068Safari\u2069');
   await expect(dot).toHaveCSS('animation-name', 'none');
 });
 
@@ -145,6 +145,6 @@ test('Isolate agents names Downloads and warns about a protected project before 
 test('the computer use switch says runs not started at this Mac run isolated', async ({ page }) => {
   await openComputerSettings(page);
   const panel = settings(page).getByRole('tabpanel', { name: 'Computer use', exact: true });
-  await expect(panel.locator('.computer-forced-isolation')).toHaveText('While it’s on, work from schedules, bots, Connect, web tabs and agents, and board Start (a task’s text may not be yours), runs isolated and can’t open ~/Documents, ~/Desktop or ~/Downloads.');
+  await expect(panel.locator('.computer-forced-isolation')).toHaveText('While it’s on, work from schedules, bots, Connect, web tabs, agents and board Start runs isolated. Board Start counts because a task’s text may not be yours. Isolated work can’t open ~/Documents, ~/Desktop or ~/Downloads.');
   await expect(panel.locator('.computer-forced-isolation')).toBeVisible();
 });
