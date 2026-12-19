@@ -3,6 +3,8 @@ import type { FileDiff, FileDiffMetadata, FileDiffOptions, VirtualizedFileDiff, 
 import type { WorkerPoolManager } from '@pierre/diffs/worker';
 // A real module URL, not a blob: the app CSP allows no blob: workers.
 import DiffWorker from '@pierre/diffs/worker/worker.js?worker';
+import { loomCompileHighlights } from './bridge';
+import { createDiffHighlights, highlightPreview, retireDiffHighlights } from './diff-highlights';
 import { forgetDiffPreload, likelyFileNames, patchKey, splitPatch, type PatchChunk } from './diff-prefetch';
 import './diff-viewer.css';
 
@@ -13,6 +15,8 @@ export interface DiffViewerInput {
   truncated?: boolean;
   error?: string;
   layout?: 'unified' | 'split';
+  /** Defaults on for virtualized patches where CSS Custom Highlight is available. */
+  flatHighlights?: boolean;
   /**
    * The element that scrolls when the viewer itself does not (a list of inline diffs).
    * Its first element child must hold all of its content: large files are virtualized
@@ -56,9 +60,9 @@ const POOL_SIZE = 1;
 export const RETIRE_AFTER_MS = 30_000;
 // Grammars warmed ahead of a click: the languages of the first few files in the git status.
 const MAX_WARM_LANGUAGES = 4;
-// A file (hunk group) with more lines than this on one side renders plain: applying a
+// A file (hunk group) with more lines than this on one side skips Shiki: applying a
 // highlighted result that large blocks the main thread (30k lines ≈ 250 ms, so 5k ≈ 40 ms).
-// Long files are split into hunk groups, so this only leaves single huge hunks uncoloured.
+// The flat renderer can still color the mounted window with LGP1.
 const TOKENIZE_MAX_LINES = 5_000;
 // Highlighted ASTs the pool keeps (per hunk group), so memory stays bounded.
 const AST_CACHE_ENTRIES = 20;
@@ -180,6 +184,7 @@ function retireEngine(): void {
   if (!current || holders) return;
   engine = undefined;
   generation++;
+  retireDiffHighlights();
   forgetDiffPreload();
   const done = current.then(async ({ lib, terminatePool }) => {
     terminatePool?.();
@@ -272,6 +277,10 @@ export function preloadDiffViewer(): Promise<unknown> {
 }
 
 export async function mountCodeFile(host: HTMLElement, path: string, contents: string, wrap: boolean): Promise<() => void> {
+  const language = path.split('.').pop()!;
+  const native = await highlightPreview(host, language, contents, loomCompileHighlights);
+  if (native) return native;
+  if (!host.isConnected) return () => {};
   const release = holdEngine();
   let loaded: Engine;
   try { loaded = await engineReady(); } catch (error) { release(); throw error; }
@@ -331,6 +340,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
   let rerenderFrame = 0, primeFrame = 0, settleTimer = 0, scrolling = false, viewHeight = 0;
   const priming = new Set<string>();
   let virtualizer: Virtualizer | undefined;
+  let highlights: ReturnType<typeof createDiffHighlights>;
+  let disposePreview: (() => void) | undefined;
   let width = 0;
   let highlighter: Engine['highlighter'] = 'shiki-wasm';
   let resizeObserver: ResizeObserver | undefined;
@@ -394,7 +405,11 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     tokenizeMaxLength: TOKENIZE_MAX_LINES,
     disableErrorHandling: true,
     // The content strip is each diff's one Tab stop; Chrome would also stop on the scroller inside the shadow root.
-    onPostRender: node => node.shadowRoot?.querySelectorAll<HTMLElement>('[data-code]').forEach(code => { code.tabIndex = -1; }),
+    onPostRender: (node, view, phase) => {
+      node.shadowRoot?.querySelectorAll<HTMLElement>('[data-code]').forEach(code => { code.tabIndex = -1; });
+      const file = view.fileDiff;
+      highlights?.update(node, phase === 'unmount', file && !highlightable(file) ? file.name.split('.').pop() : undefined);
+    },
     enableLineSelection: false,
     // This CSS is constant; no patch content is ever interpolated into it.
     // Pierre adds it to every container it creates, including hunk groups mounted later.
@@ -424,7 +439,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       const key = file.cacheKey!;
       if (priming.has(key) || pool.getDiffResultCache(file)) continue;
       priming.add(key);
-      void pool.primeDiffHighlightCache(file).catch(() => {}).finally(() => { priming.delete(key); schedulePrime(); });
+      void pool.primeDiffHighlightCache(file).then(() => highlights?.compact(pool?.getDiffResultCache(file)?.result))
+        .catch(() => {}).finally(() => { priming.delete(key); schedulePrime(); });
     }
   }
   /** Keeps the first screen recent in the pool's LRU (re-highlighting it if it was evicted), so a reopen paints highlighted. */
@@ -451,6 +467,10 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     cancelAnimationFrame(primeFrame);
     clearTimeout(settleTimer);
     for (const { view } of renderers) view.cleanUp();
+    highlights?.dispose();
+    highlights = undefined;
+    disposePreview?.();
+    disposePreview = undefined;
     renderers = [];
     if (virtualizer) releaseVirtualizer(scroller);
     virtualizer = undefined;
@@ -472,6 +492,10 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       const pre = element('pre', 'diff-viewer-raw', preview.text);
       pre.setAttribute('aria-label', 'Plain text patch');
       content.append(pre);
+      if (input.flatHighlights !== false) void highlightPreview(pre, 'diff', preview.text, loomCompileHighlights).then(cleanup => {
+        if (disposed || !content.contains(pre)) cleanup?.();
+        else disposePreview = cleanup;
+      });
       if (preview.clipped) content.append(element('p', 'diff-viewer-note', 'Preview shortened to keep the app responsive.'));
     }
   }
@@ -557,6 +581,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       const loaded = await engineReady();
       if (disposed) return;
       const { lib } = loaded;
+      if (input.flatHighlights ?? lines > VIRTUALIZE_LINES) highlights = createDiffHighlights(lib, loomCompileHighlights);
+      const renderer = highlights ?? lib;
       pool = loaded.pool;
       highlighter = loaded.highlighter;
       root.dataset.diffEngine = loaded.name;
@@ -607,7 +633,9 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
           if (index) { const extra = element('div', 'diff-viewer-file'); target.after(extra); target = extra; }
           target.setAttribute('aria-label', file.name);
           const header = !chunk.continued && (sections > 1 || files.length > 1);
-          const view = virtualizer ? new lib.VirtualizedFileDiff(options(header), virtualizer, metrics, pool) : new lib.FileDiff(options(header), pool);
+          // Packed rows must never be reused by a span renderer or the editor.
+          if (highlights && file.cacheKey) file.cacheKey = 'flat:' + file.cacheKey;
+          const view = virtualizer ? new renderer.VirtualizedFileDiff(options(header), virtualizer, metrics, pool) : new renderer.FileDiff(options(header), pool);
           renderers.push({ view, header, file });
           mounted.push(file);
           view.render({ fileDiff: file, containerWrapper: target });

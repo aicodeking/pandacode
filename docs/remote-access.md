@@ -23,7 +23,7 @@ A task started on host H is a normal local session row (a *mirror*) with three e
 while H is still starting it) and `remote_synced_id` (the last of H's message ids copied here).
 
 - `get_messages` reads local rows. Messages are copied from H after each run end, and when a
-  subscription shows H has newer ones.
+  subscription shows H has newer ones. Current pages, `open_thread` and `bootstrap_state` also carry `journalWatermark` after startup `loom-journal-recovery` stores recovered cursors in a TEMP table; the window refreshes a thread once when that watermark is ahead of loaded UI state.
 - `send_message`, `stop_session`, `respond_approval`, `respond_user_input`, `steer_task`,
   `configure_session` (model), `set_reasoning_effort` and `update_session` (mode, so
   permissions change on H) go to H natively, with H's session id.
@@ -876,10 +876,12 @@ first reproduce the exploit with the desktop's own call):
 
 Round 16:
 
-- **Turn captures and hard links.** `turn_changes` hashes a file with more than one hard link but
-  keeps no snapshot or patch for it (`HARD_LINKED_ERROR`); `turn.diff` refuses those entries even
-  when the checkout is gone, and its secret check also follows symlinks
-  (`turn_changes::tests`, `git::tests::turn_diffs_of_hard_linked_files_are_refused`).
+- **Turn captures and hard links.** For a file with more than one hard link, `turn_changes` records
+  a metadata digest from the open handle without reading bytes and keeps no snapshot or patch for
+  it (`HARD_LINKED_ERROR`); `turn.diff` refuses those entries even when the checkout is gone, and
+  its secret check also follows symlinks (`turn_changes::tests`,
+  `turn_changes::hard_links_are_refused_on_the_open_handle_before_any_byte_is_read`,
+  `git::tests::turn_diffs_of_hard_linked_files_are_refused`).
 - **Unstaging renames.** Unstage (all or named) also resets the source of a staged rename or copy,
   so the index returns to HEAD for both paths.
 - **`projects.icons` never leaves the project.** `project_icon::find` (shared with the desktop
@@ -2153,6 +2155,10 @@ ordinary `agent-event` and `sessions-changed`.
 
 The agent-event hook in `lib.rs` clones and allocates nothing while hosting is off or nobody
 follows (or followed, since this launch) that task.
+
+## Local web UI allowlist
+
+The local web server (`web_server.rs`) default-denies browser invokes. The reviewed allowlist includes `get_messages` (so a tab can hydrate a thread and its `journalWatermark`) and the Loom compile commands `loom_compile_segment` and `loom_compile_highlights`. Host-only commands stay refused.
 
 ## Privacy
 

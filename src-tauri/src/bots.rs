@@ -738,52 +738,78 @@ fn delete_conversations(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Arm immediately after commit, even if subsequent activity logging fails.
+// Desktop commands drop this after releasing the store guard. Remote callers
+// can also enqueue the work without passing their guard to the GC task.
+#[derive(Default)]
+pub(crate) struct ColdCleanup(Option<PathBuf>);
+
+impl ColdCleanup {
+    pub(crate) fn reset(&mut self, store: &Store, id: &str) -> Result<Bot> {
+        let bot = get(store, id)?;
+        let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let open = shared_channels::open_posts(store, id)?;
+        delete_conversations(store, id)?;
+        delete_detached(store, id)?;
+        shared_channels::settle_posts(store, &open)?;
+        for table in ["bot_memories", "bot_schedules", "bot_activity"] {
+            store.db.execute(&format!("DELETE FROM {table} WHERE bot_id=?1"), [id]).map_err(|e| e.to_string())?;
+        }
+        store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        self.0 = Some(store.path.clone());
+        schedule::notify();
+        log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
+        get(store, id)
+    }
+
+    pub(crate) fn delete(&mut self, store: &Store, id: &str) -> Result<()> {
+        let channels: Vec<String> = store.in_transaction_immediate(|| {
+            let open = shared_channels::open_posts(store, id)?;
+            delete_conversations(store, id)?;
+            // Nothing cascades from `bots` to the detached rows, so they go explicitly, with the bot.
+            delete_detached(store, id)?;
+            let channels: Vec<String> = {
+                let mut statement = store.db.prepare_cached("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
+                let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
+            };
+            store.db.prepare_cached("DELETE FROM bots WHERE id=?1").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
+            shared_channels::settle_posts(store, &open)?;
+            Ok(channels)
+        })?;
+        self.0 = Some(store.path.clone());
+        // Its channels' public URLs stop being walled for computer use.
+        channels::web::channels_changed();
+        // Secrets go once the records are: a failed delete leaves the bot whole.
+        for channel in channels {
+            secrets::remove_all(&channel);
+        }
+        schedule::notify();
+        Ok(())
+    }
+
+    pub(crate) fn schedule(&mut self) -> Option<tauri::async_runtime::JoinHandle<()>> {
+        self.0.take().map(crate::loom_reconcile_cold_for_store)
+    }
+}
+
+impl Drop for ColdCleanup {
+    fn drop(&mut self) {
+        drop(self.schedule());
+    }
+}
+
 /// Reset deletes the bot's conversations (channel threads and detached `/new` ones), memories,
 /// schedules and activity together.
 pub(crate) fn reset(store: &Store, id: &str) -> Result<Bot> {
-    let bot = get(store, id)?;
-    let transaction = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
-    let open = shared_channels::open_posts(store, id)?;
-    delete_conversations(store, id)?;
-    delete_detached(store, id)?;
-    shared_channels::settle_posts(store, &open)?;
-    for table in ["bot_memories", "bot_schedules", "bot_activity"] {
-        store.db.execute(&format!("DELETE FROM {table} WHERE bot_id=?1"), [id]).map_err(|e| e.to_string())?;
-    }
-    store.db.execute("UPDATE bots SET memory_version=memory_version+1,notify_thread=NULL,updated_at=?2 WHERE id=?1", params![id, crate::storage::now()]).map_err(|e| e.to_string())?;
-    transaction.commit().map_err(|e| e.to_string())?;
-    crate::loom_reconcile_cold_for_store(store);
-    schedule::notify();
-    log(store, id, "reset", &format!("{} was reset", bot.name), json!({}))?;
-    get(store, id)
+    ColdCleanup::default().reset(store, id)
 }
 
 /// Deletes the bot and its records, its detached (`/new`) conversations included. Its
 /// workspace folder stays on disk.
 pub(crate) fn delete(store: &Store, id: &str) -> Result<()> {
-    let channels: Vec<String> = store.in_transaction_immediate(|| {
-        let open = shared_channels::open_posts(store, id)?;
-        delete_conversations(store, id)?;
-        // Nothing cascades from `bots` to the detached rows, so they go explicitly, with the bot.
-        delete_detached(store, id)?;
-        let channels: Vec<String> = {
-            let mut statement = store.db.prepare_cached("SELECT id FROM bot_channels WHERE bot_id=?1").map_err(|e| e.to_string())?;
-            let rows = statement.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
-            rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
-        };
-        store.db.prepare_cached("DELETE FROM bots WHERE id=?1").and_then(|mut statement| statement.execute([id])).map_err(|e| e.to_string())?;
-        shared_channels::settle_posts(store, &open)?;
-        Ok(channels)
-    })?;
-    crate::loom_reconcile_cold_for_store(store);
-    // Its channels' public URLs stop being walled for computer use.
-    channels::web::channels_changed();
-    // Secrets go once the records are: a failed delete leaves the bot whole.
-    for channel in channels {
-        secrets::remove_all(&channel);
-    }
-    schedule::notify();
-    Ok(())
+    ColdCleanup::default().delete(store, id)
 }
 
 /// Activity rows kept per bot; older ones are trimmed as new ones are logged.
@@ -1333,7 +1359,9 @@ pub async fn bot_set_paused(app: tauri::AppHandle, window: tauri::WebviewWindow,
 pub async fn bot_reset(app: tauri::AppHandle, window: tauri::WebviewWindow, state: State<'_, AppState>, bot_id: String) -> Result<Bot> {
     guard_main(&window)?;
     gateway::stop_bot(&app, &bot_id).await;
-    let bot = reset(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    let mut cleanup = ColdCleanup::default();
+    let bot = cleanup.reset(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    drop(cleanup);
     let _ = app.emit("bot-shared-channel-changed", json!({}));
     let _ = app.emit("bots-changed", ());
     let _ = app.emit("sessions-changed", ());
@@ -1345,7 +1373,9 @@ pub async fn bot_delete(app: tauri::AppHandle, window: tauri::WebviewWindow, sta
     guard_main(&window)?;
     gateway::stop_bot(&app, &bot_id).await;
     channels::stop_bot_channels(&app, &bot_id).await;
-    delete(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    let mut cleanup = ColdCleanup::default();
+    cleanup.delete(&*state.store.lock().map_err(|e| e.to_string())?, &bot_id)?;
+    drop(cleanup);
     let _ = app.emit("bot-shared-channel-changed", json!({}));
     let _ = app.emit("bots-changed", ());
     let _ = app.emit("sessions-changed", ());

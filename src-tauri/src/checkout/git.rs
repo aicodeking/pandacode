@@ -569,11 +569,37 @@ impl CheckoutDir {
     }
 }
 
+/// Check the opened handle, including the gitfile and both worktree pointers,
+/// before interpreting any bytes as a path.
+pub(crate) fn checked_git_file_len(file: &std::fs::File, limit: u64) -> Option<u64> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Group-writable is a normal umask 002 checkout; world-writable is not.
+        if meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o002 != 0
+        {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    if windows_file_info(file).ok()?.links != 1 || !owned_by_current_windows_user(file) {
+        return None;
+    }
+    Some(meta.len())
+}
+
 pub(super) fn read_git_bytes(file: &std::fs::File) -> Option<Vec<u8>> {
     const LIMIT: u64 = 4096;
-    let mut bytes = Vec::new();
+    let len = checked_git_file_len(file, LIMIT)?;
+    let mut bytes = Vec::with_capacity(len as usize);
     file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+    (bytes.len() as u64 == len).then_some(bytes)
 }
 
 #[cfg(target_os = "macos")]

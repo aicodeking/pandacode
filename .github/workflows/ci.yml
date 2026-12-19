@@ -331,14 +331,14 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
-      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal::'
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian::'
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.
     # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS (see the comment
     # there; an empty value adds no CMake arguments). Clippy covers the same targets as the Linux job;
-    # tests stay on Linux, except the release-profile real-audio smoke (as in the Linux job) on macOS,
+    # tests stay on Linux, except a fast platform-specific unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
     # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
     name: Rust clippy (${{ matrix.target }})
     strategy:
@@ -500,6 +500,13 @@ jobs:
         run: node --test scripts/release/ci-startup-smoke.test.mjs
       - run: npm run build
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
+      # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
+      # Skipped on Intel Mac, whose 210-min budget
+      # is already tight on a cold cache: macOS runs them on computer + darwin-aarch64, x86_64 on rust
+      # (ubuntu-latest) + windows-x86_64.
+      - if: matrix.target != 'darwin-x86_64'
+        run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- checkout:: crash_guard::journal:: crash_guard::files:: loom::stream_pages:: loom::cold_strata:: storage::strata_guardian:: tool_images::loom_tests::'
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # libasound2-plugins (installed above) defines `jack`, which lists with no JACK server, so the

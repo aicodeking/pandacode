@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
-import { decodeRenderSegment, encodeRenderSegment, renderSegmentToFragment } from '../src/render-segment.ts';
+import { decodeLgpFrame, decodeRenderSegment, encodeRenderSegment, renderSegmentToFragment } from '../src/render-segment.ts';
 import { LoomGovernor, ThreadPredictor } from '../src/loom-governor.ts';
 
 // Exercise the production mount path without a browser, native IPC or an xterm canvas.
@@ -228,6 +228,46 @@ function frame(strings, opCount, ops) {
   return Uint8Array.of(76, 77, 82, 83, 1, 0, 0, 0, ...u32(strings.length), ...u32(opCount), ...table, ...ops);
 }
 
+test('LMRS bounds the string table before decoding 100,001 empty strings', () => {
+  const emptyTable = count => {
+    const bytes = new Uint8Array(16 + count * 4);
+    bytes.set(frame([], 0, []));
+    new DataView(bytes.buffer).setUint32(8, count, true);
+    return bytes;
+  };
+  assert.equal(decodeRenderSegment(emptyTable(65_536)).strings.length, 65_536);
+  assert.throws(() => decodeRenderSegment(emptyTable(65_537)), /string count/);
+  assert.throws(() => decodeRenderSegment(emptyTable(100_001)), /string count/);
+});
+
+test('LMRS caps the whole string table at 1,048,576 UTF-8 bytes in both directions, as render_ir.rs does', () => {
+  // Two strings, zero ops: 524,288 two-byte 'π' (1,048,576 bytes) and 'a', laid out by hand.
+  const wide = 'π'.repeat(524_288), wideBytes = new TextEncoder().encode(wide);
+  assert.equal(wideBytes.length, 1_048_576);
+  const bytes = new Uint8Array(16 + 4 + wideBytes.length + 4 + 1), view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x53524d4c, true);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 0, true);
+  view.setUint32(8, 2, true);
+  view.setUint32(12, 0, true);
+  view.setUint32(16, wideBytes.length, true);
+  bytes.set(wideBytes, 20);
+  view.setUint32(20 + wideBytes.length, 1, true);
+  bytes[bytes.length - 1] = 0x61;
+  assert.throws(() => decodeRenderSegment(bytes), /string table size/, '1,048,577 bytes in all');
+  // Without its final byte the second string is empty and the table holds exactly 1,048,576 bytes.
+  const exact = bytes.slice(0, -1);
+  new DataView(exact.buffer).setUint32(20 + wideBytes.length, 0, true);
+  const decoded = decodeRenderSegment(exact);
+  assert.deepEqual(decoded.strings.map(text => text.length), [524_288, 0]);
+  assert.equal(decoded.strings[0], wide);
+  assert.equal(decoded.ops.length, 0);
+  assert.deepEqual(encodeRenderSegment(decoded), exact);
+  assert.throws(() => encodeRenderSegment({ strings: [wide, 'a'], ops: [] }), /string table size/);
+  assert.throws(() => encodeRenderSegment({ strings: ['x'.repeat(600_000), 'π'.repeat(224_289)], ops: [] }), /string table size/);
+  assert.equal(encodeRenderSegment({ strings: ['x'.repeat(600_000), 'π'.repeat(224_288)], ops: [] }).length, 16 + 8 + 1_048_576);
+});
+
 test('LMRS rejects over 100,000 ops before decoding and amplified text before DOM allocation', () => {
   const header = frame(['x'], 100_001, []);
   const oversized = new Uint8Array(header.length + 100_001 * 5);
@@ -418,4 +458,421 @@ test('pending starts share one UTF-8 tail and replay only events since registrat
   assert.equal(calls.at(-1).data, '界'.repeat(Math.floor(65536 / 3)));
   later.dispose();
   for (const start of starts) start.dispose();
+});
+
+test('preview lines keep complete surrogate pairs and the 400 UTF-16 unit budget', async () => {
+  const { linesPre } = await import('../src/tool-trace-cards.ts');
+  const fits = 'x'.repeat(398) + '😀', prefix = 'x'.repeat(399);
+  const html = linesPre([fits, prefix + '😀', prefix + 'x😀'], 'Output');
+  assert.ok(html.isWellFormed());
+  assert.ok(html.includes('<!--trace-partial-->'));
+  assert.ok(html.endsWith(`>${fits}\n${prefix}\n${prefix}x</pre>`));
+  assert.ok(!linesPre([fits], 'Output').includes('<!--trace-partial-->'));
+});
+
+// Independent bitwise Castagnoli writer so malformed payloads get past the checksum.
+function lgp(source, runs) {
+  const utf8 = typeof source === 'string' ? new TextEncoder().encode(source) : source;
+  const bytes = new Uint8Array(20 + utf8.length + 9 * runs.length);
+  const view = new DataView(bytes.buffer);
+  bytes.set([76, 71, 80, 49, 1]);
+  view.setUint32(8, utf8.length, true);
+  view.setUint32(12, runs.length, true);
+  bytes.set(utf8, 16);
+  let offset = 16 + utf8.length;
+  for (const [start, length, token] of runs) {
+    view.setUint32(offset, start, true);
+    view.setUint32(offset + 4, length, true);
+    bytes[offset + 8] = token;
+    offset += 9;
+  }
+  let crc = -1;
+  for (const byte of bytes.subarray(0, offset)) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0x82f63b78 : 0);
+  }
+  view.setUint32(offset, ~crc, true);
+  return bytes;
+}
+
+test('LGP1 decodes Rust bytes and indexes packed UTF-16 runs by line', () => {
+  const rust = Uint8Array.of(76,71,80,49,1,0,0,0,5,0,0,0,1,0,0,0,34,195,169,34,10,0,0,0,0,4,0,0,0,2,60,158,235,146);
+  assert.deepEqual(decodeLgpFrame(rust), {
+    text: '"é"\n', lineOffsets: Uint32Array.of(0, 1, 1), runEnds: Uint32Array.of(4), palette: Uint8Array.of(2),
+  });
+  const text = '\ufeff😀x\n\n+abc';
+  const frame = lgp(text, [[0, 3, 0], [3, 2, 1], [5, 1, 4], [6, 4, 11]]);
+  const padded = Uint8Array.of(9, ...frame, 9);
+  assert.deepEqual(decodeLgpFrame(padded.subarray(1, -1)), {
+    text, lineOffsets: Uint32Array.of(0, 2, 3, 4), runEnds: Uint32Array.of(3, 5, 1, 4), palette: Uint8Array.of(0, 1, 4, 11),
+  });
+  assert.equal(decodeLgpFrame(lgp('', [])).text, '');
+  for (let i = 0; i < rust.length; i++) {
+    assert.throws(() => decodeLgpFrame(rust.subarray(0, i)));
+    const corrupt = rust.slice();
+    corrupt[i] ^= 1;
+    assert.throws(() => decodeLgpFrame(corrupt));
+  }
+  assert.throws(() => decodeLgpFrame(padded.subarray(1)), /length/);
+});
+
+test('LGP1 rejects invalid UTF-8, sizes, token ids, gaps, overlaps, split pairs and line crossings', () => {
+  assert.throws(() => decodeLgpFrame(lgp([0xff], [[0, 1, 0]])), TypeError);
+  for (const runs of [[[0, 2, 12]], [[0, 0, 1]], [[1, 1, 1]], [[0, 1, 1]], [[0, 3, 0]], [[0, 1, 0], [0, 1, 0]]]) {
+    assert.throws(() => decodeLgpFrame(lgp('ab', runs)), /LGP1/);
+  }
+  assert.throws(() => decodeLgpFrame(lgp('😀', [[0, 1, 0], [1, 1, 0]])), /run/);
+  assert.throws(() => decodeLgpFrame(lgp('\na', [[0, 2, 0]])), /run/);
+  const runs = Array.from({ length: 65536 }, (_, i) => [i, 1, 0]);
+  assert.equal(decodeLgpFrame(lgp('x'.repeat(65536), runs)).runEnds.length, 65536);
+  assert.throws(() => decodeLgpFrame(lgp('x'.repeat(65537), [...runs, [65536, 1, 0]])), /count/);
+  assert.throws(() => decodeLgpFrame(lgp('x'.repeat(1048577), [[0, 1048577, 0]])), /length/);
+});
+
+async function flatFixture(t) {
+  const { createDiffHighlights, retireDiffHighlights } = await import('../src/diff-highlights.ts');
+  const observers = [], rules = [];
+  const env = {
+    CSS: {}, Highlight: class extends Set {},
+    Text: class { constructor(value) { this.length = value.length; this.textContent = value; } },
+    Range: class {
+      setStart(node, start) { Object.assign(this, { node, start }); }
+      setEnd(node, end) { assert.equal(node, this.node); assert.ok(end <= node.length); this.end = end; }
+    },
+    ShadowRoot: class { get adoptedStyleSheets() { return []; } },
+    CSSStyleSheet: class {
+      cssRules = rules;
+      replaceSync(css) { assert.ok(css.includes('var(--diffs-bg-addition-emphasis)')); }
+      insertRule() { return rules.push({ style: {} }) - 1; }
+    },
+    IntersectionObserver: class {
+      constructor(callback) { this.callback = callback; this.rows = new Set(); observers.push(this); }
+      observe(row) { this.rows.add(row); }
+      unobserve(row) { this.rows.delete(row); }
+      disconnect() { this.rows.clear(); }
+      setVisible(isIntersecting) { this.callback([...this.rows].map(target => ({ target, isIntersecting }))); }
+    },
+  };
+  const previous = new Map(Object.keys(env).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, env);
+  t.after(() => {
+    retireDiffHighlights();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  assert.equal(createDiffHighlights({}), undefined);
+  CSS.highlights = new Map();
+  const lib = {
+    FileDiff: class {
+      getHunksRendererOptions() { return {}; }
+      render(rows) { return this.createHunksRenderer({}).renderDiff(rows); }
+    },
+    VirtualizedFileDiff: class {},
+    DiffHunksRenderer: class { renderDiff(rows) { return { unifiedContentAST: rows }; } },
+  };
+  const token = value => ({
+    type: 'element', properties: { style: '--diffs-token-dark:#ffeedd;--diffs-token-light:#123456' },
+    children: [{ type: 'text', value }],
+  });
+  return { lib, observers, rules, token, createDiffHighlights };
+}
+
+test('flat diff backfills the partial row when one of 64 visible rows leaves the viewport', async t => {
+  const { lib, observers, token, createDiffHighlights } = await flatFixture(t);
+  const controller = createDiffHighlights(lib);
+  const rows = Array.from({ length: 64 }, (_, line) => ({
+    type: 'element', properties: { 'data-line': line + 1 },
+    children: Array.from({ length: 130 }, (_, i) => {
+      const span = token('x');
+      if (i % 2) span.properties['data-diff-span'] = '';
+      return span;
+    }),
+  }));
+  new controller.FileDiff().render(rows);
+  const elements = rows.map(row => ({ getAttribute: key => row.properties[key], firstChild: new Text(row.children[0].value) }));
+  controller.update({ shadowRoot: { querySelectorAll: () => elements, adoptedStyleSheets: [] } }, false);
+  const count = () => [...CSS.highlights.values()].reduce((sum, group) => sum + group.size, 0);
+  observers[0].setVisible(true);
+  assert.equal(count(), 8_192);
+  observers[0].callback([{ target: elements[0], isIntersecting: false }]);
+  assert.equal(count(), 8_190);
+  controller.dispose();
+  assert.equal(count(), 0);
+});
+
+test('mounted plain diff rows take native colors only for a matching, current LGP1 frame', async t => {
+  const { lib, observers, rules, createDiffHighlights } = await flatFixture(t);
+  const late = Promise.withResolvers(), calls = [];
+  const frame = lgp('let x', [[0, 3, 1], [3, 2, 0]]);
+  const replies = [null, lgp('other', [[0, 5, 3]]), new Uint8Array(20), frame, late.promise];
+  const controller = createDiffHighlights(lib, async (...args) => { calls.push(args); return replies.shift(); });
+  const observer = observers[0];
+  assert.equal(rules.length, 12);
+  assert.ok(rules.every(rule => rule.style.color.startsWith('var(--')));
+  for (let i = 0; i < 5; i++) {
+    const row = { type: 'element', properties: { 'data-line': 1 }, children: [{ type: 'text', value: 'let x' }] };
+    new controller.FileDiff().render([row]);
+    const element = { getAttribute: key => row.properties[key], firstChild: new Text('let x') };
+    const node = { shadowRoot: { querySelectorAll: () => [element], adoptedStyleSheets: [] } };
+    controller.update(node, false, 'ts');
+    observer.setVisible(true);
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.at(-1), ['ts', 'let x']);
+    assert.equal(CSS.highlights.size, i === 3 ? 1 : 0);
+    if (i === 3) {
+      const [range] = CSS.highlights.get('pandacode-diff-1');
+      assert.deepEqual([range.start, range.end], [0, 3]);
+    }
+    controller.update(node, true);
+  }
+  controller.dispose();
+  late.resolve(frame);
+  await new Promise(setImmediate);
+  assert.equal(CSS.highlights.size, 0);
+  assert.equal(observer.rows.size, 0);
+});
+
+test('LGP1 coalesces partial additions while retaining all mounted rows', async t => {
+  const { lib, observers, createDiffHighlights } = await flatFixture(t);
+  const held = [Promise.withResolvers(), Promise.withResolvers()];
+  const calls = [], elements = [];
+  let inFlight = 0, peak = 0;
+  const controller = createDiffHighlights(lib, async (language, source) => {
+    const gate = held[calls.length];
+    calls.push(source);
+    peak = Math.max(peak, ++inFlight);
+    try {
+      if (gate) await gate.promise;
+      return lgp(source, Array.from(source.matchAll(/[^\n]+\n?/g), match => [match.index, match[0].length, 1]));
+    } finally { inFlight--; }
+  });
+  const file = new controller.FileDiff();
+  const node = { shadowRoot: { querySelectorAll: () => elements, adoptedStyleSheets: [] } };
+  for (const value of ['A', 'B', 'C', 'D']) {
+    const row = {
+      type: 'element', properties: { 'data-line': elements.length + 1, 'data-line-type': 'change-addition' },
+      children: [{ type: 'text', value }],
+    };
+    file.render([row]);
+    elements.push({ getAttribute: key => row.properties[key], firstChild: new Text(value) });
+    controller.update(node, false, 'ts');
+    observers[0].setVisible(true);
+  }
+  assert.deepEqual(calls, ['A', 'B']);
+  for (const gate of held) gate.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ['A', 'B', 'C\nD']);
+  assert.equal(peak, 2);
+  assert.equal(inFlight, 0);
+  const painted = [...CSS.highlights.get('pandacode-diff-1')].map(range => range.node.textContent);
+  assert.deepEqual(painted.sort(), ['A', 'B', 'C', 'D']);
+  controller.dispose();
+});
+
+test('LGP1 coalesces 128 window changes and drops detached rows and pending work on disposal', async t => {
+  const { lib, observers, createDiffHighlights } = await flatFixture(t);
+  const calls = [];
+  let inFlight = 0, peak = 0;
+  const controller = createDiffHighlights(lib, async (language, source) => {
+    const reply = Promise.withResolvers();
+    calls.push({ source, finish: () => reply.resolve(lgp(source, [[0, source.length, 1]])) });
+    peak = Math.max(peak, ++inFlight);
+    try { return await reply.promise; } finally { inFlight--; }
+  });
+  const observer = observers[0], file = new controller.FileDiff();
+  const elements = [];
+  // Reuse the same DOM element so membership alone cannot validate an old response.
+  const first = {};
+  const node = { shadowRoot: { querySelectorAll: () => elements, adoptedStyleSheets: [] } };
+  function mount(...values) {
+    const rows = values.map((value, i) => ({
+      type: 'element', properties: { 'data-line': 1, 'data-line-type': i ? 'change-deletion' : 'change-addition' },
+      children: [{ type: 'text', value }],
+    }));
+    file.render(rows);
+    elements.length = 0;
+    for (const row of rows) elements.push(Object.assign(elements.length ? {} : first, {
+      getAttribute: key => row.properties[key], firstChild: new Text(row.children[0].value),
+    }));
+    controller.update(node, false, 'ts');
+    observer.setVisible(true);
+  }
+  for (let i = 0; i < 128; i++) {
+    mount('let x' + i);
+    assert.equal(observer.rows.size, 1);
+    controller.update(node, true);
+    assert.equal(observer.rows.size, 0);
+  }
+  mount('addition', 'deletion', 'detached');
+  // Detach after the last post-render update, before either slot is free.
+  elements.pop().isConnected = false;
+  assert.equal(peak, 2);
+  assert.equal(calls.length, 2);
+  calls[1].finish();
+  calls[0].finish();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.slice(2).map(call => call.source).sort(), ['addition', 'deletion']);
+  assert.equal(CSS.highlights.size, 0);
+  calls[2].finish();
+  await new Promise(setImmediate);
+  const [range] = CSS.highlights.get('pandacode-diff-1');
+  assert.equal(range.node.textContent, calls[2].source);
+  mount('running', 'queued');
+  controller.dispose();
+  assert.equal(observer.rows.size, 0);
+  assert.equal(CSS.highlights.size, 0);
+  calls[3].finish();
+  calls[4].finish();
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 5);
+  assert.equal(peak, 2);
+  assert.equal(inFlight, 0);
+  assert.equal(observer.rows.size, 0);
+  assert.equal(CSS.highlights.size, 0);
+});
+
+test('flat diff packs before DOM serialization, registers visible ranges only, and cleans up independent viewers', async t => {
+  const { lib, observers, rules, token, createDiffHighlights } = await flatFixture(t);
+  const { retireDiffHighlights, paintLine, removeRanges } = await import('../src/diff-highlights.ts');
+  const row = {
+    type: 'element', properties: { 'data-line': 27 },
+    children: [token('🐼'), token('x'), { type: 'element', properties: { 'data-diff-span': '' }, children: [token('<b>')] }],
+  };
+  const result = { code: { additionLines: [row], deletionLines: [] } };
+  function mount() {
+    const controller = createDiffHighlights(lib);
+    controller.compact(result);
+    new controller.FileDiff().render([row]);
+    assert.deepEqual(row.children, [{ type: 'text', value: '🐼x<b>' }]);
+    assert.equal(row.properties['data-line'], 27);
+    const element = { getAttribute: key => row.properties[key], firstChild: new Text(row.children[0].value) };
+    const node = { shadowRoot: { querySelectorAll: () => [element], adoptedStyleSheets: [] } };
+    controller.update(node, false);
+    return { controller, node, observer: observers.at(-1) };
+  }
+  const a = mount(), b = mount();
+  const spans = () => [...CSS.highlights.values()].flatMap(group => [...group].map(({ start, end }) => [start, end]));
+  assert.equal(CSS.highlights.size, 0);
+  a.observer.setVisible(true);
+  assert.deepEqual(spans(), [[0, 3], [3, 6]]);
+  assert.ok(rules.some(rule => rule.style.backgroundColor === 'var(--diffs-word-emphasis)'));
+  assert.ok(rules.some(rule => rule.style.color === 'light-dark(#123456,#ffeedd)'));
+  b.observer.setVisible(true);
+  assert.equal(spans().length, 4);
+  a.observer.setVisible(false);
+  assert.equal(spans().length, 2);
+  b.controller.update(b.node, true);
+  assert.equal(CSS.highlights.size, 0);
+  a.observer.setVisible(true);
+  a.controller.dispose();
+  b.controller.dispose();
+  assert.equal(CSS.highlights.size, 0);
+  assert.ok(observers.every(o => !o.rows.size));
+
+  const frame = decodeLgpFrame(lgp('😀x\n', [[0, 2, 1], [2, 2, 2]]));
+  const text = new Text('😀x');
+  const first = paintLine(text, frame, 0, 1);
+  assert.deepEqual(spans(), [[0, 2]]);
+  removeRanges(first);
+  paintLine(text, frame, 0, 10);
+  assert.deepEqual(spans(), [[0, 2], [2, 3]]);
+  CSS.highlights.set('unrelated', new Highlight());
+  retireDiffHighlights();
+  assert.deepEqual([...CSS.highlights.keys()], ['unrelated']);
+});
+
+// Older pages join above the open thread's turns (main.ts showFetchedPage): only the page and the seam are grouped.
+async function backfillModules() {
+  const { registerHooks } = await import('node:module');
+  const hooks = registerHooks({
+    resolve: (name, context, next) => next(/^\.\/[\w-]+$/.test(name) ? `${name}.ts` : name, context),
+    load: (url, context, next) => url.endsWith('.css') ? { format: 'module', source: '', shortCircuit: true } : next(url, context),
+  });
+  try {
+    return { ...await import('../src/transcript-view.ts'), ...await import('../src/turn-activity.ts') };
+  } finally { hooks.deregister(); }
+}
+/** A seeded thread of turns at most MAX_TURN messages long, with every role groupTurns splits on. */
+const MAX_TURN = 12;
+function seededHistory(count, seed = 0x5eed) {
+  let state = seed >>> 0;
+  const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const messages = [];
+  const tool = id => JSON.stringify({ type: 'tool_activity', version: 1, id: `t${id}`, name: 'Read', status: 'completed', input: '', output: '' });
+  const push = (role, extra = {}) => {
+    const id = messages.length + 1;
+    messages.push({ id, sessionId: 's', role, content: role === 'tool' ? (next() < 0.3 ? 'Tool finished' : tool(id)) : `${role} ${id}`, createdAt: 1000 + id, ...extra });
+  };
+  while (messages.length < count) {
+    const start = next();
+    if (start < 0.08) { push('handoff'); continue; }
+    // Some turns have no start at all, as a page can begin mid-turn.
+    if (start < 0.75) push('user'); else if (start < 0.9) push('coordination');
+    const body = Math.floor(next() * (MAX_TURN - 2));
+    for (let i = 0; i < body; i++) {
+      const pick = next();
+      push(pick < 0.45 ? 'tool' : pick < 0.75 ? 'assistant' : pick < 0.85 ? 'error' : 'system');
+    }
+    if (next() < 0.3) push('changes', { turnChanges: { id: `c${messages.length}`, files: [], additions: 0, deletions: 0, truncated: false, concurrent: false } });
+  }
+  return messages.slice(0, count);
+}
+
+test('repeated older-page backfills group only the page and seam, matching a full regroup', async () => {
+  const { groupTurns, turnGrouping, prependTurns } = await backfillModules();
+  const history = seededHistory(3000), PAGE = 60;
+  let visited = 0;
+  const counted = messages => { visited += messages.length; return groupTurns(messages); };
+  const grouping = turnGrouping(counted);
+  let messages = history.slice(-PAGE), joins = 0, kept = 0;
+  grouping.of(messages);
+  assert.equal(visited, PAGE, 'the newest page groups once');
+  assert.equal(grouping.of(messages), grouping.of(messages), 'a redraw of the same messages groups nothing');
+  assert.equal(visited, PAGE);
+  for (let end = history.length - PAGE; end > 0; end -= PAGE) {
+    const older = history.slice(Math.max(0, end - PAGE), end), previous = messages, before = grouping.of(previous);
+    messages = [...older, ...previous];
+    visited = 0;
+    grouping.prepend(older, previous, messages);
+    const after = grouping.of(messages);
+    // O(page): the page, plus the seam (at most one turn and its boundary) grouped twice. Never the history.
+    assert.ok(visited <= older.length + 2 * (MAX_TURN + 1), `backfill at ${end} visited ${visited} of ${messages.length}`);
+    assert.deepEqual(after, groupTurns(messages), `identical turns after backfill at ${end}`);
+    if (groupTurns(older).length + before.length > after.length) joins++;
+    // Every turn past the seam carries over as the same object, so its ids and markup stay cached.
+    if (after.at(-1) === before.at(-1)) kept++;
+  }
+  assert.ok(joins > 0, 'some pages end mid-turn and join the turn below them');
+  assert.equal(kept, Math.ceil((history.length - PAGE) / PAGE));
+  assert.equal(messages.length, history.length);
+  // An unrelated array (another thread, a fresh page) is not mistaken for the grouped one.
+  visited = 0;
+  grouping.prepend(history.slice(0, 1), history.slice(1), history);
+  assert.equal(visited, 0);
+  assert.deepEqual(prependTurns(groupTurns, [], [], []), []);
+});
+
+test('a live run\'s saved prefix and turn ids reuse the whole history\'s grouping', async () => {
+  const { groupTurns, turnGrouping, cachedTurnIds } = await backfillModules();
+  const { turnIds } = await import('../src/transcript-rows.ts');
+  const history = seededHistory(800, 7);
+  let visited = 0;
+  const grouping = turnGrouping(messages => { visited += messages.length; return groupTurns(messages); });
+  grouping.of(history);
+  for (let length = 0; length <= history.length; length++) {
+    const role = history[length - 1]?.role;
+    visited = 0;
+    assert.deepEqual(grouping.prefix(history, length), groupTurns(history.slice(0, length)), `prefix ${length}`);
+    // liveVisibleMessages ends on the newest user, coordination or Changes row: only the run past it groups again.
+    if (['user', 'coordination', 'changes', 'handoff'].includes(role)) assert.ok(visited <= history.length - length + 1 + MAX_TURN, `prefix ${length} visited ${visited}`);
+  }
+  let computed = 0;
+  const ids = cachedTurnIds(turn => { computed++; return turnIds(turn); });
+  const turns = grouping.of(history);
+  assert.deepEqual(turns.map(ids), turns.map(turnIds));
+  assert.deepEqual(turns.map(ids), turns.map(turnIds));
+  assert.equal(computed, turns.length, 'each turn\'s ids are worked out once');
+  assert.equal(ids(turns[0]).weight, turnIds(turns[0]).weight);
 });

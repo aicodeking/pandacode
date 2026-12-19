@@ -69,7 +69,7 @@ pub(crate) fn open_thread_in(state: &AppState, session_id: &str, bounds: (usize,
     let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let task = reconcile_inactive_task(&store, &agents, store.session_preview(session_id)?);
-    let live = live_snapshot(agents.get(&task.id));
+    let live = current_snapshot(&store, &task.id, agents.get(&task.id));
     drop(agents);
     let thread = open_thread_with(&store, task, bounds, live)?;
     drop(store);
@@ -92,16 +92,13 @@ pub(crate) fn bootstrap_in(state: &AppState, wanted: Option<&str>, bounds: (usiz
     let agents = lock_agents(&state.agents).map_err(|e| e.to_string())?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let projects = store.projects()?;
-    let sessions: Vec<Session> = store
-        .sessions()?
-        .into_iter()
-        .map(|task| reconcile_inactive_task(&store, &agents, task))
-        .collect();
-    let live = live_snapshot(boot_session(&sessions, &projects, wanted).and_then(|task| agents.get(&task.id)));
+    let sessions = reconcile_listed(&store, &agents, store.sessions()?);
+    let selected = boot_session(&sessions, &projects, wanted);
+    let live = selected.map(|task| current_snapshot(&store, &task.id, agents.get(&task.id))).unwrap_or_default();
     drop(agents);
     let queues = message_queue::list(&store, None)?;
     // A thread that cannot be read leaves the lists usable: the window opens it the usual way.
-    let active_thread = boot_session(&sessions, &projects, wanted).and_then(|task| {
+    let active_thread = selected.and_then(|task| {
         let read_thread = || {
             let (mut limit, max_bytes) = bounds;
             if limit == storage::OPEN_PAGE_LIMIT && store.db.query_row(
@@ -204,3 +201,51 @@ pub(crate) fn native_boot_commit() -> bool { true }
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn bootstrap_matches_individual_team_reads_even_when_the_bulk_lookup_fails() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let (wanted, expected) = {
+        let store = state.store.lock().unwrap();
+        let mut wanted = None;
+        for status in ["running", "waiting", "paused", "completed"] {
+            let id = store.create_session(&project, "codex", "default", "full").unwrap().id;
+            let mut team = architect::new_team(id.clone(), serde_json::from_value(serde_json::json!({
+                "workers": [], "maxParallel": 0, "maxRounds": 0, "maxAssignments": 0,
+                "workspace": "shared", "summaryLimit": 0
+            })).unwrap());
+            team.status = status.into();
+            architect::save(&store, &mut team).unwrap();
+            wanted.get_or_insert(id);
+        }
+        store.create_session(&project, "codex", "default", "full").unwrap();
+        let expected = store.sessions().unwrap().into_iter()
+            .map(|task| reconcile_inactive_task(&store, &HashMap::new(), task))
+            .map(|task| (task.id, task.status, task.task_stage))
+            .collect::<Vec<_>>();
+        assert_eq!(architect::active_team_session_ids(&store).unwrap().len(), 2);
+        (wanted.unwrap(), expected)
+    };
+    for broken in [false, true] {
+        if broken {
+            let store = state.store.lock().unwrap();
+            // An unreadable ID breaks the set read while keyed lookups still succeed.
+            store.db.execute_batch("CREATE TEMP VIEW architect_team_meta AS
+                SELECT session_id,status FROM main.architect_team_meta
+                UNION ALL SELECT CAST(x'ff' AS TEXT),'running'").unwrap();
+            assert!(architect::active_team_session_ids(&store).is_err());
+        }
+        state.store.lock().unwrap().db.flush_prepared_statement_cache();
+        let boot = bootstrap_in(&state, Some(&wanted), open_page_bounds(None, None)).unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            let runs = |sql: &str| store.db.prepare_cached(sql).unwrap().get_status(rusqlite::StatementStatus::Run);
+            assert_eq!(runs(architect::ACTIVE_TEAMS), 1);
+            assert_eq!(runs(architect::TRACKER_STATUS_SQL), if broken { expected.len() as i32 } else { 0 });
+        }
+        let task = boot.active_thread.unwrap().task;
+        assert_eq!(task.id, wanted);
+        assert_eq!(task.status, "waiting");
+        assert_eq!(boot.sessions.into_iter().map(|s| (s.id, s.status, s.task_stage)).collect::<Vec<_>>(), expected);
+    }
+}

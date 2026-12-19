@@ -1,6 +1,7 @@
 //! Small storage helpers kept out of `storage.rs`: the rollback detector, the newer-schema
 //! recovery wrapper, the transaction runner, and path/subagent validation.
-use rusqlite::Connection;
+use crate::loom::state_machine::{Context, Decision, WorkerEvent, WorkerState};
+use rusqlite::{ffi, Connection};
 use std::{io::Write, path::PathBuf};
 
 use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_unfinished_subagents, settle_unfinished_tools};
@@ -124,9 +125,79 @@ pub(super) fn tracked_recovery<T>(
     }
 }
 
+// Persisted spellings, including the legacy name for Cancelled. Keep the match
+// exhaustive so new LoomLang states require an explicit storage mapping.
+fn worker_status(state: WorkerState) -> &'static str {
+    match state {
+        WorkerState::Queued => "queued",
+        WorkerState::Running => "running",
+        WorkerState::Waiting => "waiting",
+        WorkerState::Parked => "parked",
+        WorkerState::Completed => "completed",
+        WorkerState::Failed => "failed",
+        WorkerState::Cancelled => "stopped",
+    }
+}
+
+#[cfg(test)]
+const WORKER_STATES: [WorkerState; 7] = [
+    WorkerState::Queued, WorkerState::Running, WorkerState::Waiting, WorkerState::Parked,
+    WorkerState::Completed, WorkerState::Failed, WorkerState::Cancelled,
+];
+
+fn register_worker_recovery(db: &Connection) -> rusqlite::Result<()> {
+    // NULL leaves ignored, unknown and non-text statuses untouched in all three passes.
+    unsafe extern "C" fn cancel_worker(
+        ctx: *mut ffi::sqlite3_context,
+        _: std::ffi::c_int,
+        args: *mut *mut ffi::sqlite3_value,
+    ) {
+        // SAFETY: SQLite supplies one protected value for this callback. Borrow its
+        // text only until return. The result points to a static Rust string.
+        unsafe {
+            let value = *args;
+            if ffi::sqlite3_value_type(value) != ffi::SQLITE_TEXT {
+                return;
+            }
+            let text = ffi::sqlite3_value_text(value);
+            if text.is_null() {
+                ffi::sqlite3_result_error_nomem(ctx);
+                return;
+            }
+            let status = std::slice::from_raw_parts(text, ffi::sqlite3_value_bytes(value) as usize);
+            // Only in-flight workers lost a run. Queued and parked workers can resume.
+            let Some(state) = [WorkerState::Running, WorkerState::Waiting]
+                .into_iter()
+                .find(|&s| worker_status(s).as_bytes() == status)
+            else {
+                return;
+            };
+            if let Decision::Commit { next, .. } = state.reduce(WorkerEvent::Cancel, Context::default()) {
+                let target = worker_status(next);
+                ffi::sqlite3_result_text(ctx, target.as_ptr().cast(), target.len() as i32, ffi::SQLITE_STATIC());
+            }
+        }
+    }
+
+    // SAFETY: As for pandacode_valid_utf8, the connection owns the fixed-arity
+    // callback with no user data. rusqlite's functions feature is test-only.
+    let code = unsafe {
+        ffi::sqlite3_create_function_v2(
+            db.handle(), c"pandacode_cancel_worker".as_ptr(), 1,
+            ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC | ffi::SQLITE_DIRECTONLY,
+            std::ptr::null_mut(), Some(cancel_worker), None, None, None,
+        )
+    };
+    if code != ffi::SQLITE_OK {
+        return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+    }
+    Ok(())
+}
+
 /// Settles the running state that the previous process left behind. The writer lock
 /// makes the version check and the recovery use the same schema.
 pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, bool)> {
+    register_worker_recovery(db).map_err(|e| e.to_string())?;
     let recovery = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let version: i64 = recovery.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(|e| e.to_string())?;
     let trackers_usable = version <= SCHEMA_VERSION;
@@ -308,5 +379,37 @@ impl Store {
         self.db.busy_handler(Some(|_| {
             WRITER.with(|slot| slot.take().is_some_and(|writer| writer.execute_batch("COMMIT").is_ok()))
         })).unwrap();
+    }
+}
+
+#[test]
+fn restart_worker_status_matches_loom_cancel() {
+    use serde_json::{json, Value};
+    for (session_status, version) in [("running", SCHEMA_VERSION), ("idle", SCHEMA_VERSION), ("idle", SCHEMA_VERSION + 1)] {
+        let (mut store, session) = super::tests_sessions::empty_session();
+        let db = &mut store.db;
+        db.execute("UPDATE sessions SET status=?1 WHERE id=?2", [session_status, &session.id]).unwrap();
+        let workers = WORKER_STATES.map(|state| json!({"status": worker_status(state)}));
+        let team = json!({"status": "running", "workers": workers});
+        db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,?2)", [&session.id, &team.to_string()]).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        recover_after_restart(db).unwrap();
+        let content: String = db.query_row("SELECT content FROM architect_teams WHERE session_id=?1", [&session.id], |r| r.get(0)).unwrap();
+        let recovered: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(recovered["status"], "interrupted");
+        for (index, state) in WORKER_STATES.into_iter().enumerate() {
+            let expected = match state {
+                WorkerState::Running | WorkerState::Waiting => {
+                    let Decision::Commit { next, .. } = state.reduce(WorkerEvent::Cancel, Context::default()) else {
+                        panic!("expected cancellation for {state:?}");
+                    };
+                    assert_eq!(worker_status(next), "stopped");
+                    next
+                }
+                WorkerState::Queued | WorkerState::Parked | WorkerState::Completed
+                | WorkerState::Failed | WorkerState::Cancelled => state,
+            };
+            assert_eq!(recovered["workers"][index]["status"], worker_status(expected), "{session_status} v{version} {state:?}");
+        }
     }
 }

@@ -60,11 +60,11 @@ import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
 import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, measureReplies, replyHtml, replyOpen, syncReplyClamp, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
-import { mountThreadTiles } from './thread-tiles';
+import { mountThreadTiles, paintTileReply, releaseTileReply } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
-import { TASK_DESCRIPTION_PREVIEW_LENGTH, type AgentEvent, type BranchList, type BrowserAttachment, type ContextUsage, type FileEntry, type GitCompare, type GitStatus, type LiveTextSnapshot, type Message, type MessagePage, type Mode, type OpenThreadPayload, type Project, type Provider, type ProviderId, type ProviderModel, type Session, type TaskLink, type TaskStage, type ToolActivity, type TurnChanges, type TurnChangeDiff, type WorktreeRemoval, type WorktreeStatus } from './types';
+import { TASK_DESCRIPTION_PREVIEW_LENGTH, type AgentEvent, type BranchList, type BrowserAttachment, type ContextUsage, type FileEntry, type GitCompare, type GitStatus, type JournalWatermark, type LiveTextSnapshot, type Message, type MessagePage, type Mode, type OpenThreadPayload, type Project, type Provider, type ProviderId, type ProviderModel, type Session, type TaskLink, type TaskStage, type ToolActivity, type TurnChanges, type TurnChangeDiff, type WorktreeRemoval, type WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
-import { call, chooseFolder, getToolOutput, loomSetObservedSessions, nativeDesktop, preview, subscribe, webMode } from './bridge';
+import { call, chooseFolder, getToolOutput, loomSearchCold, loomSetObservedSessions, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
 if (webMode) void import('./web-bridge');
 /** Opens a link for the person at this screen; in a browser tab `call` opens it there (bridge.ts). */
@@ -84,7 +84,7 @@ import { afterTypingQuiet, cancelStreamWork, endTypingBurst, scheduleStreamWork,
 import { $, button, escape, fileIcon, fileIconsReady, icon, isImeKey, markdown, markdownCache, markdownHtml, morph, showsHtml, type MarkdownOptions } from './dom';
 import { MORE_TURNS, PREFETCH_TURNS, ROWS_MARGIN, ROW_BUDGET, olderMargin, drawRows, markupCache, parseRow, rowsIntact, swapRowNodes, turnIds, untouchedFields, viewIndex, windowAnchor, windowShort, windowStart, type DrawnRow } from './transcript-rows';
 import { LAZY_REPLY_CHARS, drawnFrom, lazyMarkdown, prepareMarkdown, touchedRows } from './transcript-window';
-import { leftRowsCache, leftViews, mountTileWindows, mountTranscriptView } from './transcript-view';
+import { leftRowsCache, leftViews, mountTileWindows, mountTranscriptView, turnGrouping } from './transcript-view';
 import { botAvatarHtml } from './bot-avatars';
 import type { BotMessageMarker } from './bot-thread';
 import type { Activity as BotActivity, FailoverAsk } from './bots';
@@ -131,7 +131,7 @@ import { setPageStreamCount, watchPageState } from './scenes/page-state';
 import { CROWD_STREAMS } from './sky-still';
 import { ProjectRunner } from './run-project';
 import { canNestedScrollerConsume, captureTranscriptAnchor, createSmoothScroller, decideScrollTransition, followTranscriptBottom, onAnchorRestore, shouldWheelRestick } from './transcript-scroll';
-import { mountThreadScrollIndicator, type ThreadScrollIndicator, type ThreadScrollSnapshot } from './thread-scroll-indicator';
+import type { ThreadScrollIndicator, ThreadScrollSnapshot } from './thread-scroll-indicator';
 import type { ScrollTurnSummary } from './thread-scroll-model';
 // subagents.ts loads lazily via createLazySubagents.
 import { JevActivity } from './jev-activity';
@@ -201,8 +201,11 @@ import { isMac, isWindows, shortcut } from './platform';
 import type { GoalState, GoalAction, CommandPanel } from './command-center';
 import { LEAD_RETRY, teamActive, teamHeldUntil, workerActive, type DesignDocPayload, type DesignModeConfig, type TeamSnapshot, type TeamEvent, type TeamLibrary, type TeamProfile, type TeamConfig, type WorkerProfile } from './architect-types';
 import type { ArchitectView } from './architect';
-import { syncOverlayContext } from './overlay-client';
+import type { LaunchContext } from './overlay-client';
 import { initializeAgentUpdates } from './agent-updates';
+// Composer renders before the launcher's post-paint import coalesce to the latest context.
+let pendingOverlayContext: LaunchContext | undefined;
+let syncOverlayContext = (context: LaunchContext): void => { pendingOverlayContext = context; };
 import { isChatProject, NO_PROJECT } from './chats';
 import { CONTEXT_LIMIT, mainContext, parseBtw, readLinks, sideTitle, writeLink, type BtwLink } from './btw';
 import { mountAgentsDock } from './agents-dock';
@@ -234,7 +237,7 @@ type WorkspaceView = 'conversation' | 'board' | 'github';
  * failure keeps its class and sign-in command (the saved row's envelope, providers/failure.rs) for its row's actions. */
 type LiveTool = { key: string; content: string | ToolActivity; statusOnly?: boolean; commentary?: boolean; count?: number; dismissed?: boolean; savedIds?: number[]; failure?: string; loginCommand?: string };
 type LiveAccountSwitch = Message & { eventSeen?: boolean };
-type Stream = { body: TailText; bodyWritten: number; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; droppedTool?: string; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
+type Stream = { body: TailText; bodyWritten: number; bodyEpoch?: object; liveMsgSeq?: number; retiredMsgSeq?: number; liveGap?: AgentEvent; thought: TailText; readonly text: string; readonly thinking?: string; retainedMessageKey?: string; tools: LiveTool[]; accountSwitches: LiveAccountSwitch[]; status: string; approvals: Map<string, string>; inputs: Map<string, AgentInput>; revision: number; lastPromptAt?: number; lastResponseAt: number | null; startedAt: number; turnKey: string; omittedActivity: boolean; droppedActivity?: boolean; droppedTool?: string; contextUsage?: ContextUsage; pendingChanges?: TurnChanges; earlier?: LiveEarlier };
 /** The exchange a lead's wake run continues, drawn inside its live card (renderTranscript). */
 type LiveEarlier = { turn: TranscriptTurn; tools: ToolActivity[] };
 /** Views this platform can show; the inspector's open tabs and selection persist across launches. */
@@ -2327,7 +2330,111 @@ function stream(id: string): Stream {
   return s;
 }
 function hydrateThreadLive(id: string, snapshot: LiveTextSnapshot): boolean {
-  return snapshot.liveText !== undefined && isRunning(id) && hydrateLiveText(stream(id), snapshot);
+  const hydrated = snapshot.liveText !== undefined && isRunning(id) && hydrateLiveText(stream(id), snapshot);
+  noteJournalWatermark(id, snapshot);
+  return hydrated;
+}
+/** Each thread's verified crash-journal watermark, as the current page reads (`get_messages`, `open_thread`,
+ *  `bootstrap_state`) carry it: a running run's reader, or an idle thread's run recovered after a crash. `run` is the
+ *  live stream it was read under (0: none), without holding on to that stream. */
+const journalWatermarks = new Map<string, { mark: JournalWatermark; run: number }>();
+const journalReconciled = new Map<string, { mark: JournalWatermark; run: number; transcript: number; tools: number; terminal: number; approvals: number }>();
+const journalRefreshing = new Set<string>();
+const journalRefreshQueued = new Set<string>();
+/** Failed refreshes per thread since its last success: one bounded retry, then wait for the next watermark. */
+const journalRefreshRetries = new Map<string, number>();
+/** Threads whose refresh is applying its own fetched page: that page's watermark is what it reconciled, never a cue. */
+const journalSelfHydrating = new Set<string>();
+const WATERMARK_FIELDS = ['sequence', 'transcript', 'tools', 'terminal', 'approvals'] as const;
+const streamRuns = new WeakMap<Stream, number>();
+let streamRunClock = 0;
+function streamRun(id: string): number {
+  const current = state.streams.get(id);
+  if (!current) return 0;
+  let run = streamRuns.get(current);
+  if (run === undefined) streamRuns.set(current, run = ++streamRunClock);
+  return run;
+}
+/** Compares only same-domain counters: a reconciled record of this run, or for a run's first watermark, the live
+ *  stream's `msg_seq` alone (the watermark's `tools` counts progress snapshots, not distinct tool rows, and the page
+ *  read that carried it delivered the live terminal and approvals). Loaded rows carry SQLite ids, not `msg_seq`, so an
+ *  idle (recovered) run's first watermark refreshes once whenever it carries anything; `markJournalReconciled` then
+ *  holds it. */
+function journalAheadOfUi(id: string, next: JournalWatermark, run: number): boolean {
+  const reconciled = journalReconciled.get(id);
+  if (reconciled?.run === run) {
+    if (next.sequence <= reconciled.mark.sequence) return false;
+    return next.transcript > reconciled.transcript || next.tools > reconciled.tools || next.terminal > reconciled.terminal || next.approvals > reconciled.approvals;
+  }
+  if (run === 0) return next.sequence > 0;
+  return next.transcript > (state.streams.get(id)?.liveMsgSeq ?? 0);
+}
+function markJournalReconciled(id: string): void {
+  const held = journalWatermarks.get(id);
+  if (!held) { journalReconciled.delete(id); return; }
+  journalReconciled.set(id, { mark: held.mark, run: held.run, transcript: held.mark.transcript, tools: held.mark.tools, terminal: held.mark.terminal, approvals: held.mark.approvals });
+}
+function scheduleJournalRefresh(id: string): void {
+  if (journalRefreshing.has(id)) { journalRefreshQueued.add(id); return; }
+  if (journalRefreshQueued.has(id)) return;
+  journalRefreshQueued.add(id);
+  queueMicrotask(() => {
+    journalRefreshQueued.delete(id);
+    if (journalRefreshing.has(id)) { journalRefreshQueued.add(id); return; }
+    journalRefreshing.add(id);
+    void Promise.resolve(refreshJournalBackingStore(id)).catch(() => false).then(ok => {
+      journalRefreshing.delete(id);
+      journalRefreshQueued.delete(id);
+      const failures = ok ? 0 : (journalRefreshRetries.get(id) ?? 0) + 1;
+      if (failures) journalRefreshRetries.set(id, failures); else journalRefreshRetries.delete(id);
+      const held = journalWatermarks.get(id);
+      if (failures <= 1 && held && journalAheadOfUi(id, held.mark, held.run)) scheduleJournalRefresh(id);
+    });
+  });
+}
+function consumeJournalWatermark(id: string, next: JournalWatermark): void {
+  const run = streamRun(id), reconciled = journalReconciled.get(id);
+  if (reconciled && reconciled.run !== run) journalReconciled.delete(id);
+  if (!journalAheadOfUi(id, next, run)) { markJournalReconciled(id); return; }
+  scheduleJournalRefresh(id);
+}
+/** Reloads one thread's backing store after a watermark shows the page is behind. Coalesced and non-reentrant. */
+async function refreshJournalBackingStore(id: string): Promise<boolean> {
+  let ok = false;
+  try {
+    if (id === state.sessionId) {
+      const generation = state.generation;
+      const page = await latestMessagePage(id);
+      if (id !== state.sessionId || generation !== state.generation) return ok = true;
+      journalSelfHydrating.add(id);
+      try { setMessagePage(page); hydrateThreadLive(id, page); } finally { journalSelfHydrating.delete(id); }
+      renderTranscript();
+    } else {
+      const fresh = await call<MessagePage>('get_messages', { sessionId: id });
+      journalSelfHydrating.add(id);
+      try { hydrateThreadLive(id, fresh); } finally { journalSelfHydrating.delete(id); }
+      if (tilePages.has(id)) { tilePages.set(id, { messages: fresh.messages, hasOlder: fresh.hasOlder }); tiles.event(id); }
+      if (threadPages.has(id)) cacheThreadPage(id, fresh);
+    }
+    ok = true;
+  } catch (error) { report(error); }
+  // A failed read reconciled nothing. A newer outside watermark that arrived mid-fetch and the page did not reach
+  // stays ahead for one more refresh.
+  finally { if (ok && !journalRefreshQueued.has(id)) markJournalReconciled(id); }
+  return ok;
+}
+/** Records `snapshot`'s watermark for `id`; true when it advanced past the one held. One run's counters only grow, so
+ *  under the same stream a read with a lower or equal sequence landed late and changes nothing, while another stream
+ *  (a run started or ended since) begins a new record. An idle thread read without one has nothing left to reconcile. */
+function noteJournalWatermark(id: string, { journalWatermark: next }: LiveTextSnapshot, running = isRunning(id)): boolean {
+  if (!next) { if (!running) { journalWatermarks.delete(id); journalReconciled.delete(id); journalRefreshRetries.delete(id); } return false; }
+  if (!WATERMARK_FIELDS.every(field => Number.isSafeInteger(next[field]) && next[field] >= 0)) return false;
+  const prior = journalWatermarks.get(id), run = streamRun(id);
+  if (prior?.run === run && next.sequence <= prior.mark.sequence) return false;
+  journalWatermarks.set(id, { mark: { sequence: next.sequence, transcript: next.transcript, tools: next.tools, terminal: next.terminal, approvals: next.approvals }, run });
+  if (journalSelfHydrating.has(id)) markJournalReconciled(id);
+  else { journalRefreshRetries.delete(id); consumeJournalWatermark(id, next); }
+  return true;
 }
 
 function hydrateLiveText(current: Stream, { liveText, liveMsgSeq, liveOffset = 0 }: LiveTextSnapshot): boolean {
@@ -2336,7 +2443,7 @@ function hydrateLiveText(current: Stream, { liveText, liveMsgSeq, liveOffset = 0
   const end = liveOffset + liveText.length;
   if (liveMsgSeq === previous && end <= current.bodyWritten) return false;
   current.liveMsgSeq = liveMsgSeq;
-  current.body.set(liveText);
+  current.body.set(liveText); current.bodyEpoch = undefined;
   current.bodyWritten = end;
   if (liveMsgSeq !== previous) current.retainedMessageKey = undefined;
   current.revision++;
@@ -2350,7 +2457,7 @@ function applyLiveDelta(current: Stream, { text, liveOffset, liveMsgSeq }: Agent
     if (liveOffset > current.bodyWritten) return false;
     text = text.slice(current.bodyWritten - liveOffset);
   } else if (text && current.retainedMessageKey) {
-    current.body.set(''); current.retainedMessageKey = undefined; current.revision++;
+    current.body.set(''); current.bodyEpoch = undefined; current.retainedMessageKey = undefined; current.revision++;
   }
   current.body.append(text);
   current.bodyWritten += text.length;
@@ -3254,11 +3361,15 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
   let messages = page.messages;
   if (live) messages = liveVisibleMessages(messages, live);
   const key = `${messages.length}:${messages.at(-1)?.id ?? ''}:${live ? 'live' : ''}:${hiddenErrorsRevision}`;
-  if (rows.dataset.key !== key) {
+  const previous = tileMessages.get(rows);
+  // A refreshed page can have identical IDs and previews but different deferred output.
+  const refreshed = previous?.source !== page.messages;
+  tileMessages.set(rows, { source: page.messages, messages });
+  if (refreshed || rows.dataset.key !== key) {
+    if (previous) releaseTileReply(rows);
     const switches = captureAccountSwitches(rows);
     rows.dataset.key = key;
     const thread = { messages: page.messages, provider: taskOf(id)?.provider ?? state.defaultProvider };
-    tileMessages.set(rows, messages);
     const turns = cardTurns(messages);
     const { saved, earlier } = live ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
     const env = markupEnv(id, false, thread);
@@ -3267,6 +3378,7 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
     const byId = new Map(messages.map(message => [String(message.id), message]));
     // Only what was just drawn, the live card included: kept rows already hold their formatted text.
     for (const node of added) if (node instanceof Element) node.querySelectorAll<HTMLElement>('[data-markdown]').forEach(target => { const message = byId.get(target.dataset.markdown!); if (message) void markdown(target, message.content, scroller).catch(report); });
+    if (refreshed && previous) rows.querySelectorAll<HTMLDetailsElement>('details[open][data-tool-msg-id]').forEach(fillToolBody);
     watchReplies(added);
     if (from > 0 && windowShort(scroller.scrollHeight, scroller.clientHeight)) tileWindows.showMore(id, rows, scroller);
   }
@@ -3283,8 +3395,10 @@ function drawTile(id: string, rows: HTMLElement, scroller: HTMLElement): void {
   slot.querySelector<HTMLElement>('.turn-activity-label')!.innerHTML = records.length ? foldedLabelHtml(records) : 'Thinking';
   slot.querySelector<HTMLElement>('.thread-mirror-time')!.innerHTML = timeHtml(Date.now() - live.startedAt + Number(slot.dataset.earlierMs), true);
   const reply = slot.querySelector<HTMLElement>('.turn-card-reply')!;
-  reply.hidden = !live.text;
-  if (live.text && reply.dataset.source !== live.text) { reply.dataset.source = live.text; void markdown(reply.querySelector<HTMLElement>('.markdown')!, live.text, scroller).catch(report); }
+  const text = live.text;
+  reply.hidden = !text;
+  if (text) paintTileReply(reply.querySelector<HTMLElement>('.message-content')!, scroller, text, live.bodyEpoch ??= {}, live.bodyWritten);
+  else releaseTileReply(rows);
 }
 /** Board cards in a transcript read their own thread's boards (design-board-embed.ts `boardOwner`), never the
  *  focused thread's checkout. A remote or cloud-agent task's boards live on that machine: an empty project id says so. */
@@ -3355,7 +3469,7 @@ function refreshCheckoutDesign(projectId?: string): void {
   design.refresh();
 }
 /** What each tile view has drawn, and the steps that draw more of it (transcript-view.ts). */
-const tileMessages = new WeakMap<HTMLElement, readonly Message[]>();
+const tileMessages = new WeakMap<HTMLElement, { source: readonly Message[]; messages: readonly Message[] }>();
 const tileWindows = mountTileWindows<TranscriptTurn>({
   redraw: (id, rows, scroller) => drawTile(id, rows, scroller), turnIds, messagesOf: turns => turnsMessages(turns), fillToolBody: tool => fillToolBody(tool), report,
 });
@@ -3505,11 +3619,12 @@ const transcriptView = mountTranscriptView<TranscriptTurn, RowViews>({
   markup: sessionId => { const env = markupEnv(sessionId, false); return turn => savedTurnHtml(turn, sessionId, false, env); },
   captureViews: captureRowViews,
   restoreViews: restoreRowViews,
-  prepare: (fragment, back) => {
+  prepare: (fragment, back, turns) => {
     const swaps = restoreAccountSwitches(fragment, back.flatMap(views => views?.notes ?? []));
     tagTranscriptRows(fragment.children, session());
-    // Formatted in the fragment, in one pass: already-prepared text lands before anything lays out.
-    paintSavedMarkdown(fragment, state.messages, new Map(), workspaceContext(), followTranscript, transcriptScroller);
+    // Only this slice can own Markdown in the fragment. Indexing the entire
+    // loaded history here multiplies the cost by the number of scroll steps.
+    paintSavedMarkdown(fragment, turns.flatMap(turnMessages), new Map(), workspaceContext(), followTranscript, transcriptScroller);
     return swaps;
   },
   redrawRow,
@@ -3644,15 +3759,6 @@ function syncIndicatorLive(): void {
   indicatorLiveKey = key;
   scrollIndicator?.sync();
 }
-// Mounted after everything its callbacks read is declared.
-scrollIndicator = mountThreadScrollIndicator({
-  pane: $('.conversation-pane'), scroller: transcriptScroller, composer: $('#composer-area'), workspace: $('.workspace'),
-  getSnapshot: () => scrollSnapshot(),
-  following: () => stickToBottom,
-  jumpToTurn: (targetId, { viaKeyboard }) => jumpToTurn(targetId, viaKeyboard),
-  jumpToLatest: ({ viaKeyboard }) => jumpToLatest(viaKeyboard),
-  loadEarlier: () => { void loadEarlierTurns(); },
-});
 let rowsSeed: { sessionId: string; first: string | null } | undefined;
 /** The last threads left, kept to reattach (transcript-view.ts). Bot threads are not kept: their decorations span rows. */
 const leftRows = leftRowsCache<RowViews>();
@@ -3680,11 +3786,22 @@ async function openFromTile(id: string, scrollTop: number | undefined): Promise<
 type InitialScroll = { top: number; anchor: string; page?: MessagePage };
 /** A thread's turns as drawn, and what a live card takes over from the last one. */
 function cardTurns(messages: Message[]): ShownTurn[] {
-  return mergeLeadTurns(normalizeCardTurns(withErrorTurns(groupTurns(messages))));
+  return groupedCards(groupTurns(messages));
+}
+function groupedCards(turns: TranscriptTurn[]): ShownTurn[] {
+  return mergeLeadTurns(normalizeCardTurns(withErrorTurns(turns)));
+}
+/** The open thread's saved messages grouped into turns once, then kept: an older page joining above them groups only
+ *  that page and the seam (showFetchedPage), and a redraw of the same messages groups nothing. */
+const savedGrouping = turnGrouping(groupTurns);
+/** groupTurns(visibleMessages(sessionId)), from savedGrouping: a live run's saved part is a prefix of the messages. */
+function savedTurnGroups(sessionId: string): TranscriptTurn[] {
+  const messages = state.messages, current = state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
+  return current && !wakeHolds.has(sessionId) ? savedGrouping.prefix(messages, liveVisibleMessages(messages, current).length) : savedGrouping.of(messages);
 }
 function shownTurns(sessionId: string, bot: boolean): { saved: CardTurn[]; earlier: TranscriptTurn | undefined; running: Stream | undefined } {
-  const messages = visibleMessages(sessionId);
-  const turns = bot ? withErrorTurns(groupTurns(messages)) : cardTurns(messages);
+  const grouped = savedTurnGroups(sessionId);
+  const turns = bot ? withErrorTurns(grouped) : groupedCards(grouped);
   // A lead's wake run takes the exchange it continues into its live card, so one reply is one card while it streams too.
   const running = bot || wakeHolds.has(sessionId) ? undefined : state.streams.get(sessionId) ?? finishingStreams.get(sessionId)?.stream;
   const { saved, earlier } = running ? splitLiveExchange(turns) : { saved: turns, earlier: undefined };
@@ -3839,7 +3956,7 @@ function drawTranscript(preservePosition: boolean): void {
   const rowsView = transcriptView.view, intact = rowsView.sessionId === s.id && rowsIntact(transcript, rowsView.rows);
   // A running thread draws before its page arrives: the seed waits for that page, and those rows are not a window yet.
   const pageIn = !state.messagesLoading && saved.length > 0;
-  const ids = saved.map(turnIds);
+  const ids = saved.map(transcriptView.idsOf);
   // A tile's anchor this page does not list (it keeps fewer messages) opens from the newest turns, as any open does.
   const seed = pageIn && rowsSeed?.sessionId === s.id && (rowsSeed.first === null || ids.some(list => list.includes(rowsSeed!.first!))) ? rowsSeed.first : undefined;
   if (pageIn || rowsSeed?.sessionId !== s.id) rowsSeed = undefined;
@@ -4020,9 +4137,12 @@ function turnRowsHtml(sessionId: string, visible: Message[], thread = shownThrea
   return withErrorTurns(groupTurns(visible)).map(turn => turnHtml(turn, sessionId, true, thread)).join('');
 }
 /** Formats saved answers, reusing nodes whose source is unchanged so nothing reparses. */
-function paintSavedMarkdown(root: ParentNode, messages: Message[], previousMarkdown: Map<string, HTMLElement>, context: FileLinkContext, follow: () => void, scroller = root as HTMLElement): void {
-  const byId = new Map(messages.map(message => [String(message.id), message]));
-  root.querySelectorAll<HTMLElement>('[data-markdown]').forEach(el => {
+function paintSavedMarkdown(root: ParentNode, messages: readonly (Message | undefined)[], previousMarkdown: Map<string, HTMLElement>, context: FileLinkContext, follow: () => void, scroller = root as HTMLElement): void {
+  const targets = root.querySelectorAll<HTMLElement>('[data-markdown]');
+  if (!targets.length) return;
+  const byId = new Map<string, Message>();
+  for (const message of messages) if (message) byId.set(String(message.id), message);
+  targets.forEach(el => {
     const message = byId.get(el.dataset.markdown!);
     if (!message) return;
     const previous = previousMarkdown.get(el.dataset.markdown!);
@@ -4066,7 +4186,7 @@ function savedActivityHtml(messages: Message[], expanded = activityExpanded(), t
 }
 function fillToolBody(tool: HTMLDetailsElement): void {
   const rows = tool.closest<HTMLElement>('.thread-mirror-rows');
-  const messages = rows ? tileMessages.get(rows) ?? [] : state.messages;
+  const messages = rows ? tileMessages.get(rows)?.messages ?? [] : state.messages;
   // Click prepares the lazy preview. Only the open toggle needs the full output.
   void hydrateToolBody(tool, messages, tool.open ? getToolOutput : undefined, findCounts.setToolOutput);
 }
@@ -6236,6 +6356,8 @@ function setMessagePage(page: MessagePage): void {
   const earlier = firstId && page.hasOlder ? state.messages.filter(message => message.id > 0 && message.id < firstId) : [];
   state.messages = withMirrorPrompt(state.sessionId, [...earlier, ...page.messages]);
   if (!earlier.length) state.hasOlder = page.hasOlder;
+  // open_thread's page carries none (its snapshot is the payload's own, hydrateThreadLive); get_messages' does.
+  if (page.journalWatermark) noteJournalWatermark(state.sessionId, page);
 }
 /* A task on another computer gets its messages copied from the host when a run ends
  * (remote/mirror.rs), so saved history lacks a prompt just sent there. The prompt stays
@@ -6290,8 +6412,9 @@ async function loadOlderMessages(anywhere = false, whole = anywhere, prefetch = 
   try {
     const older = await call<MessagePage>('get_messages', { sessionId, beforeId });
     if (sessionId !== state.sessionId || generation !== state.generation || state.messages.find(message => message.id > 0)?.id !== beforeId) return;
-    const ids = new Set(state.messages.map(message => message.id));
-    const earlier = older.messages.filter(message => message.id < beforeId && !ids.has(message.id));
+    // Persisted pages are ordered by ID. The cursor is the first positive
+    // ID, so this range excludes both loaded messages and transient prompts.
+    const earlier = older.messages.filter(message => message.id > 0 && message.id < beforeId);
     // What draws at once (the turn the page's end joins to) is formatted first, so it never lands as raw text that
     // reflows under the reader; each later step formats its own turns. A long reply waits until it nears the reader.
     let joined = earlier.length - 1;
@@ -6326,8 +6449,9 @@ function prefetchOlderPage(): void {
 /** Adds an older page under the window: the rows stay, then one step draws above them. A host's backfill draws its
  *  whole page in that step, once, with no scroll waiting on it; the reader's scroll takes the usual step and the rest follows. */
 function showFetchedPage(earlier: Message[], backfill: boolean, draw = true): void {
-  const view = transcriptView.view, wholeDrawn = view.first === null && transcriptView.onScreen(view);
-  state.messages = [...earlier, ...state.messages];
+  const view = transcriptView.view, wholeDrawn = view.first === null && transcriptView.onScreen(view), previous = state.messages;
+  state.messages = [...earlier, ...previous];
+  savedGrouping.prepend(earlier, previous, state.messages);
   if (!transcriptView.joinPage()) {
     if (wholeDrawn) transcriptView.view = { ...view, first: view.ids[0][0] };
     renderTranscript(true);
@@ -6338,14 +6462,14 @@ function showFetchedPage(earlier: Message[], backfill: boolean, draw = true): vo
   scrollIndicator?.sync();
 }
 /** Redraws one row in place, keeping its folds and formatted text; the caller holds the reader's position. */
-function redrawRow(row: DrawnRow, html: string): DrawnRow {
+function redrawRow(row: DrawnRow, html: string, turn: TranscriptTurn): DrawnRow {
   const transcript = transcriptScroller, roots = row.nodes.filter((node): node is HTMLElement => node instanceof HTMLElement);
   const switches = captureAccountSwitches(transcript), views = captureRowViews(row);
   const previous = new Map(roots.flatMap(root => [...root.querySelectorAll<HTMLElement>('[data-markdown]')]).map(node => [node.dataset.markdown!, node]));
   const fresh = parseRow(html), inserted = document.createDocumentFragment();
   inserted.append(...fresh.nodes);
   tagTranscriptRows(fresh.nodes, session());
-  paintSavedMarkdown(inserted, state.messages, previous, workspaceContext(), followTranscript, transcript);
+  paintSavedMarkdown(inserted, turnMessages(turn), previous, workspaceContext(), followTranscript, transcript);
   transcript.insertBefore(inserted, row.nodes[0]);
   row.nodes.forEach(node => node.remove());
   if (views) restoreRowViews(fresh, views);
@@ -6476,7 +6600,7 @@ function shedThreadMemory(idle = true): void {
     // Off-screen running streams rehydrate live text from Rust (`open_thread.liveText`) on reopen
     // and full activity from SQLite on turn completion.
     const hadText = stream.bodyWritten > 0;
-    stream.body.set('');
+    stream.body.set(''); stream.bodyEpoch = undefined;
     stream.bodyWritten = 0;
     stream.thought.set('');
     if (hadText) stream.revision++;
@@ -8247,7 +8371,7 @@ const responseHandoff = createResponseHandoff({
   mounted: id => id === state.sessionId,
   released: stream => {
     toolRecords.delete(stream);
-    stream.body.set(''); stream.thought.set('');
+    stream.body.set(''); stream.bodyEpoch = undefined; stream.thought.set('');
     stream.tools = []; stream.accountSwitches = [];
     stream.earlier = undefined; stream.pendingChanges = undefined;
     shedAfterHandoff();
@@ -8337,7 +8461,7 @@ function materializeTurn(sessionId: string, changes: TurnChanges): void {
   if (current) {
     // An in-flight snapshot can still carry this sequence after the body resets.
     current.retiredMsgSeq = current.liveMsgSeq;
-    current.body.set(''); current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.droppedTool = undefined; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
+    current.body.set(''); current.bodyEpoch = undefined; current.bodyWritten = 0; current.thought.set(''); current.retainedMessageKey = undefined; current.tools = []; current.accountSwitches = []; current.omittedActivity = false; current.droppedActivity = false; current.droppedTool = undefined; current.revision++; current.startedAt = Date.now(); current.turnKey = 'turn:live:' + transientId--;
   }
   if (sessionId === state.sessionId) {
     scheduleStreamPaint({ rebuild: true });
@@ -11656,20 +11780,61 @@ async function showAgentUsage(): Promise<void> {
   }
 }
 function showCommands(): void {
-  modal('Go to anything', `<div class="command-search">${icon('search')}<input id="command-query" aria-label="Search tasks and commands" placeholder="Search tasks and commands…" autocomplete="off"></div><div id="command-results" class="command-results"></div><div class="command-footer"><span>↑ ↓ to navigate</span><span>↵ to open</span><span>esc to close</span></div>`, 'command-dialog'); renderCommands('');
+  modal('Go to anything', `<div class="command-search">${icon('search')}<input id="command-query" aria-label="Search tasks and commands" placeholder="Search tasks and commands…" autocomplete="off"></div><div id="command-results" class="command-results"></div><div class="command-footer"><span>↑ ↓ to navigate</span><span>↵ to open</span><span>esc to close</span></div>`, 'command-dialog').addEventListener('close', cancelCommandColdSearch, { once: true }); renderCommands('');
 }
 /** Every Settings page, findable by page or section name or a page's keywords; only listed once there is a query. */
 const settingsPageCommands = () => SECTIONS.flatMap(section => section.pages.map(item => ({ action: 'settings-page', page: item.id, label: `Settings › ${section.pages.length > 1 ? `${section.label} › ` : ''}${item.label}`, keywords: item.keywords ?? '', icon: section.icon, shortcut: '' })));
 /** Every whitespace-separated word of the query appears somewhere in the text (case-insensitive). */
 const matchesWords = (text: string, query: string): boolean => { const hay = text.toLowerCase(); return query.toLowerCase().split(/\s+/).filter(Boolean).every(word => hay.includes(word)); };
+const commandTaskButton = (s: Session): string => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(projectTitle(projectOf(s.projectId)))} · ${shortProvider(s.provider)}</small></span></button>`;
+const COMMAND_SEARCH_DEBOUNCE_MS = 120;
+let commandSearchSeq = 0, commandSearchTimer: ReturnType<typeof setTimeout> | undefined, commandSearchInFlight = false;
+let commandSearchPending: { query: string; seq: number; shown: Set<string> } | null = null;
+/** Sealed (archived or completed; launch settles archived tasks to completed) transcripts match by content: debounced, one `loomSearchCold` in flight, latest query only. */
+function scheduleCommandColdSearch(query: string, shown: Set<string>): void {
+  clearTimeout(commandSearchTimer);
+  const seq = ++commandSearchSeq;
+  commandSearchPending = null;
+  if (query.length < 2) return;
+  commandSearchTimer = setTimeout(() => {
+    commandSearchPending = { query, seq, shown };
+    if (!commandSearchInFlight) runCommandColdSearch();
+  }, COMMAND_SEARCH_DEBOUNCE_MS);
+}
+function cancelCommandColdSearch(): void {
+  clearTimeout(commandSearchTimer);
+  commandSearchSeq++;
+  commandSearchPending = null;
+}
+function runCommandColdSearch(): void {
+  const next = commandSearchPending;
+  commandSearchPending = null;
+  if (!next || next.seq !== commandSearchSeq) return;
+  commandSearchInFlight = true;
+  void loomSearchCold(next.query, 8).then(ids => {
+    if (next.seq === commandSearchSeq) showArchivedCommandMatches(next.query, archivedCommandMatches(ids, next.shown));
+  }).catch(() => undefined).finally(() => { commandSearchInFlight = false; runCommandColdSearch(); });
+}
+function archivedCommandMatches(ids: string[], shown: Set<string>): Session[] {
+  const listed = listedSessions();
+  return ids.flatMap(id => shown.has(id) ? [] : listed.filter(task => task.id === id && (task.archived || task.taskStage === 'completed')));
+}
+function showArchivedCommandMatches(query: string, archived: Session[]): void {
+  const results = document.querySelector<HTMLElement>('#command-results');
+  if (!archived.length || !results || document.querySelector<HTMLInputElement>('#command-query')?.value.trim() !== query) return;
+  results.querySelector('.inspector-empty')?.remove();
+  results.insertAdjacentHTML('beforeend', `<div class="command-section">Transcript matches</div>${archived.map(commandTaskButton).join('')}`);
+  if (!results.querySelector('.command-selected')) results.querySelector('button')?.classList.add('command-selected');
+}
 function renderCommands(query: string): void {
   const commands = [{ action: 'new-task', label: 'New task', icon: 'plus', shortcut: shortcut('N') }, { action: 'new-chat', label: 'New chat (no project)', icon: 'chat', shortcut: '' }, { action: 'add-project', label: 'Open project', icon: 'folder', shortcut: '' }, { action: 'browser', label: 'Open browser', icon: 'globe', shortcut: '' }, { action: 'terminal', label: 'Toggle terminal', icon: 'terminal', shortcut: shortcut('J') }, ...(state.view === 'conversation' && !state.sharedChannelId ? [{ action: 'toggle-thread-pane', label: $('.workspace').classList.contains('thread-closed') ? 'Show thread' : 'Hide thread', icon: 'thread', shortcut: shortcut('\\') }] : []), { action: 'settings', label: 'Settings', icon: 'settings', shortcut: shortcut(',') }, { action: 'agent-usage', label: 'Agent usage', icon: 'activity', shortcut: '' }, { action: 'bots', label: 'Bots', icon: 'bot', shortcut: '' }, { action: 'import-conversations', label: 'Import conversations', icon: 'download', shortcut: '' }, { action: 'worktree', label: 'Create worktree', icon: 'branch', shortcut: '' }, { action: 'conversation-view', label: 'Conversation', icon: 'thread', shortcut: '' }, { action: 'board-view', label: 'Board', icon: 'kanban', shortcut: '' }, ...(session() && !session()!.archived ? [{ action: 'wake-later', label: 'Schedule a wake-up…', icon: 'clock', shortcut: '' }] : []), ...(session() ? [{ action: 'export-debug', label: 'Export debug session…', icon: 'download', shortcut: '' }] : []), ...(githubEnabled() ? [{ action: 'github-view', label: 'GitHub', icon: 'github', shortcut: '' }] : []), ...(query ? [
     ...settingsPageCommands(),
     { action: 'toggle-local-monitor', label: 'Pin Local Models Monitor', icon: 'pin', shortcut: '', keywords: 'unpin toggle hud popup' },
   ] : [])].filter(c => matchesWords(`${c.label} ${'keywords' in c ? c.keywords : ''}`, query));
   const tasks = listedSessions().filter(s => matchesWords(s.title, query)).slice(0, 12);
-  $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(s => `<button data-action="select-task" data-id="${escape(s.id)}" data-command="true">${providerLogo(s.provider)}<span>${escape(s.title)}<small>${escape(projectTitle(projectOf(s.projectId)))} · ${shortProvider(s.provider)}</small></span></button>`).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
+  $('#command-results').innerHTML = `${commands.length ? '<div class="command-section">Commands</div>' : ''}${commands.map(c => `<button data-action="${c.action}"${'page' in c ? ` data-id="${c.page}"` : ''} data-command="true">${icon(c.icon)}<span>${c.label}</span><kbd>${c.shortcut}</kbd></button>`).join('')}${tasks.length ? '<div class="command-section">Tasks</div>' : ''}${tasks.map(commandTaskButton).join('')}${!commands.length && !tasks.length ? '<div class="inspector-empty">No matching tasks or commands.</div>' : ''}`;
   $('#command-results').querySelector('button')?.classList.add('command-selected');
+  scheduleCommandColdSearch(query.trim(), new Set(tasks.map(task => task.id)));
 }
 async function toggleTerminal(): Promise<void> {
   if (!project()) { notify('Open a project before starting a terminal.'); return; }
@@ -12240,6 +12405,26 @@ afterBootPaint(() => sky.ready().catch(skyFailed));
 if (nativeDesktop && /Mac/i.test(navigator.platform)) afterBootPaint(() => import('./native-composer').then(module =>
   module.default(submitPrompt, createTask, caretPark.schedule, state, voiceDictation, deletedSessions, report,
     paths => { void attachments.attachPaths(paths, 'unknown', false).catch(report); })));
+afterBootPaint(() => {
+  void import('./overlay-client').then(launcher => {
+    syncOverlayContext = launcher.syncOverlayContext;
+    if (pendingOverlayContext) syncOverlayContext(pendingOverlayContext);
+    pendingOverlayContext = undefined;
+  }).catch(featureUnavailable('Launcher context', undefined));
+});
+afterBootPaint(() => {
+  void import('./thread-scroll-indicator').then(({ mountThreadScrollIndicator }) => {
+    scrollIndicator = mountThreadScrollIndicator({
+      pane: $('.conversation-pane'), scroller: transcriptScroller, composer: $('#composer-area'), workspace: $('.workspace'),
+      getSnapshot: () => scrollSnapshot(),
+      following: () => stickToBottom,
+      jumpToTurn: (targetId, { viaKeyboard }) => jumpToTurn(targetId, viaKeyboard),
+      jumpToLatest: ({ viaKeyboard }) => jumpToLatest(viaKeyboard),
+      loadEarlier: () => { void loadEarlierTurns(); },
+    });
+    scrollIndicator.sync();
+  }).catch(featureUnavailable('Thread scroll indicator', undefined));
+});
 
 let bootProviderDiscovery: Promise<void> | undefined;
 function refreshStartupComposerControls(): void {

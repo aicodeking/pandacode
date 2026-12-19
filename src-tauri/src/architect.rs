@@ -19,6 +19,8 @@ pub use design_mode::{DesignModeConfig, DesignModeStatus, DesignPhase, DesignSea
 pub(crate) use design_mode::{is_design_only_lead, is_sandboxed_design_worker};
 
 use crate::{
+    loom::radix_scheduler::{RadixScheduler, Reservation},
+    loom::state_machine::{AfterCommit, Context as WorkerContext, Decision, Effect, Resource, WorkerEvent, WorkerState},
     message_queue,
     providers::ToolHost,
     storage::{self, Store},
@@ -512,6 +514,68 @@ fn holds(status: &str) -> bool {
 fn child_of(worker: &Worker, parent: &str) -> bool {
     worker.parent_worker.as_deref() == Some(parent)
 }
+
+// The persisted and wire spelling of Cancelled predates the reducer.
+fn worker_status(state: WorkerState) -> &'static str {
+    match state {
+        WorkerState::Queued => "queued",
+        WorkerState::Running => "running",
+        WorkerState::Waiting => "waiting",
+        WorkerState::Parked => "parked",
+        WorkerState::Completed => "completed",
+        WorkerState::Failed => "failed",
+        WorkerState::Cancelled => "stopped",
+    }
+}
+
+// Local events belong to the locked snapshot. Harness events carry the
+// generation captured at admission. Start and Resume require positive readiness.
+fn worker_context(generation: u64, admission: Option<&Admission>) -> WorkerContext {
+    WorkerContext {
+        generation,
+        event_generation: admission.map_or(generation, |a| a.generation),
+        ..Default::default()
+    }
+}
+
+impl Worker {
+    fn state(&self) -> Option<WorkerState> {
+        Some(match self.status.as_str() {
+            "queued" => WorkerState::Queued,
+            "running" => WorkerState::Running,
+            "waiting" => WorkerState::Waiting,
+            "parked" => WorkerState::Parked,
+            "completed" => WorkerState::Completed,
+            "failed" => WorkerState::Failed,
+            "stopped" => WorkerState::Cancelled,
+            _ => return None,
+        })
+    }
+
+    /// Only commit to the in-memory snapshot. Its owner persists before
+    /// publishing or launching. Unknown, stale and ignored events do nothing.
+    fn transition(&mut self, event: WorkerEvent, ctx: WorkerContext) -> bool {
+        use Resource::{Agents, Harnesses, Store, TryModeWrite};
+        let Some(state) = self.state() else { return false };
+        let Decision::Commit { next, effect, transaction, after_commit } = state.reduce(event, ctx) else {
+            return false;
+        };
+        // Check the generated contract against the native owner of each effect.
+        // Resuming a parked parent launches a process. A waiting run already has one.
+        let expected: (Effect, &[Resource], AfterCommit) = match (state, event) {
+            (_, WorkerEvent::Start) | (WorkerState::Parked, WorkerEvent::Resume) =>
+                (Effect::Claim, &[Agents, TryModeWrite, Store, Harnesses], AfterCommit::Launch),
+            (_, WorkerEvent::Complete | WorkerEvent::Fail | WorkerEvent::Cancel) =>
+                (Effect::Finish, &[Agents, Store, Harnesses], AfterCommit::Notify),
+            (_, WorkerEvent::Wait | WorkerEvent::Resume | WorkerEvent::Park | WorkerEvent::Reject
+            | WorkerEvent::Requeue | WorkerEvent::Retire) =>
+                (Effect::Persist, &[Agents, Store], AfterCommit::Publish),
+        };
+        debug_assert_eq!((effect, transaction, after_commit), expected);
+        self.status = worker_status(next).into();
+        true
+    }
+}
 /// The nearest char boundary at or below `index`, which must be within `text`.
 fn floor_char(text: &str, mut index: usize) -> usize {
     while !text.is_char_boundary(index) {
@@ -802,7 +866,7 @@ pub(crate) fn is_active(store: &Store, sid: &str) -> bool {
         .is_some_and(|status| matches!(status.as_str(), "running" | "waiting"))
 }
 /// One task's status in the `architect_team_meta` tracker.
-const TRACKER_STATUS_SQL: &str = "SELECT status FROM architect_team_meta WHERE session_id=?1";
+pub(super) const TRACKER_STATUS_SQL: &str = "SELECT status FROM architect_team_meta WHERE session_id=?1";
 /// The same status parsed from the snapshot, for a process without a usable tracker.
 const SNAPSHOT_STATUS_SQL: &str = "SELECT CASE WHEN json_valid(content, 2) THEN json_extract(content,'$.status') END FROM architect_teams WHERE session_id=?1";
 /// Runs a tracker read, and when `architect_team_meta` has gone missing (another build repaired
@@ -890,8 +954,149 @@ fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
         .map_err(|e| e.to_string())?;
     Ok(until.flatten().filter(|until| *until > storage::now()))
 }
-// ponytail: every save rewrites the whole team snapshot and `emit` sends it, a known ceiling for large
-// teams; save and send only the changed rows if it ever shows.
+// Equal-length SQLite records can reuse unchanged overflow pages. Keep the normal derived
+// field names, order and omissions, but reserve space for frequently changing values (including
+// the key and comma of an omitted field). An oversized value simply extends its slot. Only the
+// database uses this format: IPC, prompts and their size limits still use compact JSON.
+pub(super) fn serialize_team_stable_layout(team: &TeamSnapshot) -> serde_json::Result<String> {
+    let mut bytes = Vec::with_capacity(team.objective.len() + 1024);
+    team.serialize(snapshot_slots::Object { bytes: &mut bytes, workers: Some(&team.workers), first: true })?;
+    String::from_utf8(bytes).map_err(serde::ser::Error::custom)
+}
+
+mod snapshot_slots {
+    use super::Worker;
+    use serde::ser::{Error as _, Impossible, Serialize, SerializeStruct, Serializer};
+    use serde_json::{Error, Result};
+
+    pub(super) struct Object<'a> {
+        pub bytes: &'a mut Vec<u8>,
+        pub workers: Option<&'a [Worker]>,
+        pub first: bool,
+    }
+
+    // Width in encoded bytes, including ,"key":. Avoid allocating a second tree (or copying
+    // multi-MiB strings) just to find field boundaries. Nested values use serde_json directly.
+    fn width(key: &str) -> usize {
+        let value = match key {
+            "status" => 16,
+            "revision" | "generation" | "round" | "attempt" | "resultRevision" | "dispatchRevision"
+            | "reviewedRevision" | "coordinationRevision" | "reviewedCoordinationRevision"
+            | "continuedRevision" | "legacyPromptThroughId" | "createdAt" | "updatedAt"
+            | "startedAt" | "wroteAt" | "queuedSince" | "lastWakeAt" | "changedAt"
+            | "councilSince" | "designSince" | "designImplementedAt" => 20,
+            "stalledWakes" | "toolCatalogVersion" => 10,
+            "abandoned" | "timedOut" | "reported" | "nudged" | "scoreNudged" | "readOnly" => 5,
+            "lastTurnKind" => 32,
+            "wakeBaseline" => 43,
+            "error" | "queueReason" => 128,
+            "pendingTurn" | "leadFailure" => 256,
+            "reasoningEffort" => 16,
+            "failovers" => 20,
+            "effortRetried" | "designHeld" => 5,
+            _ => return 0,
+        };
+        key.len() + 4 + value
+    }
+
+    impl SerializeStruct for Object<'_> {
+        type Ok = ();
+        type Error = Error;
+
+        fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<()> {
+            let start = self.bytes.len();
+            let slot = width(key);
+            if !self.first {
+                self.bytes.push(b',');
+            }
+            self.first = false;
+            serde_json::to_writer(&mut *self.bytes, key)?;
+            self.bytes.push(b':');
+            if let Some(workers) = self.workers.filter(|_| key == "workers") {
+                self.bytes.push(b'[');
+                for (i, worker) in workers.iter().enumerate() {
+                    if i != 0 {
+                        self.bytes.push(b',');
+                    }
+                    worker.serialize(Object { bytes: self.bytes, workers: None, first: true })?;
+                }
+                self.bytes.push(b']');
+            } else {
+                serde_json::to_writer(&mut *self.bytes, value)?;
+            }
+            if slot != 0 {
+                // Repack an oversized value in 128-byte steps so small subsequent edits
+                // (for example reserving a long pending turn) can reuse the enlarged slot.
+                let extra = (self.bytes.len() - start).saturating_sub(slot);
+                self.bytes.resize(start + slot + extra.next_multiple_of(128), b' ');
+            }
+            Ok(())
+        }
+
+        fn skip_field(&mut self, key: &'static str) -> Result<()> {
+            self.bytes.resize(self.bytes.len() + width(key), b' ');
+            Ok(())
+        }
+
+        fn end(self) -> Result<()> {
+            self.bytes.push(b'}');
+            Ok(())
+        }
+    }
+
+    // Only TeamSnapshot and Worker call this serializer, both via derive(Serialize).
+    macro_rules! unsupported {
+        ($($method:ident($($arg:ty),*) -> $out:ty;)*) => {$(
+            fn $method(self, $(_: $arg),*) -> Result<$out> {
+                Err(Error::custom("expected a team or worker struct"))
+            }
+        )*};
+    }
+
+    impl Serializer for Object<'_> {
+        type Ok = ();
+        type Error = Error;
+        type SerializeStruct = Self;
+        type SerializeSeq = Impossible<(), Error>;
+        type SerializeTuple = Impossible<(), Error>;
+        type SerializeTupleStruct = Impossible<(), Error>;
+        type SerializeTupleVariant = Impossible<(), Error>;
+        type SerializeMap = Impossible<(), Error>;
+        type SerializeStructVariant = Impossible<(), Error>;
+
+        fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self> {
+            self.bytes.push(b'{');
+            Ok(self)
+        }
+
+        unsupported! {
+            serialize_bool(bool) -> (); serialize_char(char) -> (); serialize_str(&str) -> ();
+            serialize_bytes(&[u8]) -> (); serialize_unit() -> (); serialize_none() -> ();
+            serialize_i8(i8) -> (); serialize_i16(i16) -> (); serialize_i32(i32) -> (); serialize_i64(i64) -> ();
+            serialize_u8(u8) -> (); serialize_u16(u16) -> (); serialize_u32(u32) -> (); serialize_u64(u64) -> ();
+            serialize_f32(f32) -> (); serialize_f64(f64) -> ();
+            serialize_unit_struct(&'static str) -> ();
+            serialize_unit_variant(&'static str, u32, &'static str) -> ();
+            serialize_seq(Option<usize>) -> Self::SerializeSeq;
+            serialize_tuple(usize) -> Self::SerializeTuple;
+            serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+            serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+            serialize_map(Option<usize>) -> Self::SerializeMap;
+            serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+        }
+
+        fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<()> {
+            self.serialize_none()
+        }
+        fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, _: &T) -> Result<()> {
+            self.serialize_none()
+        }
+        fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<()> {
+            self.serialize_none()
+        }
+    }
+}
+
 pub(crate) fn save(store: &Store, team: &mut TeamSnapshot) -> Result<()> {
     save_with_design(store, team, None)
 }
@@ -899,6 +1104,15 @@ fn save_with_design(
     store: &Store,
     team: &mut TeamSnapshot,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+) -> Result<()> {
+    save_with_scopes(store, team, design_summary, Default::default(), &[])
+}
+fn save_with_scopes(
+    store: &Store,
+    team: &mut TeamSnapshot,
+    design_summary: Option<&crate::design::DesignWorkspaceSummary>,
+    scopes: LocalScopes,
+    fitted_workers: &[usize],
 ) -> Result<()> {
     if team.revision == 0 { refuse_install_team(store, &team.session_id)?; }
     if let Some(failure) = &mut team.lead_failure {
@@ -908,12 +1122,36 @@ fn save_with_design(
         team.error = None;
     }
     team.updated_at = storage::now();
+    // The wave's index belongs to the revision we just scheduled.
+    stamp_queue_reasons(team, scopes);
     team.revision = team.revision.saturating_add(1);
-    stamp_queue_reasons(team);
     refresh_council(store, team);
     refresh_design_mode_with(store, team, design_summary);
-    let content = serde_json::to_string(team).map_err(|e| e.to_string())?;
-    let saved = write_snapshot(store, team, &content);
+    // Keep the snapshot-only fallback byte-compatible on newer, unknown schemas.
+    let content = if store.team_meta_usable() {
+        serialize_team_stable_layout(team)
+    } else {
+        serde_json::to_string(team)
+    }.map_err(|e| e.to_string())?;
+    // Serialize first. Only waves with changed effort need an outer transaction,
+    // including when the tracker is unavailable and the snapshot uses a plain upsert.
+    let saved = if fitted_workers.is_empty() {
+        write_snapshot(store, team, &content)
+    } else {
+        store.in_transaction_immediate(|| {
+            for &index in fitted_workers {
+                let worker = &team.workers[index];
+                let updated = store.db.execute(
+                    "UPDATE sessions SET reasoning_effort=?2 WHERE id=?1",
+                    params![worker.session_id, worker.reasoning_effort],
+                ).map_err(|e| e.to_string())?;
+                if updated != 1 {
+                    return Err(format!("Could not fit worker {}'s reasoning effort.", worker.id));
+                }
+            }
+            write_snapshot(store, team, &content)
+        })
+    };
     if saved.is_ok() && active(&team.status) {
         watchdog::notify();
     }
@@ -923,7 +1161,7 @@ fn write_snapshot(store: &Store, team: &TeamSnapshot, content: &str) -> Result<(
     let saved = if store.team_meta_usable() {
         try_tracked_save(&store.db, team, content)
     } else {
-        upsert_snapshot(&store.db, team, content).map(|_| ())
+        upsert_snapshot(&store.db, team, content)
     };
     match saved {
         Err(error) if team_meta_table_missing(&error) => {
@@ -933,11 +1171,15 @@ fn write_snapshot(store: &Store, team: &TeamSnapshot, content: &str) -> Result<(
     }
 }
 
-fn upsert_snapshot(db: &rusqlite::Connection, team: &TeamSnapshot, content: &str) -> Result<usize> {
+fn upsert_snapshot(db: &rusqlite::Connection, team: &TeamSnapshot, content: &str) -> Result<()> {
     const UPSERT: &str = "INSERT INTO architect_teams(session_id,content) VALUES(?1,?2) ON CONFLICT(session_id) DO UPDATE SET content=excluded.content";
-    db.prepare_cached(UPSERT)
+    let updated = db.prepare_cached(UPSERT)
         .and_then(|mut upsert| upsert.execute(params![team.session_id, content]))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if updated != 1 {
+        return Err("The architect team snapshot write did not affect one row.".into());
+    }
+    Ok(())
 }
 
 /// The tracker update lets the triggers skip parsing existing snapshots. A new team's insert
@@ -949,9 +1191,7 @@ fn try_tracked_save(db: &rusqlite::Connection, team: &TeamSnapshot, content: &st
         db.prepare_cached("UPDATE architect_team_meta SET status=?2,valid_json=1,needs_legacy_cutoff=?3,skip_sync=1 WHERE session_id=?1")
             .and_then(|mut update| update.execute(params![team.session_id, team.status, needs_cutoff]))
             .map_err(sql_error)?;
-        if upsert_snapshot(db, team, content)? != 1 {
-            return Err("The architect team snapshot write did not affect one row.".into());
-        }
+        upsert_snapshot(db, team, content)?;
         let synced = db.prepare_cached("SELECT skip_sync=0 FROM architect_team_meta WHERE session_id=?1")
             .and_then(|mut select| select.query_row([&team.session_id], |row| row.get::<_, bool>(0)))
             .map_err(sql_error)?;
@@ -1111,7 +1351,7 @@ fn stop_mismatched_checkout_workers(
             continue;
         };
         council::note_stopped(worker);
-        worker.status = "stopped".into();
+        worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
         worker.abandoned = true;
         worker.error = Some(NOTE.into());
         worker.updated_at = now;
@@ -2154,7 +2394,7 @@ pub(crate) fn start_state(
     }
     // A stopped team's parked workers belong to the old objective.
     for worker in team.workers.iter_mut().filter(|w| w.status == "parked") {
-        worker.status = "stopped".into();
+        worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
     }
     let was_completed = team.status == "completed";
     apply_pending_setup(&store, &agents, &mut team, design_summary)?;
@@ -2312,7 +2552,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                 for worker in &mut team.workers {
                     if stoppable(&worker.status) {
                         council::note_stopped(worker);
-                        worker.status = "stopped".into();
+                        worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
                         worker.updated_at = storage::now();
                     }
                 }
@@ -2354,15 +2594,12 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                 keep_objective_note(&store, &team)?;
                 for worker in &mut team.workers {
                     // A pause, stop or restart is not a failed attempt: only failures use one up.
-                    if !worker.abandoned && worker.status == "stopped" {
-                        worker.status = "queued".into();
+                    let failed = worker.status == "failed";
+                    if !worker.abandoned && (failed || worker.status == "stopped")
+                        && worker.transition(WorkerEvent::Requeue, worker_context(team.generation, None))
+                    {
                         worker.started_at = None;
-                        worker.error = None;
-                        worker.reported = false;
-                    } else if !worker.abandoned && worker.status == "failed" {
-                        worker.status = "queued".into();
-                        worker.started_at = None;
-                        worker.attempt += 1;
+                        worker.attempt += usize::from(failed);
                         worker.error = None;
                         worker.reported = false;
                     }
@@ -2688,26 +2925,37 @@ fn settle_children(
 ) {
     let now = storage::now();
     for child in team.workers.iter_mut().filter(|w| child_of(w, parent)) {
-        council::note_stopped(child);
-        if stoppable(&child.status) {
-            if let Some(agent) = agents.get(&child.session_id) {
-                let _ = agent.send(RunInput::Stop);
-            }
-            child.status = "stopped".into();
-        } else if child.status == "completed" || child.abandoned {
-            continue;
-        }
-        child.abandoned = true;
-        child.error = Some(bounded(format!("{reason} {}", child.error.take().unwrap_or_default()).trim_end(), 1024));
-        child.updated_at = now;
+        settle_child(child, team.generation, agents, reason, now);
     }
+}
+
+fn settle_child(child: &mut Worker, generation: u64, agents: &SchedulerAgents, reason: &str, now: i64) {
+    council::note_stopped(child);
+    if stoppable(&child.status) {
+        if let Some(agent) = agents.get(&child.session_id) {
+            let _ = agent.send(RunInput::Stop);
+        }
+        child.transition(WorkerEvent::Cancel, worker_context(generation, None));
+    } else if child.status == "completed" || child.abandoned {
+        return;
+    }
+    child.abandoned = true;
+    child.error = Some(bounded(format!("{reason} {}", child.error.take().unwrap_or_default()).trim_end(), 1024));
+    child.updated_at = now;
 }
 /// Stamps every worker's persisted `queue_reason` at snapshot-save time, so the saved JSON
 /// says why a queued worker is stuck. The timestamp is kept while the reason is unchanged
 /// and reset when it changes; both fields are cleared once the worker is no longer blocked.
-fn stamp_queue_reasons(team: &mut TeamSnapshot) {
-    let reasons: Vec<Option<String>> =
-        team.workers.iter().map(|worker| queue_reason(team, worker)).collect();
+fn stamp_queue_reasons(team: &mut TeamSnapshot, scopes: LocalScopes) {
+    if !team.workers.iter().any(|w| w.status == "queued") {
+        for worker in &mut team.workers {
+            worker.queue_reason = None;
+            worker.queued_since = None;
+        }
+        return;
+    }
+    let queue = QueueReasons::new(team, scopes);
+    let reasons: Vec<_> = team.workers.iter().map(|worker| queue.reason(worker)).collect();
     let now = storage::now();
     for (worker, reason) in team.workers.iter_mut().zip(reasons) {
         match reason {
@@ -2724,6 +2972,80 @@ fn stamp_queue_reasons(team: &mut TeamSnapshot) {
         }
     }
 }
+
+type LocalScopes = std::cell::OnceCell<Option<TeamReservations>>;
+
+/// One roster pass per snapshot or summary page. Queue reasons describe
+/// persisted holders on this team only, independent of cross-team fairness.
+struct QueueReasons<'a> {
+    team: &'a TeamSnapshot,
+    completed: HashSet<&'a str>,
+    full: bool,
+    positions: std::collections::HashMap<&'a str, usize>,
+    scopes: LocalScopes,
+}
+
+impl<'a> QueueReasons<'a> {
+    fn new(team: &'a TeamSnapshot, mut scopes: LocalScopes) -> Self {
+        let mut completed = HashSet::new();
+        let mut running = 0;
+        let mut positions = std::collections::HashMap::new();
+        for (i, worker) in team.workers.iter().enumerate() {
+            if worker.status == "completed" {
+                completed.insert(worker.id.as_str());
+            }
+            running += usize::from(active(&worker.status));
+            positions.insert(worker.id.as_str(), i);
+        }
+        // A still-live agent can outlast its persisted reservation. Such
+        // agents block launches, but were never reported as queue reasons.
+        if matches!(scopes.get(), Some(Some(s)) if s.has_extra_agents) {
+            scopes.take();
+        }
+        let full = team.config.max_parallel > 0 && running >= team.config.max_parallel;
+        Self { team, completed, full, positions, scopes }
+    }
+
+    fn reason(&self, worker: &Worker) -> Option<String> {
+        if worker.status != "queued" {
+            return None;
+        }
+        if worker.depends_on.iter().any(|id| !self.completed.contains(id.as_str())) {
+            return Some("Waiting for a dependency".into());
+        }
+        if self.full {
+            return Some("Waiting for an available worker slot".into());
+        }
+        if worker.read_only {
+            return None;
+        }
+        let blocker = self.indexed_blocker(worker).unwrap_or_else(|| {
+            self.team.workers.iter().find(|w| w.id != worker.id && holds(&w.status) && conflicts(worker, w))
+        });
+        blocker.map(|w| format!("Waiting for {} to finish editing shared files", w.name))
+    }
+
+    // Outer None means the index cannot answer. Never treat that as a miss.
+    fn indexed_blocker(&self, worker: &Worker) -> Option<Option<&Worker>> {
+        if self.positions.len() != self.team.workers.len() {
+            return None;
+        }
+        let scopes = self.scopes.get_or_init(|| {
+            TeamReservations::build(self.team, &SchedulerAgents::new(), true)
+        }).as_ref()?;
+        let candidate = reservation(worker)?;
+        let mut first = None;
+        for bucket in [&scopes.active, &scopes.parked, &scopes.admitted] {
+            if let Some(id) = bucket.conflict(self.team.revision, &candidate).ok()? {
+                let pos = *self.positions.get(id)?;
+                first = Some(first.map_or(pos, |i: usize| i.min(pos)));
+            }
+        }
+        Some(first.map(|i| &self.team.workers[i]))
+    }
+}
+
+// Single-worker queries also serve as the reference scan for the batched path.
 fn queue_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
     if worker.status != "queued" {
         return None;
@@ -2745,12 +3067,13 @@ fn owned(worker: &Worker, owner: Option<&str>) -> bool {
     owner.is_none_or(|owner| child_of(worker, owner))
 }
 fn summaries(team: &TeamSnapshot, offset: usize, owner: Option<&str>) -> Value {
+    let queue = QueueReasons::new(team, Default::default());
     let mut bytes = 0;
     let mut workers = Vec::new();
     let visible = team.workers.iter().filter(|w| owned(w, owner)).count();
     for worker in team.workers.iter().filter(|w| owned(w, owner)).skip(offset) {
         let summary = bounded(&worker.summary, 512);
-        let mut item = json!({"id":worker.id,"parentWorker":worker.parent_worker,"name":worker.name,"profileId":worker.profile_id,"provider":worker.provider,"model":worker.model,"reasoningEffort":worker.reasoning_effort,"note":worker.note,"status":worker.status,"attempt":worker.attempt,"summary":summary,"error":worker.error.as_ref().map(|s|bounded(s,512)),"abandoned":worker.abandoned,"readOnly":worker.read_only,"dependsOn":worker.depends_on,"queueReason":queue_reason(team,worker)});
+        let mut item = json!({"id":worker.id,"parentWorker":worker.parent_worker,"name":worker.name,"profileId":worker.profile_id,"provider":worker.provider,"model":worker.model,"reasoningEffort":worker.reasoning_effort,"note":worker.note,"status":worker.status,"attempt":worker.attempt,"summary":summary,"error":worker.error.as_ref().map(|s|bounded(s,512)),"abandoned":worker.abandoned,"readOnly":worker.read_only,"dependsOn":worker.depends_on,"queueReason":queue.reason(worker)});
         mark_cut(&mut item, &summary);
         add_checkpoint(&mut item, worker);
         add_files(&mut item, &worker.files);
@@ -3467,6 +3790,9 @@ fn dispatch_as_inner(
                     design_mode::capture_followup_baseline(&mut team, &seat, design_summary);
                 }
                 let worker = &mut team.workers[index];
+                if !worker.transition(WorkerEvent::Requeue, worker_context(team.generation, None)) {
+                    return Err("Worker cannot be requeued for follow-up.".into());
+                }
                 if let Some(files) = follow.files {
                     worker.files = files;
                 }
@@ -3498,7 +3824,6 @@ fn dispatch_as_inner(
                 worker.resume_prompt = None;
                 worker.nudged = false;
                 worker.reported = false;
-                worker.status = "queued".into();
                 worker.started_at = None;
                 worker.abandoned = false;
                 worker.summary.clear();
@@ -3535,7 +3860,16 @@ fn dispatch_as_inner(
                 let _ = agent.send(RunInput::Stop);
             }
             council::note_stopped(worker);
-            worker.status = "stopped".into();
+            // A lead can also retire a seat after the run has settled. This
+            // administrative action marks the assignment stopped in snapshots.
+            let event = if matches!(worker.state(), Some(WorkerState::Completed | WorkerState::Failed)) {
+                WorkerEvent::Retire
+            } else {
+                WorkerEvent::Cancel
+            };
+            if worker.status != "stopped" && !worker.transition(event, worker_context(team.generation, None)) {
+                return Err("Worker cannot be cancelled.".into());
+            }
             worker.abandoned = true;
             worker.error = Some(bounded(&cancel.reason, 1024));
             worker.updated_at = storage::now();
@@ -3664,38 +3998,31 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
             app.state::<Runtime>().dirty.store(false, Ordering::SeqCst);
             let mut idle = false;
             // A bounded pass, so a launch that keeps failing the same way yields to the runtime.
-            for _ in 0..256 {
-                let action = next_action(&app);
-                match action {
-                    Ok(Some(action)) => {
-                        let state = app.state::<AppState>();
-                        if let Err(error) = design_mode::verify_launch_checkout(
-                            &state,
-                            &action.admission.parent,
-                            &action.sid,
-                        ) {
-                            fail_launch(&app, &action.admission, &action.sid, &error);
-                            continue;
-                        }
-                        if let Err(error) = crate::launch_team_task(
-                            app.clone(),
-                            state,
-                            action.sid.clone(),
-                            action.prompt,
-                            action.images,
-                            action.admission.clone(),
-                            action.queued,
-                        )
-                        .await
-                        {
-                            fail_launch(&app, &action.admission, &action.sid, &error);
-                            // Other teams' launches must not wait for an unrelated event.
-                            continue;
-                        }
-                    }
-                    Ok(None) => {
+            let mut remaining = 256;
+            while remaining > 0 {
+                let wave = reserve_runnable_wave(
+                    &app.state::<AppState>(), remaining.min(MAX_WAVE), read_scheduler_workspace_roots,
+                    &mut |team| emit(&app, team),
+                );
+                match wave {
+                    Ok(actions) if actions.is_empty() => {
                         idle = true;
                         break;
+                    }
+                    Ok(actions) => {
+                        remaining -= actions.len();
+                        // Run startup concurrently after dropping the scheduler locks. Only join
+                        // startup: launch_team_task detaches each run. Bound outstanding starts so
+                        // slow checkout probes cannot build an unbounded queue of reservations.
+                        let mut starts = tokio::task::JoinSet::new();
+                        for scheduled in actions {
+                            starts.spawn(launch_reserved(app.clone(), scheduled));
+                        }
+                        while let Some(result) = starts.join_next().await {
+                            if let Err(error) = result {
+                                eprintln!("Architect launch task: {error}");
+                            }
+                        }
                     }
                     Err(error) => {
                         eprintln!("Architect scheduler: {error}");
@@ -3912,8 +4239,88 @@ fn wake_lead(
     notify(team);
     Ok(Some(ScheduledLaunch { launch, queue_changed }))
 }
-fn eligible(team: &TeamSnapshot, index: usize) -> bool {
-    let worker = &team.workers[index];
+// Only terminal dependencies and parents of sub-workers need entries.
+// The wave mutates the roster in place, so the index owns its keys. Starting
+// or resuming a run leaves these facts unchanged. Rejection can settle a child.
+#[derive(Default)]
+struct WaveStatus {
+    completed: bool,
+    failed_or_stopped: bool,
+    unsettled_children: usize,
+    children: Vec<usize>,
+    rejected_checkout: bool,
+    deferred: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static REJECTION_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct WaveReadiness {
+    by_id: std::collections::HashMap<String, WaveStatus>,
+}
+
+impl WaveReadiness {
+    fn new(team: &TeamSnapshot) -> Self {
+        let mut index = Self::default();
+        for (position, worker) in team.workers.iter().enumerate() {
+            #[cfg(test)]
+            REJECTION_STEPS.with(|steps| steps.set(steps.get() + 1));
+            if let Some(parent) = &worker.parent_worker {
+                let status = index.by_id.entry(parent.clone()).or_default();
+                status.children.push(position);
+                status.unsettled_children += usize::from(unsettled(&worker.status));
+            }
+            match worker.status.as_str() {
+                "completed" => index.by_id.entry(worker.id.clone()).or_default().completed = true,
+                "failed" | "stopped" => index.by_id.entry(worker.id.clone()).or_default().failed_or_stopped = true,
+                _ => {}
+            }
+        }
+        index
+    }
+
+    fn ready(&self, worker: &Worker) -> bool {
+        // Children of a rejected worker must not launch before batch settlement.
+        if worker.parent_worker.as_ref().and_then(|id| self.by_id.get(id)).is_some_and(|s| s.rejected_checkout) {
+            return false;
+        }
+        !worker.abandoned && match worker.status.as_str() {
+            "queued" => worker.depends_on.iter().all(|id| self.by_id.get(id).is_some_and(|s| s.completed)),
+            "parked" => self.by_id.get(&worker.id).is_none_or(|s| s.unsettled_children == 0),
+            _ => false,
+        }
+    }
+
+    fn settle_rejections(&mut self, team: &mut TeamSnapshot, rejected: &[usize], agents: &SchedulerAgents) {
+        let now = storage::now();
+        for &index in rejected {
+            let parent = self.by_id.get_mut(&team.workers[index].id).expect("indexed rejection");
+            for position in parent.children.drain(..) {
+                #[cfg(test)]
+                REJECTION_STEPS.with(|steps| steps.set(steps.get() + 1));
+                settle_child(&mut team.workers[position], team.generation, agents, "Its parent worker failed.", now);
+            }
+        }
+    }
+
+    fn reject_launch(&mut self, worker: &mut Worker, generation: u64) -> bool {
+        if !worker.transition(WorkerEvent::Reject, worker_context(generation, None)) {
+            return false;
+        }
+        self.by_id.entry(worker.id.clone()).or_default().failed_or_stopped = true;
+        if let Some(parent) = &worker.parent_worker {
+            self.by_id.get_mut(parent).expect("indexed unsettled child").unsettled_children -= 1;
+        }
+        true
+    }
+}
+
+// Reference scans for admission parity tests.
+#[cfg(test)]
+fn queued_ready(team: &TeamSnapshot, worker: &Worker) -> bool {
     // An abandoned worker (cancelled, replaced, or a stopped Council seat) never runs again.
     worker.status == "queued"
         && !worker.abandoned
@@ -3922,18 +4329,141 @@ fn eligible(team: &TeamSnapshot, index: usize) -> bool {
                 .iter()
                 .any(|w| w.id == *id && w.status == "completed")
         })
-        && !team
-            .workers
-            .iter()
-            .any(|other| other.id != worker.id && holds(&other.status) && conflicts(worker, other))
 }
-/// A parked worker whose sub-workers have all settled resumes once nothing active holds its files.
-fn resumable(team: &TeamSnapshot, index: usize) -> bool {
-    let worker = &team.workers[index];
+#[cfg(test)]
+fn parked_ready(team: &TeamSnapshot, worker: &Worker) -> bool {
     worker.status == "parked"
         && !worker.abandoned
         && !team.workers.iter().any(|w| child_of(w, &worker.id) && unsettled(&w.status))
-        && !team.workers.iter().any(|other| other.id != worker.id && active(&other.status) && conflicts(worker, other))
+}
+
+#[cfg(test)]
+fn eligible(team: &TeamSnapshot, index: usize) -> bool {
+    let worker = &team.workers[index];
+    queued_ready(team, worker)
+        && !team.workers.iter().any(|w| w.id != worker.id && holds(&w.status) && conflicts(worker, w))
+}
+/// A parked worker whose sub-workers have all settled resumes once nothing active holds its files.
+#[cfg(test)]
+fn resumable(team: &TeamSnapshot, index: usize) -> bool {
+    let worker = &team.workers[index];
+    parked_ready(team, worker)
+        && !team.workers.iter().any(|w| w.id != worker.id && active(&w.status) && conflicts(worker, w))
+}
+
+fn reservation(worker: &Worker) -> Option<Reservation> {
+    validate_files(&worker.files).ok()?;
+    Some(Reservation::new(&worker.id, worker.parent_worker.as_deref(), worker.read_only, &worker.files))
+}
+
+type SchedulerAgents = std::collections::HashMap<String, crate::RunningAgent>;
+
+// One immutable snapshot per other team per pass, plus a mutable copy for the team
+// admitting a wave. Disjoint buckets keep one normalized copy of each holder.
+struct TeamReservations {
+    active: RadixScheduler,
+    parked: RadixScheduler,
+    // Each bucket is in roster order. A wave may admit a worker *before*
+    // existing holders, so appending to active would change the first reason.
+    admitted: RadixScheduler,
+    has_extra_agents: bool,
+    competing_parked: RadixScheduler,
+    competing_queued: RadixScheduler,
+    // Radix excludes equal IDs. Only local, non-agent comparisons have that exception.
+    external_ids: HashSet<String>,
+}
+
+impl TeamReservations {
+    fn build(team: &TeamSnapshot, agents: &SchedulerAgents, local: bool) -> Option<Self> {
+        #[cfg(test)]
+        REJECTION_STEPS.with(|steps| steps.set(steps.get() + team.workers.len()));
+        let empty = || RadixScheduler::new(team.revision, []);
+        let mut scopes = Self {
+            active: empty(),
+            parked: empty(),
+            admitted: empty(),
+            has_extra_agents: false,
+            competing_parked: empty(),
+            competing_queued: empty(),
+            external_ids: HashSet::new(),
+        };
+        for worker in team.workers.iter().filter(|w| !w.read_only) {
+            let live = agents.contains_key(&worker.session_id);
+            scopes.has_extra_agents |= live && !holds(&worker.status);
+            let competing = !local && active(&team.status) && !worker.abandoned;
+            let bucket = if live || active(&worker.status) {
+                &mut scopes.active
+            } else if worker.status == "parked" {
+                if competing { &mut scopes.competing_parked } else { &mut scopes.parked }
+            } else if competing && worker.status == "queued" {
+                &mut scopes.competing_queued
+            } else {
+                continue;
+            };
+            if !local || live {
+                scopes.external_ids.insert(worker.id.clone());
+            }
+            bucket.reserve(reservation(worker)?).ok()?;
+        }
+        Some(scopes)
+    }
+
+    fn blocked(
+        &self, revision: u64, worker: &Worker, candidate: &Reservation, wait_parked: bool, yield_turn: bool,
+    ) -> Option<bool> {
+        if self.external_ids.contains(&worker.id) {
+            return None;
+        }
+        let hit = |index: &RadixScheduler| index.conflict(revision, candidate).ok().map(|id| id.is_some());
+        Some(hit(&self.active)?
+            || hit(&self.admitted)?
+            || (wait_parked && hit(&self.parked)?)
+            || ((wait_parked || yield_turn) && hit(&self.competing_parked)?)
+            || (yield_turn && hit(&self.competing_queued)?))
+    }
+}
+
+fn local_admission(
+    team: &TeamSnapshot, index: usize, agents: &SchedulerAgents,
+    scopes: Option<&TeamReservations>, candidate: Option<&Reservation>,
+) -> bool {
+    let worker = &team.workers[index];
+    if agents.contains_key(&worker.session_id) {
+        return false;
+    }
+    if worker.read_only {
+        return true;
+    }
+    if let Some(blocked) = scopes.zip(candidate).and_then(|(s, c)| {
+        s.blocked(team.revision, worker, c, worker.status == "queued", false)
+    }) {
+        return !blocked;
+    }
+    // Readiness was already checked. Only the scope check needs a fallback scan.
+    !team.workers.iter().any(|w| {
+        let holder = if worker.status == "queued" { holds(&w.status) } else { active(&w.status) };
+        ((w.id != worker.id && holder) || agents.contains_key(&w.session_id)) && conflicts(worker, w)
+    })
+}
+
+fn other_team_blocks(
+    team: &TeamSnapshot, agents: &SchedulerAgents, scopes: Option<&TeamReservations>,
+    worker: &Worker, candidate: Option<&Reservation>, yield_turn: bool,
+) -> bool {
+    // Only fresh work waits for other parked parents. Children and resumptions
+    // could deadlock each other. After one launch, yield to competing work too.
+    let fresh = worker.status == "queued" && worker.parent_worker.is_none();
+    if let Some(blocked) = scopes.zip(candidate).and_then(|(s, c)| {
+        s.blocked(team.revision, worker, c, fresh, yield_turn)
+    }) {
+        return blocked;
+    }
+    team.workers.iter().any(|w| {
+        let competing = yield_turn && active(&team.status)
+            && matches!(w.status.as_str(), "queued" | "parked") && !w.abandoned;
+        (competing || active(&w.status) || (fresh && holds(&w.status)) || agents.contains_key(&w.session_id))
+            && conflicts(worker, w)
+    })
 }
 /// A promise to act is not a finished answer; a closing sentence does not excuse an earlier promise.
 fn announces_work(reply: &str) -> bool {
@@ -4040,18 +4570,18 @@ fn child_results_in(team: &TeamSnapshot, parent: &str, hidden: &dyn Fn(&str) -> 
 }
 /// Fails queued workers whose dependency failed or stopped. Sub-workers fail at once, since their
 /// parent waits for all of them; the architect's own workers only when `direct`.
-fn fail_blocked(team: &mut TeamSnapshot, direct: bool) -> bool {
+fn fail_blocked(team: &mut TeamSnapshot, readiness: &mut WaveReadiness, direct: bool) -> bool {
     let mut changed = false;
     for i in 0..team.workers.len() {
         if team.workers[i].status == "queued"
             && (direct || team.workers[i].parent_worker.is_some())
             && team.workers[i].depends_on.iter().any(|id| {
-                team.workers.iter().any(|w| {
-                    w.id == *id && matches!(w.status.as_str(), "failed" | "stopped")
-                })
+                readiness.by_id.get(id).is_some_and(|s| s.failed_or_stopped)
             })
         {
-            team.workers[i].status = "failed".into();
+            if !readiness.reject_launch(&mut team.workers[i], team.generation) {
+                continue;
+            }
             team.workers[i].error = Some("A dependency failed or was stopped.".into());
             team.workers[i].updated_at = storage::now();
             team.dispatch_revision += 1;
@@ -4156,15 +4686,27 @@ fn read_scheduler_workspace_roots(state: &AppState) -> ResolvedRoots {
         .collect()
 }
 
-fn next_action(app: &tauri::AppHandle) -> Result<Option<Launch>> {
-    let action = next_scheduled_launch(&app.state::<AppState>(), &mut |team| emit(app, team))?;
-    Ok(action.map(|scheduled| {
-        if scheduled.queue_changed {
-            let _ = app.emit("queue-changed", json!({"sessionId": scheduled.launch.sid}));
-        }
-        scheduled.launch
-    }))
+const MAX_WAVE: usize = 8;
+
+async fn launch_reserved(app: tauri::AppHandle, scheduled: ScheduledLaunch) {
+    let action = scheduled.launch;
+    if scheduled.queue_changed {
+        let _ = app.emit("queue-changed", json!({"sessionId": action.sid}));
+    }
+    let state = app.state::<AppState>();
+    if let Err(error) = design_mode::verify_launch_checkout(&state, &action.admission.parent, &action.sid) {
+        fail_launch(&app, &action.admission, &action.sid, &error);
+        return;
+    }
+    // Admission rechecks generation, cancellation, permission and checkout under the run locks.
+    if let Err(error) = crate::launch_team_task(
+        app.clone(), state, action.sid.clone(), action.prompt, action.images,
+        action.admission.clone(), action.queued,
+    ).await {
+        fail_launch(&app, &action.admission, &action.sid, &error);
+    }
 }
+
 #[cfg(test)]
 fn next_action_state(
     state: &AppState,
@@ -4178,22 +4720,25 @@ fn next_action_state_with(
     read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<Launch>> {
-    Ok(next_scheduled_launch_with(state, read_roots, notify)?.map(|scheduled| scheduled.launch))
+    Ok(reserve_runnable_wave(state, 1, read_roots, notify)?.pop().map(|scheduled| scheduled.launch))
 }
 
-// An inactive team can still hold file reservations until its running worker settles.
-// Start at the partial index on active sessions and look up each worker's parent by session ID.
+#[cfg(test)]
 fn next_scheduled_launch(
     state: &AppState,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<ScheduledLaunch>> {
-    next_scheduled_launch_with(state, read_scheduler_workspace_roots, notify)
+    Ok(reserve_runnable_wave(state, 1, read_scheduler_workspace_roots, notify)?.pop())
 }
-fn next_scheduled_launch_with(
+
+// Reserve one team's wave, then re-read in oldest-update order. A new pass sees every
+// reservation from the previous wave, including across teams sharing a checkout.
+fn reserve_runnable_wave(
     state: &AppState,
+    limit: usize,
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
-) -> Result<Option<ScheduledLaunch>> {
+) -> Result<Vec<ScheduledLaunch>> {
     // Resting teams are never scanned, so a lead turn that ends — or a restart — with workers
     // still queued would strand them: rejoin ready teams to the scan below and settle
     // interrupted ones first, then launch under the unchanged admission gates.
@@ -4203,7 +4748,7 @@ fn next_scheduled_launch_with(
         let resolved_roots = read_roots(state);
         let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
         if state.shutdown.load(Ordering::SeqCst) != 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let teams = SchedulerRead::Snapshots.read(&store)?
@@ -4219,6 +4764,7 @@ fn next_scheduled_launch_with(
         // Each team's raw SQLite workspace paths, read once per pass and only when a launch needs
         // the cross-team check (zero disk I/O while holding locks).
         let team_paths = std::cell::OnceCell::new();
+        let team_scopes: Vec<_> = teams.iter().map(|_| std::cell::OnceCell::new()).collect();
         let mut needs_reprobe = false;
         for original in &teams {
             let captured_design = design_summaries.get(&original.session_id);
@@ -4260,6 +4806,8 @@ fn next_scheduled_launch_with(
                 &teams,
                 &resolved_roots,
                 &team_paths,
+                &team_scopes,
+                limit,
                 original,
                 captured_design,
                 checkout_probed,
@@ -4267,16 +4815,16 @@ fn next_scheduled_launch_with(
                 design_summary,
                 notify,
             ) {
-                Ok(Some(action)) => return Ok(Some(action)),
-                Ok(None) => {}
+                Ok(wave) if !wave.is_empty() => return Ok(wave),
+                Ok(_) => {}
                 Err(error) => eprintln!("Architect scheduler: team {}: {error}", original.session_id),
             }
         }
         if !needs_reprobe || attempt + 1 >= MAX_SCHEDULER_PROBES {
-            return Ok(None);
+            return Ok(Vec::new());
         }
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 fn read_team_workspace_paths<'a>(
     store: &Store,
@@ -4293,7 +4841,7 @@ fn read_team_workspace_paths<'a>(
         })
         .collect()
 }
-/// The next launch for one active team, after saving whatever settled.
+/// One worker wave or a single lead turn for the oldest runnable team.
 #[allow(clippy::too_many_arguments)]
 fn team_action<'a>(
     store: &Store,
@@ -4301,13 +4849,15 @@ fn team_action<'a>(
     teams: &'a [TeamSnapshot],
     resolved_roots: &ResolvedRoots,
     team_paths: &std::cell::OnceCell<std::collections::HashMap<&'a str, WorkspacePaths>>,
+    team_scopes: &[std::cell::OnceCell<Option<TeamReservations>>],
+    limit: usize,
     original: &TeamSnapshot,
     captured_design: Option<&design_mode::CapturedSummary>,
     checkout_probed: bool,
     needs_reprobe: &mut bool,
     design_summary: Option<&crate::design::DesignWorkspaceSummary>,
     notify: &mut impl FnMut(&TeamSnapshot),
-) -> Result<Option<ScheduledLaunch>> {
+) -> Result<Vec<ScheduledLaunch>> {
     let mut team = original.clone();
     refuse_install_team(store, &team.session_id)?;
     let checkout_token = design_summary
@@ -4336,7 +4886,7 @@ fn team_action<'a>(
                 fail_team(&mut team, agents, error);
                 save(store, &mut team)?;
                 notify(&team);
-                return Ok(None);
+                return Ok(Vec::new());
             }
         }
     }
@@ -4349,144 +4899,206 @@ fn team_action<'a>(
         Ok(None) => {
             // This team's workspace paths appeared or changed after the off-lock probe; retry off-lock.
             *needs_reprobe = true;
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Ok(Some(Err(error))) | Err(error) => {
             // A folder can vanish for a moment (a volume remounting after sleep): live work keeps
             // going and the next pass tries again. A launch that needs the folder fails on its own.
             if agents.contains_key(&team.session_id) || team.workers.iter().any(|w| active(&w.status) || agents.contains_key(&w.session_id)) {
                 eprintln!("Architect scheduler: team {} skipped this pass: {error}", team.session_id);
-                return Ok(None);
+                return Ok(Vec::new());
             }
             fail_team(&mut team, agents, error);
             save(store, &mut team)?;
             notify(&team);
-            return Ok(None);
+            return Ok(Vec::new());
         }
     };
-    if fail_blocked(&mut team, false) {
-        save(store, &mut team)?;
-        notify(&team);
-    }
+    let mut readiness = WaveReadiness::new(&team);
+    let blocked = fail_blocked(&mut team, &mut readiness, false);
     let running = team
         .workers
         .iter()
         .filter(|w| active(&w.status) || agents.contains_key(&w.session_id))
         .count();
-    if team.config.max_parallel == 0 || running < team.config.max_parallel {
-        let mut other_root_missing = false;
-        let candidate_index = (0..team.workers.len()).find(|i| {
-            if !(eligible(&team, *i) || resumable(&team, *i)) {
+    let slots = match team.config.max_parallel {
+        0 => limit,
+        cap => limit.min(cap.saturating_sub(running)),
+    };
+    let mut wave = Vec::new();
+    let mut fitted_workers = Vec::new();
+    let mut local_scopes = std::cell::OnceCell::new();
+    let mut other_root_missing = false;
+    let mut rejected = Vec::new();
+    let mut deferred = std::collections::VecDeque::new();
+    let mut roster = 0..team.workers.len();
+    let mut released_scope = false;
+    let mut retry_scopes = LocalScopes::new();
+    // A rejected parked parent can release a scope. Keep the original index
+    // conservative through the roster, then recheck blocked candidates against
+    // one scratch index. Neither index is rebuilt for individual rejections.
+    while wave.len() < slots {
+        let (index, scopes, retrying) = if let Some(index) = roster.next() {
+            (index, &mut local_scopes, false)
+        } else if let Some(index) = deferred.pop_front() {
+            (index, &mut retry_scopes, true)
+        } else {
+            break;
+        };
+        let candidate = &team.workers[index];
+        if !readiness.ready(candidate) {
+            continue;
+        }
+        // Keep a child behind its deferred parent even if it is read-only.
+        if !retrying && candidate.parent_worker.as_ref()
+            .and_then(|id| readiness.by_id.get(id)).is_some_and(|parent| parent.deferred)
+        {
+            deferred.push_back(index);
+            continue;
+        }
+        let scope = if candidate.read_only { None } else { reservation(candidate) };
+        let local = scope.as_ref().and_then(|_| {
+            scopes.get_or_init(|| TeamReservations::build(&team, agents, true)).as_ref()
+        });
+        if !local_admission(&team, index, agents, local, scope.as_ref()) {
+            if !retrying && released_scope {
+                if let Some(parent) = readiness.by_id.get_mut(&candidate.id) {
+                    parent.deferred = true;
+                }
+                deferred.push_back(index);
+            }
+            continue;
+        }
+        if !candidate.read_only && teams.iter().zip(team_scopes).any(|(other, cached)| {
+            if other.session_id == team.session_id {
                 return false;
             }
-            let candidate = &team.workers[*i];
-            let fresh = candidate.status == "queued" && candidate.parent_worker.is_none();
-            !teams.iter().any(|other| {
-                if other.session_id == team.session_id {
-                    return false;
+            let scopes = cached.get_or_init(|| TeamReservations::build(other, agents, false));
+            if !other_team_blocks(other, agents, scopes.as_ref(), candidate, scope.as_ref(), !wave.is_empty()) {
+                return false;
+            }
+            let Some(other_paths) = team_paths
+                .get_or_init(|| read_team_workspace_paths(store, teams))
+                .get(other.session_id.as_str())
+            else {
+                return false;
+            };
+            match resolved_roots.get(other_paths) {
+                Some(Ok(other_root)) => other_root == &root,
+                Some(Err(_)) => false,
+                None => {
+                    other_root_missing = true;
+                    true
                 }
-                let has_conflict = other.workers.iter().any(|w| {
-                    // A parked or sub-worker waiting on another team's parked worker could wait
-                    // on it forever, each holding what the other needs; only fresh work waits.
-                    (active(&w.status) || (fresh && holds(&w.status)) || agents.contains_key(&w.session_id))
-                        && conflicts(candidate, w)
-                });
-                if !has_conflict {
-                    return false;
-                }
-                let Some(other_paths) = team_paths
-                    .get_or_init(|| read_team_workspace_paths(store, teams))
-                    .get(other.session_id.as_str())
-                else {
-                    return false;
-                };
-                match resolved_roots.get(other_paths) {
-                    Some(Ok(other_root)) => other_root == &root,
-                    Some(Err(_)) => false,
-                    None => {
-                        other_root_missing = true;
-                        true
+            }
+        }) {
+            continue;
+        }
+        if team.workers[index].admitted_checkout_token.is_some()
+            && !checkout_probed
+            && captured_design.is_none()
+        {
+            other_root_missing = true;
+            break;
+        }
+        if let Err(error) = design_mode::validate_worker_checkout(
+            store,
+            &team.session_id,
+            &team.workers[index],
+            captured_design,
+        ) {
+            let worker = &mut team.workers[index];
+            let held_scope = !worker.read_only && holds(&worker.status);
+            if !readiness.reject_launch(worker, team.generation) {
+                continue;
+            }
+            worker.error = Some(error);
+            worker.updated_at = storage::now();
+            team.dispatch_revision += 1;
+            worker.result_revision = team.dispatch_revision;
+            released_scope |= held_scope;
+            readiness.by_id.get_mut(&worker.id).expect("indexed rejection").rejected_checkout = true;
+            rejected.push(index);
+            continue;
+        }
+        // Readiness includes dependencies, slots, checkout and both scope checks.
+        let resuming = team.workers[index].state() == Some(WorkerState::Parked);
+        let event = if resuming { WorkerEvent::Resume } else { WorkerEvent::Start };
+        let ctx = WorkerContext { ready: true, ..worker_context(team.generation, None) };
+        if !team.workers[index].transition(event, ctx) {
+            continue;
+        }
+        // A parked worker resumes with its sub-workers' results, using no attempt or round.
+        if resuming {
+            let id = team.workers[index].id.clone();
+            team.workers[index].resume_prompt = Some(gated_child_results(store, &team, &id)?);
+            for child in team.workers.iter_mut().filter(|w| child_of(w, &id)) {
+                child.reported = true;
+            }
+        }
+        let worker = &mut team.workers[index];
+        if fit_before_launch(store, worker) {
+            fitted_workers.push(index);
+        }
+        let prompt = worker.resume_prompt.clone().unwrap_or_else(|| worker.assignment.clone());
+        worker.started_at = Some(storage::now());
+        worker.timed_out = false;
+        worker.updated_at = storage::now();
+        if !worker.read_only {
+            worker.wrote_at = worker.updated_at;
+            if let Some(scope) = scope {
+                if let Some(Some(index)) = scopes.get_mut() {
+                    if index.admitted.reserve(scope).is_err() {
+                        // Discard the partial wave and use the authoritative scan.
+                        *scopes = LocalScopes::from(None);
                     }
                 }
-            })
-        });
-        if other_root_missing && candidate_index.is_none() {
-            *needs_reprobe = true;
-            return Ok(None);
+            } else {
+                // An unvalidated legacy scope requires a scan for the rest of this pass.
+                *scopes = LocalScopes::from(None);
+            }
         }
-        if let Some(index) = candidate_index {
-            if team.workers[index].admitted_checkout_token.is_some()
-                && !checkout_probed
-                && captured_design.is_none()
-            {
-                *needs_reprobe = true;
-                return Ok(None);
-            }
-            if let Err(error) = design_mode::validate_worker_checkout(
-                store,
-                &team.session_id,
-                &team.workers[index],
-                captured_design,
-            ) {
-                let worker = &mut team.workers[index];
-                worker.status = "failed".into();
-                worker.error = Some(error);
-                worker.updated_at = storage::now();
-                team.dispatch_revision += 1;
-                worker.result_revision = team.dispatch_revision;
-                let id = worker.id.clone();
-                settle_children(&mut team, &id, agents, "Its parent worker failed.");
-                save_with_design(store, &mut team, design_summary)?;
-                notify(&team);
-                return Ok(None);
-            }
-            // A parked worker resumes with its sub-workers' results, using no attempt or round.
-            if team.workers[index].status == "parked" {
-                let id = team.workers[index].id.clone();
-                team.workers[index].resume_prompt = Some(gated_child_results(store, &team, &id)?);
-                for child in team.workers.iter_mut().filter(|w| child_of(w, &id)) {
-                    child.reported = true;
-                }
-            }
-            let worker = &mut team.workers[index];
-            fit_before_launch(store, worker);
-            let prompt = worker.resume_prompt.clone().unwrap_or_else(|| worker.assignment.clone());
-            worker.status = "running".into();
-            worker.started_at = Some(storage::now());
-            worker.timed_out = false;
-            worker.updated_at = storage::now();
-            if !worker.read_only {
-                worker.wrote_at = worker.updated_at;
-            }
-            if let Some(seat) = worker.council.as_mut().filter(|seat| seat.started_at == 0) {
-                seat.started_at = worker.updated_at;
-            }
-            let action = Launch {
-                sid: worker.session_id.clone(),
-                prompt,
-                images: None,
-                queued: Origin::Attended,
-                admission: Admission {
-                    parent: team.session_id.clone(),
-                    generation: team.generation,
-                },
-            };
-            save(store, &mut team)?;
-            notify(&team);
-            return Ok(Some(ScheduledLaunch { launch: action, queue_changed: false }));
+        if let Some(seat) = worker.council.as_mut().filter(|seat| seat.started_at == 0) {
+            seat.started_at = worker.updated_at;
         }
+        let action = Launch {
+            sid: worker.session_id.clone(),
+            prompt,
+            images: None,
+            queued: Origin::Attended,
+            admission: Admission {
+                parent: team.session_id.clone(),
+                generation: team.generation,
+            },
+        };
+        wave.push(ScheduledLaunch { launch: action, queue_changed: false });
+    }
+    drop(retry_scopes);
+    let failed_checkout = !rejected.is_empty();
+    if failed_checkout {
+        readiness.settle_rejections(&mut team, &rejected, agents);
+        // Queue reasons must reflect all released holders, including stopped children.
+        local_scopes.take();
+    }
+    if blocked || failed_checkout || !wave.is_empty() {
+        save_with_scopes(store, &mut team, design_summary, local_scopes, &fitted_workers)?;
+        notify(&team);
+    }
+    if !wave.is_empty() || failed_checkout || other_root_missing {
+        *needs_reprobe |= other_root_missing;
+        return Ok(wave);
     }
     if !agents.contains_key(&team.session_id) {
         if let Some(pending) = &mut team.pending_turn {
             if pending.reserved {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             pending.reserved = true;
             pending.reserved_at = storage::now();
             let action = Launch::pending(&team.session_id, team.generation, pending);
             save(store, &mut team)?;
             notify(&team);
-            return Ok(Some(ScheduledLaunch { launch: action, queue_changed: false }));
+            return Ok(vec![ScheduledLaunch { launch: action, queue_changed: false }]);
         }
     }
     // At the no-progress limit, wakes wait while workers run: they stay due, and a completion resets
@@ -4499,13 +5111,13 @@ fn team_action<'a>(
             save(store, &mut team)?;
             notify(&team);
         }
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let since_wake = storage::now() - team.last_wake_at;
     // A failed lead turn is retried on a later pass, never from its own run end, and not while
     // its usage limit is in effect. Workers and the user's turns above are not held.
     if team.lead_failure.is_some() && ((0..WAKE_WINDOW_MS).contains(&since_wake) || limit_reset(store, &team.session_id)?.is_some()) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     team.wake_baseline = (original.reviewed_revision, original.reviewed_coordination_revision);
     // A failed worker goes to the architect right away, so it can retry or replace it
@@ -4525,7 +5137,7 @@ fn team_action<'a>(
         team.reviewed_revision = team.dispatch_revision;
         team.reviewed_coordination_revision = team.coordination_revision;
         let prompt = format!("{FAILED_PREFIX}{}{}{compact}", objective_quote(&team), failed_body(&team));
-        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerFailed, notify);
+        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerFailed, notify).map(|lead| lead.into_iter().collect());
     }
     // New messages/blockers can wake an idle architect while independent workers continue, once a
     // minute per team. A deferred wake stays due: the watchdog's next tick delivers it.
@@ -4542,17 +5154,17 @@ fn team_action<'a>(
         let compact =
             serde_json::to_string(&lead_review(store, &team, false, design_summary)).map_err(|e| e.to_string())?;
         let prompt = format!("A teammate sent a message or reported a blocker for this objective: {}\n\nRead your addressed messages and these progress checkpoints. Reply through send_team_message. Use read_worker for checkpoints omitted by this context budget. Other workers are still active: do not edit their files, repeat completed assignments, or poll. You may end this turn after coordinating; settled work will trigger review.\n\n{compact}", objective_quote(&team));
-        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerUpdate, notify);
+        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerUpdate, notify).map(|lead| lead.into_iter().collect());
     }
     if !agents.contains_key(&team.session_id) && running == 0 {
         // Resolve blocked dependencies before review rather than spinning forever.
-        let blocked = fail_blocked(&mut team, true);
+        let blocked = fail_blocked(&mut team, &mut readiness, true);
         if team.workers.iter().any(|w| unsettled(&w.status)) {
             if blocked {
                 save_with_design(store, &mut team, design_summary)?;
                 notify(&team);
             }
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if let Some(ask) = team.design_pending_wake.take() {
             team.continued_revision = None;
@@ -4564,7 +5176,7 @@ fn team_action<'a>(
                 let action = Launch::pending(&team.session_id, team.generation, pending);
                 save_with_design(store, &mut team, design_summary)?;
                 notify(&team);
-                return Ok(Some(ScheduledLaunch { launch: action, queue_changed: false }));
+                return Ok(vec![ScheduledLaunch { launch: action, queue_changed: false }]);
             }
         }
         refresh_design_mode_with(store, &mut team, design_summary);
@@ -4593,7 +5205,7 @@ fn team_action<'a>(
                     team.error = Some(refusal);
                     team.design_held = is_design;
                     let prompt = format!("You ended your turn, for this objective: {}\n\n{note}\n\n{CONTINUE_BODY}", objective_quote(&team));
-                    return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::Continue, notify);
+                    return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::Continue, notify).map(|lead| lead.into_iter().collect());
                 }
             }
             // A turn that announced work or ended without a reply has not answered the user:
@@ -4605,7 +5217,7 @@ fn team_action<'a>(
                 team.timed_out = false;
                 save_with_design(store, &mut team, design_summary)?;
                 notify(&team);
-                return Ok(None);
+                return Ok(Vec::new());
             }
         }
         if team.dispatch_revision <= team.reviewed_revision
@@ -4638,13 +5250,13 @@ fn team_action<'a>(
                 "You ended your turn without dispatching workers or calling finish_team, for this objective:".into()
             };
             let prompt = format!("{opening} {}\n\n{}", objective_quote(&team), CONTINUE_BODY);
-            return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::Continue, notify);
+            return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::Continue, notify).map(|lead| lead.into_iter().collect());
         }
         if team.dispatch_revision <= team.reviewed_revision {
             if let Some(refusal) = design_mode::finish_refusal_from(&team, design_summary) {
                 team.design_held = true;
                 pause_refused_with_design(store, &mut team, Some(&refusal), design_summary, notify)?;
-                return Ok(None);
+                return Ok(Vec::new());
             }
             // The second stop below the target asks the user.
             let refusal = council::finish_refusal(&team);
@@ -4653,7 +5265,7 @@ fn team_action<'a>(
                 Some(refusal) if council::asks_user(&team) => settle_asking(store, &mut team, refusal, notify)?,
                 refusal => pause_refused_with_design(store, &mut team, refusal.as_deref(), design_summary, notify)?,
             }
-            return Ok(None);
+            return Ok(Vec::new());
         }
         team.round += 1;
         team.status = "running".into();
@@ -4664,9 +5276,9 @@ fn team_action<'a>(
         // A finish reopened for Council (`reopen_for_council`) keeps its refusal as the team's error.
         let reopened = council::unreviewed(&team).filter(|refusal| team.error.as_deref() == Some(refusal.as_str())).map_or_else(String::new, |refusal| format!("Your finish was reopened because its own turn recorded changes: {refusal}\n\n"));
         let prompt=format!("{reopened}Review the settled workers for this objective: {}{REVIEW_REPORTS_INTRO} inspect relevant files and checks as needed. Delegate corrections using followup_worker or call finish_team when verified. Do not repeat already completed assignments.\n\n{compact}",objective_quote(&team));
-        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerReview, notify);
+        return wake_lead(store, &mut team, prompt, internal_turns::CoordinationKind::WorkerReview, notify).map(|lead| lead.into_iter().collect());
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 fn fail_launch(app: &tauri::AppHandle, admission: &Admission, sid: &str, error: &str) {
     fail_launch_state(
@@ -4698,13 +5310,12 @@ fn fail_launch_state(
             if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
                 let worker = &mut team.workers[index];
                 // A worker cancelled while it was starting stays cancelled.
-                if worker.abandoned || worker.status == "stopped" {
+                if worker.abandoned || !worker.transition(WorkerEvent::Fail, worker_context(team.generation, Some(admission))) {
                     return;
                 }
                 // One worker that could not start fails alone; the architect reviews it with
                 // the others and can retry it, while the rest of the team keeps working. Launch
                 // errors are PandaCode's own (workspace, updates), so they never pause the model.
-                worker.status = "failed".into();
                 worker.error = Some(format!("Could not start: {}", bounded(error, 1024)));
                 worker.updated_at = storage::now();
                 team.dispatch_revision += 1;
@@ -4758,7 +5369,7 @@ fn fail_team(team: &mut TeamSnapshot, agents: &std::collections::HashMap<String,
                 let _ = agent.send(RunInput::Stop);
             }
             council::note_stopped(worker);
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
             worker.updated_at = storage::now();
         }
     }
@@ -4893,7 +5504,9 @@ fn fail_over(store: &Store, team: &mut TeamSnapshot, index: usize, reason: &str)
     worker.note = effort_note.map(|n| format!("{EFFORT_NOTE} {n}."));
     worker.effort_retried = false;
     worker.profile_id = profile_id;
-    worker.status = "queued".into();
+    if !worker.transition(WorkerEvent::Requeue, worker_context(team.generation, None)) {
+        return Err("Worker cannot be requeued for failover.".into());
+    }
     worker.started_at = None;
     worker.failovers += 1;
     worker.nudged = false;
@@ -5093,8 +5706,16 @@ pub(crate) fn activity(app: &tauri::AppHandle, sid: &str, admission: Option<&Adm
                 .find(|w| w.session_id == sid && active(&w.status))
             {
                 if let Ok(task) = store.session(sid) {
-                    if active(&task.status) && task.status != worker.status {
-                        worker.status = task.status;
+                    let event = match task.status.as_str() {
+                        "waiting" => WorkerEvent::Wait,
+                        "running" => WorkerEvent::Resume,
+                        _ => return,
+                    };
+                    let ctx = WorkerContext {
+                        ready: task.status == "running",
+                        ..worker_context(team.generation, Some(admission))
+                    };
+                    if worker.transition(event, ctx) {
                         worker.updated_at = storage::now();
                         if save(&store, &mut team).is_ok() {
                             emit(app, &team);
@@ -5282,15 +5903,17 @@ fn completed_with_agents<'a>(
         let _ = mode_gate;
         if let Ok(store) = state.store.lock() {
             if let Ok(Some(mut team)) = load(&store, &admission.parent) {
-                if team.generation == admission.generation {
+                'settlement: {
+                    if team.generation != admission.generation {
+                        break 'settlement;
+                    }
                     if let Some(index) = team.workers.iter().position(|w| w.session_id == sid) {
                         worker_settled = true;
-                        // The team stopped this worker itself (a stop or cancel): that wins over a
-                        // request the run could not resolve, so Resume picks the worker back up.
-                        let (stopped, unresolved) = match unresolved {
-                            Some(_) if team.workers[index].status == "stopped" => (true, None),
-                            _ => (stopped, unresolved),
-                        };
+                        // A team stop wins over an unresolved request. Its
+                        // process still owes final metadata (including writes,
+                        // the stop note and any skipped model-health record).
+                        let cancelled = team.workers[index].state() == Some(WorkerState::Cancelled);
+                        let stopped = stopped || (cancelled && unresolved.is_some());
                         let id = team.workers[index].id.clone();
                         // A run that ends cleanly while its sub-workers work releases its process
                         // and waits for them, parked.
@@ -5313,39 +5936,55 @@ fn completed_with_agents<'a>(
                         let score = if worker.council.is_some() && successful && !stopped { council::latest_score(&store, sid) } else { None };
                         let danger = if worker.council.is_some() && successful && !stopped { council::latest_danger(&store, sid) } else { None };
                         let unscored = worker.council.is_some() && score.is_none();
-                        // A reply ends the silence: a later silent run is asked once again.
+                        let expected = decided_relaunch.unwrap_or_else(|| relaunches_for_effort(&store, worker, provider_error));
+                        let event = if cancelled {
+                            WorkerEvent::Cancel
+                        } else if worker.timed_out {
+                            WorkerEvent::Fail
+                        } else if stopped {
+                            WorkerEvent::Cancel
+                        } else if successful && waiting_on_children {
+                            WorkerEvent::Park
+                        } else if !successful || (silent && worker.nudged)
+                            || (!silent && unscored && worker.score_nudged)
+                        {
+                            WorkerEvent::Fail
+                        } else {
+                            WorkerEvent::Complete
+                        };
+                        let ctx = worker_context(team.generation, Some(admission));
+                        // The last activity update can still say Waiting when
+                        // the run succeeds. Resolve the wait before parking.
+                        if event == WorkerEvent::Park && worker.state() == Some(WorkerState::Waiting) {
+                            worker.transition(WorkerEvent::Resume, WorkerContext { ready: true, ..ctx });
+                        }
+                        if !cancelled && !worker.transition(event, ctx) {
+                            if expected {
+                                crate::model_health::record_failure(&worker.provider, &worker.model, provider_error.unwrap_or_default());
+                            }
+                            break 'settlement;
+                        }
                         if replied {
                             worker.nudged = false;
                         }
-                        // Explicit cancellation already settled this assignment.
-                        if worker.status != "stopped" {
-                            worker.status = if worker.timed_out {
-                                "failed"
-                            } else if stopped {
-                                "stopped"
-                            } else if successful && waiting_on_children {
-                                "parked"
-                            } else if silent && !worker.nudged {
+                        // A nudge is a new queued run after a clean exit.
+                        match event {
+                            WorkerEvent::Complete if silent && worker.transition(WorkerEvent::Requeue, ctx) => {
                                 worker.nudged = true;
                                 worker.resume_prompt = Some(EMPTY_REPLY_PROMPT.into());
                                 worker.started_at = None;
-                                "queued"
-                            } else if silent {
-                                worker.error = Some(if ran_tools { NO_REPORT_ERROR } else { EMPTY_REPLY_ERROR }.into());
-                                "failed"
-                            } else if successful && unscored && !worker.score_nudged {
+                            }
+                            WorkerEvent::Complete if unscored && worker.transition(WorkerEvent::Requeue, ctx) => {
                                 worker.score_nudged = true;
                                 worker.resume_prompt = Some(council::SCORE_PROMPT.into());
-                                "queued"
-                            } else if successful && unscored {
-                                worker.error = Some(council::SCORE_ERROR.into());
-                                "failed"
-                            } else if successful {
-                                "completed"
-                            } else {
-                                "failed"
                             }
-                            .into();
+                            WorkerEvent::Fail if silent && !worker.timed_out => {
+                                worker.error = Some(if ran_tools { NO_REPORT_ERROR } else { EMPTY_REPLY_ERROR }.into());
+                            }
+                            WorkerEvent::Fail if successful && unscored && !worker.timed_out => {
+                                worker.error = Some(council::SCORE_ERROR.into());
+                            }
+                            _ => {}
                         }
                         worker.summary = store.db.prepare_cached("SELECT substr(content,1,?2+1) FROM messages WHERE session_id=?1 AND role='assistant' AND id>(SELECT COALESCE(MAX(id),0) FROM messages WHERE session_id=?1 AND role IN ('user','coordination')) ORDER BY id DESC LIMIT 1")
                             .and_then(|mut query| query.query_row(params![sid, SUMMARY_PREVIEW as i64], |r| r.get::<_, String>(0)).optional())
@@ -5387,8 +6026,7 @@ fn completed_with_agents<'a>(
                         // skipped failure is recorded here, so it is never lost.
                         // Decided once at the run's end when lib.rs made the call, so a worker
                         // abandoned or timed out in between cannot lose the health record.
-                        let expected = decided_relaunch.unwrap_or_else(|| relaunches_for_effort(&store, worker, provider_error));
-                        let relaunched = expected && worker.status == "failed" && !worker.abandoned && !worker.timed_out && relaunch_without_effort(&store, worker);
+                        let relaunched = expected && worker.status == "failed" && !worker.abandoned && !worker.timed_out && relaunch_without_effort(&store, worker, ctx);
                         if expected && !relaunched {
                             crate::model_health::record_failure(&worker.provider, &worker.model, provider_error.unwrap_or_default());
                         }
@@ -5458,7 +6096,7 @@ fn completed_with_agents<'a>(
                                     if let Some(agent) = agents.get(&worker.session_id) {
                                         let _ = agent.send(RunInput::Stop);
                                     }
-                                    worker.status = "stopped".into();
+                                    worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
                                 }
                             }
                         }
@@ -5688,6 +6326,611 @@ mod lead_wake_origin_tests {
         let (prompt, left) = wake(Origin::Unattended);
         assert!(["typed here first", "from a phone", "typed here later"].iter().all(|text| prompt.contains(text)));
         assert!(left.is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn bench_write_compact(store: &Store, team: &TeamSnapshot) {
+    write_snapshot(store, team, &serde_json::to_string(team).unwrap()).unwrap();
+}
+
+#[test]
+fn stable_team_layout_reuses_overflow_pages_on_worker_start() {
+    let (compact, stable) = crate::storage_bench::team_wal_frames();
+    assert!(compact > 1000 && stable > 0 && stable * 20 < compact, "{compact} compact vs {stable} stable");
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use crate::concurrent_task_tests::test_state;
+
+    fn team(store: &Store, project: &str, scopes: &[&str]) -> TeamSnapshot {
+        let session = || store.create_session(project, "codex", "default", "full").unwrap().id;
+        let mut team = new_team(session(), serde_json::from_value(json!({
+            "workers": [], "maxParallel": 0, "maxRounds": 0, "maxAssignments": 0,
+            "workspace": "shared", "summaryLimit": 0
+        })).unwrap());
+        team.status = "waiting".into();
+        team.objective = "Stable objective 🐼".into();
+        for (index, file) in scopes.iter().enumerate() {
+            team.workers.push(serde_json::from_value(json!({
+                "id": format!("w{index}"), "sessionId": session(), "name": file,
+                "profileId": "test", "provider": "codex", "model": "default",
+                "status": "queued", "assignment": format!("assignment {index}"),
+                "summary": "", "dependsOn": [], "files": [file], "attempt": 1,
+                "createdAt": 1, "updatedAt": 1, "toolCatalogVersion": TOOL_CATALOG_VERSION
+            })).unwrap());
+        }
+        team
+    }
+
+    fn reserve(state: &AppState) -> Vec<ScheduledLaunch> {
+        reserve_runnable_wave(state, MAX_WAVE, read_scheduler_workspace_roots, &mut |_| {}).unwrap()
+    }
+
+    #[test]
+    fn live_worker_reducer_ignores_unready_stale_and_terminal_events() {
+        let (state, project) = test_state();
+        let mut w = team(&state.store.lock().unwrap(), &project, &["src"]).workers.remove(0);
+        let mut ctx = worker_context(2, None);
+        assert!(!w.transition(WorkerEvent::Start, ctx));
+        assert!(!w.transition(WorkerEvent::Fail, ctx));
+        assert_eq!(w.status, "queued");
+        ctx.ready = true;
+        for (event, status) in [
+            (WorkerEvent::Start, "running"),
+            (WorkerEvent::Wait, "waiting"),
+            (WorkerEvent::Resume, "running"),
+            (WorkerEvent::Park, "parked"),
+            (WorkerEvent::Resume, "running"),
+        ] {
+            assert!(w.transition(event, ctx));
+            assert_eq!(w.status, status);
+        }
+        let stale = Admission { parent: "lead".into(), generation: 1 };
+        assert!(!w.transition(WorkerEvent::Complete, worker_context(2, Some(&stale))));
+        assert_eq!(w.status, "running");
+        for (event, status) in [
+            (WorkerEvent::Complete, "completed"),
+            (WorkerEvent::Fail, "failed"),
+            (WorkerEvent::Cancel, "stopped"),
+        ] {
+            let mut run = w.clone();
+            assert!(run.transition(event, ctx));
+            assert!(!run.transition(WorkerEvent::Cancel, ctx));
+            assert!(!run.transition(WorkerEvent::Complete, ctx));
+            assert_eq!(run.status, status);
+        }
+    }
+
+    #[test]
+    fn local_worker_events_are_generation_checked_and_distinct_from_run_events() {
+        let (state, project) = test_state();
+        let mut worker = team(&state.store.lock().unwrap(), &project, &["src"]).workers.remove(0);
+        let ctx = WorkerContext { ready: true, ..worker_context(2, None) };
+        let stale = WorkerContext { event_generation: 1, ..ctx };
+        for (event, status) in [
+            (WorkerEvent::Reject, "failed"),
+            (WorkerEvent::Requeue, "queued"),
+            (WorkerEvent::Start, "running"),
+            (WorkerEvent::Complete, "completed"),
+            (WorkerEvent::Requeue, "queued"),
+            (WorkerEvent::Start, "running"),
+            (WorkerEvent::Park, "parked"),
+            (WorkerEvent::Reject, "failed"),
+            (WorkerEvent::Retire, "stopped"),
+            (WorkerEvent::Requeue, "queued"),
+            (WorkerEvent::Start, "running"),
+            (WorkerEvent::Complete, "completed"),
+            (WorkerEvent::Retire, "stopped"),
+        ] {
+            let before = worker.state();
+            assert!(!worker.transition(event, stale));
+            assert_eq!(worker.state(), before);
+            assert!(worker.transition(event, ctx));
+            assert_eq!(worker.status, status);
+        }
+    }
+
+    #[test]
+    fn indexed_wave_matches_dependency_chains_and_parked_parent_scans() {
+        let (state, project) = test_state();
+        let mut t = team(&state.store.lock().unwrap(), &project, &[
+            "done", "pending", "dependent", "parent", "failed", "child", "grand", "peer", "missing",
+        ]);
+        t.workers[0].status = "completed".into();
+        t.workers[1].depends_on = vec!["w0".into()];
+        t.workers[2].depends_on = vec!["w0".into(), "w1".into()];
+        t.workers[3].status = "parked".into();
+        t.workers[4].status = "failed".into();
+        for child in &mut t.workers[4..=7] {
+            child.parent_worker = Some("w3".into());
+        }
+        t.workers[5].depends_on = vec!["w4".into()];
+        t.workers[6].depends_on = vec!["w5".into()];
+        t.workers[8].depends_on = vec!["unknown".into()];
+        let mut readiness = WaveReadiness::new(&t);
+        let check = |team: &TeamSnapshot, index: &WaveReadiness| {
+            for worker in &team.workers {
+                assert_eq!(index.ready(worker), queued_ready(team, worker) || parked_ready(team, worker), "{}", worker.id);
+            }
+        };
+        check(&t, &readiness);
+        assert!(readiness.ready(&t.workers[1]));
+        assert!(!readiness.ready(&t.workers[2]));
+        assert!(fail_blocked(&mut t, &mut readiness, false));
+        assert_eq!(t.workers[5].status, "failed");
+        assert_eq!(t.workers[6].status, "failed");
+        check(&t, &readiness);
+        assert!(!readiness.ready(&t.workers[3]));
+        // A checkout rejection of the last child unblocks its parent in this pass.
+        assert!(readiness.reject_launch(&mut t.workers[7], t.generation));
+        check(&t, &readiness);
+        assert!(readiness.ready(&t.workers[3]));
+        t.workers[3].abandoned = true;
+        t.workers[1].status = "completed".into();
+        let next = WaveReadiness::new(&t);
+        check(&t, &next);
+        assert!(next.ready(&t.workers[2]));
+        assert!(!next.ready(&t.workers[3]));
+    }
+
+    #[test]
+    fn queue_indexes_preserve_roster_order_and_fall_back_on_invalid_scopes() {
+        let (state, project) = test_state();
+        let mut t = team(&state.store.lock().unwrap(), &project, &[
+            "first", "parent", "child", "active", "reader", "any", "other", "dependent",
+        ]);
+        let agents = SchedulerAgents::new();
+        t.workers[1].status = "parked".into();
+        t.workers[2].parent_worker = Some("w1".into());
+        t.workers[2].files = vec!["PARENT/child".into()];
+        t.workers[3].status = "waiting".into();
+        t.workers[4].files.clear();
+        t.workers[4].read_only = true;
+        t.workers[5].files.clear();
+        t.workers[6].files = vec!["active/one".into(), "Parent/".into()];
+        t.workers[7].depends_on.push("w0".into());
+        let mut scopes = TeamReservations::build(&t, &agents, true).unwrap();
+        // The earliest blocker joined *last*, after active and parked holders.
+        scopes.admitted.reserve(reservation(&t.workers[0]).unwrap()).unwrap();
+        t.workers[0].status = "running".into();
+        let queue = QueueReasons::new(&t, LocalScopes::from(Some(scopes)));
+        assert!(queue.indexed_blocker(&t.workers[2]).unwrap().is_none());
+        assert_eq!(queue.indexed_blocker(&t.workers[5]).unwrap().unwrap().id, "w0");
+        assert_eq!(queue.indexed_blocker(&t.workers[6]).unwrap().unwrap().id, "w1");
+        for w in &t.workers {
+            assert_eq!(queue.reason(w), queue_reason(&t, w));
+        }
+        let stale = queue.scopes;
+        t.revision += 1;
+        t.workers[0].files.clear();
+        let queue = QueueReasons::new(&t, stale);
+        assert!(queue.indexed_blocker(&t.workers[2]).is_none());
+        assert_eq!(queue.reason(&t.workers[2]), queue_reason(&t, &t.workers[2]));
+        for (index, path) in [(2, "d/".repeat(65)), (0, "d/".repeat(65)), (0, "a//b".into())] {
+            t.workers[2].files = vec!["PARENT/child".into()];
+            t.workers[index].files = vec![path];
+            let queue = QueueReasons::new(&t, Default::default());
+            assert!(queue.indexed_blocker(&t.workers[2]).is_none());
+            for w in &t.workers {
+                assert_eq!(queue.reason(w), queue_reason(&t, w));
+            }
+        }
+        // A live process still blocks admission after cancellation, but its
+        // released scope must not leak into persisted queue explanations.
+        t.workers[0].files.clear();
+        t.workers[0].status = "stopped".into();
+        let mut agents = SchedulerAgents::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agents.insert(t.workers[0].session_id.clone(), crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false))));
+        let scopes = LocalScopes::from(TeamReservations::build(&t, &agents, true));
+        let queue = QueueReasons::new(&t, scopes);
+        assert_eq!(queue.reason(&t.workers[2]), None);
+        t.workers[0].status = "running".into();
+        t.config.max_parallel = 2;
+        stamp_queue_reasons(&mut t, Default::default());
+        for w in &t.workers {
+            assert_eq!(w.queue_reason, queue_reason(&t, w));
+        }
+    }
+
+    #[test]
+    fn radix_matches_cross_team_scan_before_and_after_first_launch() {
+        let (state, project) = test_state();
+        let mut other = team(&state.store.lock().unwrap(), &project, &["src/"]);
+        let mut candidate = other.workers[0].clone();
+        candidate.id = "candidate".into();
+        let mut agents = SchedulerAgents::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agents.insert("live".into(), crate::RunningAgent::new(tx, Arc::new(AtomicBool::new(false))));
+        for (status, paused, abandoned, live, reader) in [
+            ("running", false, false, false, false),
+            ("waiting", false, false, false, false),
+            ("running", false, false, false, true),
+            ("parked", false, false, false, false),
+            ("parked", false, true, false, false),
+            ("parked", true, false, false, false),
+            ("queued", false, false, false, false),
+            ("queued", true, false, false, false),
+            ("queued", false, true, false, false),
+            ("stopped", true, true, true, false),
+        ] {
+            other.status = if paused { "paused" } else { "waiting" }.into();
+            for held in [vec![], vec!["SRC/"], vec!["Ä/Ö", "src/lib.rs"], vec![r"SRC\file"]] {
+                let holder = &mut other.workers[0];
+                holder.files = held.iter().map(|s| s.to_string()).collect();
+                holder.status = status.into();
+                holder.session_id = if live { "live" } else { "idle" }.into();
+                holder.read_only = reader;
+                holder.abandoned = abandoned;
+                let scopes = TeamReservations::build(&other, &agents, false);
+                for path in ["", "src", "srcx", "Src/Lib.RS/mod", "ä/ö/", r"src\FILE", "src//a"] {
+                    candidate.files = if path.is_empty() { vec![] } else { vec![path.into()] };
+                    for (state, parent, read_only) in [
+                        ("queued", None, false), ("parked", None, false), ("queued", None, true),
+                        ("queued", Some("w0"), false), ("queued", Some("parent"), false),
+                    ] {
+                        candidate.status = state.into();
+                        candidate.parent_worker = parent.map(String::from);
+                        candidate.read_only = read_only;
+                        let scope = reservation(&candidate);
+                        for later in [false, true] {
+                            let expected = other_team_blocks(&other, &agents, None, &candidate, None, later);
+                            let actual = other_team_blocks(&other, &agents, scopes.as_ref(), &candidate, scope.as_ref(), later);
+                            assert_eq!(actual, expected, "{status} {held:?} vs {state} {path} {parent:?} later={later}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radix_falls_back_for_stale_revisions_duplicate_ids_and_legacy_paths() {
+        let (state, project) = test_state();
+        let mut other = team(&state.store.lock().unwrap(), &project, &["docs"]);
+        other.workers[0].status = "running".into();
+        let agents = SchedulerAgents::new();
+        let mut candidate = other.workers[0].clone();
+        candidate.status = "queued".into();
+        let scopes = TeamReservations::build(&other, &agents, false).unwrap();
+        let blocks = |team: &TeamSnapshot, worker: &Worker| {
+            other_team_blocks(team, &agents, Some(&scopes), worker, reservation(worker).as_ref(), false)
+        };
+        assert!(blocks(&other, &candidate), "equal IDs across teams are not self");
+        candidate.id = "unique".into();
+        candidate.files = vec!["src/a".into()];
+        assert!(!blocks(&other, &candidate));
+        other.revision += 1;
+        other.workers[0].files.clear();
+        assert!(blocks(&other, &candidate), "the new whole-checkout scope wins");
+        other.workers[0].files = vec![r"src\a".into()];
+        assert!(TeamReservations::build(&other, &agents, false).is_none());
+        candidate.files = vec![r"SRC\A".into()];
+        assert!(reservation(&candidate).is_none());
+        assert!(other_team_blocks(&other, &agents, None, &candidate, None, false));
+        candidate.files = vec!["src/a".into()];
+        assert!(!other_team_blocks(&other, &agents, None, &candidate, None, false));
+    }
+
+    #[test]
+    fn radix_wave_matches_sequential_legacy_admission_across_teams() {
+        let (state, project) = test_state();
+        let (mut local, others) = {
+            let store = state.store.lock().unwrap();
+            let mut local = team(&store, &project, &[
+                "SRC/a", "src", "Docs", "docs/sub", "srcx", "lib", "README", "scripts", "any", "any",
+            ]);
+            local.workers[0].parent_worker = Some("parent".into());
+            local.workers[3].status = "parked".into();
+            local.workers[5].status = "waiting".into();
+            local.workers[8].files.clear();
+            local.workers[9].files.clear();
+            local.workers[9].read_only = true;
+            let mut others = [team(&store, &project, &["src/", "readme"]), team(&store, &project, &["scripts/a"])];
+            others[0].workers[0].status = "parked".into();
+            others[0].workers[1].status = "running".into();
+            for (i, team) in std::iter::once(&mut local).chain(&mut others).enumerate() {
+                for w in &mut team.workers {
+                    w.id = format!("{i}-{}", w.id);
+                }
+                save(&store, team).unwrap();
+                team.updated_at = i as i64 + 1;
+                write_snapshot(&store, team, &serialize_team_stable_layout(team).unwrap()).unwrap();
+            }
+            (local, others)
+        };
+        let mut expected = Vec::new();
+        for i in 0..local.workers.len() {
+            if !(eligible(&local, i) || resumable(&local, i)) {
+                continue;
+            }
+            let worker = &local.workers[i];
+            if others.iter().any(|other| {
+                other_team_blocks(other, &SchedulerAgents::new(), None, worker, None, !expected.is_empty())
+            }) {
+                continue;
+            }
+            expected.push(worker.session_id.clone());
+            local.workers[i].status = "running".into();
+        }
+        assert_eq!(expected.len(), 4);
+        let actual: Vec<_> = reserve(&state).into_iter().map(|s| s.launch.sid).collect();
+        assert_eq!(actual, expected);
+        let store = state.store.lock().unwrap();
+        for t in std::iter::once(&local).chain(&others) {
+            let saved = load(&store, &t.session_id).unwrap().unwrap();
+            for worker in &saved.workers {
+                assert_eq!(worker.queue_reason, queue_reason(&saved, worker), "{}", worker.id);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_checkout_batch_settles_children_with_linear_roster_work() {
+        const N: usize = 256;
+        let (state, project) = test_state();
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["src"; 2 * N]);
+            let (parents, children) = t.workers.split_at_mut(N);
+            for (i, (parent, child)) in parents.iter_mut().zip(children).enumerate() {
+                parent.admitted_checkout_token = Some("wrong-checkout".into());
+                child.parent_worker = Some(parent.id.clone());
+                match i % 4 {
+                    0 => child.status = "completed".into(),
+                    1 => child.status = "failed".into(),
+                    2 => child.status = "stopped".into(),
+                    _ => {}
+                }
+            }
+            save(&store, &mut t).unwrap();
+            t
+        };
+        REJECTION_STEPS.with(|steps| steps.set(0));
+        assert!(reserve(&state).is_empty());
+        let steps = REJECTION_STEPS.with(|steps| steps.get());
+        // One readiness pass, one scope build and one visit per child.
+        assert_eq!(steps, 2 * before.workers.len() + N);
+        let saved = load(&state.store.lock().unwrap(), &before.session_id).unwrap().unwrap();
+        assert_eq!(saved.revision, before.revision + 1);
+        assert_eq!(saved.dispatch_revision, before.dispatch_revision + N as u64);
+        let (parents, children) = saved.workers.split_at(N);
+        assert_eq!(children.len(), N);
+        for (i, (parent, child)) in parents.iter().zip(children).enumerate() {
+            assert_eq!(parent.status, "failed");
+            assert_eq!(child.status, ["completed", "failed", "stopped", "stopped"][i % 4]);
+            assert_eq!(child.abandoned, i % 4 != 0);
+            if child.abandoned {
+                assert_eq!(child.error.as_deref(), Some("Its parent worker failed."));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_parked_checkout_releases_its_indexed_scope_in_the_same_wave() {
+        let (state, project) = test_state();
+        let next = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["src", "SRC/lib"]);
+            t.workers[0].status = "parked".into();
+            t.workers[0].admitted_checkout_token = Some("wrong-checkout".into());
+            save(&store, &mut t).unwrap();
+            t.workers[1].session_id.clone()
+        };
+        let wave = reserve(&state);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].launch.sid, next);
+    }
+
+    #[test]
+    fn stale_deferred_workers_settle_once_and_share_the_released_scope() {
+        let (state, project) = test_state();
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["src", "src/a", "src/a/child", "src/a", "src/a"]);
+            t.workers[0].status = "parked".into();
+            for worker in &mut t.workers[..2] {
+                worker.admitted_checkout_token = Some("wrong-checkout".into());
+            }
+            t.workers[2].parent_worker = Some("w1".into());
+            t.workers[2].read_only = true;
+            save(&store, &mut t).unwrap();
+            t
+        };
+        let wave = reserve(&state);
+        assert_eq!(wave.len(), 1);
+        assert_eq!(wave[0].launch.sid, before.workers[3].session_id);
+        let saved = load(&state.store.lock().unwrap(), &before.session_id).unwrap().unwrap();
+        assert_eq!(saved.workers.iter().map(|w| w.status.as_str()).collect::<Vec<_>>(),
+            ["failed", "failed", "stopped", "running", "queued"]);
+        assert!(saved.workers[2].abandoned);
+        assert_eq!(saved.workers[4].queue_reason, queue_reason(&saved, &saved.workers[4]));
+    }
+
+    #[test]
+    fn slots_preserve_offsets_omissions_escaping_and_oversized_values() {
+        let (state, project) = test_state();
+        let store = state.store.lock().unwrap();
+        let mut team = team(&store, &project, &["a", "b"]);
+        team.workers[0].summary = "Saved summary".into();
+        let before = serialize_team_stable_layout(&team).unwrap();
+        team.revision = u64::MAX;
+        team.error = Some("escaped {\"status\":\n\"x\"} 🐼".into());
+        team.status = "interrupted".into();
+        let worker = &mut team.workers[0];
+        worker.attempt = usize::MAX;
+        worker.status = "running".into();
+        worker.started_at = Some(i64::MAX);
+        worker.updated_at = i64::MAX;
+        worker.reported = true;
+        worker.queue_reason = Some("Waiting".into());
+        worker.queued_since = Some(10);
+        let after = serialize_team_stable_layout(&team).unwrap();
+        assert_eq!(after.len(), before.len());
+        for marker in ["assignment 0", "Saved summary", "assignment 1", "Stable objective"] {
+            assert_eq!(before.find(marker).unwrap(), after.find(marker).unwrap());
+        }
+        for error in [None, Some("\0\n\"\\🐼".repeat(500))] {
+            team.workers[1].error = error;
+            let saved = serialize_team_stable_layout(&team).unwrap();
+            let decoded: TeamSnapshot = serde_json::from_str(&saved).unwrap();
+            assert_eq!(serde_json::to_value(&team).unwrap(), serde_json::from_str::<Value>(&saved).unwrap());
+            assert_eq!(saved, serialize_team_stable_layout(&decoded).unwrap());
+            assert!(store.db.query_row("SELECT json_valid(?1)", [&saved], |r| r.get::<_, bool>(0)).unwrap());
+        }
+    }
+
+    #[test]
+    fn one_wave_one_save_with_dependencies_overlap_council_and_pause() {
+        let (state, project) = test_state();
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["src", "src/lib.rs", "docs", "c", "src", "b", "d"]);
+            t.config.max_parallel = 3;
+            t.workers[2].depends_on = vec!["w0".into()];
+            t.workers[3].abandoned = true;
+            t.workers[4].read_only = true;
+            t.workers[4].council = Some(CouncilSeat {
+                round: 1, lens: "Safety".into(), score: None, danger: None, started_at: 0,
+            });
+            save(&store, &mut t).unwrap();
+            t
+        };
+        let (mut probes, mut revisions) = (0, Vec::new());
+        let wave = reserve_runnable_wave(&state, MAX_WAVE, |state| {
+            probes += 1;
+            read_scheduler_workspace_roots(state)
+        }, &mut |t| revisions.push(t.revision)).unwrap();
+        assert_eq!(probes, 1);
+        assert_eq!(revisions, [before.revision + 1]);
+        assert_eq!(wave.iter().map(|s| s.launch.prompt.as_str()).collect::<Vec<_>>(),
+            ["assignment 0", "assignment 4", "assignment 5"]);
+        let saved = load(&state.store.lock().unwrap(), &before.session_id).unwrap().unwrap();
+        assert_eq!(saved.revision, before.revision + 1);
+        assert!(saved.workers[4].council.as_ref().unwrap().started_at > 0);
+        assert_eq!(saved.workers[4].wrote_at, 0);
+        assert!(saved.workers[0].wrote_at > 0);
+        assert!(reserve(&state).is_empty());
+        control_state(&state, &before.session_id, "pause").unwrap();
+        for scheduled in wave {
+            let action = scheduled.launch;
+            assert!(validate_admission(&state.store.lock().unwrap(), &action.sid, Some(&action.admission)).is_err());
+            fail_launch_state(&state, &action.admission, &action.sid, "late", &mut |_| panic!("stale write"));
+        }
+        assert!(reserve(&state).is_empty());
+    }
+
+    #[test]
+    fn competing_checkout_gets_next_turn_and_stale_checkout_fails_alone() {
+        let (state, project) = test_state();
+        let (first, second) = {
+            let store = state.store.lock().unwrap();
+            let mut first = team(&store, &project, &["a", "src", "bad", "other"]);
+            first.workers[2].admitted_checkout_token = Some("wrong-checkout".into());
+            let mut second = team(&store, &project, &["src/a", "other/b"]);
+            save(&store, &mut first).unwrap();
+            save(&store, &mut second).unwrap();
+            // Make the ordering independent of clock resolution and random session IDs.
+            for (t, at) in [(&mut first, 1), (&mut second, 2)] {
+                t.updated_at = at;
+                write_snapshot(&store, t, &serialize_team_stable_layout(t).unwrap()).unwrap();
+            }
+            (first, second)
+        };
+        let one = reserve(&state);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].launch.sid, first.workers[0].session_id);
+        let saved = load(&state.store.lock().unwrap(), &first.session_id).unwrap().unwrap();
+        assert_eq!(saved.workers[2].status, "failed");
+        assert_eq!(saved.revision, first.revision + 1);
+        let two = reserve(&state);
+        assert_eq!(two[0].launch.sid, second.workers[0].session_id);
+        assert_eq!(two.len(), 1, "the other contested scope yields its turn");
+    }
+
+    #[test]
+    fn snapshot_failure_rolls_back_fitted_session_effort_and_queued_worker() {
+        check_fitted_wave_rollback(true, "RAISE(ABORT,'snapshot failed after effort update')");
+    }
+
+    #[test]
+    fn ignored_fallback_snapshot_rolls_back_fitted_session_effort_and_queued_worker() {
+        check_fitted_wave_rollback(false, "RAISE(IGNORE)");
+    }
+
+    fn check_fitted_wave_rollback(tracked: bool, failure: &str) {
+        let (state, project) = test_state();
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["src"]);
+            let worker = &mut t.workers[0];
+            worker.model = "wave-model".into();
+            worker.reasoning_effort = Some("high".into());
+            store.db.execute("UPDATE sessions SET model=?2, reasoning_effort='high' WHERE id=?1",
+                params![worker.session_id, worker.model]).unwrap();
+            save(&store, &mut t).unwrap();
+            if !tracked {
+                store.disable_team_trackers();
+            }
+            assert_eq!(store.team_meta_usable(), tracked);
+            store.db.execute_batch(&format!("CREATE TEMP TRIGGER stop_fitted_wave BEFORE UPDATE ON architect_teams
+                WHEN EXISTS (SELECT 1 FROM sessions WHERE model='wave-model' AND reasoning_effort='medium')
+                BEGIN SELECT {failure}; END")).unwrap();
+            t
+        };
+        model_efforts::seed("codex", &[("wave-model", &["low", "medium"])]);
+        assert!(reserve_runnable_wave(&state, MAX_WAVE, read_scheduler_workspace_roots,
+            &mut |_| panic!("published a rolled-back wave")).unwrap().is_empty());
+        let worker_sid = &before.workers[0].session_id;
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.db.is_autocommit());
+            assert_eq!(store.session(worker_sid).unwrap().reasoning_effort.as_deref(), Some("high"));
+            let saved = load(&store, &before.session_id).unwrap().unwrap();
+            assert_eq!(saved.revision, before.revision);
+            assert_eq!(saved.workers[0].status, "queued");
+            assert_eq!(saved.workers[0].reasoning_effort.as_deref(), Some("high"));
+            assert_eq!(saved.workers[0].note, before.workers[0].note);
+            store.db.execute_batch("DROP TRIGGER stop_fitted_wave").unwrap();
+        }
+        assert_eq!(reserve(&state).len(), 1);
+        let store = state.store.lock().unwrap();
+        let saved = load(&store, &before.session_id).unwrap().unwrap();
+        assert_eq!(saved.workers[0].status, "running");
+        assert_eq!(saved.workers[0].reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(store.session(worker_sid).unwrap().reasoning_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn failed_save_publishes_nothing_and_retry_obeys_wave_bound() {
+        let (state, project) = test_state();
+        let before = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["same"; MAX_WAVE + 2]);
+            for w in &mut t.workers { w.read_only = true; }
+            save(&store, &mut t).unwrap();
+            store.db.execute_batch("CREATE TEMP TRIGGER stop_wave BEFORE UPDATE ON architect_teams
+                BEGIN SELECT RAISE(ABORT,'test failure'); END").unwrap();
+            t
+        };
+        assert!(reserve_runnable_wave(&state, MAX_WAVE, read_scheduler_workspace_roots,
+            &mut |_| panic!("unsaved wave")).unwrap().is_empty());
+        {
+            let store = state.store.lock().unwrap();
+            let saved = load(&store, &before.session_id).unwrap().unwrap();
+            assert_eq!(saved.revision, before.revision);
+            assert!(saved.workers.iter().all(|w| w.status == "queued"));
+            assert_eq!(store.db.query_row("SELECT skip_sync FROM architect_team_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            store.db.execute_batch("DROP TRIGGER stop_wave").unwrap();
+        }
+        let wave = reserve(&state);
+        assert_eq!(wave.len(), MAX_WAVE);
+        let next = reserve(&state);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0].launch.sid, before.workers[MAX_WAVE].session_id);
     }
 }
 

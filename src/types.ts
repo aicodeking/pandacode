@@ -21,7 +21,8 @@ export interface TurnChangeFile { path: string; oldPath?: string | null; status:
 export interface TurnChanges { attributed?: boolean; id: string; files: TurnChangeFile[]; additions: number; deletions: number; truncated: boolean; concurrent: boolean; error?: string | null; }
 export interface TurnChangeDiff { path: string; oldPath?: string | null; patch: string; binary: boolean; truncated: boolean; error?: string | null; }
 export interface Message { coordinationKind?: 'worker_update' | 'worker_review' | 'continue' | 'worker_failed' | 'machine_threads' | (string & {}); id: number; sessionId: string; role: string; content: string; createdAt: number; turnDurationMs?: number | null; authorProvider?: ProviderId; turnChanges?: TurnChanges | null; }
-export interface LiveTextSnapshot { liveText?: string; liveMsgSeq?: number; liveOffset?: number; }
+export interface JournalWatermark { tools: number; sequence: number; transcript: number; terminal: number; approvals: number; }
+export interface LiveTextSnapshot { liveText?: string; liveMsgSeq?: number; liveOffset?: number; journalWatermark?: JournalWatermark; }
 export interface MessagePage extends LiveTextSnapshot { messages: Message[]; hasOlder: boolean; }
 export type OpenThreadPayload = LiveTextSnapshot & { page: MessagePage; task: Session; architect: import('./architect-types').TeamSnapshot | null };
 export interface ReasoningEffort { id: string; name: string; description: string; }

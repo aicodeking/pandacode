@@ -2114,6 +2114,7 @@ fn web_blocked_command(command: &str) -> bool {
         "loom_interference_report",
         "loom_search_cold",
         "loom_telemetry",
+        "loom_memory_governor_stats",
         // The pinned Local Models monitor is a native window on the host's desktop.
         "local_monitor_pin",
         "local_sign_app",
@@ -2196,8 +2197,8 @@ fn web_blocked_command(command: &str) -> bool {
 /// unreviewed. `every_main_window_command_is_reviewed_for_web` resolves the renames and keeps
 /// the two lists covering every command.
 const WEB_ALLOWED_COMMANDS: &[&str] = &[
-    // Compiles only caller-supplied Markdown. The bridge delivers raw replies as ArrayBuffer.
-    "loom_compile_segment",
+    // Only caller-supplied Markdown/source. The bridge delivers raw replies as ArrayBuffer.
+    "loom_compile_segment", "loom_compile_highlights",
     // PandaOS Connect: the same host-side relay pairing, server setup and SSH probes the desktop
     // Settings dialog runs; a signed-in tab can already start harness terminals on this host.
     "remote_relay_connect_start", "remote_relay_connect_finish", "remote_relay_connect_cancel",
@@ -5558,10 +5559,12 @@ mod tests {
             assert!(!WEB_ALLOWED_COMMANDS.contains(&rust), "{rust} is a Rust name, not a wire name");
         }
         // Spot checks on the review itself.
-        for name in ["loom_set_observed_sessions", "loom_seal_session_cold", "loom_interference_report", "loom_search_cold", "loom_telemetry"] {
+        for name in ["loom_set_observed_sessions", "loom_seal_session_cold", "loom_interference_report", "loom_search_cold", "loom_telemetry", "loom_memory_governor_stats"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         assert!(web_allowed_command("loom_compile_segment"));
+        assert!(web_allowed_command("loom_compile_highlights"));
+        assert!(WEB_ASYNC_NO_SPAWN.contains(&"loom_compile_highlights"));
         for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }

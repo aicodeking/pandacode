@@ -9,7 +9,7 @@
 //!
 //! Workspace reads (`design_workspace_summary`) always run BEFORE acquiring `AppState::store`
 //! or `task_mode_gate`, preserving lock order against `design::tools::with_agent_write_checkout`.
-use super::{routing, unsettled, TeamSnapshot, Worker};
+use super::{routing, unsettled, worker_context, TeamSnapshot, Worker, WorkerEvent};
 use crate::checkout::StoredCheckout;
 use crate::design::{design_workspace_summary, DesignWorkspaceSummary};
 use crate::{storage, AppState, Result};
@@ -1734,7 +1734,7 @@ fn stop_design_seats(
             continue;
         };
         if unsettled(&worker.status) {
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
         }
         worker.abandoned = true;
         worker.error = Some(note.into());
@@ -1781,7 +1781,7 @@ pub(super) fn stop_incompatible_design_only_workers(
             continue;
         };
         if unsettled(&worker.status) {
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
         }
         worker.abandoned = true;
         worker.error = Some(NOTE.into());
@@ -1824,7 +1824,7 @@ pub(super) fn stop_sandboxed_design_workers(
             if super::stoppable(&worker.status) {
                 stops.push(worker.session_id.clone());
             }
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
             worker.error = Some(NOTE.into());
             worker.updated_at = now;
         }

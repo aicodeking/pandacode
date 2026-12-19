@@ -50,7 +50,8 @@ export function head(main: string, meta = ''): string {
   return `<div class="tool-trace-card-head">${main}${meta ? `<span class="tool-trace-card-meta">${escape(meta)}</span>` : ''}</div>`;
 }
 export function linesPre(value: string[], label: string): string {
-  return value.length ? `${value.some(line => line.length > 400) ? PARTIAL : ''}<pre class="tool-trace-lines" tabindex="0" aria-label="${escape(label)}">${escape(value.map(line => line.slice(0, 400)).join('\n'))}</pre>` : '';
+  const clipped = value.map(line => line.slice(0, (line.codePointAt(399) ?? 0) > 0xffff ? 399 : 400));
+  return value.length ? `${value.some(line => line.length > 400) ? PARTIAL : ''}<pre class="tool-trace-lines" tabindex="0" aria-label="${escape(label)}">${escape(clipped.join('\n'))}</pre>` : '';
 }
 export type ListItem = { title: string; meta?: string; hint?: string; badge?: string };
 export function list(items: ListItem[], total = items.length): string {

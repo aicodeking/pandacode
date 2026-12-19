@@ -1,5 +1,15 @@
+#[path = "loomlang/compiler.rs"]
+mod loomlang;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=loomlang/compiler.rs");
+    println!("cargo:rerun-if-changed=loomlang/runtime.loom");
+    let generated = loomlang::compile(include_str!("loomlang/runtime.loom"))
+        .unwrap_or_else(|error| panic!("loomlang/runtime.loom: {error}"));
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("loomlang_gen.rs"), generated).expect("write LoomLang reducers");
+
     // The native dialog stack imports `comctl32!TaskDialogIndirect`, which only
     // the version 6 common controls export. tauri-build embeds that manifest in
     // the app binary, but test binaries link no resource file and would bind the

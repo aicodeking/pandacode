@@ -1,0 +1,40 @@
+# One directive per line. A guard failure and a stale generation are pure no-ops.
+schema 37
+resource Agents < TryModeWrite < Store < Harnesses
+projection LiveTail max_bytes 524288
+
+machine Worker
+states Queued Running Waiting Parked Completed Failed Cancelled
+events Start Wait Resume Park Complete Fail Cancel Reject Requeue Retire
+stale -> Ignore
+Queued Start -> Running where Ready effects Claim transaction Agents,TryModeWrite,Store,Harnesses after_commit Launch
+Queued Wait|Resume|Park|Complete|Fail -> Ignore
+Running Wait -> Waiting where Always effects Persist transaction Agents,Store after_commit Publish
+Running Park -> Parked where Always effects Persist transaction Agents,Store after_commit Publish
+Running Start|Resume -> Ignore
+Waiting Resume -> Running where Ready effects Persist transaction Agents,Store after_commit Publish
+Parked Resume -> Running where Ready effects Claim transaction Agents,TryModeWrite,Store,Harnesses after_commit Launch
+Waiting|Parked Start|Wait|Park -> Ignore
+Running|Waiting|Parked Complete -> Completed where Always effects Finish transaction Agents,Store,Harnesses after_commit Notify
+Running|Waiting|Parked Fail -> Failed where Always effects Finish transaction Agents,Store,Harnesses after_commit Notify
+Queued|Running|Waiting|Parked Cancel -> Cancelled where Always effects Finish transaction Agents,Store,Harnesses after_commit Notify
+Completed|Failed|Cancelled Start|Wait|Resume|Park|Complete|Fail|Cancel -> Ignore
+# Local scheduler rejection is distinct from a late harness failure.
+Queued|Parked Reject -> Failed where Always effects Persist transaction Agents,Store after_commit Publish
+Running|Waiting|Completed|Failed|Cancelled Reject -> Ignore
+# Only explicit recovery, follow-up, failover or a report nudge opens a new run.
+Completed|Failed|Cancelled Requeue -> Queued where Always effects Persist transaction Agents,Store after_commit Publish
+Queued|Running|Waiting|Parked Requeue -> Ignore
+# A lead may retire an already settled assignment without finishing its run twice.
+Completed|Failed Retire -> Cancelled where Always effects Persist transaction Agents,Store after_commit Publish
+Queued|Running|Waiting|Parked|Cancelled Retire -> Ignore
+end
+
+machine LiveText
+states Open Sealed
+events Delta Seal
+stale -> Ignore
+Open Delta -> Open where Contiguous effects Append transaction Agents after_commit Publish
+Open Seal -> Sealed where Contiguous effects Persist transaction Agents,Store after_commit Publish
+Sealed * -> Ignore
+end

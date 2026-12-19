@@ -155,3 +155,29 @@ test('on-demand work can reenter during a pending boot group or after the drain'
   boot.afterBootPaint(() => { order.push('later'); });
   assert.deepEqual(order, ['boot', 'reentry', 'later']);
 });
+
+for (const data of [undefined, null]) {
+  test(`boot replay with data=${data} joins only contiguous UTF-16 deltas in the same stream`, () => {
+    const delta = (text, extra) => ev('a', 'text', text, { data, liveMsgSeq: 2, ...extra });
+    const first = delta('😀', { liveOffset: 0 });
+    const next = delta('y', { liveOffset: 2 });
+    const joined = holdBootEvent([first], next);
+    assert.deepEqual(joined, [{ ...first, text: '😀y' }]);
+    assert.deepEqual(holdBootEvent(joined, delta('z', { liveOffset: 3 })), [{ ...first, text: '😀yz' }]);
+    assert.deepEqual(holdBootEvent([delta('a')], delta('b', { data: data === null ? undefined : null })), [delta('ab')]);
+    const requested = { ...first, requestId: 'r' };
+    assert.deepEqual(holdBootEvent([requested], { ...next, requestId: 'r' }), [{ ...requested, text: '😀y' }]);
+    for (const change of [
+      { liveOffset: 1 }, { liveOffset: 3 }, { liveOffset: undefined }, { liveMsgSeq: 3 }, { liveMsgSeq: undefined },
+      { requestId: 'r' }, { sessionId: 'b' }, { kind: 'status' }, { data: {} }, { tool: {} },
+    ]) {
+      const different = { ...next, ...change };
+      assert.deepEqual(holdBootEvent([first], different), [first, different]);
+    }
+    for (const change of [{ liveOffset: undefined }, { data: {} }, { requestId: 'q' }, { tool: {} }]) {
+      const different = { ...first, ...change };
+      assert.deepEqual(holdBootEvent([different], next), [different, next]);
+    }
+    assert.equal(holdBootEvent([delta('a')], delta('b', { liveMsgSeq: 3 })).length, 2);
+  });
+}

@@ -56,19 +56,29 @@ pub(super) fn portable_tools(tools: &[Value]) -> (Vec<Value>, Vec<String>) {
     (tools, changed)
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum DecodeError {
+    Budget,
+    Invalid(String),
+}
+
 /// Undoes `project` on a call from a portable session: every array whose full-schema items are
 /// objects (`items.properties`, the shape `project` turns into strings) gets its JSON-encoded
 /// string elements parsed back. Errors name the failing path, such as `tasks[0]`.
-pub(super) fn decode_portable_args(schema: &Value, args: &mut Value) -> Result<(), String> {
-    decode(schema, args, "", 0)
+pub(super) fn decode_portable_args(
+    schema: &Value, args: &mut Value, reserve: &mut impl FnMut(&str) -> bool,
+) -> Result<(), DecodeError> {
+    decode(schema, args, "", 0, reserve)
 }
 
-fn decode(schema: &Value, value: &mut Value, path: &str, depth: usize) -> Result<(), String> {
+fn decode(
+    schema: &Value, value: &mut Value, path: &str, depth: usize, reserve: &mut impl FnMut(&str) -> bool,
+) -> Result<(), DecodeError> {
     if depth > 24 { return Ok(()); }
     let join = |name: &str| if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") };
     if let (Some(props), Some(map)) = (schema.get("properties").and_then(Value::as_object), value.as_object_mut()) {
         for (name, child) in map.iter_mut() {
-            if let Some(child_schema) = props.get(name) { decode(child_schema, child, &join(name), depth + 1)?; }
+            if let Some(child_schema) = props.get(name) { decode(child_schema, child, &join(name), depth + 1, reserve)?; }
         }
     }
     let (Some(items), Some(values)) = (schema.get("items"), value.as_array_mut()) else { return Ok(()) };
@@ -77,11 +87,13 @@ fn decode(schema: &Value, value: &mut Value, path: &str, depth: usize) -> Result
         let at = format!("{path}[{index}]");
         if objects {
             if let Some(text) = item.as_str() {
-                *item = serde_json::from_str(text).map_err(|error| format!("Invalid {at}: invalid JSON ({error})."))?;
+                if !reserve(text) { return Err(DecodeError::Budget); }
+                *item = serde_json::from_str(text)
+                    .map_err(|error| DecodeError::Invalid(format!("Invalid {at}: invalid JSON ({error}).")))?;
             }
-            if !item.is_object() { return Err(format!("Invalid {at}: expected a JSON object.")); }
+            if !item.is_object() { return Err(DecodeError::Invalid(format!("Invalid {at}: expected a JSON object."))); }
         }
-        decode(items, item, &at, depth + 1)?;
+        decode(items, item, &at, depth + 1, reserve)?;
     }
     Ok(())
 }
@@ -154,12 +166,15 @@ mod tests {
             "operations":{"type":"array","items":{"type":"object","properties":{"action":{"type":"string"}}}},
             "paths":{"type":"array","items":{"type":"string"}}}});
         let mut args = json!({"tasks":["{\"prompt\":\"a\"}", {"prompt":"b"}], "operations":["{\"action\":\"replace\"}"], "paths":["{\"x\":1}"]});
-        decode_portable_args(&schema, &mut args).unwrap();
+        decode_portable_args(&schema, &mut args, &mut |_| true).unwrap();
         assert_eq!(args, json!({"tasks":[{"prompt":"a"},{"prompt":"b"}], "operations":[{"action":"replace"}], "paths":["{\"x\":1}"]}));
         let mut bad = json!({"tasks":["{"]});
-        assert!(decode_portable_args(&schema, &mut bad).unwrap_err().starts_with("Invalid tasks[0]: invalid JSON"));
+        assert_eq!(decode_portable_args(&schema, &mut bad, &mut |_| false), Err(DecodeError::Budget));
+        assert!(matches!(decode_portable_args(&schema, &mut bad, &mut |_| true),
+            Err(DecodeError::Invalid(message)) if message.starts_with("Invalid tasks[0]: invalid JSON")));
         let mut scalar = json!({"tasks":["{\"prompt\":\"a\"}", "3"]});
-        assert_eq!(decode_portable_args(&schema, &mut scalar).unwrap_err(), "Invalid tasks[1]: expected a JSON object.");
+        assert_eq!(decode_portable_args(&schema, &mut scalar, &mut |_| true).unwrap_err(),
+            DecodeError::Invalid("Invalid tasks[1]: expected a JSON object.".into()));
     }
     #[test]
     fn projection_preserves_contract_and_is_idempotent() {
