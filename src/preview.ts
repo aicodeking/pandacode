@@ -3386,7 +3386,9 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'start_run_script_terminal':
     case 'start_harness_terminal': case 'start_terminal': {
       const terminalId = 'preview-terminal-' + crypto.randomUUID(); result = terminalId;
-      window.setTimeout(() => emit('terminal-event', { terminalId, data: '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
+      // A Muse login runs `muse login` directly in the PTY, not typed into a shell after it opens.
+      if (args.loginProvider) ((window as any).__terminalWrites ??= []).push('muse login\r');
+      window.setTimeout(() => emit('terminal-event', { terminalId, data: args.loginProvider ? '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\n$ muse login\r\n' : '\x1b[38;5;108mPandaCode browser preview\x1b[0m\r\nA real PTY is available in the desktop app.\r\n\r\n$ ' }), 100); break;
     }
     // Tests: `window.__terminalWrites` records what went into a terminal (a Sign in command, say).
     case 'write_terminal': { ((window as any).__terminalWrites ??= []).push(String(args.data)); emit('terminal-event', { terminalId: args.terminalId, data: args.data === '\r' ? '\r\nPreview mode — no commands executed.\r\n$ ' : args.data }); break; }

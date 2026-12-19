@@ -11029,6 +11029,7 @@ async fn start_terminal(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    login_provider: Option<String>,
     cols: u16,
     rows: u16,
     attended: Option<bool>,
@@ -11036,6 +11037,10 @@ async fn start_terminal(
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
     }
+    if login_provider.as_deref().is_some_and(|provider| provider != "muse") {
+        return Err("Choose a supported login provider.".into());
+    }
+    let login_session_id = session_id.clone();
     let root = state.root(&project_id, session_id.as_deref())?;
     let terms = state.terminals.clone();
     let start_app = app.clone();
@@ -11047,8 +11052,16 @@ async fn start_terminal(
             .lock()
             .map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        // Only the window's own shells send `attended: true`; anything else is unattended.
-        terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(unattended(attended)))
+        if login_provider.is_some() {
+            // A sign-in runs `muse login` with this task's credentials: only this Mac's window may start one.
+            if unattended(attended) {
+                return Err("Start Muse sign-in from PandaCode on this Mac.".to_string());
+            }
+            terminal::start_muse_login(app.clone(), terms, &root, login_session_id.as_deref(), cols, rows)
+        } else {
+            // Only the window's own shells send `attended: true`; anything else is unattended.
+            terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(unattended(attended)))
+        }
     })
     .await?;
     // terminal.list on a phone groups shells by task; the webview adopts the ones it did not

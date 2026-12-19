@@ -1528,7 +1528,8 @@ async function openHarnessConsole(task: Session, command?: string): Promise<void
 /** Sign in beside Retry (a failed turn's Sign in): opens this task's terminal and runs the harness's login
  * command in it — a shell command (`muse login`), not a harness-console slash command, so it goes to a plain
  * terminal in the task's project, not to `openHarnessConsole`. The command comes from the native allowlist
- * (providers/failure.rs `login_command`) and is passed on as it is. */
+ * (providers/failure.rs `login_command`) and is passed on as it is. A Muse sign-in runs `muse login` directly
+ * with the task's effective executable, provider environment and named connection. */
 async function signInHarness(sessionId: string, command: string): Promise<void> {
   if (!command) return;
   const task = state.sessions.find(item => item.id === sessionId);
@@ -1537,7 +1538,7 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   if (isRunning(task.id)) throw new Error('Stop this task before signing in.');
   const owner = project();
   terminalPanel.select(workspaceContext(task), owner ? projectTitle(owner) : task.title);
-  await terminalPanel.runCommand(command);
+  await terminalPanel.runCommand(command, task.provider === 'muse' ? 'muse' : undefined);
   notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {

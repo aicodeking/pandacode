@@ -11,6 +11,8 @@ export interface TerminalContext {
   projectId: string;
   sessionId?: string;
   harness?: { provider: import('./types').ProviderId; command?: string };
+  /** Run a harness's terminal login instead of a shell command (Muse uses the task's executable/environment). */
+  loginProvider?: 'muse';
   runScript?: boolean;
   runRequestId?: string;
   /** Attach to a running shell another device opened (PandaConnect) instead of starting one. */
@@ -212,7 +214,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
   };
   let registration: Awaited<ReturnType<typeof registerTerminal>> | undefined;
   try {
-    const { harness, runScript, runRequestId, attachTerminalId, ...workspace } = context;
+    const { harness, runScript, runRequestId, attachTerminalId, loginProvider, ...workspace } = context;
     registration = await registerTerminal(handle, attachTerminalId);
     if (attachTerminalId) {
       const replayed = await replayOutput(attachTerminalId);
@@ -223,7 +225,7 @@ export async function mountTerminal(container: HTMLElement, context: TerminalCon
       for (const event of live) handle(event);
       if (replayed.exited && !exited) handle({ terminalId, data: '', exit: true });
     } else {
-      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), cols: terminal.cols, rows: terminal.rows, attended: true });
+      terminalId = await call<string>(runScript ? 'start_run_script_terminal' : harness ? 'start_harness_terminal' : 'start_terminal', { ...workspace, ...(runRequestId ? { requestId: runRequestId } : {}), ...(loginProvider && !harness && !runScript ? { loginProvider } : {}), cols: terminal.cols, rows: terminal.rows, attended: true });
       registration.bind(terminalId);
     }
   } catch (error) { registration?.dispose(); terminal.dispose(); frame.remove(); throw error; }
