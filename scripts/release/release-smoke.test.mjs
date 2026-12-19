@@ -31,10 +31,10 @@ test('release-smoke.yml never overrides the release profile', () => {
   assert.ok(!code.includes('codegen-units'), 'release-smoke.yml sets codegen-units');
 });
 
-test('ci.yml applies the codegen-units override only on darwin-aarch64', () => {
+test('ci.yml applies the codegen-units override only on darwin-aarch64 and linux-aarch64', () => {
   const uses = ci.split('\n').filter((line) => line.includes('codegen-units=') && !line.trim().startsWith('#'));
   assert.equal(uses.length, 1, `codegen-units override outside CGU_OVERRIDE: ${uses.join(' | ')}`);
-  assert.equal(uses[0].trim(), `CGU_OVERRIDE: \${{ matrix.target == 'darwin-aarch64' && '${OVERRIDE}' || '' }}`);
+  assert.equal(uses[0].trim(), `CGU_OVERRIDE: \${{ (matrix.target == 'darwin-aarch64' || matrix.target == 'linux-aarch64') && '${OVERRIDE}' || '' }}`);
   assert.ok(!/--config/.test(ci.replace(/^\s*#.*$/gm, '').replace(uses[0], '')), 'ci.yml passes another --config');
 });
 
