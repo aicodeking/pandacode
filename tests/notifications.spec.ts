@@ -27,13 +27,20 @@ const approval = (page: Page, requestId: string) => page.evaluate(([id]) => {
   (window as any).__previewEmit('agent-event', { sessionId: 'session-1', kind: 'approval', requestId: id, text: 'Run the tests?' });
 }, [requestId]);
 
-test('notification settings show their switches and the sound picker, and save their choices', async ({ page }) => {
+test('notification settings group their switches under a master toggle, and save their choices', async ({ page }) => {
   await open(page);
   await settings(page);
   await tab(page, 'Notifications').click();
   const content = panel(page, 'Notifications');
-  await expect(content.getByRole('switch', { name: 'Notify when PandaCode is not focused' })).toBeChecked();
-  await expect(content.getByRole('switch', { name: 'Approval requested' })).toBeChecked();
+  await expect(content.getByRole('heading', { name: 'Events', exact: true })).toBeVisible();
+  await expect(content.getByRole('heading', { name: 'Behavior and focus', exact: true })).toBeVisible();
+  await expect(content.getByRole('heading', { name: 'Sound and privacy', exact: true })).toBeVisible();
+  const master = content.getByRole('switch', { name: 'Enable notifications', exact: true });
+  const onlyUnfocused = content.getByRole('switch', { name: 'Only notify when PandaCode is not focused', exact: true });
+  const approvalSwitch = content.getByRole('switch', { name: 'Approval requested' });
+  await expect(master).toBeChecked();
+  await expect(onlyUnfocused).toBeChecked();
+  await expect(approvalSwitch).toBeChecked();
   await expect(content.getByRole('switch', { name: 'Input requested' })).toBeChecked();
   await expect(content.getByRole('switch', { name: 'Task finished' })).not.toBeChecked();
   await expect(content.getByRole('switch', { name: 'Task failed' })).not.toBeChecked();
@@ -43,10 +50,31 @@ test('notification settings show their switches and the sound picker, and save t
   await expect(sound).toHaveValue('Glass');
   await sound.selectOption('Frog');
   await content.getByRole('switch', { name: 'Task failed' }).check();
-  await content.getByRole('switch', { name: 'Notify when PandaCode is not focused' }).uncheck();
+  await onlyUnfocused.uncheck();
+  await master.uncheck();
   await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.notifications.sound'))).toBe('Frog');
   await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.notifications.failed'))).toBe('true');
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.notifications.onlyWhenUnfocused'))).toBe('false');
   await expect.poll(() => page.evaluate(() => localStorage.getItem('pandacode.notifications.enabled'))).toBe('false');
+  await expect(approvalSwitch).toBeDisabled();
+  await expect(onlyUnfocused).toBeDisabled();
+  await expect(content.getByRole('switch', { name: 'Hide task details' })).toBeDisabled();
+  await expect(sound).toBeDisabled();
+  await master.check();
+  await expect(approvalSwitch).toBeEnabled();
+  await expect(onlyUnfocused).toBeEnabled();
+  await expect(sound).toBeEnabled();
+});
+
+test('a saved master-off state loads with the dependent settings disabled', async ({ page }) => {
+  await open(page, { 'pandacode.notifications.enabled': 'false' });
+  await settings(page);
+  await tab(page, 'Notifications').click();
+  const content = panel(page, 'Notifications');
+  await expect(content.getByRole('switch', { name: 'Enable notifications', exact: true })).not.toBeChecked();
+  await expect(content.getByRole('switch', { name: 'Approval requested' })).toBeDisabled();
+  await expect(content.getByRole('switch', { name: 'Only notify when PandaCode is not focused', exact: true })).toBeDisabled();
+  await expect(content.getByRole('combobox', { name: 'Sound', exact: true })).toBeDisabled();
 });
 
 test('notification choices return the next time the page opens', async ({ page }) => {
@@ -97,6 +125,15 @@ test('focused with the sound switch on, a suppressed notification arrives with i
   expect(call.suppressBanner).toBe(true);
   expect(call.sound).toBe('Tink');
   expect(String(call.title)).toContain('needs approval');
+});
+
+test('focused notifications show a banner when only-when-unfocused is off', async ({ page }) => {
+  await open(page, { 'pandacode.notifications.onlyWhenUnfocused': 'false' });
+  await approval(page, 'r-1');
+  await expect.poll(async () => (await shown(page)).length, { timeout: 10_000 }).toBe(1);
+  const call = (await shown(page))[0];
+  expect(call.suppressBanner).toBe(false);
+  expect(call.onlyWhenUnfocused).toBe(false);
 });
 
 test("a finished task's notification names its task in the click payload too", async ({ page }) => {

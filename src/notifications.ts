@@ -31,7 +31,7 @@ export function notifyEvent(kind: NotificationEventKind, sessionId: string, titl
   if (action === 'sound') {
     // Focused: the banner stays suppressed; only the chosen sound plays.
     const text = notice(kind, title, on.hideDetails);
-    void call('notifications_show', { title: text.title, body: text.body, sessionId, sound: soundOf(on), suppressBanner: true, soundWhenFocused: on.soundWhenFocused }).catch(warn);
+    void call('notifications_show', { title: text.title, body: text.body, sessionId, sound: soundOf(on), suppressBanner: true, soundWhenFocused: on.soundWhenFocused, onlyWhenUnfocused: on.onlyWhenUnfocused }).catch(warn);
     return;
   }
   // Finished and failed tasks never coalesce; requests wait out the window together, and a
@@ -59,12 +59,12 @@ function flushRequests(batch: PendingRequest[]): void {
   const text = batchNotice(gated.batch, on.hideDetails);
   if (gated.action === 'sound') {
     // Downgraded while it waited: the banner stays hidden, only the chosen sound plays.
-    void call('notifications_show', { title: text.title, body: text.body, sessionId: text.sessionId, sound: soundOf(on), suppressBanner: true, soundWhenFocused: on.soundWhenFocused }).catch(warn);
+    void call('notifications_show', { title: text.title, body: text.body, sessionId: text.sessionId, sound: soundOf(on), suppressBanner: true, soundWhenFocused: on.soundWhenFocused, onlyWhenUnfocused: on.onlyWhenUnfocused }).catch(warn);
     return;
   }
   show(text, on, on.soundWhenFocused);
 }
 
 function show(text: Notice, on: NotificationSettings, soundWhenFocused: boolean): void {
-  void call('notifications_show', { title: text.title, body: text.body, sessionId: text.sessionId, sound: soundOf(on), suppressBanner: false, soundWhenFocused }).catch(warn);
+  void call('notifications_show', { title: text.title, body: text.body, sessionId: text.sessionId, sound: soundOf(on), suppressBanner: false, soundWhenFocused, onlyWhenUnfocused: on.onlyWhenUnfocused }).catch(warn);
 }

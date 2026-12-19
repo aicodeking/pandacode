@@ -1,14 +1,16 @@
 # Settings
 
-Settings is a full page with nine sections in the left column, opening on Recommended. A section with several pages shows them in a segmented control at the top of the content. Preferences save automatically. Every page can also be opened from the command palette: search its name, such as "providers" or "skills".
+Settings is a full page with twelve sections in the left column, opening on Recommended. A section with several pages shows them in a segmented control at the top of the content. Preferences save automatically. Every page can also be opened from the command palette: search its name, such as "providers" or "skills".
 
 | Section | Pages |
 | --- | --- |
 | Recommended | Recommended |
 | General | General |
+| Notifications | Notifications |
 | Appearance | Appearance |
 | Voice | Voice |
 | Agents | Harnesses, Providers, Agent teams, Model routing |
+| Local Models | Local Models |
 | Schedules | Schedules |
 | Tools | Add-ons, Skills, Rules & library |
 | Git | Commits |
@@ -24,6 +26,8 @@ Settings is a full page with nine sections in the left column, opening on Recomm
 Turn on **Solid surfaces** to hide the live sky and wallpapers and replace glass effects with opaque surfaces in the workspace. The switch is off by default. Turning it off restores your usual appearance, including saved wallpaper choices, subject to your system accessibility preferences.
 
 Turn on **Reduce animations** to stop the interface's CSS animations and transitions, for a slower machine or a calmer screen. It is off by default, and the system Reduce Motion setting keeps applying on its own whether it is on or off.
+
+**Notifications** has an **Enable notifications** master switch. When it is off, the settings below are dimmed and disabled. **Events** chooses which task events notify: Approval requested, Input requested, Task finished and Task failed. **Behavior and focus** holds Only notify when PandaCode is not focused (on by default) and Play sound when PandaCode is focused. **Sound and privacy** holds the macOS sound and Hide task details. With Only notify when PandaCode is not focused on, banners show only while another app is in front and approvals and questions may still play the chosen sound while focused; with it off, notifications can show while PandaCode is focused, with sound only when Play sound when PandaCode is focused is on. Turning Enable notifications off turns off banners and sounds together.
 
 **Voice** sets up [voice input](voice-input.md) in three cards. **Input** picks the microphone, runs the microphone test and sets how the dictation shortcut records. **Transcription** chooses where audio goes (an on-device model, a speech service or off) and the language, and holds the on-device model browser: filter by language, sort, then download, select, test or delete a model. **Speech services** holds profiles for online or self-hosted transcription services and their keys.
 
