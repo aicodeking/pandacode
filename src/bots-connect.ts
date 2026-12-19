@@ -2,6 +2,7 @@ import { copyToClipboard } from './clipboard.ts';
 /** Guided channel setup: numbered steps with links, copy buttons, a live credential
  * check, and what to do next once a channel is connected. */
 import { escape, icon } from './dom';
+import { isMac, isWindows } from './platform';
 import type { BotDetail, Channel, ChannelKind } from './bots';
 import type { PanelContext } from './bots-panels';
 
@@ -142,6 +143,13 @@ function probeTunnels(context: PanelContext): void {
     .finally(() => { probing = false; context.rerender(); });
 }
 
+/** Getting cloudflared onto this computer: Homebrew on macOS, winget on Windows; Linux distributions package it
+ * differently, so they are pointed at Cloudflare's own downloads instead of a command that may not exist there. */
+const CLOUDFLARED_INSTALL = isMac ? 'brew install cloudflared' : isWindows ? 'winget install --id Cloudflare.cloudflared' : null;
+function cloudflaredInstall(label: string): string {
+  return CLOUDFLARED_INSTALL ? copy(CLOUDFLARED_INSTALL, 'Copy', label) : ' Install <code>cloudflared</code> from Cloudflare’s downloads (a package for your distribution).';
+}
+
 /** The step that gets the chat server a public address, for the tools actually installed.
  *
  * Rendered before the probe answers (as a placeholder), then re-rendered with real
@@ -152,7 +160,7 @@ function tunnelStep(port: number): string {
   }
   if (tunnels === null) return '<li class="bots-tunnel-pending">Looking for Tailscale or Cloudflare Tunnel on this computer…</li>';
   if (tunnels.length === 0) {
-    return `<li><b>Give this computer a public address.</b> Neither Tailscale nor Cloudflare Tunnel is installed. Install either one, then reopen this guide.${copy(`brew install cloudflared`, 'Copy', 'Install cloudflared')}</li>`;
+    return `<li><b>Give this computer a public address.</b> Neither Tailscale nor Cloudflare Tunnel is installed. Install either one, then reopen this guide.${cloudflaredInstall('Install cloudflared')}</li>`;
   }
   const rows = tunnels.map(tunnel => `<li><b>${escape(tunnel.label)}</b> is installed. Run this in Terminal and keep it running:${copy(tunnel.command, 'Copy', 'Run')}${escape(tunnel.hint)}${tunnel.stable ? '' : ' <b>Paste the new address each time it changes.</b>'}</li>`).join('');
   return `<li><b>Give this computer a public address.</b><ul>${rows}</ul></li>`;
@@ -182,7 +190,7 @@ export function channelGuide(detail: BotDetail, channel: Channel, context: Panel
     case 'whatsapp': {
       const callback = publicUrl ? `${publicUrl}/whatsapp/${channel.id}` : '';
       body = `<ol>
-        <li><b>Give Meta a way in.</b> Meta delivers messages over HTTPS, so this computer needs a public address. The quickest is a free Cloudflare tunnel; run these in Terminal and keep the second one open:${copy('brew install cloudflared', 'Copy', 'Install')}${copy(`cloudflared tunnel --url http://127.0.0.1:${port}`, 'Copy', 'Start')}It prints an address ending in <code>trycloudflare.com</code>. That address changes each time the tunnel starts; for a fixed one, use Tailscale Funnel instead:${copy(`tailscale funnel --bg ${port}`, 'Copy', 'Or')}</li>
+        <li><b>Give Meta a way in.</b> Meta delivers messages over HTTPS, so this computer needs a public address. The quickest is a free Cloudflare tunnel.${cloudflaredInstall('Install')} Then run this in Terminal and keep it open:${copy(`cloudflared tunnel --url http://127.0.0.1:${port}`, 'Copy', 'Start')}It prints an address ending in <code>trycloudflare.com</code>. That address changes each time the tunnel starts; for a fixed one, use Tailscale Funnel instead:${copy(`tailscale funnel --bg ${port}`, 'Copy', 'Or')}</li>
         <li><label class="bots-field"><span>Paste that https address</span><span class="bots-inline-form"><input data-public-url="${escape(channel.id)}" placeholder="https://….trycloudflare.com" value="${escape(typedUrl)}" autocomplete="off" spellcheck="false"><button type="button" class="secondary-button" data-save-public="${escape(channel.id)}">Save</button></span></label></li>
         <li><b>In Meta</b>, open WhatsApp → <b>Configuration</b> → Webhook → <b>Edit</b> and paste:${callback ? `${copy(callback, 'Copy', 'Callback URL')}` : ' <i>(the callback URL appears here after you save the address)</i>'}${copy(String(channel.config.verifyToken ?? ''), 'Copy', 'Verify token')}Press <b>Verify and save</b>, then under Webhook fields press <b>Manage</b> and subscribe to <b>messages</b>. The status above turns to “Webhook verified”.</li>
         <li>${identity?.link ? link(identity.link, 'Message your WhatsApp number') : 'Message your WhatsApp business number from your phone.'}</li>${pairStep}</ol>`; break;

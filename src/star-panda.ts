@@ -1,4 +1,4 @@
-import { PROJECT_LINKS } from './about-settings';
+import { PROJECT_LINKS } from './project-links';
 import './star-panda.css';
 
 const description = 'I am sad because people are not starring my repo.. If you like it can you star it, please?';

@@ -91,7 +91,7 @@ import type { Activity as BotActivity, FailoverAsk } from './bots';
 import { mountExternalLinks } from './external-links';
 import { mountDesktopBrand } from './brand-mark';
 import { starPanda } from './star-panda';
-import { PROJECT_LINKS } from './about-settings';
+import { PROJECT_LINKS } from './project-links';
 import { bindMessageActions, messageActionsHtml } from './message-actions';
 import { providerLogo } from './provider-logos';
 import { decodeToolActivity, groupToolRuns, renderToolActivity, renderToolGroup, renderToolStatus, setTracePath, toolStackHtml } from './tool-activity';
@@ -187,7 +187,6 @@ import { createTailEase } from './tail-room';
 import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave, channelDraftKey, dropRemovedChannelDrafts, WINDOW_STABLE_AFTER, beginThreadRestore, dropDeletedDrafts, dropRemovedProjectDrafts, expireDraftsWhileRunning, finishThreadRestore, finishThreadRestoreAfterPaint, leavePage, rememberOpenThread, windowContentDied, windowStable } from './launch-restore';
 import { mountTextUndo } from './text-undo';
 import { forgetProjectIcon, projectIconHtml } from './project-icons';
-import { projectIconMenu } from './project-icon-picker';
 import './token-saver.css';
 import { projectTitle } from './project-title';
 import { councilNotice } from './council';
@@ -10395,7 +10394,7 @@ function projectAppIcon(projectId: string, name: string): string {
 async function showProjectIcon(anchor: HTMLElement, projectId: string, point?: { x: number; y: number }): Promise<void> {
   const project = userProjects().find(p => p.id === projectId);
   if (!project) return;
-  await showChoices(anchor.isConnected ? anchor : $('#navigation'), () => projectIconMenu({
+  await showChoices(anchor.isConnected ? anchor : $('#navigation'), async () => (await import('./project-icon-picker')).projectIconMenu({
     call, modal, closeModal, notifyError,
     changed: id => { forgetProjectIcon(id); renderNavigation(); },
   }, { id: project.id, title: projectTitle(project) }, point));

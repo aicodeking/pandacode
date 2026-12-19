@@ -10,7 +10,7 @@
  * data. The browser preview never checks. */
 import { call, nativeDesktop, preview } from './bridge';
 import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
-import { PROJECT_LINKS } from './about-settings';
+import { PROJECT_LINKS } from './project-links';
 import { errorText } from './error-text';
 export { describeUpdate, type UpdateMode, type UpdateState } from './app-updates-policy';
 
@@ -65,7 +65,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const publish = () => {
     if (!nativeDesktop) return;
     const update = state.kind === 'available' || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing' ? state.version : null;
-    void call('app_update_publish', { current: running, pending: update, installable, error: state.kind === 'error' ? state.message : null }).catch(() => { /* A phone's view of it only. */ });
+    void call('app_update_publish', { current: running, pending: update, error: state.kind === 'error' ? state.message : null, phase: state.kind }).catch(() => { /* A phone's view of it only. */ });
   };
   // The running version is the phone's "PandaCode x.y.z" line; empty until read, and Rust falls back
   // to its own package version for the gap.

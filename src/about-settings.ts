@@ -1,16 +1,7 @@
 import { call, preview, webMode } from './bridge';
 import { icon } from './dom';
 import { appUpdates, describeUpdate, type UpdateMode } from './app-updates';
-
-/** Public project links. Opening one is user-initiated; only the update check runs on its own. */
-export const PROJECT_LINKS = {
-  repository: 'https://github.com/aicodeking/pandacode',
-  issues: 'https://github.com/aicodeking/pandacode/issues',
-  releases: 'https://github.com/aicodeking/pandacode/releases',
-  license: 'https://github.com/aicodeking/pandacode/blob/main/LICENSE',
-  /** The browser preview's fallback; the app opens its bundled copy (tauri.conf.json resources). */
-  notices: 'https://github.com/aicodeking/pandacode/blob/main/THIRD_PARTY_NOTICES.md',
-} as const;
+import { PROJECT_LINKS } from './project-links';
 
 const link = (label: string, url: string) =>
   `<button type="button" class="secondary-button" data-action="open-url" data-url="${url}">${label}${icon('forward')}</button>`;

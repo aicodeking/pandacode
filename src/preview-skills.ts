@@ -128,7 +128,7 @@ export function createPreviewSkills() {
       const previous = entry.item.activations.find(a => a.harness === harness && a.scope === scope);
       if (!previous) throw new Error(`${entry.item.name} is not active there.`);
       const k = key(entry.item.id, String(harness), scope as SkillScope);
-      const kept = previous.surface === 'folder' && disk.has(k) && disk.get(k) !== previous.sha256 ? [cell(entry, String(harness), scope as SkillScope).surface] : [];
+      const kept = (previous.surface === 'folder' || previous.surface === 'block') && disk.has(k) && disk.get(k) !== previous.sha256 ? [cell(entry, String(harness), scope as SkillScope).surface] : [];
       if (!kept.length) disk.delete(k);
       entry.item = { ...entry.item, activations: entry.item.activations.filter(a => a !== previous) };
       return { items: list(), kept };

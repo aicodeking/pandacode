@@ -97,7 +97,7 @@ html[data-theme="dark"]:not([data-vsix]):is([data-native-material="liquidGlass"]
 .workspace.design-studio-full{position:relative}
 .workspace.design-studio-full>.inspector{position:absolute;inset:0;z-index:30;width:auto;margin:var(--inset);border-radius:var(--inset-radius);background:var(--panel-surface,var(--bg))}
 /* While Full View's hold or entrance plays (.design-studio-entering), the thread stays painted beneath it: never a bare frame. */
-.workspace.design-studio-full:not(.design-studio-entering)>:is(.sidebar,.main-pane){visibility:hidden}
+.workspace.design-studio-full:not(.design-studio-entering)>:is(.sidebar,.main-pane){visibility:hidden;opacity:0;pointer-events:none}
 /* The resize handles go inert underneath (sidebar-resize.ts hides them too), so the widths come back unchanged. */
 .workspace.design-studio-full :is(.sidebar-resize-handle,.inspector-resize-handle){display:none;pointer-events:none}
 /* The traffic lights sit over the panel's top-left corner on macOS; its strip starts past them. */

@@ -19,7 +19,7 @@ test('the idle automatic updater sleeps between release checks', async t => {
   }
   const stubs = {
     './bridge': 'export const nativeDesktop = true, preview = false, call = async () => false;',
-    './about-settings': 'export const PROJECT_LINKS = {};',
+    './project-links': 'export const PROJECT_LINKS = {};',
     '@tauri-apps/plugin-updater': 'export const check = async () => null;',
   };
   const hooks = registerHooks({
