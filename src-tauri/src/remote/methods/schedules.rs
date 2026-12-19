@@ -243,20 +243,25 @@ fn input_param(params: &Value) -> Result<ScheduleInput> {
 struct Names {
     workflow: bool,
     chain: bool,
+    triggers: bool,
 }
 
 fn names(params: &Value) -> Names {
     let input = &params["input"];
-    Names { workflow: input.get("workflowId").is_some(), chain: input.get("chainFromId").is_some() }
+    Names { workflow: input.get("workflowId").is_some(), chain: input.get("chainFromId").is_some(), triggers: input.get("triggerConfig").is_some() }
 }
 
-/// `input` with the workflow and chain of the schedule it edits wherever `named` leaves them out.
+/// `input` with the workflow, chain and triggers of the schedule it edits wherever `named`
+/// leaves them out.
 fn keep_chain(mut input: ScheduleInput, named: &Names, before: &desktop::TaskSchedule) -> ScheduleInput {
     if !named.workflow {
         input.workflow_id = before.workflow_id.clone();
     }
     if !named.chain {
         input.chain_from_id = before.chain_from_id.clone();
+    }
+    if !named.triggers {
+        input.trigger_config = before.trigger_config.clone();
     }
     input
 }
@@ -427,6 +432,7 @@ mod tests {
             kind: "after".into(), interval_minutes: None, time_of_day: None, days: vec![], watch_session_id: Some("t2".into()), watch_session_title: None, only_on_success: false,
             next_run_at: None, last_run_at: None, enabled: true, created_by: "user".into(), created_by_session: None, run_count: 0, max_runs: None,
             workflow_id: Some("wf-1".into()), chain_from_id: Some("s0".into()), created_at: 0, updated_at: 0, created_by_title: None, trigger_ok: None,
+            trigger_config: None,
         };
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "watchSessionId": "t2"}});
         let kept = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
