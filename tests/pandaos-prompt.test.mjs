@@ -537,6 +537,7 @@ const STANDARD_TRUTH = {
     + 'need permission.')],
   'github-copilot': ['prompts', 'Use Copilot Agent mode with Allow All off. PandaCode asks before permission requests.'],
   vibe: ['prompts', 'Vibe asks before tool executions.'],
+  a0lite: ['unprompted', GENERIC],
   goose: ['unprompted', 'Goose runs in its Approve mode: PandaCode asks before each tool call Goose submits.'],
   qwen: ['unprompted', 'Qwen Code’s Default mode: reads run; PandaCode asks before edits, commands and other tools.'],
   letta: ['unprompted', 'Letta runs in its standard permission mode: reads run; edits, commands and outside-workspace reads ask you.'],

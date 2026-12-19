@@ -274,6 +274,7 @@ const providers: Provider[] = [
   { id: 'hermes', name: 'Hermes Agent', installed: true, path: '/sample/bin/hermes', version: 'hermes 0.5.0 (sample)', models: [] },
   { id: 'cursor', name: 'Cursor CLI', installed: true, path: '/sample/bin/cursor-agent', version: '2026.10.22-27dcf5f (sample)', models: [] },
   { id: 'vibe', name: 'Mistral Vibe', installed: true, path: '/sample/bin/vibe-acp', version: 'Sample provider', models: [] },
+  { id: 'a0lite', name: 'A0 Lite', installed: true, path: '/sample/bin/a0lite', version: 'Sample provider', models: [] },
 ];
 /* Mirrors the native list_providers contract: install state at once, each version the cached one or '' until probed;
  * the probe reports by `provider-versions` ({ versions, done }) shortly after (force clears the cache). Tests: `window.__previewHoldVersions
@@ -466,6 +467,7 @@ const catalogs: Record<ProviderId, ProviderModel[]> = {
     reasoningEfforts: efforts.map(value => ({ id: value, name: value[0].toUpperCase() + value.slice(1), description: '' })),
     defaultReasoningEffort: 'high',
   })),
+  a0lite: [{ id: 'default', name: 'Default', description: 'Use the model configured in A0 Lite.' }],
   muse: ['muse-wonder-1.0', 'muse-spark-1.3'].map(id => ({ id, name: id, description: '', reasoningEfforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => ({ id: effort, name: effort === 'xhigh' ? 'Extra high' : effort[0].toUpperCase() + effort.slice(1), description: '' })), defaultReasoningEffort: 'high', contextWindow: 1007997 })),
   opencode: openCodePreviewModels,
   glm: [

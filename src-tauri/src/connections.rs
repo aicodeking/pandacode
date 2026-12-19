@@ -25,7 +25,7 @@ const MAX_NAME: usize = 60;
 const MAX_TASKS: usize = 5000;
 // Named connections configure CLI harnesses; Local Models has its own host settings.
 const PROVIDERS: &[&str] = &[
-    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe",
+    "claude", "codex", "kimi", "opencode", "glm", "antigravity", "grok", "mimo", "alibaba", "pi", "deepseek", "commandcode", "cline", "kilo", "goose", "qwen", "letta", "fx", "omp", "github-copilot", "muse", "devin", "zcode", "hermes", "cursor", "vibe", "a0lite",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
