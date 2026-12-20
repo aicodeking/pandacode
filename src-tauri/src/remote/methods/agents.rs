@@ -616,7 +616,7 @@ impl Drop for GroupGuard {
 /// `hooks.check` runs once more: if access changed (or hosting went off) meanwhile, it ends as
 /// failed with that reason, so a device that lost access isn't told it worked. The CLI may already
 /// have saved its credentials here by then.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn begin<V, C>(
     provider: &'static str,
     hooks: Hooks<C>,
