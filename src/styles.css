@@ -1105,8 +1105,8 @@ html[data-theme="dark"] body :is(.dialog-plate,.computer-approval-glass:not(.com
 .remote-start-bar::-webkit-progress-value{background:var(--muted);border-radius:var(--radius-hair)}
 .remote-start-bar::-moz-progress-bar{background:var(--muted);border-radius:var(--radius-hair)}
 @media(forced-colors:active){.remote-start-bar{background:Canvas;border:1px solid CanvasText}.remote-start-bar::-webkit-progress-value{background:Highlight}.remote-start-bar::-moz-progress-bar{background:Highlight}}
-/* A failed start keeps its whole reason (it may hold a command): it wraps instead of trailing off. */
-.remote-start-strip[data-stage="error"] .remote-start-text{overflow:visible;white-space:normal;overflow-wrap:anywhere}
+/* A start that failed on gh's sign-in keeps its whole reason (it may hold a command): it wraps instead of trailing off. */
+.remote-start-strip[data-gh] .remote-start-text{overflow:visible;white-space:normal;overflow-wrap:anywhere}
 /* The composer's inline notes are status rows too (design-system.css); the unpaired-computer note wraps its compact action when it runs out of room. */
 .remote-missing-note{justify-content:flex-end}
 .remote-missing-note>span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

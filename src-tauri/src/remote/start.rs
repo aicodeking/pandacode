@@ -393,23 +393,21 @@ fn service_user() -> Option<String> {
 
 /// gh's "not signed in" error (it ends with `gh auth login`) as what to do about it on
 /// `host`: Agent sign-in first, the command as the fallback. gh signs in per OS user, and a host
-/// often runs as a service user of its own; `user` is that user when known. None for any other
-/// error, or one already explained.
+/// often runs as a service user of its own; `user` is that user when known (no command without
+/// it). None for any other error, or one already explained.
 pub(crate) fn gh_sign_in(error: &str, host: &str, user: Option<&str>) -> Option<String> {
-    if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) || error.starts_with(GH_SIGN_IN_OLD) {
+    if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) {
         return None;
     }
     let user = user.map(str::trim).filter(|user| !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
-    let named = user.map(|user| format!(" ({user})")).unwrap_or_default();
-    Some(format!(
-        "{GH_SIGN_IN} {host} for the user PandaCode runs as{named}. Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u {} -i gh auth login",
-        user.unwrap_or("<that user>")
-    ))
+    Some(match user {
+        Some(user) => format!("{GH_SIGN_IN} {host} for the user PandaCode runs as ({user}). Sign in from {GH_SETTINGS}, or run: sudo -u {user} -i gh auth login"),
+        None => format!("{GH_SIGN_IN} {host} for the user PandaCode runs as. Sign in from {GH_SETTINGS}."),
+    })
 }
 
 const GH_SIGN_IN: &str = "GitHub isn't signed in on";
-/// An older host's explanation, already naming the user: kept as is.
-const GH_SIGN_IN_OLD: &str = "Sign in to GitHub on";
+const GH_SETTINGS: &str = "Settings → Connections → Remote access → Agent sign-in";
 
 /// Whether a progress update is worth a frame: a new stage always, a new percent at most
 /// every [`PROGRESS_EVERY`] (100 % always).
@@ -940,13 +938,11 @@ mod tests {
     #[test]
     fn a_signed_out_gh_says_who_to_sign_in_as() {
         let gh = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.";
-        assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as (agent). Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login"));
-        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as. Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u <that user> -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as (agent). Sign in from Settings → Connections → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as. Sign in from Settings → Connections → Remote access → Agent sign-in."));
         assert_eq!(gh_sign_in(gh, "AX42", Some("a; rm -rf /")), gh_sign_in(gh, "AX42", None), "an odd user name is not shown as a command");
         let explained = gh_sign_in(gh, "AX42", Some("agent")).unwrap();
         assert_eq!(gh_sign_in(&explained, "another computer", None), None, "the viewer keeps the host's explanation");
-        let older = "Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u agent -i gh auth login";
-        assert_eq!(gh_sign_in(older, "another computer", None), None, "and an older host's");
         assert_eq!(gh_sign_in("fatal: repository not found", "AX42", Some("agent")), None, "other errors stay as they are");
     }
 

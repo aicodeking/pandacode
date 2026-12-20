@@ -243,13 +243,11 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     Ok((restart_interrupted, version, model_audit_usable))
 }
 
-/// [`DELETE_UNSTARTED_COPIES_SQL`], only when it has rows to delete. Best effort: a failure (a
-/// damaged foreign key elsewhere, say) is logged and those rows are reset to drafts as before; it
-/// never stops PandaCode opening. A failed statement changes nothing.
+/// [`DELETE_UNSTARTED_COPIES_SQL`]. Best effort: a failure (a damaged foreign key elsewhere, say)
+/// is logged and those rows are reset to drafts as before; it never stops PandaCode opening. A
+/// failed statement changes nothing.
 fn delete_unstarted_copies(db: &Connection) {
-    let any = format!("SELECT EXISTS(SELECT 1{})", &DELETE_UNSTARTED_COPIES_SQL["DELETE".len()..]);
-    let deleted = db.query_row(&any, [], |r| r.get::<_, bool>(0)).and_then(|any| if any { db.execute(DELETE_UNSTARTED_COPIES_SQL, []) } else { Ok(0) });
-    if let Err(error) = deleted {
+    if let Err(error) = db.execute(DELETE_UNSTARTED_COPIES_SQL, []) {
         eprintln!("PandaCode: could not remove failed remote starts' leftover tasks: {error}");
     }
 }

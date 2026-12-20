@@ -253,4 +253,136 @@ mod relay {
         assert_eq!((&rows[0]["signedIn"], &rows[1]["signedIn"]), (&json!(false), &json!(false)));
         assert_eq!(rows[2]["signedIn"], Value::Null, "given up: unknown");
     }
+
+    /// A fake gh in its own directory, run in place of the real one ([`FAKE_GH`]): `state` is what
+    /// `gh auth status` shows (`modern`, `old`, `two`, `other`, `out`) and `logout` how
+    /// `gh auth logout` answers (`ok`, `noflag`, `notloggedin`). Every call's args go to `log`.
+    struct FakeGh(std::path::PathBuf);
+
+    impl FakeGh {
+        fn new(state: &str, logout: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("pandacode-fake-gh-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state"), state).unwrap();
+            std::fs::write(dir.join("logout"), logout).unwrap();
+            let script = format!(r#"#!/bin/sh
+d='{}'
+echo "$*" >> "$d/log"
+if [ "$1 $2" = "auth status" ]; then
+  n=$(cat "$d/n" 2>/dev/null || echo 0); echo $((n+1)) > "$d/n"
+  st=$(cat "$d/state")
+  [ -f "$d/slow" ] && [ "$n" = 0 ] && sleep 1
+  case "$st" in
+    modern) printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n';;
+    old) printf 'github.com\n  ✓ Logged in to github.com as octocat (/x/hosts.yml)\n';;
+    two) printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n';;
+    other) printf 'github.com\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: true\n';;
+    *) echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2; exit 1;;
+  esac
+  exit 0
+fi
+if [ "$1 $2" = "auth logout" ]; then
+  mode=$(cat "$d/logout")
+  case "$*" in *--user*) [ "$mode" = noflag ] && {{ echo 'unknown flag: --user' >&2; exit 1; }};; esac
+  if [ "$mode" = notloggedin ]; then echo out > "$d/state"; echo 'not logged in to any hosts' >&2; exit 1; fi
+  if [ "$(cat "$d/state")" = two ]; then echo other > "$d/state"; else echo out > "$d/state"; fi
+  exit 0
+fi
+exit 1
+"#, dir.display());
+            let gh = dir.join("gh");
+            std::fs::write(&gh, script).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            *FAKE_GH.lock().unwrap() = Some(gh);
+            bump_github_status(None);
+            FakeGh(dir)
+        }
+
+        fn logouts(&self) -> Vec<String> {
+            std::fs::read_to_string(self.0.join("log")).unwrap_or_default().lines().filter(|line| line.starts_with("auth logout")).map(str::to_owned).collect()
+        }
+    }
+
+    impl Drop for FakeGh {
+        fn drop(&mut self) {
+            *FAKE_GH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            bump_github_status(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_names_the_account_only_for_gh_240_and_later() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "ok");
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat"]);
+        assert_eq!(cached_github_status().await, (Some(false), None), "the post-logout status is kept for the reply");
+        drop(gh);
+        let gh = FakeGh::new("old", "ok");
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(gh.logouts(), ["auth logout --hostname github.com"], "an older gh gets no --user");
+    }
+
+    #[tokio::test]
+    async fn sign_out_retries_without_user_when_gh_refuses_the_flag() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "noflag");
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat", "auth logout --hostname github.com"]);
+    }
+
+    #[tokio::test]
+    async fn sign_out_says_when_gh_switched_to_another_account() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let _gh = FakeGh::new("two", "ok");
+        let error = github_sign_out().await.unwrap_err();
+        assert_eq!(error, "GitHub on that computer is now signed in as other. Press Sign out again to remove it too.");
+        assert!(known_error(&error));
+        assert!(!known_error("GitHub on that computer is now signed in as <b>x</b>. Press Sign out again to remove it too."));
+        assert_eq!(cached_github_status().await, (Some(true), Some("other".into())));
+    }
+
+    #[tokio::test]
+    async fn sign_out_treats_not_logged_in_as_done() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "notloggedin");
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(gh.logouts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sign_out_asks_afresh_past_a_stale_signed_out_status() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "ok");
+        bump_github_status(Some((Some(false), None)));
+        assert_eq!(cached_github_status().await, (Some(false), None), "stale: kept as signed out");
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat"], "logout still ran");
+    }
+
+    #[tokio::test]
+    async fn a_slow_status_read_from_before_a_sign_out_keeps_nothing() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "ok");
+        std::fs::write(gh.0.join("slow"), "").unwrap();
+        let slow = tokio::spawn(github_status());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(slow.await.unwrap(), (Some(true), Some("octocat".into())), "it read the old state");
+        assert_eq!(cached_github_status().await, (Some(false), None), "but did not keep it");
+    }
+
+    #[tokio::test]
+    async fn a_github_sign_in_waits_for_a_running_sign_out() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let host = GhHost::new(Scope::Full);
+        let hold = SignOutHold::take().unwrap();
+        assert_eq!(ask(&host, "start", None).await.unwrap_err(), SIGNING_OUT);
+        assert_eq!(ask(&host, "signOut", None).await.unwrap_err(), SIGNING_OUT);
+        drop(hold);
+        assert!(known_error(SIGNING_OUT) && known_error(GITHUB_NO_CODE));
+        assert_eq!(parse_call("agents.signIn.code", &json!({"provider": "github", "code": "1A2B-C3D4"})), Err(GITHUB_NO_CODE.into()));
+    }
 }

@@ -9,7 +9,7 @@ use crate::{AppState, Result};
 /// ended first. Every other deletion guard still applies. If one refuses (PandaCode closing, say),
 /// the row gets its status back, so it is not an idle task that looks finished, and the next
 /// restart's cleanup removes it.
-pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<()> {
+pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String>> {
     let ended = {
         let store = lock(state)?;
         let status: String = store.db.query_row("SELECT status FROM sessions WHERE id=?1", [local], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -19,7 +19,10 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<()> {
             .map_err(|e| e.to_string())?;
         (rows != 0).then_some(status)
     };
-    let Err(error) = crate::task_deletion::delete_state(state, local) else { return Ok(()) };
+    let error = match crate::task_deletion::delete_state(state, local) {
+        Ok(deleted) => return Ok(deleted.deleted_session_ids),
+        Err(error) => error,
+    };
     if let Some(status) = ended {
         let restored = lock(state).and_then(|store| {
             store.db.execute("UPDATE sessions SET status=?2 WHERE id=?1 AND status='idle' AND remote_session IS NULL", [local, &status]).map_err(|e| e.to_string())
@@ -81,7 +84,7 @@ mod tests {
             assert_eq!(store.session(&local).unwrap().status, "running");
             (draft, local)
         };
-        abandon(&state, &local, true);
+        assert_eq!(abandon(&state, &local, true), vec![local.clone()], "it reports the deleted row");
         let store = state.store.lock().unwrap();
         assert!(store.session(&local).is_err(), "the row the start made is gone");
         let kept = store.session(&draft).unwrap();
@@ -91,30 +94,38 @@ mod tests {
     #[test]
     fn a_failed_start_orphan_is_gone_after_a_restart() {
         let path = temp_db();
-        let (orphan, answered, reused) = {
+        let (orphan, legacy, answered, linked, reused) = {
             let (state, project) = state_at(&path);
             let store = state.store.lock().unwrap();
             let draft = worktree_draft(&store, &project);
-            // An older build's orphan: running, unlinked, empty, prompted long ago.
+            // A marked fresh copy: running, unlinked, empty.
             let orphan = copy_of(&store, &project, &draft);
-            store.db.execute("UPDATE sessions SET created_at=1000,last_prompt_at=1500,updated_at=1500 WHERE id=?1", [&orphan]).unwrap();
-            store.db.execute("UPDATE sessions SET created_at=900 WHERE id=?1", [&draft]).unwrap();
-            // The same, with one message: it is a conversation.
+            // An older build's copy carries no marker: it keeps the reset.
+            let legacy = copy_of(&store, &project, &draft);
+            store.db.execute("UPDATE sessions SET remote_start_copy=0 WHERE id=?1", [&legacy]).unwrap();
+            // A marked copy with one message: it is a conversation.
             let answered = copy_of(&store, &project, &draft);
             store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES (?1,'user','hi',1)", [&answered]).unwrap();
-            // A reused New task draft whose start never answered: the window keeps its typed text
-            // under its own id, so it may hold the only copy of the prompt.
+            // A marked copy that got its host task: the link clears the marker.
+            let linked = copy_of(&store, &project, &draft);
+            super::super::link(&store, &linked, "h1").unwrap();
+            // A reused New task draft sent 6 s after it was made, in a project with a worktree
+            // draft: the window keeps its typed text under its own id, the only copy of the prompt.
             let reused = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
             store.mark_draft(&reused).unwrap();
             let launch = Launch { device: "host".into(), project_id: project.clone(), provider: "claude".into(), model: "sonnet".into(), draft: Some(reused.clone()), ..Default::default() };
             assert_eq!(mirror_row(&store, &launch).unwrap(), (reused.clone(), false));
-            store.db.execute("UPDATE sessions SET created_at=1000,last_prompt_at=90000 WHERE id=?1", [&reused]).unwrap();
-            (orphan, answered, reused)
+            store.db.execute("UPDATE sessions SET last_prompt_at=created_at+6000 WHERE id=?1", [&reused]).unwrap();
+            (orphan, legacy, answered, linked, reused)
         };
         let store = Store::open(&path).unwrap();
-        assert!(store.session(&orphan).is_err(), "the orphan is gone");
+        assert!(store.session(&orphan).is_err(), "the marked copy is gone");
+        let legacy = store.session(&legacy).unwrap();
+        assert_eq!((legacy.remote_device.is_none(), legacy.draft), (true, true), "an unmarked copy is a draft again");
         let answered = store.session(&answered).unwrap();
         assert_eq!((answered.remote_device.is_none(), answered.status.as_str(), answered.draft), (true, "idle", false), "a row with a message stays, put back");
+        let link: (Option<String>, i64) = store.db.query_row("SELECT remote_session,remote_start_copy FROM sessions WHERE id=?1", [&linked], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(link, (Some("h1".into()), 0), "a linked row stays, its marker cleared");
         let reused = store.session(&reused).unwrap();
         assert_eq!((reused.remote_device.is_none(), reused.draft), (true, true), "the reused draft is a draft again");
         drop(store);

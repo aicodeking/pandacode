@@ -155,26 +155,20 @@ pub(super) const INTERRUPT_SESSIONS_SQL: &str = concat!("UPDATE sessions SET sta
 pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) FROM sessions WHERE ", restarting_session!(), " AND stop_requested=0 AND archived=0");
 /// Restart cleanup of remote starts that never got their host task, before
 /// [`RESET_REMOTE_STARTS_SQL`] turns every other one back into a draft. Deleted: only a row
-/// `remote::mirror` made fresh for a start from a draft with its own worktree (`mirror_row`'s
-/// `created`), which is provable here because that draft still exists (a draft of the same project
-/// with a worktree, no newer than the row) and the row was made in the same moment as its prompt
-/// (within 10 s). The prompt was never this row's: the window keeps and restores the typed text under
-/// that draft's id. The row must also hold nothing of its own: no messages, no description, no
-/// title the user or a parent gave it, not a machine thread, no team or architect links. A failed
-/// start whose deletion was refused (`mirror_sweep::drop_unstarted`) and an older build's stuck
-/// orphan are such rows. Anything else, a lost `task.start` reply on a reused draft included, may be
-/// the only copy of a prompt and keeps the reset.
-pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessions WHERE remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
+/// `remote::mirror::mirror_row` made fresh for a start and marked `remote_start_copy=1` (cleared
+/// when it is linked to its host task). Its prompt was never this row's: the window keeps and
+/// restores the typed text under the draft's id. The row must also hold nothing of its own: no
+/// messages, no description, no title the user or a parent gave it, not a machine thread, no team
+/// or architect links. A reused draft is never marked, so it may hold the only copy of a prompt and
+/// keeps the reset. Rows from builds before the marker are unmarked and keep the reset to a draft too.
+pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessions WHERE remote_start_copy=1 AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
     AND id NOT IN (SELECT session_id FROM machine_threads)
     AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id)
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=sessions.id OR parent_session_id=sessions.id)
     AND NOT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=sessions.id)
-    AND COALESCE(task_description,'')='' AND title_origin IS NOT 'manual'
-    AND last_prompt_at BETWEEN created_at AND created_at+10000
-    AND EXISTS(SELECT 1 FROM sessions d WHERE d.draft=1 AND d.project_id=sessions.project_id AND d.id<>sessions.id
-      AND d.remote_device IS NULL AND d.worktree_path IS NOT NULL AND d.created_at<=sessions.created_at)");
+    AND COALESCE(task_description,'')='' AND title_origin IS NOT 'manual'");
 /// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
-pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
 /// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads
 /// `$.status` only from RFC 8259 text (`json_valid` without flags, as the goal code checks), so a
 /// malformed `goal_state` is skipped rather than failing the statement, whatever order SQLite

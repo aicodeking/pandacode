@@ -1407,7 +1407,7 @@ paged replies take `offset` and answer `next`.
 | `team.setCouncil` / `team.councilAccept` | control | O | `sessionId, council: { target, maxRounds, reviewers } \| null` / `sessionId` → the same `{ team }` snapshot `task.team` sends. Council is the reviewers that score a team's work until every one reaches the target (`docs/architect-workers.md`); these mirror `architect_set_council` / `architect_council_accept`, so native validates the setting and native's `councilStatus` stays authoritative. `team.start` never turns Council on by itself: a phone starts the team, then sets it. Without these a lead that tells the user to "press Accept and finish on the Council card" left the phone with no card. |
 | `agents.signIn.status` | full | RO | — → `{ agents: [{ provider: claude\|codex\|github, name, installed, signedIn: bool\|null, signedInVia?: "environment", account?: string (GitHub's login, while signed in), signIn: { state, url?, userCode?, message?, codeRejections?, run, settled } \| null }] }` (`settled`: the host's task has recorded how the run ended; a stop shows failed at once and may still end done. `run`: which start the sign-in belongs to; a host's run ids start at a random point in 1..2^52, so they don't repeat across its restarts). See [Agent sign-in](#agent-sign-in). |
 | `agents.signIn.start` / `agents.signIn.cancel` | full | O | `provider` (a cancel also `run?`: refused with `That sign-in already ended.`, changing nothing, when it isn't the current run) → the status reply; a start's also has `startedNow: bool`, true only for the call that started the CLI, and then `startedRun`, the run id that call started (not whatever the status read after it shows). A start while one runs (a retry) leaves it running; a cancel with none running answers the status. |
-| `agents.signIn.signOut` | full | O | `provider: github` → the status reply. Runs `gh auth logout --hostname github.com` on the host (`Could not sign GitHub out on that computer.` when it fails) and records a notice there. Refused for `claude` and `codex` (`Only GitHub can be signed out from another computer.`). |
+| `agents.signIn.signOut` | full | O | `provider: github` → the status reply. Runs `gh auth logout --hostname github.com` (with `--user <login>` on gh 2.40 and later) on the host (`Could not sign GitHub out on that computer.` when it fails) and records a notice there. Refused for `claude` and `codex` (`Only GitHub can be signed out from another computer.`). |
 | `agents.signIn.code` | full | O | `provider: claude, code` (one printable line, at most 4096 characters), `run?` → the status reply. Passes the code Claude Code's sign-in page shows to the running sign-in, only while it is in `needs-code` (else `Claude Code isn't waiting for a code on that computer yet. …`) and only to run `run` when given (else `That sign-in already ended.`). Refused for `codex`, which takes no pasted code. |
 
 ### Agent sign-in
@@ -1427,17 +1427,25 @@ To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own comp
    in also runs `gh auth setup-git`, which replaces any github.com credential helper that user
    already had in their git config. **Sign out** next to it asks first (remote tasks there can't
    clone private repos until GitHub is signed in again), then signs gh out there (`gh auth logout
-   --hostname github.com`). When `GH_TOKEN` is set in the host's environment the row shows signed
-   in via that environment variable.
+   --hostname github.com`, with `--user <login>` on gh 2.40 and later). gh may hold more than one
+   account: when it switches to another one, you're told `GitHub on <computer> is now signed in as
+   <other>; press Sign out again to remove it too`, and focus goes back to **Sign out**. When
+   `GH_TOKEN` or `GITHUB_TOKEN` is set in the host's environment, gh uses it and refuses to sign in
+   or out: the row says GitHub is signed in with that token and shows no **Sign in again** or
+   **Sign out** (remove the variable on the host to sign in from here).
+
+   One Full sign-in serves the whole host: every remote task on it, including those a Control
+   device starts, gets gh's token and its git credential helper, the same as signing gh in over
+   SSH as that user.
 6. **Cancel** stops it at any point.
 
 A New task sent to a server whose gh isn't signed in fails with `GitHub isn't signed in on <computer>
-for the user PandaCode runs as (<user>). Sign in from Settings → Remote access → Agent sign-in, or
-run: sudo -u <user> -i gh auth login`. An older host sends gh's own error (or `Sign in to GitHub on
-<computer> as the user PandaCode runs as: sudo -u <user> -i gh auth login`); the strip then leads with
-`GitHub isn't signed in on <computer> for the user PandaCode runs as`, and says `(run gh auth login
-as that user)` when the host didn't name the user. The failure strip above the composer wraps to
-show the whole message and offers **Sign in to GitHub on <computer>**, which opens this section and
+for the user PandaCode runs as (<user>). Sign in from Settings → Connections → Remote access → Agent
+sign-in, or run: sudo -u <user> -i gh auth login` (without the user and the command when the host
+doesn't know which user it runs as). An older host sends gh's own error; the strip then leads with
+`GitHub isn't signed in on <computer> for the user PandaCode runs as.` A `sudo -u <that user> …`
+placeholder command is never shown. For these failures the strip above the composer names the
+computer once, wraps to show the whole message (other failures stay on one line) and offers **Sign in to GitHub on <computer>**, which opens this section and
 focuses that computer's GitHub row (or, when that computer refuses this device, for example while
 it waits for approval, its **Refresh**). On a host too old for GitHub sign-in from here, the
 command in the message is the way.
@@ -1462,7 +1470,7 @@ setup (the one tasks launch without a pool account) with the saved provider envi
   --hostname github.com`, so plain `git` uses the login too (a failure there is only logged). The
   status is `gh auth status --hostname github.com`, of which only signed in and the active
   account's login are kept (never its token line or scopes); it is unknown (`null`) when gh can't
-  tell, a network error say. `agents.signIn.signOut` runs `gh auth logout --hostname github.com`.
+  tell, a network error say. `agents.signIn.signOut` runs `gh auth logout --hostname github.com` (`--user <login>` on gh 2.40 and later).
   GitHub takes no pasted code (`agents.signIn.code` is refused for it).
 - **Claude Code**: `claude auth login --claudeai`. Its page shows a code; the user pastes it on
   the other computer, which sends it with `agents.signIn.code` to the CLI's stdin. When the CLI

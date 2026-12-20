@@ -53,9 +53,12 @@ const GH_WAIT: Duration = Duration::from_secs(20);
 pub(super) const STATUS_WAIT: Duration = Duration::from_secs(5);
 /// How long a `gh auth status` answer is reused; a sign-in or sign-out asks afresh.
 const GH_CACHE: Duration = Duration::from_secs(30);
-/// How long `gh auth logout` may take: with a status check and the reply's status, a sign-out
-/// still answers well within `client::TIMEOUT`.
-const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+/// How long an unknown `gh auth status` (timed out, failed) is reused, so polls from several
+/// devices don't each start gh.
+const GH_UNKNOWN_CACHE: Duration = Duration::from_secs(5);
+/// Every gh call of a sign-out together (status, logout, a retried logout, status again): with the
+/// reply's other status checks ([`STATUS_WAIT`]) a sign-out answers well within `client::TIMEOUT`.
+const SIGN_OUT_BUDGET: Duration = Duration::from_secs(12);
 /// GitHub signs in with a token in this computer's environment, which gh uses first.
 const GITHUB_ENV: &str = "GitHub signs in on that computer with a token in its environment (GH_TOKEN or GITHUB_TOKEN). Remove it there to sign in or out from here.";
 /// A sign-out while a GitHub sign-in runs.
@@ -64,6 +67,8 @@ const SIGNING_IN: &str = "GitHub is signing in on that computer. Wait for it to 
 const ONLY_GITHUB_SIGN_OUT: &str = "Only GitHub can be signed out from another computer.";
 /// `gh auth logout` failed.
 const SIGN_OUT_FAILED: &str = "Could not sign GitHub out on that computer.";
+/// A GitHub sign-in start, or a second sign-out, while a sign-out runs.
+const SIGNING_OUT: &str = "GitHub is signing out on that computer. Wait for it to end, then try again.";
 /// Shown with `needs-code` again when Claude Code refused a pasted code and waits for another.
 const PASTE_AGAIN: &str = "Claude didn't accept that code. Paste the code again.";
 /// A sign-in stopped because a watched device lost Full access or was re-keyed there.
@@ -90,6 +95,8 @@ const ALREADY_ENDED: &str = "That sign-in already ended.";
 const NOT_WAITING: &str = "Claude Code isn't waiting for a code on that computer yet. Paste the code once its sign-in page shows one.";
 /// A parameter that names neither harness.
 const UNKNOWN_HARNESS: &str = "Sign-in from another computer is available for Claude Code, Codex and GitHub.";
+/// A pasted code for GitHub.
+const GITHUB_NO_CODE: &str = "GitHub takes no pasted code. Enter its one-time code on GitHub's device page.";
 /// A pasted code for Codex.
 const CODEX_NO_CODE: &str = "Only Claude Code takes a pasted code. Enter Codex's one-time code on its sign-in page.";
 /// Longest device name in the log and notices.
@@ -222,12 +229,21 @@ fn login_args(provider: &str) -> &'static [&'static str] {
 /// `gh` with `args`, as PandaCode runs it for a remote start (start.rs, `github::gh_env`).
 /// `None` when gh isn't installed.
 fn gh(args: &[&str]) -> Option<tokio::process::Command> {
-    let mut command = tokio::process::Command::new(crate::providers::tool_path("gh")?);
+    #[cfg(test)]
+    let path = FAKE_GH.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| crate::providers::tool_path("gh"))?;
+    #[cfg(not(test))]
+    let path = crate::providers::tool_path("gh")?;
+    let mut command = tokio::process::Command::new(path);
     command.args(args);
     crate::github::gh_env(command.as_std_mut());
     crate::child_env::sanitize(&mut command);
     Some(command)
 }
+
+/// Test seam: the gh [`gh`] runs instead of the one on PATH (a fake script). Setting PATH itself
+/// would reach every other test running in this process.
+#[cfg(test)]
+pub(super) static FAKE_GH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /// Runs `gh args` to the end with nothing on stdin, bounded by `wait`: its exit status and its
 /// output (stdout then stderr), `None` when it couldn't run or took too long.
@@ -245,32 +261,93 @@ fn github_env_token(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| var(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// A `gh auth status` answer kept for [`GH_CACHE`], so every agents reply doesn't ask GitHub again.
-static GITHUB_STATUS: Mutex<Option<(std::time::Instant, GithubState)>> = Mutex::new(None);
+/// The kept `gh auth status` answer and its generation, bumped by a finished sign-in or sign-out:
+/// a status read stores its answer only if no bump came while it ran, so a slow read started
+/// before a sign-out never puts the old state back.
+struct GithubCache {
+    generation: u64,
+    kept: Option<(std::time::Instant, GithubState)>,
+}
+static GITHUB_STATUS: Mutex<GithubCache> = Mutex::new(GithubCache { generation: 0, kept: None });
 type GithubState = (Option<bool>, Option<String>);
 
+fn github_cache() -> std::sync::MutexGuard<'static, GithubCache> {
+    GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Until when `state` is reused: an unknown one only briefly.
+fn kept_until(state: &GithubState) -> std::time::Instant {
+    std::time::Instant::now() + if state.0.is_some() { GH_CACHE } else { GH_UNKNOWN_CACHE }
+}
+
+/// `gh auth status` read within `wait`: its state, and whether gh printed the 2.40+ format
+/// (`Active account:`), whose `logout` takes `--user`. `None` when gh didn't answer.
+async fn read_github_status(wait: Duration) -> Option<(GithubState, bool)> {
+    let (ok, text) = gh_output(&["auth", "status", "--hostname", GITHUB_HOST], wait).await?;
+    Some((crate::github::auth_status(ok, &text), text.contains("Active account:")))
+}
+
 /// GitHub's sign-in here, as `github::auth_status` reads `gh auth status`, asked afresh (and kept
-/// for [`cached_github_status`]). `None` when gh didn't answer within [`STATUS_WAIT`].
+/// for [`cached_github_status`] unless a sign-in or sign-out finished meanwhile). `None` when gh
+/// didn't answer within [`STATUS_WAIT`].
 async fn github_status() -> GithubState {
-    let state = match gh_output(&["auth", "status", "--hostname", GITHUB_HOST], STATUS_WAIT).await {
-        Some((ok, text)) => crate::github::auth_status(ok, &text),
-        None => (None, None),
-    };
-    *GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = state.0.is_some().then(|| (std::time::Instant::now(), state.clone()));
+    let generation = github_cache().generation;
+    let state = read_github_status(STATUS_WAIT).await.map_or((None, None), |(state, _)| state);
+    let mut cache = github_cache();
+    if cache.generation == generation {
+        cache.kept = Some((kept_until(&state), state.clone()));
+    }
     state
 }
 
-/// [`github_status`], or its answer from the last [`GH_CACHE`].
+/// [`github_status`], or its kept answer.
 async fn cached_github_status() -> GithubState {
-    let kept = GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(at, _)| at.elapsed() < GH_CACHE);
+    let kept = github_cache().kept.clone().filter(|(until, _)| std::time::Instant::now() < *until);
     match kept {
         Some((_, state)) => state,
         None => github_status().await,
     }
 }
 
-fn forget_github_status() {
-    *GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// After a sign-in or sign-out finished: reads in flight keep nothing; `state`, when known, is kept.
+fn bump_github_status(state: Option<GithubState>) {
+    let mut cache = github_cache();
+    cache.generation += 1;
+    cache.kept = state.filter(|state| state.0.is_some()).map(|state| (kept_until(&state), state));
+}
+
+/// Set for the whole of a GitHub sign-out; changed only under the `logins()` lock, where a GitHub
+/// sign-in start checks it, so the two never overlap.
+static GITHUB_SIGNING_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds [`GITHUB_SIGNING_OUT`] until dropped.
+pub(super) struct SignOutHold(());
+
+impl SignOutHold {
+    /// Refused while a GitHub sign-in is still running (until its task recorded how it ended:
+    /// its CLI, its check or `setup-git` may still run) or another sign-out holds it.
+    pub(super) fn take() -> Result<Self> {
+        let logins = logins();
+        if logins.get("github").is_some_and(|login| login.control.is_some()) {
+            return Err(SIGNING_IN.into());
+        }
+        if GITHUB_SIGNING_OUT.swap(true, Ordering::SeqCst) {
+            return Err(SIGNING_OUT.into());
+        }
+        Ok(SignOutHold(()))
+    }
+}
+
+impl Drop for SignOutHold {
+    fn drop(&mut self) {
+        let _logins = logins();
+        GITHUB_SIGNING_OUT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The error when gh, after logging the active account out, switched to another one.
+fn still_signed_in(account: Option<&str>) -> String {
+    format!("GitHub on that computer is now signed in as {}. Press Sign out again to remove it too.", account.unwrap_or("another account"))
 }
 
 /// After a GitHub sign-in: git uses gh's login for github.com too (`gh auth setup-git`), so agents
@@ -281,23 +358,36 @@ async fn setup_git() {
     }
 }
 
-/// Signs gh's active github.com account out here (`gh auth logout --user`). Already signed out is
-/// done. Its output stays here.
+/// Signs gh's active github.com account out here, from a fresh status (never the kept one). gh 2.40+
+/// (its status shows `Active account:`) is told the account (`--user`); an older gh refusing the
+/// flag is asked again without it. Already signed out is done. If gh then switched to another
+/// account, says so. The status after the logout is kept for the reply. Its output stays here.
 async fn github_sign_out() -> Result<()> {
-    let (signed_in, account) = cached_github_status().await;
-    forget_github_status();
-    if signed_in == Some(false) {
+    let deadline = tokio::time::Instant::now() + SIGN_OUT_BUDGET;
+    let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let before = read_github_status(left()).await;
+    if let Some(((Some(false), _), _)) = &before {
+        bump_github_status(before.map(|(state, _)| state));
         return Ok(());
     }
-    // The active account by name, else (its login unread) gh's own choice, the active one.
     let mut args = vec!["auth", "logout", "--hostname", GITHUB_HOST];
-    if let Some(account) = &account {
-        args.extend(["--user", account]);
+    if let Some(((_, Some(account)), true)) = &before {
+        args.extend(["--user", account.as_str()]);
     }
-    match gh_output(&args, LOGOUT_WAIT).await {
-        Some((true, _)) => Ok(()),
-        Some((false, text)) if text.contains("not logged in") => Ok(()),
-        _ => Err(SIGN_OUT_FAILED.into()),
+    let mut out = gh_output(&args, left()).await;
+    if args.len() > 4 && matches!(&out, Some((false, text)) if text.contains("unknown flag")) {
+        out = gh_output(&args[..4], left()).await;
+    }
+    let logged_out = matches!(&out, Some((true, _))) || matches!(&out, Some((false, text)) if text.contains("not logged in"));
+    if !logged_out {
+        bump_github_status(None);
+        return Err(SIGN_OUT_FAILED.into());
+    }
+    let after = read_github_status(left()).await.map(|(state, _)| state);
+    bump_github_status(after.clone());
+    match after {
+        Some((Some(true), account)) => Err(still_signed_in(account.as_deref())),
+        _ => Ok(()),
     }
 }
 
@@ -337,8 +427,16 @@ fn not_signing_in(name: &str) -> String {
 /// Whether `text` is an error these methods answer with (`agent_login.rs` shows only these, the
 /// grant refusals and this computer's own transport errors; anything else as a generic line).
 pub(crate) fn known_error(text: &str) -> bool {
-    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, GITHUB_ENV, SIGNING_IN, crate::account_sign_in::BAD_CODE].contains(&text)
+    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, GITHUB_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, GITHUB_ENV, SIGNING_IN, SIGNING_OUT, crate::account_sign_in::BAD_CODE].contains(&text)
+        || still_signed_in_login(text).is_some()
         || AGENTS.iter().any(|(_, name)| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
+}
+
+/// The login a [`still_signed_in`] error names, when `text` is one: only a login-shaped name.
+fn still_signed_in_login(text: &str) -> Option<&str> {
+    let login = text.strip_prefix("GitHub on that computer is now signed in as ")?.strip_suffix(". Press Sign out again to remove it too.")?;
+    let shaped = (1..=39).contains(&login.len()) && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !login.starts_with('-');
+    (shaped || login == "another account").then_some(login)
 }
 
 /// A device name from the relay as the log and notices show it: one line, without control or
@@ -667,6 +765,9 @@ where
                 return Err(still_ending(name));
             }
             _ => {}
+        }
+        if provider == "github" && GITHUB_SIGNING_OUT.load(Ordering::SeqCst) {
+            return Err(SIGNING_OUT.into());
         }
         let (child, keeper) = spawn_kept(command).map_err(|_| could_not_start(name))?;
         let pid = child.id();

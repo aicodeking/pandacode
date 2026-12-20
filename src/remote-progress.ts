@@ -36,14 +36,17 @@ export function startStageText(start: Pick<RemoteStart, 'stage' | 'repo' | 'perc
 
 export const remoteStart = (sessionId: string): RemoteStart | undefined => starts.get(sessionId);
 
-/** A failure from gh not being signed in on the host: its raw error (`gh auth login`) or the host's
- * explanation of it (remote/start.rs `gh_sign_in`). */
-const GH_SIGNED_OUT = /gh auth login|^Sign in to GitHub on |^GitHub isn.t signed in on /;
-/** What a gh sign-in failure says: led by what's wrong, never with the `<that user>` placeholder an older viewer adds. */
+/** A failure from gh not being signed in on the host: gh's raw error (`gh auth login`, what hosts on
+ * older versions send) or the host's explanation of it (remote/start.rs `gh_sign_in`). */
+const GH_SIGNED_OUT = /gh auth login|^GitHub isn.t signed in on /;
+/** What a gh sign-in failure says, led by what's wrong. A `sudo -u <that user> …` fallback (a host that
+ * didn't know its run user) is dropped, whatever the wording: the placeholder is no command to run. */
 function ghText(device: string, detail: string): string {
-  if (/^GitHub isn.t signed in on /.test(detail)) return detail;
-  const lead = `GitHub isn’t signed in on ${device} for the user PandaCode runs as`;
-  return detail.includes('<that user>') ? `${lead} (run gh auth login as that user).` : `${lead}. ${detail}`;
+  const kept = detail.replace(/(?:,? or run:|:)?\s*sudo -u <that user>[\s\S]*$/, '').trim();
+  const text = kept !== detail.trim() && kept && !/[.!?)]$/.test(kept) ? `${kept}.` : kept;
+  if (/^GitHub isn.t signed in on /.test(text)) return text;
+  const lead = `GitHub isn't signed in on ${device} for the user PandaCode runs as.`;
+  return text ? `${lead} ${text}` : lead;
 }
 
 /** The strip above a New task's composer while it starts on another computer, or ''.
@@ -54,12 +57,13 @@ export function remoteStartStrip(sessionId: string): string {
   const lead = failed ? icon('alert').replace('<svg ', '<svg data-state-tone="danger" ') : '<span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span>';
   const step = failed ? '' : ` aria-description="Step ${STAGES.indexOf(start.stage) + 1} of ${STAGES.length - 1}"`;
   const bar = determinate ? `<progress class="remote-start-bar" max="100" value="${Math.round(start.percent!)}" aria-label="Download progress"></progress>` : '';
-  // gh isn't signed in there: sign it in from Settings → Remote access → Agent sign-in (the message keeps the command).
+  // gh isn't signed in there: sign it in from Settings → Connections → Remote access → Agent sign-in (the message
+  // keeps the command). Its text names the computer, so the device label isn't repeated before it.
   const gh = failed && GH_SIGNED_OUT.test(start.detail ?? '');
   const github = gh ? `<button type="button" class="remote-start-retry ds-btn" data-action="remote-github-sign-in" data-device="${escape(start.deviceId)}">${icon('github')}<span>Sign in to GitHub on ${escape(start.device)}</span></button>` : '';
   const text = gh ? ghText(start.device, start.detail ?? '') : startStageText(start);
   const actions = failed ? `${github}<button type="button" class="remote-start-retry ds-btn" data-remote-start="retry">${icon('refresh')}<span>Retry</span></button><button type="button" class="remote-start-dismiss ds-status-row-icon" data-remote-start="dismiss" aria-label="Dismiss" title="Dismiss">${icon('close')}</button>` : '';
-  return `<div class="remote-start-strip ds-status-row" data-stage="${start.stage}"><span class="remote-start-status ds-status-row-main" role="${failed ? 'alert' : 'status'}"${step}>${lead}<span class="remote-start-text ds-status-row-text"${failed ? ` title="${escape(`${start.device} · ${text}`)}"` : ''}><span class="remote-start-device">${escape(start.device)}</span> · ${escape(text)}</span></span>${bar}${actions}</div>`;
+  return `<div class="remote-start-strip ds-status-row" data-stage="${start.stage}"${gh ? ' data-gh' : ''}><span class="remote-start-status ds-status-row-main" role="${failed ? 'alert' : 'status'}"${step}>${lead}<span class="remote-start-text ds-status-row-text"${failed ? ` title="${escape(gh ? text : `${start.device} · ${text}`)}"` : ''}>${gh ? '' : `<span class="remote-start-device">${escape(start.device)}</span> · `}${escape(text)}</span></span>${bar}${actions}</div>`;
 }
 
 /** Redraws the strip in place (never the composer), for the task whose prompt is shown. */

@@ -95,6 +95,8 @@ impl Host for AppHost {
 
     async fn after_sign_in(&self, provider: &'static str) {
         if provider == "github" {
+            // A status read started before the sign-in finished keeps nothing.
+            bump_github_status(None);
             setup_git().await;
         }
     }
@@ -213,8 +215,10 @@ pub(crate) fn parse_call(method: &str, p: &Value) -> Result<Call> {
         START => Call::Start(provider_param(p)?),
         CODE => {
             let provider = provider_param(p)?;
-            if provider != "claude" {
-                return Err(CODEX_NO_CODE.into());
+            match provider {
+                "claude" => {}
+                "github" => return Err(GITHUB_NO_CODE.into()),
+                _ => return Err(CODEX_NO_CODE.into()),
             }
             let code = valid_code(p.get("code").and_then(Value::as_str).unwrap_or_default())?.to_owned();
             Call::Code { provider, run: run_param(p)?, code }
@@ -251,10 +255,8 @@ pub(crate) async fn serve(host: &impl Host, method: &str, call: Call) -> Result<
             if host.github_env() {
                 return Err(GITHUB_ENV.into());
             }
-            // Until its task recorded how it ended: its CLI, its check or `setup-git` may still run.
-            if logins().get(provider).is_some_and(|login| login.control.is_some()) {
-                return Err(SIGNING_IN.into());
-            }
+            // Held for the whole sign-out: a GitHub sign-in can't start meanwhile.
+            let _hold = SignOutHold::take()?;
             host.sign_out(provider).await?;
             host.notice(format!("{} signed {} out on this computer.", safe_label(&host.label()), name_of(provider)));
             None

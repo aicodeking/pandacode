@@ -1818,31 +1818,32 @@ fn attach(state: &AppState, local: &str, session: &str) -> Result<()> {
 }
 
 pub(super) fn link(store: &Store, local: &str, session: &str) -> Result<()> {
-    store.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND remote_session IS NULL", params![local, session]).map(|_| ()).map_err(|e| e.to_string())
+    store.db.execute("UPDATE sessions SET remote_session=?2,remote_start_copy=0 WHERE id=?1 AND remote_session IS NULL", params![local, session]).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Puts back what a start that did not happen left, while the row still waits for its
-/// host task: a new row goes, a reused draft is a local draft again.
-fn abandon(state: &AppState, local: &str, created: bool) {
+/// host task: a new row goes, a reused draft is a local draft again. Returns the ids it deleted.
+fn abandon(state: &AppState, local: &str, created: bool) -> Vec<String> {
     let waiting = lock(state).ok().and_then(|store| store.db.query_row("SELECT remote_device IS NOT NULL AND remote_session IS NULL FROM sessions WHERE id=?1", [local], |r| r.get::<_, bool>(0)).ok()).unwrap_or(false);
     if !waiting {
-        return;
+        return Vec::new();
     }
     let changed = if created {
-        sweep::drop_unstarted(state, local).map(|()| true)
+        sweep::drop_unstarted(state, local).map(|deleted| (true, deleted))
     } else {
         lock(state).and_then(|store| store.db.execute(
             "UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL",
             [local],
-        ).map(|rows| rows != 0).map_err(|e| e.to_string()))
+        ).map(|rows| (rows != 0, Vec::new())).map_err(|e| e.to_string()))
     };
-    let changed = changed.unwrap_or_else(|error| {
+    let (changed, deleted) = changed.unwrap_or_else(|error| {
         eprintln!("PandaCode Connect: could not put back task {local} whose start failed: {error}");
-        false
+        (false, Vec::new())
     });
     if changed {
         crate::agents_dock::notify_activity();
     }
+    deleted
 }
 
 /// `{repo, branch, ahead, dirty, pushed}` for a checkout, from git's own output.
@@ -2100,7 +2101,12 @@ fn machine_thread(store: &Store, local: &str) -> bool {
 /// row is put back (`abandon`).
 fn not_started(app: &tauri::AppHandle, state: &AppState, local: &str, created: bool, error: &str) {
     if !lock(state).is_ok_and(|store| machine_thread(&store, local)) {
-        abandon(state, local, created);
+        let deleted = abandon(state, local, created);
+        if !deleted.is_empty() {
+            // As `task_deletion` announces a deletion, so the sidebar drops the row.
+            let _ = app.emit("sessions-deleted", serde_json::json!({ "sessionIds": deleted }));
+            let _ = app.emit("sessions-changed", ());
+        }
         return;
     }
     match lock(state).and_then(|store| record_not_started(&store, local, error)) {
@@ -2217,7 +2223,8 @@ fn mirror_row(store: &Store, request: &Launch) -> Result<(String, bool)> {
     if effort.is_some() {
         store.set_reasoning_effort(&id, effort.as_deref())?;
     }
-    store.db.execute("UPDATE sessions SET remote_device=?2,remote_session=NULL,remote_synced_id=0,draft=0 WHERE id=?1", params![id, device]).map_err(|e| e.to_string())?;
+    // `remote_start_copy` marks a fresh row for restart cleanup (`storage::remote_start_copy`).
+    store.db.execute("UPDATE sessions SET remote_device=?2,remote_session=NULL,remote_synced_id=0,draft=0,remote_start_copy=?3 WHERE id=?1", params![id, device, created]).map_err(|e| e.to_string())?;
     if let Some(title) = title {
         store.db.execute("UPDATE sessions SET title=?2,title_origin='manual' WHERE id=?1", params![id, title]).map_err(|e| e.to_string())?;
     }

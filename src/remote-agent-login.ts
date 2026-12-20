@@ -67,7 +67,10 @@ const inner = (message: string) => message.trim().replace(/\.$/, '');
 /** PandaOS's package name for each harness (`sudo panda-agents-install <name>`, docs/pandaos.md). */
 const PACKAGE: Record<Exclude<Provider, 'github'>, string> = { claude: 'claude-code', codex: 'codex' };
 const notInstalled = (agent: RemoteAgent, where: string) => agent.provider === 'github' ? `Not installed. Install the GitHub CLI (\`gh\`) on ${where}, then press Refresh.` : `Not installed. Install ${agent.name} on ${where} (on PandaOS: \`sudo panda-agents-install ${PACKAGE[agent.provider]}\`; on T3 boxes, add it to \`/etc/pandaos/agents.nix\` instead, see the PandaOS guide), then press Refresh.`;
-const loginText = (agent: RemoteAgent, where: string) => !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
+/** GitHub signed in by a `GH_TOKEN` / `GITHUB_TOKEN` set there: gh refuses `auth login` and `logout` while it's set. */
+const githubToken = (agent: RemoteAgent) => agent.provider === 'github' && agent.signedInVia === 'environment';
+const loginText = (agent: RemoteAgent, where: string) => githubToken(agent) ? `${agent.account ? `Signed in as ${agent.account}` : 'Signed in'} with a \`GH_TOKEN\` or \`GITHUB_TOKEN\` set on ${where}. Remove it there to sign in from here.`
+  : !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
 /** A GitHub row to bring into view and focus once it shows (a failed start's "Sign in to GitHub" action), by computer. */
 let wantedGithub: string | undefined, headingShown = false;
 const renders = new Set<() => void>();
@@ -207,7 +210,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   function confirmPanel(k: string, agent: RemoteAgent, where: string): string {
     const ek = escape(k), name = escape(agent.name);
     const [text, go, keep] = agent.signedInVia === 'environment'
-      ? [`${name} on ${where} is signed in with an API key or token from its environment, which its connection mode uses. Signing in saves a Claude login as well; while that key or token is set, it keeps taking precedence.`, 'Sign in anyway', 'Don’t sign in']
+      ? [`${name} on ${where} is signed in with an API key or token from its environment, which its connection mode uses. Signing in saves a ${name} login as well; while that key or token is set, it keeps taking precedence.`, 'Sign in anyway', 'Don’t sign in']
       : agent.signedIn === true ? [`This replaces the account ${name} is signed in with on ${where}.`, 'Replace and sign in', 'Keep the current account']
       : [`PandaCode can’t tell whether ${name} is signed in on ${where}. If it is, signing in replaces that account.`, 'Sign in anyway', 'Don’t sign in'];
     return `<div class="remote-code remote-agent-panel" role="group" aria-labelledby="${ek}:replace"><p id="${ek}:replace">${text}</p><div class="remote-code-row"><button type="button" class="primary-button" data-agent-confirm="${ek}" data-key="${ek}:confirm">${go}</button><button type="button" class="secondary-button" data-agent-keep="${ek}" data-key="${ek}:keep">${keep}</button></div></div>`;
@@ -221,9 +224,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     const k = key(deviceId, agent.provider), ek = escape(k), where = escape(nameOf(deviceId)), label = escape(agent.name);
     const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k) || confirmingOut.has(k);
     const start = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
-      : busy ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
+      : busy || githubToken(agent) ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
     // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it.
-    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign out on ${where} (${label})">Sign out</button>` : '';
+    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !githubToken(agent) && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign out on ${where} (${label})">Sign out</button>` : '';
     const button = signOut ? `<div class="remote-code-row">${start}${signOut}</div>` : start;
     const below = confirming.has(k) ? confirmPanel(k, agent, where) : confirmingOut.has(k) ? signOutPanel(k, where) : panel(deviceId, agent);
     return `<div class="setting-row" data-agent-row="${ek}"><div><strong>${label} on ${where}</strong><small data-coded="${escape(loginText(agent, nameOf(deviceId)))}"></small><span data-live-status="${ek}"></span></div>${button}</div>${below}`;
@@ -275,7 +278,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** What an agent's alert says: why its watched sign-in failed, or why Claude asks for the code again. */
   function alertText(k: string, agent: RemoteAgent, where: string): string {
     const run = agent.signIn;
-    if (hostErrors[k]) return `${agent.name} on ${where}: ${hostErrors[k]}`;
+    if (hostErrors[k]) return hostErrors[k].startsWith(`${agent.name} on `) ? hostErrors[k] : `${agent.name} on ${where}: ${hostErrors[k]}`;
     if (!run || !watched.has(k) || ownCancel(k, run)) return '';
     const why = run.state === 'failed' ? run.message ?? 'The sign-in didn’t finish.' : run.state === 'needs-code' && !checking.has(k) ? run.message ?? '' : '';
     return why && `${agent.name} on ${where}: ${why}`;
@@ -341,20 +344,22 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     }
     // A failed start's "Sign in to GitHub" action: once that computer's agents are known, its GitHub row (an older host
     // has none: the section heading, already shown, is as far as it goes).
-    // Until then the heading shows and takes focus, once.
+    // Until then the heading shows and takes focus, once; after that the row takes focus only while it is still in
+    // this section (someone who moved on keeps their place, and nothing jumps later).
     // A refusal there (no Full access, waiting for approval): that computer's Refresh, with its reason beside it.
+    const mayFocus = !headingShown || root.contains(document.activeElement);
     if (wantedGithub && views[wantedGithub]?.error) {
       const id = k$(wantedGithub), block = blocks.get(wantedGithub), retry = shown(`[data-key="${id}:retry"]`);
-      if (retry) { wantedGithub = undefined; block?.el.scrollIntoView({ block: 'center' }); retry.focus({ preventScroll: true }); }
+      if (retry) { wantedGithub = undefined; if (mayFocus) { block?.el.scrollIntoView({ block: 'center' }); retry.focus({ preventScroll: true }); } }
     } else if (wantedGithub && views[wantedGithub]?.agents) {
       const k = key(wantedGithub, 'github'), row = shown(`[data-agent-row="${k$(k)}"]`), heading = shown('[data-key="heading"]');
       wantedGithub = undefined;
       const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`].map(next => shown(`[data-key="${k$(next)}"]`)).find(Boolean) ?? heading;
-      (row ?? heading)?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true });
+      if (mayFocus) { (row ?? heading)?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true }); }
     } else if (wantedGithub && !headingShown) {
       const heading = shown('[data-key="heading"]');
       if (heading) { headingShown = true; heading.scrollIntoView({ block: 'start' }); heading.focus({ preventScroll: true }); }
-    }
+    } else if (wantedGithub && !mayFocus) wantedGithub = undefined;
     // Focus follows the flow only while it is in this section (or nowhere): Start or Cancel → its status, Codex's code →
     // Copy code, a code prompt → its field, the end (done, failed, cancelled) → Sign in. Never Cancel, so a second Enter
     // can't cancel.
@@ -462,7 +467,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       hostErrors[k] = message;
       if (action === 'code') { checking.delete(k); codes[k] = code ?? ''; }
       const run = agents?.find(agent => agent.provider === provider)?.signIn;
-      focusNext = action === 'code' && active(run) ? `${k}:code` : `${k}:start`;
+      focusNext = action === 'code' && active(run) ? `${k}:code` : action === 'signOut' ? `${k}:sign-out|${k}:start` : `${k}:start`;
+      // gh may have switched to another account it holds: the row shows that one, with Sign out again.
+      if (action === 'signOut') { render(); void call(deviceId, 'status'); return; }
     } else if (agents) {
       const warning = action === 'status' ? `Couldn’t reach ${where} (${inner(message)}). Trying again…` : ACTION_WARNING[action](where, inner(message));
       views[deviceId] = { agents, failures: (view?.failures ?? 0) + 1, warning };
