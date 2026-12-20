@@ -13820,6 +13820,46 @@ async fn local_sign_app() -> Result<()> {
         .map_err(|e| e.to_string())?
 }
 
+/// Start disk-only settings work beside the early store and window. Join
+/// before publishing AppState. Headless and other platforms load inline.
+#[cfg(target_os = "macos")]
+struct EarlySettings(Mutex<Option<std::thread::JoinHandle<Result<()>>>>);
+
+#[cfg(target_os = "macos")]
+fn start_workspace_settings(app: &tauri::App) {
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let handle = app.handle().clone();
+    if let Ok(worker) = std::thread::Builder::new().name("workspace-settings".into()).spawn(move || {
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        load_workspace_settings(handle, &dir)
+    }) {
+        app.manage(EarlySettings(Mutex::new(Some(worker))));
+    }
+}
+
+fn load_workspace_settings(app: tauri::AppHandle, dir: &std::path::Path) -> Result<()> {
+    boot_mark("common-start");
+    secret_store::setup(dir);
+    providers::setup_cli(dir)?;
+    boot_mark("setup-cli");
+    announce_provider_versions(app);
+    providers::sweep_cline_mcp_settings(dir);
+    connections::setup(dir)?;
+    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
+    if let Err(error) = pandaos::setup(dir) {
+        eprintln!("PandaOS targets are unavailable: {error}");
+    }
+    account_pool::setup(dir);
+    model_routing::setup(dir);
+    model_health::setup(dir);
+    computer::setup(dir);
+    // Optional integration storage must never prevent the workspace from opening.
+    if jev::setup(dir).is_err() {
+        eprintln!("Jev settings are unavailable; browser testing remains disabled.");
+    }
+    Ok(())
+}
+
 /// State and services shared by the desktop app and `pandacode serve` (docs/headless.md):
 /// storage, credentials, the cloud-run resume loop, Connect hosting, bots and archiving.
 /// Returns the app data dir. GUI-only startup (overlay, tray, appearance, VM idle watch)
@@ -13849,24 +13889,14 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     if let Ok(webview_data) = app.path().app_local_data_dir() {
         crash_guard::narrow_webview_data(&webview_data);
     }
-    boot_mark("common-start");
-    secret_store::setup(&dir);
-    providers::setup_cli(&dir)?;
-    boot_mark("setup-cli");
-    announce_provider_versions(app.handle().clone());
-    providers::sweep_cline_mcp_settings(&dir);
-    connections::setup(&dir)?;
-    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
-    if let Err(error) = pandaos::setup(&dir) {
-        eprintln!("PandaOS targets are unavailable: {error}");
-    }
-    account_pool::setup(&dir);
-    model_routing::setup(&dir);
-    model_health::setup(&dir);
-    computer::setup(&dir);
-    // Optional integration storage must never prevent the workspace from opening.
-    if jev::setup(&dir).is_err() {
-        eprintln!("Jev settings are unavailable; browser testing remains disabled.");
+    #[cfg(target_os = "macos")]
+    let settings = app.try_state::<EarlySettings>().and_then(|settings| settings.0.lock().ok()?.take());
+    #[cfg(not(target_os = "macos"))]
+    let settings: Option<std::thread::JoinHandle<Result<()>>> = None;
+    if let Some(settings) = settings {
+        settings.join().map_err(|_| "Could not load workspace settings.")??;
+    } else {
+        load_workspace_settings(app.handle().clone(), &dir)?;
     }
     // Retain the database filename and bundle identifier so upgrades reuse existing data.
     boot_mark("pre-store");
@@ -14007,6 +14037,10 @@ const APP_QUITTING_EVENT: &str = "app-quitting";
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if matches!(event, tauri::RunEvent::Ready) {
         boot_mark("ready-event");
+        #[cfg(target_os = "macos")]
+        if !headless::active() {
+            schedule_workspace(app, Attach::Configured);
+        }
     }
     // After a crash the relaunch comes to the front only if PandaCode was in front.
     // A closed window may never send its blur.
@@ -14014,6 +14048,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         match window_event {
             tauri::WindowEvent::Focused(focused) => crash_guard::window_focused(label, *focused),
             tauri::WindowEvent::Destroyed => {
+                if label == "main" {
+                    tray::workspace_unavailable();
+                }
                 crash_guard::window_focused(label, false);
                 memory_release::evict(app, label);
             }
@@ -14055,6 +14092,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         if state.shutdown.swap(1, Ordering::SeqCst) == 1 {
             return;
         }
+        stop_main_window(app);
         schedules::notify_changed();
         bots::schedule::notify();
         architect::watchdog::notify();
@@ -14109,6 +14147,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        stop_main_window(app);
         crash_guard::notify_exit();
         // The Dock's Quit and logout end here without ExitRequested; the page may not get it.
         let shutdown_stage = app.try_state::<AppState>().map(|state| state.shutdown.fetch_max(1, Ordering::SeqCst));
@@ -14232,9 +14271,18 @@ mod window_fit_tests {
 /// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
 pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     fit_main_window_to_work_area(app, window);
+    setup_workspace_appearance(window);
+    install_workspace_events(app, &window.as_ref().window());
+}
+
+fn setup_workspace_appearance(window: &tauri::WebviewWindow) {
     if let Err(error) = appearance::setup(window) {
         eprintln!("Native appearance setup failed: {error}");
     }
+}
+
+// The native window can be closed or hidden before its child exists.
+fn install_workspace_events(app: &tauri::AppHandle, window: &tauri::Window) {
     let handle = app.clone();
     window.on_window_event(move |event| {
         // A close that only hides the window (macOS, Windows with a menu bar item)
@@ -14431,6 +14479,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         agent_usage::agent_usage,
         agent_usage::agent_usage_asking_claude,
         tray::tray_seen,
+        tray::tray_listener_ready,
         usage_ledger::usage_ledger,
         capabilities::capabilities_inventory,
         capabilities::cache_alignment,
@@ -14886,23 +14935,34 @@ fn agent_stream_activity(app: &tauri::AppHandle) -> memory_release::Activity {
 /// How long after setup the menu bar item is built if the window never reports a frame.
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Builds the menu bar item once, on the main thread (AppKit requires it). Until then a closed
-/// main window quits instead of hiding (`tray::main_close_quits`), as before any item existed.
-fn start_tray(app: &tauri::AppHandle) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
+/// The first frame, the fallback and Keep Editing share one main-thread install.
+/// The dialog runs on AppKit's thread and must return with Cmd+W and the tray live.
+fn install_desktop_menus(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let install = move || {
+        handle.state::<StartupMain>().install_menus_once(
+            || {
+                #[cfg(target_os = "macos")]
+                app_menu::install(&handle);
+            },
+            || start_tray(&handle),
+        );
+    };
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_some() {
+        install();
         return;
     }
-    let handle = app.clone();
-    let built = app.run_on_main_thread(move || {
-        if let Err(error) = tray::setup(&handle) {
-            eprintln!("Menu bar item is unavailable: {error}");
-        } else {
-            defer_startup(&handle, "menu-bar-item", |app| tray::refresh(&app));
-        }
-    });
-    if let Err(error) = built {
+    if let Err(error) = app.run_on_main_thread(install) {
+        eprintln!("Could not install the desktop menus: {error}");
+    }
+}
+
+fn start_tray(app: &tauri::AppHandle) {
+    if let Err(error) = tray::setup(app) {
         eprintln!("Menu bar item is unavailable: {error}");
+    } else {
+        defer_startup(app, "menu-bar-item", |app| tray::refresh(&app));
     }
 }
 
@@ -14943,12 +15003,18 @@ pub fn run() {
     // A dead WKWebView content process leaves a blank window: reload it, within a limit.
     #[cfg(target_os = "macos")]
     {
-        builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate);
+        builder = builder.on_web_content_process_terminate(|webview| {
+            if webview.label() == "main" {
+                tray::workspace_unavailable();
+            }
+            crash_guard::on_web_content_process_terminate(webview);
+        });
         // Cmd+Q quits through `app.exit(0)`, so it passes ExitRequested like the menu bar Quit.
-        // The app menu is set at the window's first frame (app_menu::install), after launch.
+        // The app menu normally follows the window's first frame, after launch.
         builder = builder.enable_macos_default_menu(false).on_menu_event(app_menu::on_menu_event);
     }
     let app = builder
+        .manage(StartupMain::launching())
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // `pandacode --port N` while PandaCode runs: serve the running session there.
@@ -14985,7 +15051,13 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
-                boot_mark(match payload.event() { tauri::webview::PageLoadEvent::Started => "page-started", tauri::webview::PageLoadEvent::Finished => "page-finished" });
+                boot_mark(match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        tray::workspace_unavailable();
+                        "page-started"
+                    }
+                    tauri::webview::PageLoadEvent::Finished => "page-finished",
+                });
             }
         })
         .setup(|app| {
@@ -15045,22 +15117,24 @@ pub fn run() {
             // Before the first notification shows: the plugin reports clicks only for
             // notifications shown while its action handler exists.
             notifications::setup(app.handle());
-            // The app menu and the menu bar item follow the window's first frame (`boot_painted`), at the latest
-            // TRAY_FALLBACK after setup; listing tasks in it waits a little longer still.
+            // The menus normally follow the first frame (boot_painted). Keep Editing
+            // installs them immediately. Listing tasks always waits a little longer.
             let fallback = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(TRAY_FALLBACK).await;
-                #[cfg(target_os = "macos")]
-                app_menu::install(&fallback);
-                start_tray(&fallback);
+                install_desktop_menus(&fallback);
             });
             boot_mark("tray");
             // Gives WebKit's caches back from PandaCode's own web views once streams end.
             memory_release::start(app.handle(), agent_stream_activity);
-            if let Some(window) = app.get_webview_window("main") {
-                install_main_window(app.handle(), &window);
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    install_main_window(app.handle(), &window);
+                }
+                tray::main_window_ready(app.handle());
             }
-            boot_mark("setup-end");
+            boot_mark("setup_done");
             Ok(())
         })
         .invoke_handler(|invoke: tauri::ipc::Invoke<tauri::Wry>| {
@@ -15142,6 +15216,9 @@ pub fn run() {
     boot_mark("built");
     open_store_early(&app.config().identifier);
     #[cfg(target_os = "macos")]
-    open_main_window_early(&app);
+    {
+        start_workspace_settings(&app);
+        open_main_window_early(&app);
+    }
     app.run(on_run_event);
 }

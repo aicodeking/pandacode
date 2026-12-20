@@ -1351,6 +1351,7 @@ function installMachineChildren(): void {
 /** Menu bar popover data; `window.__trayCalls` records what it asked for. */
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
+  // `tray_listener_ready` (and any other tray_ command) is a no-op here: the preview queues no tray selections.
   if (command !== 'tray_snapshot') return undefined;
   const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();

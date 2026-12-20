@@ -131,10 +131,10 @@ jobs:
           node --test tests/panda-relay/drift.test.mjs
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
-      - name: PandaOS specs (${{ matrix.browser }})
+      - name: PandaOS and sky-idle specs (${{ matrix.browser }})
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/sky-idle/idle-animations.spec.ts tests/sky-idle/deferred-quiet.spec.ts --trace=off --retries=1
 
   relay:
     name: Connect relay typecheck and tests

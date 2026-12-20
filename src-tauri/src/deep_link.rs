@@ -63,12 +63,9 @@ fn resolve(app: &AppHandle, id: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn open(app: &AppHandle, id: &str) {
     let task = resolve(app, id);
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.unminimize();
-        let _ = main.set_focus();
-    }
-    // Unknown id: still come to the front, as a plain Dock click would.
+    // Like a Dock click, show even for an unknown id and retry attachment
+    // if Keep Editing left just the native window.
+    crate::tray::show(app);
     if let Some(task) = task {
         crate::deliver_deep_link_task(app, task);
     }

@@ -1,6 +1,30 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Only the early NSWindow can own the launch draft. Its editor precedes
+/// WebKit, and the detached snapshot may outlive the editor until commit.
+#[derive(Default)]
+pub(crate) struct LaunchDraft(AtomicUsize);
+
+#[cfg(target_os = "macos")]
+pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(AtomicUsize::new(0));
+
+impl LaunchDraft {
+    pub(crate) fn install(&self, key: usize) {
+        self.0.store(key, Ordering::Release);
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn release(&self, key: usize) {
+        // Appearance teardown runs for other windows too.
+        let _ = self.0.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -256,7 +280,7 @@ fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) ->
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{commit, destroy, install_and_show, keep_below, read};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -279,7 +303,7 @@ mod macos {
         cell::{Cell, OnceCell, RefCell},
         time::Duration,
     };
-    use tauri::{webview::PlatformWebview, AppHandle, Manager, WebviewWindow};
+    use tauri::{webview::PlatformWebview, AppHandle, Manager, Window};
 
     const WIDTH_SIZABLE: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions::ViewWidthSizable;
     const SAFETY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -340,7 +364,16 @@ mod macos {
                     }
                 }
                 // AppKit handles marked text, pointer and keyboard selection, and normal edits.
-                unsafe { msg_send![super(self), keyDown: event] }
+                let revision = self.ivars().get().revision;
+                let was_marked = self.hasMarkedText();
+                unsafe { let _: () = msg_send![super(self), keyDown: event]; }
+                if !was_marked && !self.hasMarkedText() && self.ivars().get().revision > revision
+                    && self.window().is_some_and(|window| window.isKeyWindow()
+                        && window.firstResponder().is_some_and(|responder|
+                            std::ptr::eq(Retained::as_ptr(&responder).cast::<Editor>(), self)))
+                {
+                    self.prepare_edit_presentation();
+                }
             }
 
             #[unsafe(method(didChangeText))]
@@ -415,6 +448,34 @@ mod macos {
                 container.setLineFragmentPadding(0.0);
             }
             editor
+        }
+
+        // As in the live composer, resolve glyph and caret geometry and commit
+        // this layer without waiting for the next potentially busy WebKit frame.
+        fn prepare_edit_presentation(&self) {
+            // SAFETY: Both objects belong to this main-thread NSTextView.
+            if let (Some(layout), Some(container)) = unsafe { (self.layoutManager(), self.textContainer()) } {
+                layout.ensureLayoutForTextContainer(&container);
+            }
+            self.updateInsertionPointStateAndRestartTimer(true);
+            if let Some(layer) = self.layer() {
+                // SAFETY: AppKit owns this CALayer. Both selectors take no arguments.
+                unsafe {
+                    let _: () = msg_send![&*layer, setNeedsDisplay];
+                    let _: () = msg_send![&*layer, displayIfNeeded];
+                }
+            } else {
+                self.setNeedsDisplay(true);
+                self.displayIfNeeded();
+            }
+            if let Some(transaction) = AnyClass::get(c"CATransaction") {
+                // SAFETY: +flush is a public, no-argument class method.
+                unsafe { let _: () = msg_send![transaction, flush]; }
+            }
+            if crate::boot_trace_on() {
+                static FIRST_DRAW: std::sync::Once = std::sync::Once::new();
+                FIRST_DRAW.call_once(|| crate::boot_mark("first_key_draw"));
+            }
         }
 
         fn handle_command(&self, event: &NSEvent) -> bool {
@@ -847,6 +908,7 @@ mod macos {
         } else {
             forget(key);
         }
+        LAUNCH_DRAFT.release(key);
     }
 
     fn without_animation<T>(work: impl FnOnce() -> T) -> T {
@@ -885,52 +947,120 @@ mod macos {
         }
     }
 
-    pub(crate) fn install_and_show(window: &WebviewWindow) -> tauri::Result<()> {
-        let handle = window.app_handle().clone();
-        let key = window.ns_window()? as usize;
-        window.with_webview(move |platform| {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            // SAFETY: Tauri provides these borrowed AppKit and WebKit objects only on this thread.
-            let Some(window) =
-                (unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) })
-            else {
-                return;
-            };
-            let Some(webview) = (unsafe { Retained::retain(platform.inner().cast::<WKWebView>()) })
-            else {
-                show(&window, mtm);
-                return;
-            };
-            // SAFETY: Wry attached WKWebView to this root before the with_webview callback.
-            if let Some(root) = unsafe { webview.superview() } {
-                let token = uuid::Uuid::new_v4().to_string();
-                let preferences = saved_preferences();
-                let overlay =
-                    Overlay::new(mtm, webview.frame(), webview.bounds().size, preferences);
-                root.addSubview(&overlay);
-                let active = Active {
-                    token: token.clone(),
-                    overlay,
-                    window: window.clone(),
-                    webview: webview.clone(),
-                };
-                window.setInitialFirstResponder(Some(active.overlay.editor()));
-                if window.makeFirstResponder(Some(active.overlay.editor())) {
-                    active.refresh(preferences);
-                    BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Active(active))));
-                    schedule_expiry(handle, key, token, SAFETY_TIMEOUT);
-                    show(&window, mtm);
-                    return;
-                }
-                active.remove(true);
-                finish_removal(key, active);
+    /// Tao queues set_size and set_position even on the main thread. Fit the
+    /// outer frame in AppKit points synchronously, before sizing the editor.
+    fn fit_before_show(window: &NSWindow, mtm: MainThreadMarker) {
+        let Some(screen) = window.screen().or_else(|| objc2_app_kit::NSScreen::mainScreen(mtm)) else { return };
+        let work = screen.visibleFrame();
+        let frame = window.frame();
+        let width = frame.size.width.min(work.size.width);
+        let height = frame.size.height.min(work.size.height);
+        if width != frame.size.width || height != frame.size.height {
+            let origin = NSPoint::new(
+                work.origin.x + ((work.size.width - width) / 2.0).floor(),
+                work.origin.y + ((work.size.height - height) / 2.0).floor(),
+            );
+            window.setFrame_display(NSRect::new(origin, NSSize::new(width, height)), false);
+        }
+    }
+
+    pub(crate) fn install_and_show(window: &Window) -> tauri::Result<()> {
+        let mtm = MainThreadMarker::new().ok_or(tauri::Error::InvalidWindowHandle)?;
+        let app = window.app_handle();
+        let native = window.ns_window()?;
+        let key = native as usize;
+        // A native-only window may be destroyed before appearance::setup
+        // installs the webview's teardown handler.
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                LAUNCH_DRAFT.release(key);
             }
+        });
+        // SAFETY: Tauri owns this NSWindow throughout this main-thread call.
+        let window = unsafe { native.cast::<NSWindow>().as_ref() }
+            .ok_or(tauri::Error::InvalidWindowHandle)?;
+        fit_before_show(window, mtm);
+        let root = window.contentView().ok_or(tauri::Error::InvalidWindowHandle)?;
+        let bounds = root.bounds();
+        let overlay = Overlay::new(mtm, bounds, bounds.size, saved_preferences());
+        root.addSubview(&overlay);
+        window.setInitialFirstResponder(Some(overlay.editor()));
+        if window.makeFirstResponder(Some(overlay.editor())) {
+            LAUNCH_DRAFT.install(key);
+            crate::boot_mark("boot_composer_ready");
+        } else {
+            window.setInitialFirstResponder(None);
+            overlay.tear_down();
+        }
+        // The content view alone owns the overlay until attachment. No retained
+        // window, timeout or editable copy of the draft can outlive a failed build.
+        inset_titlebar(window, app);
+        show(window, mtm);
+        window.displayIfNeeded();
+        Ok(())
+    }
+
+    // Tao reapplies the inset on later draws and fullscreen exits, but
+    // AppKit can reset it in finishLaunching before Tao's first draw.
+    fn inset_titlebar(window: &NSWindow, app: &AppHandle) {
+        use objc2_app_kit::NSWindowButton;
+        let Some(position) = app.config().app.windows.iter().find(|w| w.label == "main")
+            .and_then(|w| w.traffic_light_position.as_ref()) else { return };
+        let (Some(close), Some(minimize)) = (
+            window.standardWindowButton(NSWindowButton::CloseButton),
+            window.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ) else { return };
+        // SAFETY: AppKit owns the standard button hierarchy on the main thread.
+        let Some(bar) = (unsafe { close.superview().and_then(|parent| parent.superview()) }) else { return };
+        let mut frame = bar.frame();
+        frame.size.height = close.frame().size.height + position.y;
+        frame.origin.y = window.frame().size.height - frame.size.height;
+        bar.setFrame(frame);
+        let spacing = minimize.frame().origin.x - close.frame().origin.x;
+        let zoom = window.standardWindowButton(NSWindowButton::ZoomButton);
+        for (index, button) in [Some(close), Some(minimize), zoom].into_iter().flatten().enumerate() {
+            let mut origin = button.frame().origin;
+            origin.x = position.x + spacing * index as f64;
+            button.setFrameOrigin(origin);
+        }
+    }
+
+    /// Wry appends its child on top. Reorder only that new child, never the
+    /// first responder, so the original text system and marked range stay live.
+    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle) {
+        let key = platform.ns_window() as usize;
+        // SAFETY: Tauri supplies both live objects on the main thread.
+        let (Some(window), Some(webview)) = (unsafe {
+            (Retained::retain(platform.ns_window().cast::<NSWindow>()),
+             Retained::retain(platform.inner().cast::<WKWebView>()))
+        }) else { return };
+        let Some(root) = window.contentView() else { return };
+        inset_titlebar(&window, &handle);
+        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok());
+        let Some(overlay) = overlay else {
+            LAUNCH_DRAFT.release(key);
             window.setInitialFirstResponder(Some(&webview));
             window.makeFirstResponder(Some(&webview));
-            show(&window, mtm);
-        })
+            return;
+        };
+        without_animation(|| {
+            // SAFETY: Wry's view hierarchy is live on the AppKit main thread.
+            // Only reorder siblings, leaving Wry's parent and sizing intact.
+            if unsafe { webview.superview() }.is_some_and(|parent| std::ptr::eq(&*parent, &*root)) {
+                root.addSubview_positioned_relativeTo(
+                    &webview,
+                    NSWindowOrderingMode::Below,
+                    Some(&overlay),
+                );
+            }
+        });
+        let token = uuid::Uuid::new_v4().to_string();
+        let active = Active { token: token.clone(), overlay, window, webview };
+        if !active.overlay.editor().hasMarkedText() {
+            active.refresh(saved_preferences());
+        }
+        BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Active(active))));
+        schedule_expiry(handle, key, token, SAFETY_TIMEOUT);
     }
 
     fn show(window: &NSWindow, mtm: MainThreadMarker) {
@@ -947,7 +1077,9 @@ mod macos {
     /// Material changes may replace the webview's parent. Insert its new backing
     /// below the overlay sibling, so it cannot take the launch editor's clicks.
     pub(crate) fn keep_below(key: usize, root: &NSView, view: &NSView) {
-        if let Some(Boot::Active(active)) = get(key) {
+        if let Some(Boot::Active(active)) = get(key).filter(|boot| {
+            matches!(boot, Boot::Active(active) if active.overlay.isDescendantOf(root))
+        }) {
             root.addSubview_positioned_relativeTo(
                 view,
                 NSWindowOrderingMode::Below,
@@ -1040,8 +1172,12 @@ mod macos {
                 }
                 forget(key);
             }
-            None => {}
+            None => return Commit { committed: true, snapshot: None },
         }
+        // Expiry only parks a snapshot. Both the live and detached paths
+        // reach this point only after the page accepted the latest revision.
+        LAUNCH_DRAFT.release(key);
+        crate::boot_mark("handoff_done");
         Commit {
             committed: true,
             snapshot: None,

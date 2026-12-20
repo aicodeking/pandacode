@@ -2121,6 +2121,7 @@ fn web_blocked_command(command: &str) -> bool {
         "open_third_party_notices",
         "tray_snapshot",
         "tray_open",
+        "tray_listener_ready",
         "tray_refresh_usage",
         "tray_show_app",
         "tray_hide",
@@ -5565,7 +5566,7 @@ mod tests {
         assert!(web_allowed_command("loom_compile_segment"));
         assert!(web_allowed_command("loom_compile_highlights"));
         assert!(WEB_ASYNC_NO_SPAWN.contains(&"loom_compile_highlights"));
-        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide"] {
+        for name in ["notifications_show", "browser_inspect", "voice_start", "overlay_toggle", "reveal_path", "native_composer_sync", "native_composer_hide", "tray_listener_ready"] {
             assert!(commands.iter().any(|command| command == name) && web_blocked_command(name), "{name}");
         }
         for name in ["gh_status", "gh_install", "simulator_axe_install", "cloud_colab_install_cli", "cloud_colab_uv_install", "take_pending_deep_link"] {

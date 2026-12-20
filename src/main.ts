@@ -12514,12 +12514,17 @@ function listenAfterBoot(): void {
     if (document.hasFocus()) markTraySeen(event.sessionId);
   }).then(() => undefined));
   // The menu bar item is the desktop's: a connected browser tab never follows it to another task.
+  // Main holds a menu bar selection until this listener is on (`tray_listener_ready`), and the latest selection wins: one
+  // still waiting for the task list never opens over a later one.
+  let trayOpenGen = 0;
   if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', sessionId => run((async () => {
     if (typeof sessionId !== 'string') return;
+    const gen = ++trayOpenGen;
     if (!state.sessions.some(s => s.id === sessionId)) await reloadSessions();
+    if (gen !== trayOpenGen) return;
     if (state.view !== 'conversation') state.boardPanel = true;
     await selectSession(sessionId, true);
-  })())).then(() => undefined));
+  })())).then(() => call('tray_listener_ready').catch(() => undefined)));
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
   run((subscribe as (name: string, callback: typeof onColabRuntime) => Promise<() => void>)('colab-runtime', onColabRuntime).then(() => undefined));
   run(subscribe('simulator-changed', event => { if (!webMode && event?.show) openInspectorTab('simulator', false); void simulatorPanel?.refresh(); }).then(() => undefined));
