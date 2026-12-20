@@ -147,7 +147,11 @@ impl Protocol {
     }
 
     pub(super) fn steer(&mut self, id: String, text: String, reply: RpcReply) -> Step {
-        if matches!(self.config.provider.as_str(), "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe") {
+        if matches!(self.config.provider.as_str(), "kimi" | "opencode" | "antigravity" | "grok" | "deepseek" | "commandcode" | "cline" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe")
+            || crate::acp_registry::is_custom(&self.config.provider)
+        {
+            // Generic/custom ACP agents hold steers for the next turn; live
+            // `session/prompt` steering has not been proven safe for them.
             return self.acp_steer(id, text, reply);
         }
         let mut step = Step::default();
