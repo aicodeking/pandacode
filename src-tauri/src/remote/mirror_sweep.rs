@@ -4,11 +4,13 @@
 use super::lock;
 use crate::{AppState, Result};
 
-/// Deletes a mirror row that never got its host task. `start_turn` marked it running, which
-/// `task_deletion` refuses; that guard is for local work, which this row never had, so its turn is
-/// ended first. Every other deletion guard still applies. If one refuses (PandaCode closing, say),
-/// the row gets its status back, so it is not an idle task that looks finished, and the next
-/// restart's cleanup removes it.
+/// Deletes a mirror row that never got its host task, if `Store::unstarted_copy` allows it (the
+/// rule restart cleanup also uses). `start_turn` marked it running, which `task_deletion` refuses;
+/// that guard is for local work, which this row never had, so its turn is ended first. A row the
+/// rule keeps (the window adopted it, or it holds a queued follow-up) stays, idle, and shows its
+/// error. Every other deletion guard still applies. If one refuses (PandaCode closing, say), the
+/// row gets its status back, so it is not an idle task that looks finished, and the next restart's
+/// cleanup removes it.
 pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String>> {
     let ended = {
         let store = lock(state)?;
@@ -19,8 +21,8 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String
             .map_err(|e| e.to_string())?;
         (rows != 0).then_some(status)
     };
-    let error = match crate::task_deletion::delete_state(state, local) {
-        Ok(deleted) => return Ok(deleted.deleted_session_ids),
+    let error = match crate::task_deletion::delete_state_if(state, local, |store| store.unstarted_copy(local)) {
+        Ok(deleted) => return Ok(deleted.map(|deleted| deleted.deleted_session_ids).unwrap_or_default()),
         Err(error) => error,
     };
     if let Some(status) = ended {
@@ -32,6 +34,14 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String
         }
     }
     Err(error)
+}
+
+/// The window took a start's row as its task before the start settled (its reply was lost): from
+/// now on a failure keeps it, idle with its error, instead of deleting it.
+pub(super) fn adopt(state: &AppState, local: &str) {
+    if let Err(error) = lock(state).and_then(|store| store.adopt_start_copy(local)) {
+        eprintln!("PandaCode Connect: could not keep task {local} whose start reply was lost: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +162,55 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert!(store.session(&local).is_err(), "the restart removes it");
         assert!(store.session(&draft).unwrap().draft, "the draft it came from stays");
+        drop(store);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_lost_reply_then_a_failure_keeps_the_adopted_row_idle() {
+        let path = temp_db();
+        let local = {
+            let (state, project) = state_at(&path);
+            let local = {
+                let store = state.store.lock().unwrap();
+                let draft = worktree_draft(&store, &project);
+                copy_of(&store, &project, &draft)
+            };
+            // The reply was lost: `start` returned the row and the window selected it.
+            super::adopt(&state, &local);
+            // Later `resume_start` hears the start failed.
+            assert!(abandon(&state, &local, true).is_empty(), "nothing deleted");
+            let store = state.store.lock().unwrap();
+            let kept = store.session(&local).expect("the adopted row stays");
+            assert_eq!((kept.status.as_str(), kept.remote_device.map(|device| device.id).as_deref()), ("idle", Some("host")), "idle, not running, still showing its start");
+            local
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.session(&local).unwrap().status, "idle", "a restart keeps it too");
+        drop(store);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_copy_with_a_queued_follow_up_is_kept_at_failure_and_restart() {
+        let path = temp_db();
+        let local = {
+            let (state, project) = state_at(&path);
+            let local = {
+                let store = state.store.lock().unwrap();
+                let draft = worktree_draft(&store, &project);
+                let local = copy_of(&store, &project, &draft);
+                store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,created_at,updated_at) VALUES('q1',?1,0,'and then',1,1)", [&local]).unwrap();
+                local
+            };
+            assert!(abandon(&state, &local, true).is_empty(), "nothing deleted");
+            assert_eq!(state.store.lock().unwrap().session(&local).unwrap().status, "idle");
+            local
+        };
+        let store = Store::open(&path).unwrap();
+        assert!(store.session(&local).is_ok(), "a restart keeps it");
+        let queued: String = store.db.query_row("SELECT text FROM queued_messages WHERE session_id=?1", [&local], |r| r.get(0)).unwrap();
+        assert_eq!(queued, "and then", "and its queued follow-up");
         drop(store);
         remove_db(&path);
     }

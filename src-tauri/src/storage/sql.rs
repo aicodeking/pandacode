@@ -153,20 +153,32 @@ pub(super) use {restarting_session, restarting_sources, retained_session, unreta
 pub(super) const INTERRUPT_SESSIONS_SQL: &str = concat!("UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE ", restarting_session!());
 /// Archived or explicitly stopped tasks do not contribute to the crash notice.
 pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) FROM sessions WHERE ", restarting_session!(), " AND stop_requested=0 AND archived=0");
-/// Restart cleanup of remote starts that never got their host task, before
-/// [`RESET_REMOTE_STARTS_SQL`] turns every other one back into a draft. Deleted: only a row
-/// `remote::mirror::mirror_row` made fresh for a start and marked `remote_start_copy=1` (cleared
-/// when it is linked to its host task). Its prompt was never this row's: the window keeps and
+/// A remote start's leftover row that may be deleted, the one rule for both deleters: restart
+/// cleanup ([`DELETE_UNSTARTED_COPIES_SQL`]) and a failed start's (`remote::mirror_sweep`, through
+/// [`UNSTARTED_COPY_SQL`]). Only a row `remote::mirror::mirror_row` made fresh for a start and
+/// marked `remote_start_copy=1`, cleared when it is linked to its host task or the window adopted
+/// it (a start whose reply was lost). Its prompt was never this row's: the window keeps and
 /// restores the typed text under the draft's id. The row must also hold nothing of its own: no
-/// messages, no description, no title the user or a parent gave it, not a machine thread, no team
-/// or architect links. A reused draft is never marked, so it may hold the only copy of a prompt and
-/// keeps the reset. Rows from builds before the marker are unmarked and keep the reset to a draft too.
-pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessions WHERE remote_start_copy=1 AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
+/// messages, no queued follow-up, no description, no title the user or a parent gave it, not a
+/// machine thread, no team or architect links. A reused draft is never marked, so it may hold the
+/// only copy of a prompt and keeps the reset. Rows from builds before the marker are unmarked and
+/// keep the reset to a draft too.
+macro_rules! unstarted_copy {
+    () => {
+        concat!("remote_start_copy=1 AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
     AND id NOT IN (SELECT session_id FROM machine_threads)
     AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id)
+    AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)
     AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=sessions.id OR parent_session_id=sessions.id)
     AND NOT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=sessions.id)
-    AND COALESCE(task_description,'')='' AND title_origin IS NOT 'manual'");
+    AND COALESCE(task_description,'')='' AND title_origin IS NOT 'manual'")
+    };
+}
+/// Restart cleanup of remote starts that never got their host task ([`unstarted_copy`]), before
+/// [`RESET_REMOTE_STARTS_SQL`] turns every other one back into a draft.
+pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessions WHERE ", unstarted_copy!());
+/// Whether the row `?1` is one [`unstarted_copy`] lets a failed start delete.
+pub(super) const UNSTARTED_COPY_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", unstarted_copy!(), ")");
 /// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
 pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
 /// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads

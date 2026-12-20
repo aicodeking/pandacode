@@ -150,16 +150,19 @@ pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>
         std::sync::LazyLock::new(|| regex::Regex::new(r"(Logged in to|Failed to log in to) github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})?").unwrap());
     static LOGIN: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})(?:\s|$)").unwrap());
-    // One block per account: its header line and the lines up to the next header.
+    // One block per account: its header line and the lines up to the next header, or to the next
+    // unindented line (another host's section, `mycorp.ghe.com` say, whose lines are not github.com's).
     let mut blocks: Vec<String> = Vec::new();
+    let mut open = false;
     for line in text.lines() {
-        match blocks.last_mut() {
-            Some(block) if !HEADER.is_match(line) => {
-                block.push('\n');
-                block.push_str(line);
-            }
-            _ if HEADER.is_match(line) => blocks.push(line.to_owned()),
-            _ => {}
+        if HEADER.is_match(line) {
+            blocks.push(line.to_owned());
+            open = true;
+        } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            open = false;
+        } else if let Some(block) = blocks.last_mut().filter(|_| open) {
+            block.push('\n');
+            block.push_str(line);
         }
     }
     let active = blocks.iter().find(|block| block.contains("Active account: true")).or_else(|| blocks.first());

@@ -33,6 +33,9 @@ fn gh_auth_status_gives_only_signed_in_and_the_active_login() {
     // The active account is the one counted, wherever it is listed.
     let second = "github.com\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n";
     assert_eq!(crate::github::auth_status(true, second), (Some(true), Some("octocat".into())));
+    // Another host's section after github.com's is not part of its block.
+    let hosts = "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n\nmycorp.ghe.com\n  X Failed to log in to mycorp.ghe.com account dev (keyring)\n  - Active account: true\n  - The token in keyring is invalid.\n";
+    assert_eq!(crate::github::auth_status(false, hosts), (Some(true), Some("octocat".into())));
     // Older gh's invalid token.
     assert_eq!(crate::github::auth_status(false, "github.com\n  X github.com: authentication failed\n  - The github.com token in /home/a/.config/gh/hosts.yml is no longer valid.\n"), (Some(false), None));
 }
@@ -69,6 +72,9 @@ mod relay {
         env: bool,
         /// Every harness installed, and `gh auth status` takes 25 s.
         slow: bool,
+        /// gh's logout runs, then gh switches to another account (the sign-out errors).
+        switched: bool,
+        notices: Arc<Mutex<Vec<String>>>,
     }
 
     impl GhHost {
@@ -122,13 +128,16 @@ mod relay {
         fn sign_out(&self, _: &'static str) -> impl Future<Output = Result<()>> + Send {
             self.calls.lock().unwrap().push("logout");
             let _ = std::fs::remove_file(&self.saved);
-            async { Ok(()) }
+            let switched = self.switched;
+            async move { if switched { Err(still_signed_in(Some("other"))) } else { Ok(()) } }
         }
         fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static {
             let lost = self.lost.clone();
             move || lost.load(std::sync::atomic::Ordering::SeqCst).then_some(ACCESS_CHANGED)
         }
-        fn notice(&self, _: String) {}
+        fn notice(&self, text: String) {
+            self.notices.lock().unwrap().push(text);
+        }
     }
 
     const ME: &str = "3f2a9c1e-7b4d-4e8a-9c21-5d6f7a8b9c0d";
@@ -316,20 +325,38 @@ exit 1
     async fn sign_out_names_the_account_only_for_gh_240_and_later() {
         let _one = ONE_AT_A_TIME.lock().await;
         let gh = FakeGh::new("modern", "ok");
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat"]);
         assert_eq!(cached_github_status().await, (Some(false), None), "the post-logout status is kept for the reply");
         drop(gh);
         let gh = FakeGh::new("old", "ok");
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(gh.logouts(), ["auth logout --hostname github.com"], "an older gh gets no --user");
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_that_fails_after_the_logout_ran_is_still_recorded_once() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let host = GhHost { switched: true, ..GhHost::new(Scope::Full) };
+        let error = serve(&host, "agents.signIn.signOut", handlers::Call::SignOut("github")).await.unwrap_err();
+        assert_eq!(error, still_signed_in(Some("other")));
+        assert_eq!(*host.calls.lock().unwrap(), ["logout"]);
+        assert_eq!(*host.notices.lock().unwrap(), [format!("Laptop tried to sign GitHub out on this computer: {error}")]);
+    }
+
+    #[tokio::test]
+    async fn sign_out_checks_access_again_right_before_the_logout() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let gh = FakeGh::new("modern", "ok");
+        assert_eq!(github_sign_out(|| Err(ACCESS_CHANGED.into())).await, Err(ACCESS_CHANGED.into()));
+        assert!(gh.logouts().is_empty(), "no logout once access changed");
     }
 
     #[tokio::test]
     async fn sign_out_retries_without_user_when_gh_refuses_the_flag() {
         let _one = ONE_AT_A_TIME.lock().await;
         let gh = FakeGh::new("modern", "noflag");
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat", "auth logout --hostname github.com"]);
     }
 
@@ -337,7 +364,7 @@ exit 1
     async fn sign_out_says_when_gh_switched_to_another_account() {
         let _one = ONE_AT_A_TIME.lock().await;
         let _gh = FakeGh::new("two", "ok");
-        let error = github_sign_out().await.unwrap_err();
+        let error = github_sign_out(|| Ok(())).await.unwrap_err();
         assert_eq!(error, "GitHub on that computer is now signed in as other. Press Sign out again to remove it too.");
         assert!(known_error(&error));
         assert!(!known_error("GitHub on that computer is now signed in as <b>x</b>. Press Sign out again to remove it too."));
@@ -348,7 +375,7 @@ exit 1
     async fn sign_out_treats_not_logged_in_as_done() {
         let _one = ONE_AT_A_TIME.lock().await;
         let gh = FakeGh::new("modern", "notloggedin");
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(gh.logouts().len(), 1);
     }
 
@@ -358,7 +385,7 @@ exit 1
         let gh = FakeGh::new("modern", "ok");
         bump_github_status(Some((Some(false), None)));
         assert_eq!(cached_github_status().await, (Some(false), None), "stale: kept as signed out");
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(gh.logouts(), ["auth logout --hostname github.com --user octocat"], "logout still ran");
     }
 
@@ -369,7 +396,7 @@ exit 1
         std::fs::write(gh.0.join("slow"), "").unwrap();
         let slow = tokio::spawn(github_status());
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(github_sign_out().await, Ok(()));
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
         assert_eq!(slow.await.unwrap(), (Some(true), Some("octocat".into())), "it read the old state");
         assert_eq!(cached_github_status().await, (Some(false), None), "but did not keep it");
     }

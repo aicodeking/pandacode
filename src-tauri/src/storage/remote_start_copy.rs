@@ -30,3 +30,17 @@ pub(super) fn ensure_column(db: &mut Connection) -> Result<()> {
     }
     upgrade.commit().map_err(|e| e.to_string())
 }
+
+impl super::Store {
+    /// Whether a failed start may delete the row `id`: the one rule restart cleanup also uses
+    /// (`sql::UNSTARTED_COPY_SQL`).
+    pub(crate) fn unstarted_copy(&self, id: &str) -> Result<bool> {
+        self.db.query_row(super::sql::UNSTARTED_COPY_SQL, [id], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
+    /// The window took the row `id` as its task (a start whose reply was lost): it is no longer a
+    /// copy that may be deleted, whatever the start's outcome.
+    pub(crate) fn adopt_start_copy(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_start_copy=0 WHERE id=?1", [id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+}

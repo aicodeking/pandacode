@@ -73,10 +73,12 @@ const loginText = (agent: RemoteAgent, where: string) => githubToken(agent) ? `$
   : !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
 /** A GitHub row to bring into view and focus once it shows (a failed start's "Sign in to GitHub" action), by computer. */
 let wantedGithub: string | undefined, headingShown = false;
+/** Computers whose GitHub sign-in was reached from a failed start: a sign-in there that ends done says to press Retry. */
+const fromStrip = new Set<string>();
 const renders = new Set<() => void>();
 /** Focuses `deviceId`'s GitHub row (its Sign in button) in Agent sign-in as soon as it shows. */
 export function revealGithubSignIn(deviceId: string): void {
-  wantedGithub = deviceId; headingShown = false;
+  wantedGithub = deviceId; headingShown = false; fromStrip.add(deviceId);
   for (const render of renders) render();
 }
 const active = (run: SignIn | null | undefined) => !!run && ACTIVE.includes(run.state);
@@ -126,6 +128,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   const pending = new Map<string, 'start' | 'cancel' | 'signOut'>(), confirming = new Set<string>(), confirmingOut = new Set<string>();
   /** What the host answered a start or code with (or a note of this window's), shown until the user acts on that agent again. */
   const hostErrors: Record<string, string> = {};
+  /** GitHub sign-ins reached from a failed start that ended done (their status says to press Retry); computers
+   * reached that way that list no GitHub row (an older host: a note says what to do instead). */
+  const retryHint = new Set<string>(), noGithub = new Set<string>();
   /** When each code now being checked was sent. */
   const checkingSince: Record<string, number> = {};
   /** Per computer: the last call sent, and the latest start, code or cancel whose reply was applied; a status
@@ -185,6 +190,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     if (pending.get(k) === 'start') return `Starting the sign-in on ${where}…`;
     if (pending.get(k) === 'cancel') return 'Cancelling…';
     if (pending.get(k) === 'signOut') return 'Signing out…';
+    if (retryHint.has(k)) return 'Signed in. Go back to the task and press Retry.';
     if (watched.has(k) && ownCancel(k, run)) return CANCELLED;
     if (!run || !watched.has(k) || !active(run)) return '';
     if (run.state === 'starting') return `Starting the sign-in on ${where}…`;
@@ -241,6 +247,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       return `<div class="setting-row"><div></div><button type="button" class="secondary-button" data-agent-retry="${id}" data-key="${id}:retry" aria-label="${aria}" aria-describedby="agent-error-${id}">${label}</button></div>`;
     }
     if (!view?.agents) return `<div class="setting-row" data-key="${id}:loading" tabindex="-1" aria-label="${name}: checking its agents"><div><small>Checking its agents…</small></div></div>`;
+    if (noGithub.has(device.id) && !view.agents.some(agent => agent.provider === 'github')) return `<p class="remote-note" data-key="${id}:no-github" tabindex="-1">${name} runs an older PandaCode without GitHub sign-in here. Update PandaCode on ${name}, or run <code>gh auth login</code> there as the user PandaCode runs as.</p>`;
     return '';
   }
   function blockFor(deviceId: string): Block {
@@ -278,7 +285,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** What an agent's alert says: why its watched sign-in failed, or why Claude asks for the code again. */
   function alertText(k: string, agent: RemoteAgent, where: string): string {
     const run = agent.signIn;
-    if (hostErrors[k]) return hostErrors[k].startsWith(`${agent.name} on `) ? hostErrors[k] : `${agent.name} on ${where}: ${hostErrors[k]}`;
+    // The host's own GitHub texts say "that computer" and may name GitHub already.
+    const text = agent.provider === 'github' ? hostErrors[k]?.replaceAll('that computer', where) : hostErrors[k];
+    if (text) return text.startsWith(`${agent.name} on `) || (agent.provider === 'github' && text.includes('GitHub')) ? text : `${agent.name} on ${where}: ${text}`;
     if (!run || !watched.has(k) || ownCancel(k, run)) return '';
     const why = run.state === 'failed' ? run.message ?? 'The sign-in didn’t finish.' : run.state === 'needs-code' && !checking.has(k) ? run.message ?? '' : '';
     return why && `${agent.name} on ${where}: ${why}`;
@@ -352,7 +361,10 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       const id = k$(wantedGithub), block = blocks.get(wantedGithub), retry = shown(`[data-key="${id}:retry"]`);
       if (retry) { wantedGithub = undefined; if (mayFocus) { block?.el.scrollIntoView({ block: 'center' }); retry.focus({ preventScroll: true }); } }
     } else if (wantedGithub && views[wantedGithub]?.agents) {
-      const k = key(wantedGithub, 'github'), row = shown(`[data-agent-row="${k$(k)}"]`), heading = shown('[data-key="heading"]');
+      const k = key(wantedGithub, 'github'), row = shown(`[data-agent-row="${k$(k)}"]`);
+      // An older host lists no GitHub row: a note in its block says what to do there instead.
+      if (!row) { noGithub.add(wantedGithub); const device = devices.find(item => item.id === wantedGithub); if (device) put(blocks.get(wantedGithub)!.top, deviceTop(device)); }
+      const heading = shown(`[data-key="${k$(wantedGithub)}:no-github"]`) ?? shown('[data-key="heading"]');
       wantedGithub = undefined;
       const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`].map(next => shown(`[data-key="${k$(next)}"]`)).find(Boolean) ?? heading;
       if (mayFocus) { (row ?? heading)?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true }); }
@@ -425,6 +437,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       const ownRun = started.has(k) && run?.run === startedRun[k];
       const deviceCode = DEVICE_CODE.includes(agent.provider);
       if (run?.url && ownRun && active(run) && (!deviceCode || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, deviceCode ? run.userCode : undefined]); }
+      if (run?.state === 'done' && watched.has(k) && agent.provider === 'github' && fromStrip.delete(deviceId)) retryHint.add(k);
       if (run?.state === 'done' && watched.has(k)) { watched.delete(k); started.delete(k); delete codes[k]; host.notify(`${agent.name} is signed in on ${nameOf(deviceId)}`); }
     }
     views[deviceId] = { agents: reply.agents, failures: 0 };
@@ -501,7 +514,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   const acted = (k: string) => { delete hostErrors[k]; confirming.delete(k); confirmingOut.delete(k); };
   function begin(k: string): void {
     const [deviceId, provider] = split(k);
-    acted(k); watched.add(k); checking.delete(k); cancelledHere.delete(k); copied.delete(k); openFailed.delete(k); pending.set(k, 'start');
+    acted(k); retryHint.delete(k); watched.add(k); checking.delete(k); cancelledHere.delete(k); copied.delete(k); openFailed.delete(k); pending.set(k, 'start');
     // A new run may show the same link again: it opens once more.
     for (const seen of [...opened]) if (seen.startsWith(`${k} `)) opened.delete(seen);
     focusNext = `${k}:status`; render();

@@ -1447,8 +1447,12 @@ doesn't know which user it runs as). An older host sends gh's own error; the str
 placeholder command is never shown. For these failures the strip above the composer names the
 computer once, wraps to show the whole message (other failures stay on one line) and offers **Sign in to GitHub on <computer>**, which opens this section and
 focuses that computer's GitHub row (or, when that computer refuses this device, for example while
-it waits for approval, its **Refresh**). On a host too old for GitHub sign-in from here, the
-command in the message is the way.
+it waits for approval, its **Refresh**). On a host too old for GitHub sign-in from here (its agents list has no GitHub row), the
+action focuses a note in that computer's block instead: `<computer> runs an older PandaCode without
+GitHub sign-in here. Update PandaCode on <computer>, or run gh auth login there as the user
+PandaCode runs as.` A GitHub sign-in reached from the strip that ends done says `Signed in. Go back
+to the task and press Retry.` The host's GitHub texts that say "that computer" show its name, and
+ones that already name GitHub get no second `GitHub on <computer>:` prefix.
 
 Signs the host's own Claude Code, Codex and GitHub CLI in from another computer (its Settings → Connections →
 Remote access → **Agent sign-in**), so a server never needs SSH or a terminal for it. The host runs

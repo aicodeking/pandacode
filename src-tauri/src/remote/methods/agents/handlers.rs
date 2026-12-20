@@ -102,7 +102,8 @@ impl Host for AppHost {
     }
 
     async fn sign_out(&self, provider: &'static str) -> Result<()> {
-        if provider == "github" { github_sign_out().await } else { Err(ONLY_GITHUB_SIGN_OUT.into()) }
+        // Access is checked again right before gh's logout, after the status read it awaits.
+        if provider == "github" { github_sign_out(|| self.admit(SIGN_OUT)).await } else { Err(ONLY_GITHUB_SIGN_OUT.into()) }
     }
 
     fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static {
@@ -257,8 +258,14 @@ pub(crate) async fn serve(host: &impl Host, method: &str, call: Call) -> Result<
             }
             // Held for the whole sign-out: a GitHub sign-in can't start meanwhile.
             let _hold = SignOutHold::take()?;
-            host.sign_out(provider).await?;
-            host.notice(format!("{} signed {} out on this computer.", safe_label(&host.label()), name_of(provider)));
+            // Recorded whatever came of it: gh's logout may have run even when this fails.
+            let signed_out = host.sign_out(provider).await;
+            let (label, name) = (safe_label(&host.label()), name_of(provider));
+            host.notice(match &signed_out {
+                Ok(()) => format!("{label} signed {name} out on this computer."),
+                Err(error) => format!("{label} tried to sign {name} out on this computer: {error}"),
+            });
+            signed_out?;
             None
         }
     };

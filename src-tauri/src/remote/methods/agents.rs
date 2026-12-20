@@ -362,7 +362,8 @@ async fn setup_git() {
 /// (its status shows `Active account:`) is told the account (`--user`); an older gh refusing the
 /// flag is asked again without it. Already signed out is done. If gh then switched to another
 /// account, says so. The status after the logout is kept for the reply. Its output stays here.
-async fn github_sign_out() -> Result<()> {
+/// `admit` checks the caller's access again right before the logout.
+async fn github_sign_out(admit: impl Fn() -> Result<()>) -> Result<()> {
     let deadline = tokio::time::Instant::now() + SIGN_OUT_BUDGET;
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let before = read_github_status(left()).await;
@@ -370,6 +371,7 @@ async fn github_sign_out() -> Result<()> {
         bump_github_status(before.map(|(state, _)| state));
         return Ok(());
     }
+    admit()?;
     let mut args = vec!["auth", "logout", "--hostname", GITHUB_HOST];
     if let Some(((_, Some(account)), true)) = &before {
         args.extend(["--user", account.as_str()]);

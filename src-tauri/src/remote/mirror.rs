@@ -2062,6 +2062,8 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
         // `resume_start` asks the host by `startId` how it went once it is back; meanwhile the
         // row says what it waits for. The subscribe round is what gets that going.
         AfterStart::Lost(kept) => {
+            // `start` returns Ok: the window selects this row and drops its draft's text.
+            sweep::adopt(&state, &local);
             if let Some(start_id) = kept {
                 waiting_for(&app, &device_id, &start_id, Some(&repo));
             }

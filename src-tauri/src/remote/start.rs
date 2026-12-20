@@ -392,20 +392,24 @@ fn service_user() -> Option<String> {
 }
 
 /// gh's "not signed in" error (it ends with `gh auth login`) as what to do about it on
-/// `host`: Agent sign-in first, the command as the fallback. gh signs in per OS user, and a host
-/// often runs as a service user of its own; `user` is that user when known (no command without
-/// it). None for any other error, or one already explained.
+/// `host`: Agent sign-in first, a command as the fallback. gh signs in per OS user, and a host
+/// often runs as a service user of its own; `user` is that user when known (else the command names
+/// no user). The host's name and the user are cut so the text fits a progress frame's 300
+/// characters whole, command included. None for any other error, or one already explained.
 pub(crate) fn gh_sign_in(error: &str, host: &str, user: Option<&str>) -> Option<String> {
     if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) {
         return None;
     }
-    let user = user.map(str::trim).filter(|user| !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    let host: String = host.chars().take(GH_HOST_CHARS).collect();
+    let user = user.map(str::trim).filter(|user| !user.is_empty() && user.len() <= 32 && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
     Some(match user {
         Some(user) => format!("{GH_SIGN_IN} {host} for the user PandaCode runs as ({user}). Sign in from {GH_SETTINGS}, or run: sudo -u {user} -i gh auth login"),
-        None => format!("{GH_SIGN_IN} {host} for the user PandaCode runs as. Sign in from {GH_SETTINGS}."),
+        None => format!("{GH_SIGN_IN} {host} for the user PandaCode runs as. Sign in from {GH_SETTINGS}, or run `gh auth login` on {host} as that user."),
     })
 }
 
+/// How much of a host's name [`gh_sign_in`] shows.
+const GH_HOST_CHARS: usize = 60;
 const GH_SIGN_IN: &str = "GitHub isn't signed in on";
 const GH_SETTINGS: &str = "Settings → Connections → Remote access → Agent sign-in";
 
@@ -939,7 +943,14 @@ mod tests {
     fn a_signed_out_gh_says_who_to_sign_in_as() {
         let gh = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.";
         assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as (agent). Sign in from Settings → Connections → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login"));
-        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as. Sign in from Settings → Connections → Remote access → Agent sign-in."));
+        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as. Sign in from Settings → Connections → Remote access → Agent sign-in, or run `gh auth login` on AX42 as that user."));
+        // The longest host name and user still fit a progress frame whole, command included.
+        let long = "h".repeat(500);
+        for user in [None, Some("u".repeat(32))] {
+            let text = gh_sign_in(gh, &long, user.as_deref()).unwrap();
+            assert!(text.chars().count() <= 300 && text.contains("gh auth login"), "{} chars: {text}", text.chars().count());
+        }
+        assert_eq!(gh_sign_in(gh, "AX42", Some(&"u".repeat(33))), gh_sign_in(gh, "AX42", None), "a user too long to fit is not shown");
         assert_eq!(gh_sign_in(gh, "AX42", Some("a; rm -rf /")), gh_sign_in(gh, "AX42", None), "an odd user name is not shown as a command");
         let explained = gh_sign_in(gh, "AX42", Some("agent")).unwrap();
         assert_eq!(gh_sign_in(&explained, "another computer", None), None, "the viewer keeps the host's explanation");
@@ -1072,6 +1083,10 @@ mod tests {
         assert_eq!((failed["percent"].is_null(), failed["repo"].is_null(), failed["detail"].as_str().map(str::len)), (true, true, Some(300)));
         let note = progress_payload("dev-studio", &json!({"stage": "starting", "detail": "Started in a worktree: Studio has uncommitted changes in orbit."})).unwrap();
         assert_eq!(note["detail"], "Started in a worktree: Studio has uncommitted changes in orbit.");
+        // An older host's gh error, explained here: a long host name never cuts the command off.
+        crate::remote::names().lock().unwrap().insert("dev-long-name".into(), "n".repeat(400));
+        let gh = progress_payload("dev-long-name", &json!({"stage": "error", "detail": "To get started with GitHub CLI, please run:  gh auth login"})).unwrap();
+        assert!(gh["detail"].as_str().unwrap().ends_with(&format!("or run `gh auth login` on {} as that user.", "n".repeat(GH_HOST_CHARS))), "{}", gh["detail"]);
         assert!(progress_payload("dev-studio", &json!({"stage": "hacking"})).is_none());
         assert!(progress_payload("dev-studio", &json!({})).is_none());
     }
