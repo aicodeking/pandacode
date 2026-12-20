@@ -1,6 +1,6 @@
-/* Settings → Connections → Remote access → Agent sign-in: signs Claude Code and Codex in on another
- * of your computers from here, so a server never needs a terminal for it (src-tauri/src/remote/agent_login.rs,
- * methods/agents.rs). That computer runs the sign-in; this window shows Codex's one-time code, opens the
+/* Settings → Connections → Remote access → Agent sign-in: signs Claude Code, Codex and the GitHub CLI in on
+ * another of your computers from here, so a server never needs a terminal for it (src-tauri/src/remote/agent_login.rs,
+ * methods/agents.rs). That computer runs the sign-in; this window shows Codex's and GitHub's one-time code, opens the
  * sign-in page in this computer's browser (the visible link works where a pop-up is blocked) and passes
  * back the code Claude's page shows. */
 import { copyToClipboard } from './clipboard.ts';
@@ -9,13 +9,14 @@ import { errorText } from './error-text';
 import { infoMark } from './tooltip';
 import type { RemoteDevice, RemoteHost } from './remote-types';
 
-type Provider = 'claude' | 'codex';
+type Provider = 'claude' | 'codex' | 'github';
 type State = 'starting' | 'waiting' | 'needs-code' | 'done' | 'failed';
 /** `codeRejections`: Claude codes the CLI refused in this run; a rise re-arms the code field. `run`: which start it is.
  * `settled: false`: stopped but not yet ended there (a Cancel that crossed it finishing may still end done). */
 interface SignIn { state: State; url?: string; userCode?: string; message?: string; codeRejections?: number; run?: number; settled?: boolean }
-/** `signedInVia: 'environment'`: signed in through an API key or token in its environment there, in a connection mode that uses it. */
-export interface RemoteAgent { provider: Provider; name: string; installed: boolean; signedIn: boolean | null; signedInVia?: 'environment'; signIn: SignIn | null }
+/** `signedInVia: 'environment'`: signed in through an API key or token in its environment there, in a connection mode that uses it.
+ * `account`: GitHub's login there, while signed in. */
+export interface RemoteAgent { provider: Provider; name: string; installed: boolean; signedIn: boolean | null; signedInVia?: 'environment'; account?: string; signIn: SignIn | null }
 /** `startedNow`: only on the start call that started the CLI there (its link may open by itself); `startedRun`: that run's id. */
 interface Reply { agents: RemoteAgent[]; startedNow?: boolean; startedRun?: number }
 /** `agents`: the last good reply, kept through a failed poll (`warning`). `error`: no reply to show; `stuck` when Retry can't help. */
@@ -26,11 +27,13 @@ interface Notes { warning: HTMLElement; error: HTMLElement }
 /** A computer's block, kept while it is listed: its top row (offline, error or loading), its warning and error, then one
  * item per agent (`rows`, by agent key): the agent's row and, right under it, the agent's alert. */
 interface Block { el: HTMLElement; top: HTMLElement; rows: Map<string, HTMLElement> }
-type Action = 'status' | 'start' | 'code' | 'cancel';
+type Action = 'status' | 'start' | 'code' | 'cancel' | 'signOut';
 
 const POLL_MS = 2000, MAX_POLL_MS = 30_000;
 const ACTIVE: State[] = ['starting', 'waiting', 'needs-code'];
-const TIP = 'Signs Claude Code and Codex in on that computer, for the setup its agents use, without opening a terminal there. Needs Full access on that computer. The sign-in page opens in this computer’s browser.';
+const TIP = 'Signs Claude Code, Codex and the GitHub CLI in on that computer, for the setup its agents use, without opening a terminal there. GitHub signs in as the user PandaCode runs as there, the one that clones projects for remote tasks. Needs Full access on that computer. The sign-in page opens in this computer’s browser.';
+/** Agents whose sign-in shows a one-time code to enter on its page (copied before the page opens). */
+const DEVICE_CODE: Provider[] = ['codex', 'github'];
 /** With this computer's ID unknown, the grant command names where to find it instead. */
 const grant = (thisDevice: string | undefined) => thisDevice ? `\`sudo panda-connect grant ${thisDevice} full\`` : '`sudo panda-connect grant`, followed by this computer’s ID (shown under Remote access) and `full`';
 const none = (thisDevice: string | undefined) => `None of your other computers has remote control on. Turn it on there under Settings → Connections → Remote access to sign its agents in from here. A PandaOS server has it on by default: connect to it under Settings → Connections → PandaOS, then give this computer Full there with ${grant(thisDevice)}.`;
@@ -57,12 +60,22 @@ const ACTION_WARNING: Record<Exclude<Action, 'status'>, (where: string, why: str
   start: (where, why) => `The sign-in didn’t reach ${where} (${why}). Press Sign in again.`,
   code: (where, why) => `The code didn’t reach ${where} (${why}). Submit it again.`,
   cancel: (where, why) => `Cancel didn’t reach ${where} (${why}). Press Cancel again.`,
+  signOut: (where, why) => `Sign out didn’t reach ${where} (${why}). Press Sign out again.`,
 };
 /** A reason inside parentheses, without its own closing period. */
 const inner = (message: string) => message.trim().replace(/\.$/, '');
 /** PandaOS's package name for each harness (`sudo panda-agents-install <name>`, docs/pandaos.md). */
-const PACKAGE: Record<Provider, string> = { claude: 'claude-code', codex: 'codex' };
-const loginText = (agent: RemoteAgent, where: string) => !agent.installed ? `Not installed. Install ${agent.name} on ${where} (on PandaOS: \`sudo panda-agents-install ${PACKAGE[agent.provider]}\`; on T3 boxes, add it to \`/etc/pandaos/agents.nix\` instead, see the PandaOS guide), then press Refresh.` : agent.signedIn === true ? 'Signed in' : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
+const PACKAGE: Record<Exclude<Provider, 'github'>, string> = { claude: 'claude-code', codex: 'codex' };
+const notInstalled = (agent: RemoteAgent, where: string) => agent.provider === 'github' ? `Not installed. Install the GitHub CLI (\`gh\`) on ${where}, then press Refresh.` : `Not installed. Install ${agent.name} on ${where} (on PandaOS: \`sudo panda-agents-install ${PACKAGE[agent.provider]}\`; on T3 boxes, add it to \`/etc/pandaos/agents.nix\` instead, see the PandaOS guide), then press Refresh.`;
+const loginText = (agent: RemoteAgent, where: string) => !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
+/** A GitHub row to bring into view and focus once it shows (a failed start's "Sign in to GitHub" action), by computer. */
+let wantedGithub: string | undefined, headingShown = false;
+const renders = new Set<() => void>();
+/** Focuses `deviceId`'s GitHub row (its Sign in button) in Agent sign-in as soon as it shows. */
+export function revealGithubSignIn(deviceId: string): void {
+  wantedGithub = deviceId; headingShown = false;
+  for (const render of renders) render();
+}
 const active = (run: SignIn | null | undefined) => !!run && ACTIVE.includes(run.state);
 /** Whether `run` takes a pasted code: once Claude's link shows, even before its prompt is seen (the host takes it then). */
 const takesCode = (provider: Provider, run: SignIn | null | undefined) => run?.state === 'needs-code' || (provider === 'claude' && run?.state === 'waiting' && !!run.url);
@@ -107,7 +120,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** Per code sent: the run's refusal count then, so a rise means Claude asked again (only while `checking` holds it). */
   const rejectedAt: Record<string, number> = {};
   /** A start or cancel sent and not answered yet; a "Sign in again" waiting for the user to confirm replacing the account. */
-  const pending = new Map<string, 'start' | 'cancel'>(), confirming = new Set<string>();
+  const pending = new Map<string, 'start' | 'cancel' | 'signOut'>(), confirming = new Set<string>();
   /** What the host answered a start or code with (or a note of this window's), shown until the user acts on that agent again. */
   const hostErrors: Record<string, string> = {};
   /** When each code now being checked was sent. */
@@ -168,6 +181,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   function statusText(k: string, run: SignIn | null, where: string): string {
     if (pending.get(k) === 'start') return `Starting the sign-in on ${where}…`;
     if (pending.get(k) === 'cancel') return 'Cancelling…';
+    if (pending.get(k) === 'signOut') return 'Signing out…';
     if (watched.has(k) && ownCancel(k, run)) return CANCELLED;
     if (!run || !watched.has(k) || !active(run)) return '';
     if (run.state === 'starting') return `Starting the sign-in on ${where}…`;
@@ -175,6 +189,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     if (takesCode(split(k)[1], run)) return checking.has(k) ? 'Checking code…' : run.state === 'needs-code' ? `${unopened}Paste the code the sign-in page shows.` : `${unopened}Sign in on the page, then paste the code it shows.`;
     // Codex printed its link but no code PandaCode could read (a changed layout).
     if (split(k)[1] === 'codex' && run.url && !run.userCode) return `${unopened}Open the page and enter the code Codex shows on ${where}’s terminal.`;
+    if (split(k)[1] === 'github' && run.url && !run.userCode) return `${unopened}Open the page and enter the code the GitHub CLI shows on ${where}’s terminal.`;
     // The code is in the status text too, so a screen reader announces it as it arrives.
     const wasCopied = run.userCode && copied.get(k) === run.userCode ? 'Code copied. ' : '';
     return run.userCode ? `${wasCopied}${unopened}Enter code ${run.userCode} on the sign-in page, then come back here.` : `${unopened}Waiting for you to finish in your browser…`;
@@ -200,8 +215,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   function agentRow(deviceId: string, agent: RemoteAgent): string {
     const k = key(deviceId, agent.provider), ek = escape(k), where = escape(nameOf(deviceId)), label = escape(agent.name);
     const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k);
-    const button = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
+    const start = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
       : busy ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
+    // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it.
+    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign GitHub out on ${where}">Sign out</button>` : '';
+    const button = signOut ? `<div class="remote-code-row">${start}${signOut}</div>` : start;
     const below = confirming.has(k) ? confirmPanel(k, agent, where) : panel(deviceId, agent);
     return `<div class="setting-row" data-agent-row="${ek}"><div><strong>${label} on ${where}</strong><small data-coded="${escape(loginText(agent, nameOf(deviceId)))}"></small><span data-live-status="${ek}"></span></div>${button}</div>${below}`;
   }
@@ -316,6 +334,18 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       say(regions.status, status);
       say(regions.alert, alert);
     }
+    // A failed start's "Sign in to GitHub" action: once that computer's agents are known, its GitHub row (an older host
+    // has none: the section heading, already shown, is as far as it goes).
+    // Until then the heading shows and takes focus, once.
+    if (wantedGithub && views[wantedGithub]?.agents) {
+      const k = key(wantedGithub, 'github'), row = shown(`[data-agent-row="${k$(k)}"]`), heading = shown('[data-key="heading"]');
+      wantedGithub = undefined;
+      const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`].map(next => shown(`[data-key="${k$(next)}"]`)).find(Boolean) ?? heading;
+      (row ?? heading)?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true });
+    } else if (wantedGithub && !headingShown) {
+      const heading = shown('[data-key="heading"]');
+      if (heading) { headingShown = true; heading.scrollIntoView({ block: 'start' }); heading.focus({ preventScroll: true }); }
+    }
     // Focus follows the flow only while it is in this section (or nowhere): Start or Cancel → its status, Codex's code →
     // Copy code, a code prompt → its field, the end (done, failed, cancelled) → Sign in. Never Cancel, so a second Enter
     // can't cancel.
@@ -353,6 +383,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       if (reply.startedNow === true) { started.add(k); startedRun[k] = reply.startedRun; }
       else { started.delete(k); delete startedRun[k]; }
     }
+    if (action === 'signOut' && provider) {
+      const k = key(deviceId, provider), agent = reply.agents.find(item => item.provider === provider);
+      focusNext = `${k}:start`;
+      if (agent?.signedIn === false) host.notify(`${agent.name} is signed out on ${nameOf(deviceId)}`);
+    }
     for (const agent of reply.agents) {
       const k = key(deviceId, agent.provider), run = agent.signIn, was = before.find(old => old.provider === agent.provider)?.signIn;
       if (active(run)) watched.add(k);
@@ -374,7 +409,8 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       // Codex's code is on screen before its page opens.
       // Only this window's own run: another device may have replaced it between polls.
       const ownRun = started.has(k) && run?.run === startedRun[k];
-      if (run?.url && ownRun && active(run) && (agent.provider !== 'codex' || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, agent.provider === 'codex' ? run.userCode : undefined]); }
+      const deviceCode = DEVICE_CODE.includes(agent.provider);
+      if (run?.url && ownRun && active(run) && (!deviceCode || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, deviceCode ? run.userCode : undefined]); }
       if (run?.state === 'done' && watched.has(k)) { watched.delete(k); started.delete(k); delete codes[k]; host.notify(`${agent.name} is signed in on ${nameOf(deviceId)}`); }
     }
     views[deviceId] = { agents: reply.agents, failures: 0 };
@@ -489,6 +525,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       void call(deviceId, 'cancel', provider, undefined, run);
     }
     else if (data.agentSubmit) submit(data.agentSubmit);
+    else if (data.agentSignOut) {
+      const k = data.agentSignOut, [deviceId, provider] = split(k);
+      acted(k); pending.set(k, 'signOut'); focusNext = `${k}:status`; render();
+      void call(deviceId, 'signOut', provider);
+    }
     else if (data.agentRetry) {
       // Refresh on an agent's row: focus comes back to that agent (its Sign in, or Refresh again).
       const agentKey = data.key?.endsWith(':refresh') ? data.key.slice(0, -':refresh'.length) : '';
@@ -506,5 +547,6 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     if (event.key === 'Escape' && asking) { const k = asking.dataset.agentConfirm ?? asking.dataset.agentKeep!; event.preventDefault(); acted(k); focusNext = `${k}:start`; render(); }
   }, { signal: listening.signal });
   render();
-  return { update, dispose: () => { disposed = true; listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
+  renders.add(render);
+  return { update, dispose: () => { disposed = true; renders.delete(render); listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
 }

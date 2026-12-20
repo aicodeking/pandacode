@@ -749,3 +749,6 @@ mod lifecycle {
 #[cfg(unix)]
 #[path = "agents_relay_tests.rs"]
 mod relay;
+
+#[path = "agents_github_tests.rs"]
+mod github;

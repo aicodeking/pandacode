@@ -26,7 +26,9 @@
  * `__agentClaudeWaits = ['dev-nas:claude']` keeps that Claude run waiting with its link (its prompt never seen);
  * `__agentCodexNoCode = ['dev-nas:codex']` shows Codex's link with no code read; `__agentCancelDropped = true`
  * cancels but fails the call as if the connection dropped.
- * `__agentPending = ['dev-nas']` answers like a host where this device waits for approval. */
+ * `__agentPending = ['dev-nas']` answers like a host where this device waits for approval.
+ * `__agentGithub = true` adds GitHub's row (gh's device flow, like Codex's): `__githubApproved = true` finishes a
+ * waiting GitHub sign-in at a status read, signed in as `octocat`; `signOut` signs it out. */
 import type { RemoteAgent } from './remote-agent-login';
 
 const agents = new Map<string, RemoteAgent[]>();
@@ -34,7 +36,9 @@ const sent = new Map<string, string>();
 const fresh = (): RemoteAgent[] => [
   { provider: 'claude', name: 'Claude Code', installed: true, signedIn: false, signIn: null },
   { provider: 'codex', name: 'Codex', installed: true, signedIn: false, signIn: null },
+  ...((window as any).__agentGithub ? [{ provider: 'github' as const, name: 'GitHub', installed: true, signedIn: false, signIn: null }] : []),
 ];
+const GITHUB_DEVICE = 'https://github.com/login/device';
 const NAMES: Record<string, string> = { 'dev-studio': 'Studio iMac', 'dev-nas': 'Home NAS' };
 const me = () => (window as any).__thisDeviceId ?? 'dev-this';
 /** Run ids, like the host's: each start gets the next, from a random start that a restart picks again. */
@@ -61,6 +65,8 @@ function advance(deviceId: string, list: RemoteAgent[]): void {
       if (crosses.includes(k)) { w.__agentCancelCrosses = crosses.filter(item => item !== k); agent.signIn = { state: 'done', run: run.run, settled: true }; agent.signedIn = true; }
       else agent.signIn = { ...run, settled: true };
     }
+    else if (run?.state === 'starting' && agent.provider === 'github') agent.signIn = { state: 'waiting', url: GITHUB_DEVICE, userCode: '1A2B-C3D4', run: run.run };
+    else if (run?.state === 'waiting' && agent.provider === 'github' && w.__githubApproved) { w.__githubApproved = false; agent.signIn = { state: 'done', run: run.run }; agent.signedIn = true; agent.account = 'octocat'; }
     else if (run?.state === 'starting') agent.signIn = agent.provider === 'codex'
       ? { state: 'waiting', url: CODEX_DEVICE, ...((w.__agentCodexNoCode ?? []).includes(k) ? {} : { userCode: 'K7QD-3MZPX' }), run: run.run }
       : { state: (w.__agentClaudeWaits ?? []).includes(k) ? 'waiting' : 'needs-code', url: `https://claude.com/cai/oauth/authorize?code=true&state=run-${run.run}`, run: run.run };
@@ -92,7 +98,7 @@ export function previewAgentSignIn(args: Record<string, any>): unknown {
   for (const a of list) {
     const k = `${args.deviceId}:${a.provider}`;
     a.installed = !(w.__agentNotInstalled ?? []).includes(k);
-    if ((w.__agentSignedIn ?? []).includes(k)) a.signedIn = true;
+    if ((w.__agentSignedIn ?? []).includes(k)) { a.signedIn = true; if (a.provider === 'github') a.account = 'octocat'; }
     if ((w.__agentUnknown ?? []).includes(k)) a.signedIn = null;
     if ((w.__agentEnvironment ?? []).includes(k)) { a.signedIn = true; a.signedInVia = 'environment'; }
   }
@@ -112,6 +118,10 @@ export function previewAgentSignIn(args: Record<string, any>): unknown {
   // Like the host: a code or cancel naming a run that isn't the current one changes nothing.
   if ((args.action === 'code' || args.action === 'cancel') && args.run != null && agent?.signIn && args.run !== agent.signIn.run) throw new Error('That sign-in already ended.');
   if (args.action === 'cancel' && agent && ['starting', 'waiting', 'needs-code'].includes(agent.signIn?.state ?? '')) agent.signIn = { state: 'failed', message: 'Sign-in cancelled.', run: agent.signIn?.run, settled: false };
+  if (args.action === 'signOut') {
+    if (agent?.provider !== 'github') throw new Error('Only GitHub can be signed out from another computer.');
+    agent.signedIn = false; delete agent.account; w.__agentSignedIn = (w.__agentSignedIn ?? []).filter((item: string) => item !== k);
+  }
   if (args.action === 'cancel' && w.__agentCancelDropped) { w.__agentCancelDropped = undefined; throw new Error('That computer did not answer in time.'); }
   if (args.action === 'code' && agent) {
     if (!['starting', 'waiting', 'needs-code'].includes(agent.signIn?.state ?? '')) throw new Error('Claude Code isn’t signing in on that computer any more. Start the sign-in again.');

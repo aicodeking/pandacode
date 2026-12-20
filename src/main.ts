@@ -11952,6 +11952,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
+    // A remote start failed because gh isn't signed in there: Agent sign-in, at that computer's GitHub row.
+    case 'remote-github-sign-in': await showSettings('remote'); (await import('./remote-agent-login')).revealGithubSignIn(element.dataset.device ?? ''); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
     case 'opencode-models': await showOpenCodeModels(); break;

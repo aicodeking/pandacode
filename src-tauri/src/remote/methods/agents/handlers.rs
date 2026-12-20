@@ -1,4 +1,4 @@
-//! The four `agents.signIn.*` methods. Their logic, from a parsed call to its reply ([`serve`]),
+//! The `agents.signIn.*` methods. Their logic, from a parsed call to its reply ([`serve`]),
 //! runs against a [`Host`]: the app in PandaCode ([`AppHost`]), a fake in tests, so the whole path
 //! is tested without a `tauri::AppHandle`. The `Run` impl is a thin wrapper.
 use super::*;
@@ -22,6 +22,21 @@ pub(crate) trait Host: Clone + Send + Sync + 'static {
     fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static;
     /// Records a notice where this computer's user looks.
     fn notice(&self, text: String);
+    /// GitHub's sign-in: signed in (`None` when that can't be told) and the account's login.
+    fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
+        let state = self.login_state("github");
+        async move { (state.await.0, None) }
+    }
+    /// Runs once `provider`'s CLI finished signing in, before its login is checked.
+    fn after_sign_in(&self, provider: &'static str) -> impl Future<Output = ()> + Send {
+        let _ = provider;
+        async {}
+    }
+    /// Signs `provider` (GitHub) out here.
+    fn sign_out(&self, provider: &'static str) -> impl Future<Output = Result<()>> + Send {
+        let _ = provider;
+        async { Err(SIGN_OUT_FAILED.into()) }
+    }
 }
 
 /// The app, for the device `from`.
@@ -41,10 +56,18 @@ impl Host for AppHost {
     }
 
     fn installed(&self, provider: &'static str) -> bool {
+        if provider == "github" {
+            return crate::providers::tool_path("gh").is_some();
+        }
         crate::providers::executable(provider).is_some()
     }
 
     fn command(&self, provider: &'static str) -> Result<tokio::process::Command> {
+        if provider == "github" {
+            let mut command = gh(login_args(provider)).ok_or_else(|| not_installed(name_of(provider)))?;
+            die_with_parent(&mut command);
+            return Ok(command);
+        }
         let path = crate::providers::executable(provider).ok_or_else(|| not_installed(name_of(provider)))?;
         let mut command = crate::providers::provider_command(provider, &path)?;
         command.args(login_args(provider));
@@ -55,6 +78,20 @@ impl Host for AppHost {
 
     fn login_state(&self, provider: &'static str) -> impl Future<Output = (Option<bool>, bool)> + Send {
         login_state(provider)
+    }
+
+    fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
+        github_status()
+    }
+
+    async fn after_sign_in(&self, provider: &'static str) {
+        if provider == "github" {
+            setup_git().await;
+        }
+    }
+
+    async fn sign_out(&self, provider: &'static str) -> Result<()> {
+        if provider == "github" { github_sign_out().await } else { Err(ONLY_GITHUB_SIGN_OUT.into()) }
     }
 
     fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static {
@@ -84,7 +121,10 @@ async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> 
     };
     let verify = {
         let host = host.clone();
-        move || async move { host.login_state(provider).await.0 }
+        move || async move {
+            host.after_sign_in(provider).await;
+            host.login_state(provider).await.0
+        }
     };
     let hooks = Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check: host.watch() };
     let started = begin(provider, hooks, || host.command(provider), verify, ended).await?.map(|(run, _)| run);
@@ -94,17 +134,31 @@ async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> 
     Ok(started)
 }
 
-/// Both harnesses: installed, signed in (`null` when unknown), `signedInVia: "environment"` when
-/// environment credentials sign it in, and the last sign-in, if any.
+/// Every harness: installed, signed in (`null` when unknown), `signedInVia: "environment"` when
+/// environment credentials sign it in, GitHub's `account` (its login, nothing else of gh's status)
+/// and the last sign-in, if any.
 async fn status_reply(host: &impl Host) -> Value {
     let mut agents = Vec::new();
     for (provider, name) in AGENTS {
         let installed = host.installed(provider);
-        let (signed_in, environment) = if installed { host.login_state(provider).await } else { (None, false) };
+        let (signed_in, environment, account) = match (installed, provider) {
+            (false, _) => (None, false, None),
+            (true, "github") => {
+                let (signed_in, account) = host.github().await;
+                (signed_in, false, account.filter(|_| signed_in == Some(true)))
+            }
+            (true, _) => {
+                let (signed_in, environment) = host.login_state(provider).await;
+                (signed_in, environment, None)
+            }
+        };
         let sign_in = logins().get(provider).map(progress_json);
         let mut agent = json!({"provider": provider, "name": name, "installed": installed, "signedIn": signed_in, "signIn": sign_in});
         if environment {
             agent["signedInVia"] = json!("environment");
+        }
+        if let Some(account) = account {
+            agent["account"] = json!(account);
         }
         agents.push(agent);
     }
@@ -118,6 +172,7 @@ pub(crate) enum Call {
     Start(&'static str),
     Code { provider: &'static str, run: Option<u64>, code: String },
     Cancel { provider: &'static str, run: Option<u64> },
+    SignOut(&'static str),
 }
 
 impl std::fmt::Debug for Call {
@@ -128,12 +183,13 @@ impl std::fmt::Debug for Call {
             Call::Start(provider) => f.debug_tuple("Start").field(provider).finish(),
             Call::Code { provider, run, .. } => f.debug_struct("Code").field("provider", provider).field("run", run).finish_non_exhaustive(),
             Call::Cancel { provider, run } => f.debug_struct("Cancel").field("provider", provider).field("run", run).finish(),
+            Call::SignOut(provider) => f.debug_tuple("SignOut").field(provider).finish(),
         }
     }
 }
 
-/// Validates the params of `method`. Codex takes no pasted code (its one-time code is entered on
-/// the sign-in page).
+/// Validates the params of `method`. Only Claude Code takes a pasted code (Codex's and GitHub's
+/// one-time codes are entered on the sign-in page); only GitHub is signed out from here.
 pub(crate) fn parse_call(method: &str, p: &Value) -> Result<Call> {
     Ok(match method {
         STATUS => Call::Status,
@@ -147,6 +203,10 @@ pub(crate) fn parse_call(method: &str, p: &Value) -> Result<Call> {
             Call::Code { provider, run: run_param(p)?, code }
         }
         CANCEL => Call::Cancel { provider: provider_param(p)?, run: run_param(p)? },
+        SIGN_OUT => match provider_param(p)? {
+            "github" => Call::SignOut("github"),
+            _ => return Err(ONLY_GITHUB_SIGN_OUT.into()),
+        },
         _ => return Err("Unknown method.".into()),
     })
 }
@@ -170,6 +230,11 @@ pub(crate) async fn serve(host: &impl Host, method: &str, call: Call) -> Result<
             cancel(provider, run)?;
             None
         }
+        Call::SignOut(provider) => {
+            host.sign_out(provider).await?;
+            host.notice(format!("{} signed {} out on this computer.", safe_label(&host.label()), name_of(provider)));
+            None
+        }
     };
     let mut reply = status_reply(host).await;
     if let Some(started) = started {
@@ -185,6 +250,7 @@ const STATUS: &str = "agents.signIn.status";
 const START: &str = "agents.signIn.start";
 const CODE: &str = "agents.signIn.code";
 const CANCEL: &str = "agents.signIn.cancel";
+const SIGN_OUT: &str = "agents.signIn.signOut";
 
 #[derive(Debug)]
 struct Handler {
@@ -209,4 +275,5 @@ pub(crate) const METHODS: &[Method] = &[
     Method { name: START, access: Access::Full, read_only: false, parse: |p| handler(START, p) },
     Method { name: CODE, access: Access::Full, read_only: false, parse: |p| handler(CODE, p) },
     Method { name: CANCEL, access: Access::Full, read_only: false, parse: |p| handler(CANCEL, p) },
+    Method { name: SIGN_OUT, access: Access::Full, read_only: false, parse: |p| handler(SIGN_OUT, p) },
 ];

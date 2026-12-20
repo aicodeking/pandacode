@@ -1405,13 +1405,14 @@ paged replies take `offset` and answer `next`.
 | `deploy.targets` | view | RO | — → `{ targets: [{ id, connected, note? }] }` with `id` one of the desktop Deploy menu's targets in its order (`vercel`, `cloudflare`, `railway`, `netlify`, `aws`, `gcloud`, from `src/deploy.ts`). `connected` is decided as `deployItems()` does (`cloud_connections` lists that provider connected); `note` is the menu's "Connect it in Settings → Agents → Cloud sandboxes" for one that is not. No tokens, accounts or project details. |
 | `team.start` | full | S | Needs Full access for remote tasks (team workers run with full access). `projectId`, the `task.start` fields (no `repo`, `worktree` or `branch`), `auto?` or `profileId` (not both); `startId` (required, as for `chat.start`) shared with `task.startStatus` |
 | `team.setCouncil` / `team.councilAccept` | control | O | `sessionId, council: { target, maxRounds, reviewers } \| null` / `sessionId` → the same `{ team }` snapshot `task.team` sends. Council is the reviewers that score a team's work until every one reaches the target (`docs/architect-workers.md`); these mirror `architect_set_council` / `architect_council_accept`, so native validates the setting and native's `councilStatus` stays authoritative. `team.start` never turns Council on by itself: a phone starts the team, then sets it. Without these a lead that tells the user to "press Accept and finish on the Council card" left the phone with no card. |
-| `agents.signIn.status` | full | RO | — → `{ agents: [{ provider: claude\|codex, name, installed, signedIn: bool\|null, signedInVia?: "environment", signIn: { state, url?, userCode?, message?, codeRejections?, run, settled } \| null }] }` (`settled`: the host's task has recorded how the run ended; a stop shows failed at once and may still end done. `run`: which start the sign-in belongs to; a host's run ids start at a random point in 1..2^52, so they don't repeat across its restarts). See [Agent sign-in](#agent-sign-in). |
+| `agents.signIn.status` | full | RO | — → `{ agents: [{ provider: claude\|codex\|github, name, installed, signedIn: bool\|null, signedInVia?: "environment", account?: string (GitHub's login, while signed in), signIn: { state, url?, userCode?, message?, codeRejections?, run, settled } \| null }] }` (`settled`: the host's task has recorded how the run ended; a stop shows failed at once and may still end done. `run`: which start the sign-in belongs to; a host's run ids start at a random point in 1..2^52, so they don't repeat across its restarts). See [Agent sign-in](#agent-sign-in). |
 | `agents.signIn.start` / `agents.signIn.cancel` | full | O | `provider` (a cancel also `run?`: refused with `That sign-in already ended.`, changing nothing, when it isn't the current run) → the status reply; a start's also has `startedNow: bool`, true only for the call that started the CLI, and then `startedRun`, the run id that call started (not whatever the status read after it shows). A start while one runs (a retry) leaves it running; a cancel with none running answers the status. |
+| `agents.signIn.signOut` | full | O | `provider: github` → the status reply. Runs `gh auth logout --hostname github.com` on the host (`Could not sign GitHub out on that computer.` when it fails) and records a notice there. Refused for `claude` and `codex` (`Only GitHub can be signed out from another computer.`). |
 | `agents.signIn.code` | full | O | `provider: claude, code` (one printable line, at most 4096 characters), `run?` → the status reply. Passes the code Claude Code's sign-in page shows to the running sign-in, only while it is in `needs-code` (else `Claude Code isn't waiting for a code on that computer yet. …`) and only to run `run` when given (else `That sign-in already ended.`). Refused for `codex`, which takes no pasted code. |
 
 ### Agent sign-in
 
-To sign a server's Claude Code or Codex in from your own computer:
+To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own computer:
 
 1. On the server, remote control is on (a PandaOS server has it on by default) and your computer has
    Full there (`sudo panda-connect grant <your device ID> full`; your ID is under Remote access).
@@ -1421,7 +1422,16 @@ To sign a server's Claude Code or Codex in from your own computer:
    code there; PandaCode shows **Signed in** when it finishes.
 4. **Claude Code**: its page opens in your browser. Sign in there, paste the code the page shows into
    the field here and press **Submit**.
-5. **Cancel** stops it at any point.
+5. **GitHub**: like Codex, gh's one-time code shows and is copied, then `https://github.com/login/device`
+   opens. Enter the code there and authorize; the row then shows **Signed in as <login>**. **Sign
+   out** next to it signs gh out there (`gh auth logout --hostname github.com`).
+6. **Cancel** stops it at any point.
+
+A New task sent to a server whose gh isn't signed in fails with `Sign in to GitHub on <computer> as
+the user PandaCode runs as: sudo -u <user> -i gh auth login` (the host names its user; an older
+host's raw gh error gets the same line without it). The failure strip above the composer then
+offers **Sign in to GitHub on <computer>**, which opens this section and focuses that computer's
+GitHub row; on a host too old for GitHub sign-in from here, the command in the message is the way.
 
 Signs the host's own Claude Code and Codex in from another computer (its Settings → Connections →
 Remote access → **Agent sign-in**), so a server never needs SSH or a terminal for it. The host runs
@@ -1434,6 +1444,17 @@ setup (the one tasks launch without a pool account) with the saved provider envi
   finishes by itself once the code is entered. ChatGPT accounts and workspaces must allow device
   code sign-in. Codex's code is valid for 15 minutes, but PandaCode ends any sign-in after 10
   (`Sign-in timed out after 10 minutes. Start it again.`), so enter it within 10.
+- **GitHub**: `gh auth login --hostname github.com --git-protocol https --web`, run as the OS user
+  PandaCode runs as on the host (a PandaOS server's `agent`): gh keeps its login per user, and that
+  user's `gh repo clone` is what a remote start runs. Without a terminal gh prints its one-time code
+  (`XXXX-XXXX`) and `https://github.com/login/device` instead of opening a browser, then waits for
+  the code to be authorized and exits. Only that exact link and that code shape are passed on (the
+  other computer checks both again). When gh exits successfully the host runs `gh auth setup-git
+  --hostname github.com`, so plain `git` uses the login too (a failure there is only logged). The
+  status is `gh auth status --hostname github.com`, of which only signed in and the active
+  account's login are kept (never its token line or scopes); it is unknown (`null`) when gh can't
+  tell, a network error say. `agents.signIn.signOut` runs `gh auth logout --hostname github.com`.
+  GitHub takes no pasted code (`agents.signIn.code` is refused for it).
 - **Claude Code**: `claude auth login --claudeai`. Its page shows a code; the user pastes it on
   the other computer, which sends it with `agents.signIn.code` to the CLI's stdin. When the CLI
   prints an error for the code and keeps waiting (a malformed code), the host stays in `needs-code`
@@ -1620,7 +1641,7 @@ grant steps and Refresh, and once Full is granted, the update message.
 
 #### How it works
 
-The methods are `agents.signIn.status`, `.start`, `.code` and `.cancel` (`methods/agents/handlers.rs`).
+The methods are `agents.signIn.status`, `.start`, `.code`, `.cancel` and `.signOut` (`methods/agents/handlers.rs`).
 Each one is parsed (`parse_call`), checked against the caller's grant again and served (`serve`)
 through a small `Host` interface (grant check, the agent's command, its login state, the watch of
 Full devices, the notice), so the same code runs in the app and, with a fake host and a fake CLI, in
@@ -2147,7 +2168,7 @@ GitHub CLI work while the inspected task state is unchanged.
 | `list_providers` | `{ force?, deviceId? }` | as without `deviceId`, from that host (see Model lists) |
 | `list_provider_models` | `{ provider, force?, deviceId? }` | as without `deviceId`, from that host |
 | `remote_start_task` | `{ deviceId, projectId, prompt, provider, model, mode?, effort?, worktree?, branch?, sessionId? }` | the mirror `Session` plus `sessionId`. `branch` defaults to the checkout's. An empty New task draft without its own worktree passed as `sessionId` becomes the mirror; otherwise a new task is made. On failure nothing is left: a new row is deleted, a draft stays a draft. With `startId`, a timeout or a dropped socket keeps the row and returns it (see Starting a task). |
-| `remote_agent_sign_in` | `{ deviceId, action: "status" \| "start" \| "code" \| "cancel", provider?: "claude" \| "codex", code?, run? }` (`run`: sent with a code or cancel) | `{ agents: [{ provider, name, installed, signedIn, signIn }] }` from that host's `agents.signIn.*` ([Agent sign-in](#agent-sign-in)), with every field checked again here: known harnesses and states only, an allowlisted `https` link, a code-shaped `userCode`, a `message` only when it is one of the host's own fixed reasons (`agents::known_reason`; any other text is dropped and the window words the state itself), `settled` only as a boolean, `signedInVia` only as `"environment"`, `startedNow` only as a boolean, `run` and `startedRun` only as integers in 1..2^53−1 (`startedRun` only with `startedNow: true`). An error is passed on only when it is known: this computer's own transport errors, a grant refusal for an agents call (rebuilt from the host name and device id it names and compared whole) or one of the agents methods' own errors; an older host's task-worded refusal becomes `This device is not allowed to do that on that computer.`, and anything else a generic line for the action (`The computer couldn't start the sign-in.`, `… take the code.`, `… cancel the sign-in.`, `… report its sign-in state.`) without the host's text. It is one line of at most 800 characters with control and direction-changing characters replaced, cut in the middle if longer with its `Next:` steps kept whole. |
+| `remote_agent_sign_in` | `{ deviceId, action: "status" \| "start" \| "code" \| "cancel" \| "signOut", provider?: "claude" \| "codex" \| "github", code?, run? }` (`run`: sent with a code or cancel) | `{ agents: [{ provider, name, installed, signedIn, signIn }] }` from that host's `agents.signIn.*` ([Agent sign-in](#agent-sign-in)), with every field checked again here: known harnesses and states only, an allowlisted `https` link (GitHub: only `https://github.com/login/device`), a code-shaped `userCode` (GitHub: only `XXXX-XXXX`), GitHub's `account` only as a login-shaped name and only while signed in, a `message` only when it is one of the host's own fixed reasons (`agents::known_reason`; any other text is dropped and the window words the state itself), `settled` only as a boolean, `signedInVia` only as `"environment"`, `startedNow` only as a boolean, `run` and `startedRun` only as integers in 1..2^53−1 (`startedRun` only with `startedNow: true`). An error is passed on only when it is known: this computer's own transport errors, a grant refusal for an agents call (rebuilt from the host name and device id it names and compared whole) or one of the agents methods' own errors; an older host's task-worded refusal becomes `This device is not allowed to do that on that computer.`, and anything else a generic line for the action (`The computer couldn't start the sign-in.`, `… take the code.`, `… cancel the sign-in.`, `… report its sign-in state.`) without the host's text. It is one line of at most 800 characters with control and direction-changing characters replaced, cut in the middle if longer with its `Next:` steps kept whole. |
 | `remote_cancel_start` | `{ sessionId }` (the local row) | `{ cancelled }`. Cancels a start that has no host task yet and puts the row back (also when the host can't be reached); `cancelled: false` when the host had already made the task, which then runs as a mirror. |
 
 Window events: `remote://status` (status), `remote://presence` (devices), and for mirrors the

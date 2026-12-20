@@ -134,7 +134,7 @@ fn sign_in_url(text: &str) -> Option<String> {
     while let Some(start) = rest.find("https://") {
         let tail = &rest[start..];
         let end = tail.find(char::is_whitespace)?;
-        if let Some(url) = allowed(&tail[..end]) {
+        if let Some(url) = allowed(&tail[..end]).or_else(|| (&tail[..end] == GITHUB_DEVICE).then(|| GITHUB_DEVICE.to_owned())) {
             return Some(url);
         }
         rest = &tail[end..];
@@ -204,7 +204,17 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 /// Codex may word or lay that out differently: failing that, the first code-shaped word
 /// (`ABCD-1234`, see [`shaped_code`]) printed in full after its device link.
 pub(crate) fn device_code(text: &str) -> Option<String> {
-    labelled_code(text).or_else(|| shaped_code(text))
+    labelled_code(text).or_else(|| shaped_code(text)).or_else(|| github_code(text))
+}
+
+/// GitHub's device page, the only link `gh auth login --web` may show (an exact match, not a host).
+pub(crate) const GITHUB_DEVICE: &str = "https://github.com/login/device";
+
+/// The code `gh auth login --web` prints on the label's own line (`! First copy your one-time code:
+/// ABCD-1234`), once printed in full: GitHub's shape exactly, two groups of four capitals or digits.
+fn github_code(text: &str) -> Option<String> {
+    static SHAPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"one-time code: ([A-Z0-9]{4}-[A-Z0-9]{4})\s").unwrap());
+    SHAPE.captures(text).map(|found| found[1].to_owned())
 }
 
 fn labelled_code(text: &str) -> Option<String> {

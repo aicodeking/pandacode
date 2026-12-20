@@ -1,9 +1,14 @@
-//! PandaConnect methods that sign this computer's own Claude Code and Codex in from another
-//! computer (its Settings → Connections → Remote access → Agent sign-in), so a server never
-//! needs a terminal for it: `agents.signIn.status` (read) and `agents.signIn.start`, `.code` and
-//! `.cancel`.
+//! PandaConnect methods that sign this computer's own Claude Code, Codex and GitHub CLI (`gh`) in
+//! from another computer (its Settings → Connections → Remote access → Agent sign-in), so a server
+//! never needs a terminal for it: `agents.signIn.status` (read) and `agents.signIn.start`, `.code`,
+//! `.cancel` and `.signOut` (GitHub only).
 //!
-//! All four are Full only (no entry in `grants.rs`'s lists): a sign-in writes the credentials
+//! GitHub signs in with gh's device flow (`gh auth login --web`, which prints a one-time code and
+//! GitHub's device page when it has no terminal), as the OS user PandaCode runs as, the one whose
+//! `gh repo clone` a remote start runs; then `gh auth setup-git`. Its status is `gh auth status`,
+//! of which only the account's login is kept.
+//!
+//! All of them are Full only (no entry in `grants.rs`'s lists): a sign-in writes the credentials
 //! every agent here uses. They are deliberately not gated on the host's "Full access for remote
 //! tasks" switch (not in `SWITCH_METHODS`): that switch limits what remote *tasks* may do without
 //! approvals (shells, scripts, file writes, no-approval modes), while a sign-in runs no agent and
@@ -38,7 +43,15 @@ use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 /// Harnesses that can be signed in from another computer, with their names.
-const AGENTS: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
+const AGENTS: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("github", "GitHub")];
+/// The GitHub host gh signs in to.
+const GITHUB_HOST: &str = "github.com";
+/// How long a `gh auth status`, `setup-git` or `logout` may take (status asks GitHub's API).
+const GH_WAIT: Duration = Duration::from_secs(20);
+/// `agents.signIn.signOut` for anything but GitHub.
+const ONLY_GITHUB_SIGN_OUT: &str = "Only GitHub can be signed out from another computer.";
+/// `gh auth logout` failed.
+const SIGN_OUT_FAILED: &str = "Could not sign GitHub out on that computer.";
 /// Shown with `needs-code` again when Claude Code refused a pasted code and waits for another.
 const PASTE_AGAIN: &str = "Claude didn't accept that code. Paste the code again.";
 /// A sign-in stopped because a watched device lost Full access or was re-keyed there.
@@ -64,7 +77,7 @@ const ALREADY_ENDED: &str = "That sign-in already ended.";
 /// A code while Claude Code's sign-in isn't asking for one.
 const NOT_WAITING: &str = "Claude Code isn't waiting for a code on that computer yet. Paste the code once its sign-in page shows one.";
 /// A parameter that names neither harness.
-const UNKNOWN_HARNESS: &str = "Sign-in from another computer is available for Claude Code and Codex.";
+const UNKNOWN_HARNESS: &str = "Sign-in from another computer is available for Claude Code, Codex and GitHub.";
 /// A pasted code for Codex.
 const CODEX_NO_CODE: &str = "Only Claude Code takes a pasted code. Enter Codex's one-time code on its sign-in page.";
 /// Longest device name in the log and notices.
@@ -186,7 +199,75 @@ fn name_of(provider: &str) -> &'static str {
 
 /// The login command's arguments: Codex's device-code flow, Claude Code's subscription login.
 fn login_args(provider: &str) -> &'static [&'static str] {
-    if provider == "codex" { &["login", "--device-auth"] } else { &["auth", "login", "--claudeai"] }
+    match provider {
+        "codex" => &["login", "--device-auth"],
+        // Without a terminal gh prints its one-time code and device page instead of opening a browser.
+        "github" => &["auth", "login", "--hostname", GITHUB_HOST, "--git-protocol", "https", "--web"],
+        _ => &["auth", "login", "--claudeai"],
+    }
+}
+
+/// `gh` with `args`, as PandaCode runs it for a remote start (start.rs): its PATH, no prompts,
+/// colours or update notices. `None` when gh isn't installed.
+fn gh(args: &[&str]) -> Option<tokio::process::Command> {
+    let mut command = tokio::process::Command::new(crate::providers::tool_path("gh")?);
+    command.args(args);
+    if let Ok(path) = crate::providers::executable_path() {
+        command.env("PATH", path);
+    }
+    command.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PAGER", "cat").env("NO_COLOR", "1").env("CLICOLOR", "0").env("GIT_TERMINAL_PROMPT", "0");
+    crate::child_env::sanitize(&mut command);
+    Some(command)
+}
+
+/// Runs `gh args` to the end with nothing on stdin, bounded by [`GH_WAIT`]: its exit status and
+/// its output (stdout then stderr), `None` when it couldn't run or took too long.
+async fn gh_output(args: &[&str]) -> Option<(bool, String)> {
+    let mut command = gh(args)?;
+    command.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(GH_WAIT, command.output()).await.ok()?.ok()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    Some((output.status.success(), crate::account_sign_in::strip_ansi(&text)))
+}
+
+/// What `gh auth status --hostname github.com` printed: signed in (`None` when that can't be told,
+/// a network error say) and the first (active) account's login. Nothing else of it is kept: it
+/// shows a masked token and its scopes.
+fn github_status_from(ok: bool, text: &str) -> (Option<bool>, Option<String>) {
+    static ACCOUNT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"Logged in to github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})(?:\s|$)").unwrap());
+    let account = ACCOUNT.captures(text).map(|found| found[1].to_owned());
+    let signed_in = if ok || account.is_some() {
+        Some(true)
+    } else if text.contains("not logged in") || text.contains("is invalid") {
+        Some(false)
+    } else {
+        None
+    };
+    (signed_in, account)
+}
+
+/// GitHub's sign-in here, as [`github_status_from`] reads `gh auth status`.
+async fn github_status() -> (Option<bool>, Option<String>) {
+    match gh_output(&["auth", "status", "--hostname", GITHUB_HOST]).await {
+        Some((ok, text)) => github_status_from(ok, &text),
+        None => (None, None),
+    }
+}
+
+/// After a GitHub sign-in: git uses gh's login for github.com too (`gh auth setup-git`), so agents
+/// can push. A failure only goes to the log: gh's own clones work without it.
+async fn setup_git() {
+    if !matches!(gh_output(&["auth", "setup-git", "--hostname", GITHUB_HOST]).await, Some((true, _))) {
+        eprintln!("agents.signIn: gh auth setup-git did not finish; git may still ask for GitHub credentials.");
+    }
+}
+
+/// Signs gh out of github.com here (`gh auth logout`). Its output stays here.
+async fn github_sign_out() -> Result<()> {
+    match gh_output(&["auth", "logout", "--hostname", GITHUB_HOST]).await {
+        Some((true, _)) => Ok(()),
+        _ => Err(SIGN_OUT_FAILED.into()),
+    }
 }
 
 /// A security stop (`reason`) that won only after the CLI had finished: the login may be saved.
@@ -225,7 +306,7 @@ fn not_signing_in(name: &str) -> String {
 /// Whether `text` is an error these methods answer with (`agent_login.rs` shows only these, the
 /// grant refusals and this computer's own transport errors; anything else as a generic line).
 pub(crate) fn known_error(text: &str) -> bool {
-    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, crate::account_sign_in::BAD_CODE].contains(&text)
+    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, crate::account_sign_in::BAD_CODE].contains(&text)
         || AGENTS.iter().any(|(_, name)| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
 }
 
@@ -251,6 +332,7 @@ fn remote_reason(provider: &str, failure: Failure) -> &'static str {
         Failure::CodeNotPassed => "Could not pass the code to the sign-in. Start it again.",
         Failure::Cancelled => CANCELLED,
         Failure::TimedOut => TIMED_OUT,
+        Failure::Outdated if provider == "github" => "Update the GitHub CLI (gh) on that computer (on PandaOS: `sudo panda-update run`), then try again.",
         Failure::Outdated if provider == "codex" => "Update Codex on that computer (on PandaOS: `sudo panda-update run`; on T3 boxes, update it in `/etc/pandaos/agents.nix` instead, see the PandaOS guide), then try again.",
         Failure::Outdated => "Update Claude Code on that computer (on PandaOS: `sudo panda-update run`; on T3 boxes, update it in `/etc/pandaos/agents.nix` instead, see the PandaOS guide), then try again.",
     }
@@ -260,6 +342,9 @@ fn remote_reason(provider: &str, failure: Failure) -> &'static str {
 /// that is through credentials in its environment (Claude Code: an API key or token its connection
 /// mode uses), which keep taking precedence over a login a sign-in here saves.
 async fn login_state(provider: &str) -> (Option<bool>, bool) {
+    if provider == "github" {
+        return (github_status().await.0, false);
+    }
     if provider == "codex" {
         return (crate::account_pool::default_signed_in("codex"), false);
     }
@@ -420,7 +505,7 @@ fn check_now(provider: &str) {
     }
 }
 
-/// [`check_now`] for both harnesses.
+/// [`check_now`] for every harness.
 fn check_all_now() {
     for (provider, _) in AGENTS {
         check_now(provider);
