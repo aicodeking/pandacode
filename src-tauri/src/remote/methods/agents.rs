@@ -32,7 +32,7 @@ pub(crate) use handlers::METHODS;
 use handlers::{parse_call, serve, Host};
 #[cfg(test)]
 use super::{Access, Run};
-use crate::account_sign_in::{drive, prepare, valid_code, Control, Failure, Seen, CANCELLED, REMOTE, DEVICE_AUTH_OFF, TIMED_OUT, TIMEOUT};
+use crate::account_sign_in::{drive_cli, prepare, Cli, valid_code, Control, Failure, Seen, CANCELLED, REMOTE, DEVICE_AUTH_OFF, TIMED_OUT, TIMEOUT};
 use crate::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -46,8 +46,20 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 const AGENTS: [(&str, &str); 3] = [("claude", "Claude Code"), ("codex", "Codex"), ("github", "GitHub")];
 /// The GitHub host gh signs in to.
 const GITHUB_HOST: &str = "github.com";
-/// How long a `gh auth status`, `setup-git` or `logout` may take (status asks GitHub's API).
+/// How long `gh auth setup-git` may take (it runs in the sign-in's own task, not a reply).
 const GH_WAIT: Duration = Duration::from_secs(20);
+/// How long one harness's status check may take in a reply (`gh auth status` asks GitHub's API):
+/// the checks run at once, so a reply waits at most this, well under `client::TIMEOUT`.
+pub(super) const STATUS_WAIT: Duration = Duration::from_secs(5);
+/// How long a `gh auth status` answer is reused; a sign-in or sign-out asks afresh.
+const GH_CACHE: Duration = Duration::from_secs(30);
+/// How long `gh auth logout` may take: with a status check and the reply's status, a sign-out
+/// still answers well within `client::TIMEOUT`.
+const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+/// GitHub signs in with a token in this computer's environment, which gh uses first.
+const GITHUB_ENV: &str = "GitHub signs in on that computer with a token in its environment (GH_TOKEN or GITHUB_TOKEN). Remove it there to sign in or out from here.";
+/// A sign-out while a GitHub sign-in runs.
+const SIGNING_IN: &str = "GitHub is signing in on that computer. Wait for it to end or cancel it, then sign out.";
 /// `agents.signIn.signOut` for anything but GitHub.
 const ONLY_GITHUB_SIGN_OUT: &str = "Only GitHub can be signed out from another computer.";
 /// `gh auth logout` failed.
@@ -207,65 +219,84 @@ fn login_args(provider: &str) -> &'static [&'static str] {
     }
 }
 
-/// `gh` with `args`, as PandaCode runs it for a remote start (start.rs): its PATH, no prompts,
-/// colours or update notices. `None` when gh isn't installed.
+/// `gh` with `args`, as PandaCode runs it for a remote start (start.rs, `github::gh_env`).
+/// `None` when gh isn't installed.
 fn gh(args: &[&str]) -> Option<tokio::process::Command> {
     let mut command = tokio::process::Command::new(crate::providers::tool_path("gh")?);
     command.args(args);
-    if let Ok(path) = crate::providers::executable_path() {
-        command.env("PATH", path);
-    }
-    command.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PAGER", "cat").env("NO_COLOR", "1").env("CLICOLOR", "0").env("GIT_TERMINAL_PROMPT", "0");
+    crate::github::gh_env(command.as_std_mut());
     crate::child_env::sanitize(&mut command);
     Some(command)
 }
 
-/// Runs `gh args` to the end with nothing on stdin, bounded by [`GH_WAIT`]: its exit status and
-/// its output (stdout then stderr), `None` when it couldn't run or took too long.
-async fn gh_output(args: &[&str]) -> Option<(bool, String)> {
+/// Runs `gh args` to the end with nothing on stdin, bounded by `wait`: its exit status and its
+/// output (stdout then stderr), `None` when it couldn't run or took too long.
+async fn gh_output(args: &[&str], wait: Duration) -> Option<(bool, String)> {
     let mut command = gh(args)?;
     command.stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let output = tokio::time::timeout(GH_WAIT, command.output()).await.ok()?.ok()?;
+    let output = tokio::time::timeout(wait, command.output()).await.ok()?.ok()?;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     Some((output.status.success(), crate::account_sign_in::strip_ansi(&text)))
 }
 
-/// What `gh auth status --hostname github.com` printed: signed in (`None` when that can't be told,
-/// a network error say) and the first (active) account's login. Nothing else of it is kept: it
-/// shows a masked token and its scopes.
-fn github_status_from(ok: bool, text: &str) -> (Option<bool>, Option<String>) {
-    static ACCOUNT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"Logged in to github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})(?:\s|$)").unwrap());
-    let account = ACCOUNT.captures(text).map(|found| found[1].to_owned());
-    let signed_in = if ok || account.is_some() {
-        Some(true)
-    } else if text.contains("not logged in") || text.contains("is invalid") {
-        Some(false)
-    } else {
-        None
-    };
-    (signed_in, account)
+/// gh signs in with a token from its environment first (`GH_TOKEN`, then `GITHUB_TOKEN`), and then
+/// refuses `gh auth login` and `logout`: whether `var` (the process environment) has one.
+fn github_env_token(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| var(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// GitHub's sign-in here, as [`github_status_from`] reads `gh auth status`.
-async fn github_status() -> (Option<bool>, Option<String>) {
-    match gh_output(&["auth", "status", "--hostname", GITHUB_HOST]).await {
-        Some((ok, text)) => github_status_from(ok, &text),
+/// A `gh auth status` answer kept for [`GH_CACHE`], so every agents reply doesn't ask GitHub again.
+static GITHUB_STATUS: Mutex<Option<(std::time::Instant, GithubState)>> = Mutex::new(None);
+type GithubState = (Option<bool>, Option<String>);
+
+/// GitHub's sign-in here, as `github::auth_status` reads `gh auth status`, asked afresh (and kept
+/// for [`cached_github_status`]). `None` when gh didn't answer within [`STATUS_WAIT`].
+async fn github_status() -> GithubState {
+    let state = match gh_output(&["auth", "status", "--hostname", GITHUB_HOST], STATUS_WAIT).await {
+        Some((ok, text)) => crate::github::auth_status(ok, &text),
         None => (None, None),
+    };
+    *GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = state.0.is_some().then(|| (std::time::Instant::now(), state.clone()));
+    state
+}
+
+/// [`github_status`], or its answer from the last [`GH_CACHE`].
+async fn cached_github_status() -> GithubState {
+    let kept = GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|(at, _)| at.elapsed() < GH_CACHE);
+    match kept {
+        Some((_, state)) => state,
+        None => github_status().await,
     }
+}
+
+fn forget_github_status() {
+    *GITHUB_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// After a GitHub sign-in: git uses gh's login for github.com too (`gh auth setup-git`), so agents
 /// can push. A failure only goes to the log: gh's own clones work without it.
 async fn setup_git() {
-    if !matches!(gh_output(&["auth", "setup-git", "--hostname", GITHUB_HOST]).await, Some((true, _))) {
+    if !matches!(gh_output(&["auth", "setup-git", "--hostname", GITHUB_HOST], GH_WAIT).await, Some((true, _))) {
         eprintln!("agents.signIn: gh auth setup-git did not finish; git may still ask for GitHub credentials.");
     }
 }
 
-/// Signs gh out of github.com here (`gh auth logout`). Its output stays here.
+/// Signs gh's active github.com account out here (`gh auth logout --user`). Already signed out is
+/// done. Its output stays here.
 async fn github_sign_out() -> Result<()> {
-    match gh_output(&["auth", "logout", "--hostname", GITHUB_HOST]).await {
+    let (signed_in, account) = cached_github_status().await;
+    forget_github_status();
+    if signed_in == Some(false) {
+        return Ok(());
+    }
+    // The active account by name, else (its login unread) gh's own choice, the active one.
+    let mut args = vec!["auth", "logout", "--hostname", GITHUB_HOST];
+    if let Some(account) = &account {
+        args.extend(["--user", account]);
+    }
+    match gh_output(&args, LOGOUT_WAIT).await {
         Some((true, _)) => Ok(()),
+        Some((false, text)) if text.contains("not logged in") => Ok(()),
         _ => Err(SIGN_OUT_FAILED.into()),
     }
 }
@@ -306,7 +337,7 @@ fn not_signing_in(name: &str) -> String {
 /// Whether `text` is an error these methods answer with (`agent_login.rs` shows only these, the
 /// grant refusals and this computer's own transport errors; anything else as a generic line).
 pub(crate) fn known_error(text: &str) -> bool {
-    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, crate::account_sign_in::BAD_CODE].contains(&text)
+    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, GITHUB_ENV, SIGNING_IN, crate::account_sign_in::BAD_CODE].contains(&text)
         || AGENTS.iter().any(|(_, name)| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
 }
 
@@ -343,7 +374,7 @@ fn remote_reason(provider: &str, failure: Failure) -> &'static str {
 /// mode uses), which keep taking precedence over a login a sign-in here saves.
 async fn login_state(provider: &str) -> (Option<bool>, bool) {
     if provider == "github" {
-        return (github_status().await.0, false);
+        return (github_status().await.0, github_env_token(|name| std::env::var_os(name)));
     }
     if provider == "codex" {
         return (crate::account_pool::default_signed_in("codex"), false);
@@ -419,10 +450,10 @@ fn ended_text(name: &str, device: &str, progress: &Progress, replacing: bool) ->
 }
 
 /// No browser opens on this computer: the sign-in page opens on the other one. The CLIs open it
-/// through `BROWSER` where they honour it (unix); `true` does nothing.
+/// through `BROWSER` where they honour it (unix; gh reads `GH_BROWSER` first); `true` does nothing.
 fn quiet_browser(command: &mut tokio::process::Command) {
     #[cfg(unix)]
-    command.env("BROWSER", "true");
+    command.env("BROWSER", "true").env("GH_BROWSER", "true");
     #[cfg(not(unix))]
     let _ = command;
 }
@@ -585,6 +616,7 @@ impl Drop for GroupGuard {
 /// `hooks.check` runs once more: if access changed (or hosting went off) meanwhile, it ends as
 /// failed with that reason, so a device that lost access isn't told it worked. The CLI may already
 /// have saved its credentials here by then.
+#[cfg(test)]
 async fn begin<V, C>(
     provider: &'static str,
     hooks: Hooks<C>,
@@ -594,6 +626,24 @@ async fn begin<V, C>(
 ) -> Result<Option<(u64, tokio::task::JoinHandle<()>)>>
 where
     V: Future<Output = Option<bool>> + Send,
+    C: FnMut() -> Option<&'static str> + Send + 'static,
+{
+    begin_then(provider, hooks, command, verify, || async {}, ended).await
+}
+
+/// [`begin`], and `finish` runs once a finished sign-in passed every check (verified, no stop
+/// reason, the last grants check clear), just before it is recorded as done; never otherwise.
+async fn begin_then<V, F, C>(
+    provider: &'static str,
+    hooks: Hooks<C>,
+    command: impl FnOnce() -> Result<tokio::process::Command>,
+    verify: impl FnOnce() -> V + Send + 'static,
+    finish: impl FnOnce() -> F + Send + 'static,
+    ended: impl FnOnce(&Progress) + Send + 'static,
+) -> Result<Option<(u64, tokio::task::JoinHandle<()>)>>
+where
+    V: Future<Output = Option<bool>> + Send,
+    F: Future<Output = ()> + Send,
     C: FnMut() -> Option<&'static str> + Send + 'static,
 {
     let Hooks { timeout, every, check } = hooks;
@@ -637,14 +687,21 @@ where
         let guard = GroupGuard(pid);
         // PandaCode opens no browser here: the caller opens the link.
         let emit = |seen: Seen<'_>| set(provider, run, Progress::seen(seen));
-        let driven = drive(child, control, timeout, REMOTE, emit, |_| {}).await;
+        let cli = if provider == "github" { Cli::Github } else { Cli::Agent };
+        let driven = drive_cli(cli, child, control, timeout, REMOTE, emit, |_| {}).await;
         // The CLI has ended and drive stopped its group: nothing left for the guard or its thread.
         std::mem::forget(guard);
         drop(keeper);
         let outcome = match driven {
             Ok(()) if verify().await == Some(false) => Err(NO_SAVED_LOGIN),
             // A security stop that won after the CLI finished: say its login may be saved.
-            Ok(()) => stopped.get().copied().filter(|reason| *reason != CANCELLED).or_else(|| run_check(&check)).map_or(Ok(()), |reason| Err(saved_after(reason))),
+            Ok(()) => match stopped.get().copied().filter(|reason| *reason != CANCELLED).or_else(|| run_check(&check)) {
+                Some(reason) => Err(saved_after(reason)),
+                None => {
+                    finish().await;
+                    Ok(())
+                }
+            },
             // A stopped one keeps the reason it was stopped with, even once a newer start replaced it.
             Err(failure) => Err(stopped.get().copied().unwrap_or_else(|| remote_reason(provider, failure))),
         };

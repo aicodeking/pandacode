@@ -742,7 +742,9 @@ mod lifecycle {
         let mut command = tokio::process::Command::new("/bin/sh");
         quiet_browser(&mut command);
         let envs: Vec<_> = command.as_std().get_envs().collect();
-        assert_eq!(envs, [(std::ffi::OsStr::new("BROWSER"), Some(std::ffi::OsStr::new("true")))]);
+        let quiet = |key| (std::ffi::OsStr::new(key), Some(std::ffi::OsStr::new("true")));
+        // gh (GitHub's sign-in) reads GH_BROWSER before BROWSER.
+        assert_eq!(envs, [quiet("BROWSER"), quiet("GH_BROWSER")]);
     }
 }
 

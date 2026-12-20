@@ -1423,17 +1423,26 @@ To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own comp
 4. **Claude Code**: its page opens in your browser. Sign in there, paste the code the page shows into
    the field here and press **Submit**.
 5. **GitHub**: like Codex, gh's one-time code shows and is copied, then `https://github.com/login/device`
-   opens. Enter the code there and authorize; the row then shows **Signed in as <login>**. **Sign
-   out** next to it signs gh out there (`gh auth logout --hostname github.com`).
+   opens. Enter the code there and authorize; the row then shows **Signed in as <login>**. Signing
+   in also runs `gh auth setup-git`, which replaces any github.com credential helper that user
+   already had in their git config. **Sign out** next to it asks first (remote tasks there can't
+   clone private repos until GitHub is signed in again), then signs gh out there (`gh auth logout
+   --hostname github.com`). When `GH_TOKEN` is set in the host's environment the row shows signed
+   in via that environment variable.
 6. **Cancel** stops it at any point.
 
-A New task sent to a server whose gh isn't signed in fails with `Sign in to GitHub on <computer> as
-the user PandaCode runs as: sudo -u <user> -i gh auth login` (the host names its user; an older
-host's raw gh error gets the same line without it). The failure strip above the composer then
-offers **Sign in to GitHub on <computer>**, which opens this section and focuses that computer's
-GitHub row; on a host too old for GitHub sign-in from here, the command in the message is the way.
+A New task sent to a server whose gh isn't signed in fails with `GitHub isn't signed in on <computer>
+for the user PandaCode runs as (<user>). Sign in from Settings → Remote access → Agent sign-in, or
+run: sudo -u <user> -i gh auth login`. An older host sends gh's own error (or `Sign in to GitHub on
+<computer> as the user PandaCode runs as: sudo -u <user> -i gh auth login`); the strip then leads with
+`GitHub isn't signed in on <computer> for the user PandaCode runs as`, and says `(run gh auth login
+as that user)` when the host didn't name the user. The failure strip above the composer wraps to
+show the whole message and offers **Sign in to GitHub on <computer>**, which opens this section and
+focuses that computer's GitHub row (or, when that computer refuses this device, for example while
+it waits for approval, its **Refresh**). On a host too old for GitHub sign-in from here, the
+command in the message is the way.
 
-Signs the host's own Claude Code and Codex in from another computer (its Settings → Connections →
+Signs the host's own Claude Code, Codex and GitHub CLI in from another computer (its Settings → Connections →
 Remote access → **Agent sign-in**), so a server never needs SSH or a terminal for it. The host runs
 the same login as a pool account's one-click sign-in (`account_sign_in.rs`), for the harness's own
 setup (the one tasks launch without a pool account) with the saved provider environment:

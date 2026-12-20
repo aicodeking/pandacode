@@ -8,7 +8,7 @@ use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
 use super::sql::{
     COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_SESSIONS_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
-    RESET_REMOTE_STARTS_SQL,
+    DELETE_UNSTARTED_COPIES_SQL, RESET_REMOTE_STARTS_SQL,
 };
 use super::{Result, Store, SCHEMA_VERSION};
 
@@ -214,6 +214,11 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
         settle_unfinished_tools(db, None, TOOL_NOTICE, trackers_usable)
     })?;
     tracked("unfinished subagents", &|db| settle_unfinished_subagents(db, None, "stopped", trackers_usable))?;
+    // Before the crash count: a failed start's leftover copy is no task to report.
+    tracked_recovery(&recovery, version, "unstarted remote copies", |db| {
+        delete_unstarted_copies(db);
+        Ok(())
+    })?;
     let restart_interrupted = tracked_recovery(&recovery, version, "interrupted tasks", |db| {
         let count: i64 = db.query_row(COUNT_RESTART_INTERRUPTED_SQL, [], |r| r.get(0)).map_err(|e| e.to_string())?;
         db.execute(INTERRUPT_SESSIONS_SQL, []).map_err(|e| e.to_string())?;
@@ -236,6 +241,17 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     })?;
     recovery.commit().map_err(|e| e.to_string())?;
     Ok((restart_interrupted, version, model_audit_usable))
+}
+
+/// [`DELETE_UNSTARTED_COPIES_SQL`], only when it has rows to delete. Best effort: a failure (a
+/// damaged foreign key elsewhere, say) is logged and those rows are reset to drafts as before; it
+/// never stops PandaCode opening. A failed statement changes nothing.
+fn delete_unstarted_copies(db: &Connection) {
+    let any = format!("SELECT EXISTS(SELECT 1{})", &DELETE_UNSTARTED_COPIES_SQL["DELETE".len()..]);
+    let deleted = db.query_row(&any, [], |r| r.get::<_, bool>(0)).and_then(|any| if any { db.execute(DELETE_UNSTARTED_COPIES_SQL, []) } else { Ok(0) });
+    if let Err(error) = deleted {
+        eprintln!("PandaCode: could not remove failed remote starts' leftover tasks: {error}");
+    }
 }
 
 /// Runs `work` inside a SQLite savepoint named `name`, rolling back only the savepoint on

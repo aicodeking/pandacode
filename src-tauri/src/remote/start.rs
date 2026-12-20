@@ -327,10 +327,7 @@ fn clone_with_progress(repo: &str, destination: &Path, timeout: Duration, lazy: 
     if lazy {
         command.arg("--no-checkout");
     }
-    if let Ok(path) = crate::providers::executable_path() {
-        command.env("PATH", path);
-    }
-    command.env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PAGER", "cat").env("NO_COLOR", "1").env("CLICOLOR", "0").env("GIT_TERMINAL_PROMPT", "0");
+    crate::github::gh_env(&mut command);
     crate::child_env::sanitize(&mut command);
     supervise(command, &repo, destination, timeout, cancel, progress)
 }
@@ -395,17 +392,24 @@ fn service_user() -> Option<String> {
 }
 
 /// gh's "not signed in" error (it ends with `gh auth login`) as what to do about it on
-/// `host`: gh signs in per OS user, and a host often runs as a service user of its own.
-/// `user` is that user when known. None for any other error, or one already explained.
+/// `host`: Agent sign-in first, the command as the fallback. gh signs in per OS user, and a host
+/// often runs as a service user of its own; `user` is that user when known. None for any other
+/// error, or one already explained.
 pub(crate) fn gh_sign_in(error: &str, host: &str, user: Option<&str>) -> Option<String> {
-    if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) {
+    if !error.contains("gh auth login") || error.starts_with(GH_SIGN_IN) || error.starts_with(GH_SIGN_IN_OLD) {
         return None;
     }
     let user = user.map(str::trim).filter(|user| !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
-    Some(format!("{GH_SIGN_IN} {host} as the user PandaCode runs as: sudo -u {} -i gh auth login", user.unwrap_or("<that user>")))
+    let named = user.map(|user| format!(" ({user})")).unwrap_or_default();
+    Some(format!(
+        "{GH_SIGN_IN} {host} for the user PandaCode runs as{named}. Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u {} -i gh auth login",
+        user.unwrap_or("<that user>")
+    ))
 }
 
-const GH_SIGN_IN: &str = "Sign in to GitHub on";
+const GH_SIGN_IN: &str = "GitHub isn't signed in on";
+/// An older host's explanation, already naming the user: kept as is.
+const GH_SIGN_IN_OLD: &str = "Sign in to GitHub on";
 
 /// Whether a progress update is worth a frame: a new stage always, a new percent at most
 /// every [`PROGRESS_EVERY`] (100 % always).
@@ -936,11 +940,13 @@ mod tests {
     #[test]
     fn a_signed_out_gh_says_who_to_sign_in_as() {
         let gh = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.";
-        assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u agent -i gh auth login"));
-        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u <that user> -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", Some("agent")).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as (agent). Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login"));
+        assert_eq!(gh_sign_in(gh, "AX42", None).as_deref(), Some("GitHub isn't signed in on AX42 for the user PandaCode runs as. Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u <that user> -i gh auth login"));
         assert_eq!(gh_sign_in(gh, "AX42", Some("a; rm -rf /")), gh_sign_in(gh, "AX42", None), "an odd user name is not shown as a command");
         let explained = gh_sign_in(gh, "AX42", Some("agent")).unwrap();
         assert_eq!(gh_sign_in(&explained, "another computer", None), None, "the viewer keeps the host's explanation");
+        let older = "Sign in to GitHub on AX42 as the user PandaCode runs as: sudo -u agent -i gh auth login";
+        assert_eq!(gh_sign_in(older, "another computer", None), None, "and an older host's");
         assert_eq!(gh_sign_in("fatal: repository not found", "AX42", Some("agent")), None, "other errors stay as they are");
     }
 

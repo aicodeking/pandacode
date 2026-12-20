@@ -120,7 +120,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** Per code sent: the run's refusal count then, so a rise means Claude asked again (only while `checking` holds it). */
   const rejectedAt: Record<string, number> = {};
   /** A start or cancel sent and not answered yet; a "Sign in again" waiting for the user to confirm replacing the account. */
-  const pending = new Map<string, 'start' | 'cancel' | 'signOut'>(), confirming = new Set<string>();
+  const pending = new Map<string, 'start' | 'cancel' | 'signOut'>(), confirming = new Set<string>(), confirmingOut = new Set<string>();
   /** What the host answered a start or code with (or a note of this window's), shown until the user acts on that agent again. */
   const hostErrors: Record<string, string> = {};
   /** When each code now being checked was sent. */
@@ -212,15 +212,20 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       : [`PandaCode can’t tell whether ${name} is signed in on ${where}. If it is, signing in replaces that account.`, 'Sign in anyway', 'Don’t sign in'];
     return `<div class="remote-code remote-agent-panel" role="group" aria-labelledby="${ek}:replace"><p id="${ek}:replace">${text}</p><div class="remote-code-row"><button type="button" class="primary-button" data-agent-confirm="${ek}" data-key="${ek}:confirm">${go}</button><button type="button" class="secondary-button" data-agent-keep="${ek}" data-key="${ek}:keep">${keep}</button></div></div>`;
   }
+  /** Asks before GitHub signs out there: remote tasks then can't clone private repos. */
+  function signOutPanel(k: string, where: string): string {
+    const ek = escape(k);
+    return `<div class="remote-code remote-agent-panel" role="group" aria-labelledby="${ek}:replace"><p id="${ek}:replace">Sign GitHub out on ${where}? Remote tasks on ${where} won’t be able to clone private repos until GitHub is signed in again.</p><div class="remote-code-row"><button type="button" class="primary-button" data-agent-sign-out-confirm="${ek}" data-key="${ek}:confirm">Sign out</button><button type="button" class="secondary-button" data-agent-keep="${ek}" data-key="${ek}:keep">Stay signed in</button></div></div>`;
+  }
   function agentRow(deviceId: string, agent: RemoteAgent): string {
     const k = key(deviceId, agent.provider), ek = escape(k), where = escape(nameOf(deviceId)), label = escape(agent.name);
-    const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k);
+    const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k) || confirmingOut.has(k);
     const start = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
       : busy ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
     // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it.
-    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign GitHub out on ${where}">Sign out</button>` : '';
+    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign out on ${where} (${label})">Sign out</button>` : '';
     const button = signOut ? `<div class="remote-code-row">${start}${signOut}</div>` : start;
-    const below = confirming.has(k) ? confirmPanel(k, agent, where) : panel(deviceId, agent);
+    const below = confirming.has(k) ? confirmPanel(k, agent, where) : confirmingOut.has(k) ? signOutPanel(k, where) : panel(deviceId, agent);
     return `<div class="setting-row" data-agent-row="${ek}"><div><strong>${label} on ${where}</strong><small data-coded="${escape(loginText(agent, nameOf(deviceId)))}"></small><span data-live-status="${ek}"></span></div>${button}</div>${below}`;
   }
   /** The computer's own row above its agents, under its heading: offline, its error (the text is in its error region,
@@ -337,7 +342,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     // A failed start's "Sign in to GitHub" action: once that computer's agents are known, its GitHub row (an older host
     // has none: the section heading, already shown, is as far as it goes).
     // Until then the heading shows and takes focus, once.
-    if (wantedGithub && views[wantedGithub]?.agents) {
+    // A refusal there (no Full access, waiting for approval): that computer's Refresh, with its reason beside it.
+    if (wantedGithub && views[wantedGithub]?.error) {
+      const id = k$(wantedGithub), block = blocks.get(wantedGithub), retry = shown(`[data-key="${id}:retry"]`);
+      if (retry) { wantedGithub = undefined; block?.el.scrollIntoView({ block: 'center' }); retry.focus({ preventScroll: true }); }
+    } else if (wantedGithub && views[wantedGithub]?.agents) {
       const k = key(wantedGithub, 'github'), row = shown(`[data-agent-row="${k$(k)}"]`), heading = shown('[data-key="heading"]');
       wantedGithub = undefined;
       const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`].map(next => shown(`[data-key="${k$(next)}"]`)).find(Boolean) ?? heading;
@@ -435,6 +444,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       views[deviceId] = { agents, failures: view?.failures ?? 0, warning: `Cancel may not have reached ${where}. Checking…` };
       focusNext = `${k}:status`; render(); void call(deviceId, 'status'); return;
     }
+    // A sign-out whose call dropped may have signed out there: read what it did at once.
+    else if (k && action === 'signOut' && MAYBE_SENT.test(message) && agents) {
+      views[deviceId] = { agents, failures: view?.failures ?? 0, warning: `Sign out may not have reached ${where}. Checking…` };
+      focusNext = `${k}:status`; render(); void call(deviceId, 'status'); return;
+    }
     // A start whose call dropped may have started the sign-in there: read what it did at once.
     else if (k && action === 'start' && MAYBE_SENT.test(message) && agents) {
       views[deviceId] = { agents, failures: view?.failures ?? 0, warning: `The sign-in may have started on ${where}; checking…` };
@@ -477,7 +491,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     else failed(deviceId, action, provider, failText(error, deviceId), code);
   }
   /** The user acted on an agent: what the host last answered no longer applies. */
-  const acted = (k: string) => { delete hostErrors[k]; confirming.delete(k); };
+  const acted = (k: string) => { delete hostErrors[k]; confirming.delete(k); confirmingOut.delete(k); };
   function begin(k: string): void {
     const [deviceId, provider] = split(k);
     acted(k); watched.add(k); checking.delete(k); cancelledHere.delete(k); copied.delete(k); openFailed.delete(k); pending.set(k, 'start');
@@ -517,7 +531,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       if (agent && agent.signedIn !== false) { acted(k); confirming.add(k); focusNext = `${k}:keep`; render(); } else begin(k);
     }
     else if (data.agentConfirm) begin(data.agentConfirm);
-    else if (data.agentKeep) { acted(data.agentKeep); focusNext = `${data.agentKeep}:start`; render(); }
+    else if (data.agentKeep) { const k = data.agentKeep; const out = confirmingOut.has(k); acted(k); focusNext = out ? `${k}:sign-out` : `${k}:start`; render(); }
     else if (data.agentCancel) {
       const k = data.agentCancel, [deviceId, provider] = split(k);
       const run = views[deviceId]?.agents?.find(agent => agent.provider === provider)?.signIn?.run;
@@ -525,8 +539,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       void call(deviceId, 'cancel', provider, undefined, run);
     }
     else if (data.agentSubmit) submit(data.agentSubmit);
-    else if (data.agentSignOut) {
-      const k = data.agentSignOut, [deviceId, provider] = split(k);
+    else if (data.agentSignOut) { const k = data.agentSignOut; acted(k); confirmingOut.add(k); focusNext = `${k}:keep`; render(); }
+    else if (data.agentSignOutConfirm) {
+      const k = data.agentSignOutConfirm, [deviceId, provider] = split(k);
       acted(k); pending.set(k, 'signOut'); focusNext = `${k}:status`; render();
       void call(deviceId, 'signOut', provider);
     }
@@ -543,10 +558,10 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   root.addEventListener('keydown', event => {
     const input = event.target as HTMLInputElement;
     if (event.key === 'Enter' && input.dataset.agentCode) { event.preventDefault(); submit(input.dataset.agentCode); }
-    const asking = input.closest?.<HTMLElement>('[data-agent-confirm], [data-agent-keep]');
-    if (event.key === 'Escape' && asking) { const k = asking.dataset.agentConfirm ?? asking.dataset.agentKeep!; event.preventDefault(); acted(k); focusNext = `${k}:start`; render(); }
+    const asking = input.closest?.<HTMLElement>('[data-agent-confirm], [data-agent-sign-out-confirm], [data-agent-keep]');
+    if (event.key === 'Escape' && asking) { const k = asking.dataset.agentConfirm ?? asking.dataset.agentSignOutConfirm ?? asking.dataset.agentKeep!; const out = confirmingOut.has(k); event.preventDefault(); acted(k); focusNext = out ? `${k}:sign-out` : `${k}:start`; render(); }
   }, { signal: listening.signal });
   render();
   renders.add(render);
-  return { update, dispose: () => { disposed = true; renders.delete(render); listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
+  return { update, dispose: () => { disposed = true; wantedGithub = undefined; renders.delete(render); listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
 }

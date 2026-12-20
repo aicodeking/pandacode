@@ -377,21 +377,30 @@ const GH_DEVICE: &str = "! First copy your one-time code: 1A2B-C3D4\nOpen this U
 
 #[test]
 fn gh_device_sign_in_yields_githubs_device_page_and_its_code() {
-    assert_eq!(sign_in_url(GH_DEVICE).as_deref(), Some(GITHUB_DEVICE));
-    assert_eq!(device_code(GH_DEVICE).as_deref(), Some("1A2B-C3D4"));
+    let (url, code) = (|text: &str| Cli::Github.url(text), |text: &str| Cli::Github.code(text));
+    assert_eq!(url(GH_DEVICE).as_deref(), Some(GITHUB_DEVICE));
+    assert_eq!(code(GH_DEVICE).as_deref(), Some("1A2B-C3D4"));
     // Not printed in full yet.
-    assert_eq!(device_code("! First copy your one-time code: 1A2B-C3D4"), None);
-    assert_eq!(sign_in_url("Open this URL: https://github.com/login/device"), None);
+    assert_eq!(code("! First copy your one-time code: 1A2B-C3D4"), None);
+    assert_eq!(url("Open this URL: https://github.com/login/device"), None);
     // Only that exact page: no other GitHub link, host or scheme.
     for bad in ["https://github.com/login/device?next=x ", "https://github.com/login/device/ ", "https://github.com/login/oauth/authorize ", "https://github.com/evil/repo ", "https://github.com.evil.com/login/device ", "http://github.com/login/device ", "https://gist.github.com/login/device ", "https://user@github.com/login/device "] {
-        assert_eq!(sign_in_url(bad), None, "{bad}");
+        assert_eq!(url(bad), None, "{bad}");
     }
     // Only GitHub's code shape.
     for bad in ["one-time code: 1A2B-C3D45\n", "one-time code: 1a2b-c3d4\n", "one-time code: 1A2B_C3D4\n", "one-time code: ABC-1234\n", "one-time code: rm -rf /\n"] {
-        assert_eq!(device_code(bad), None, "{bad}");
+        assert_eq!(code(bad), None, "{bad}");
     }
-    // Codex's own layouts still come first.
-    assert_eq!(device_code(&strip_ansi(CODEX_DEVICE)).as_deref(), Some("K7QD-3MZPX"));
+    // gh reads no other CLI's link or code, and Claude Code and Codex never take GitHub's.
+    assert_eq!(code(&strip_ansi(CODEX_DEVICE)), None);
+    assert_eq!(Cli::Agent.url(GH_DEVICE), None);
+    assert_eq!(Cli::Agent.code("! First copy your one-time code: 1A2B-C3D4 \n"), None);
+    assert_eq!(Cli::Agent.code(&strip_ansi(CODEX_DEVICE)).as_deref(), Some("K7QD-3MZPX"));
+}
+
+#[test]
+fn an_old_gh_without_a_flag_is_outdated() {
+    assert_eq!(Failure::from_output("unknown flag: --web\nUsage:  gh auth login [flags]", None), Failure::Outdated);
 }
 
 #[tokio::test]
@@ -410,7 +419,7 @@ async fn drive_reports_gh_device_code_and_page_and_finishes_when_gh_exits() {
             }
         }
     };
-    assert_eq!(drive(fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Ok(()));
+    assert_eq!(drive_cli(Cli::Github, fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Ok(()));
     let last = seen.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last, ("waiting".into(), Some(GITHUB_DEVICE.into()), Some("1A2B-C3D4".into())));
 }
@@ -424,5 +433,5 @@ async fn a_cancelled_gh_sign_in_is_stopped() {
             let _ = sender.send(Control::Cancel);
         }
     };
-    assert_eq!(drive(fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Err(Failure::Cancelled));
+    assert_eq!(drive_cli(Cli::Github, fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Err(Failure::Cancelled));
 }

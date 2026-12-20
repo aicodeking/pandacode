@@ -27,7 +27,11 @@ pub(crate) trait Host: Clone + Send + Sync + 'static {
         let state = self.login_state("github");
         async move { (state.await.0, None) }
     }
-    /// Runs once `provider`'s CLI finished signing in, before its login is checked.
+    /// Whether GitHub signs in here with a token in the environment, which gh uses first.
+    fn github_env(&self) -> bool {
+        false
+    }
+    /// Runs once `provider`'s sign-in finished and passed every check, before it is recorded done.
     fn after_sign_in(&self, provider: &'static str) -> impl Future<Output = ()> + Send {
         let _ = provider;
         async {}
@@ -65,6 +69,7 @@ impl Host for AppHost {
     fn command(&self, provider: &'static str) -> Result<tokio::process::Command> {
         if provider == "github" {
             let mut command = gh(login_args(provider)).ok_or_else(|| not_installed(name_of(provider)))?;
+            quiet_browser(&mut command);
             die_with_parent(&mut command);
             return Ok(command);
         }
@@ -81,7 +86,11 @@ impl Host for AppHost {
     }
 
     fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
-        github_status()
+        cached_github_status()
+    }
+
+    fn github_env(&self) -> bool {
+        github_env_token(|name| std::env::var_os(name))
     }
 
     async fn after_sign_in(&self, provider: &'static str) {
@@ -114,20 +123,26 @@ impl Host for AppHost {
 /// it. It stops once any device watched with Full access loses it or hosting is off.
 async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> {
     let (name, label) = (name_of(provider), safe_label(&host.label()));
-    let replacing = host.login_state(provider).await.0 == Some(true);
+    if provider == "github" && host.github_env() {
+        return Err(GITHUB_ENV.into());
+    }
+    let replacing = if provider == "github" { host.github().await.0 } else { host.login_state(provider).await.0 } == Some(true);
     let ended = {
         let (host, label) = (host.clone(), label.clone());
         move |progress: &Progress| host.notice(ended_text(name, &label, progress, replacing))
     };
     let verify = {
         let host = host.clone();
-        move || async move {
-            host.after_sign_in(provider).await;
-            host.login_state(provider).await.0
-        }
+        move || async move { host.login_state(provider).await.0 }
+    };
+    // Only once the sign-in passed every check (`begin_then`): a device that lost access meanwhile
+    // changes nothing more here.
+    let finish = {
+        let host = host.clone();
+        move || async move { host.after_sign_in(provider).await }
     };
     let hooks = Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check: host.watch() };
-    let started = begin(provider, hooks, || host.command(provider), verify, ended).await?.map(|(run, _)| run);
+    let started = begin_then(provider, hooks, || host.command(provider), verify, finish, ended).await?.map(|(run, _)| run);
     if started.is_some() {
         host.notice(started_text(name, &label, replacing));
     }
@@ -138,31 +153,33 @@ async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> 
 /// environment credentials sign it in, GitHub's `account` (its login, nothing else of gh's status)
 /// and the last sign-in, if any.
 async fn status_reply(host: &impl Host) -> Value {
-    let mut agents = Vec::new();
-    for (provider, name) in AGENTS {
-        let installed = host.installed(provider);
-        let (signed_in, environment, account) = match (installed, provider) {
-            (false, _) => (None, false, None),
-            (true, "github") => {
-                let (signed_in, account) = host.github().await;
-                (signed_in, false, account.filter(|_| signed_in == Some(true)))
-            }
-            (true, _) => {
-                let (signed_in, environment) = host.login_state(provider).await;
-                (signed_in, environment, None)
-            }
-        };
-        let sign_in = logins().get(provider).map(progress_json);
-        let mut agent = json!({"provider": provider, "name": name, "installed": installed, "signedIn": signed_in, "signIn": sign_in});
-        if environment {
-            agent["signedInVia"] = json!("environment");
-        }
-        if let Some(account) = account {
-            agent["account"] = json!(account);
-        }
-        agents.push(agent);
-    }
+    let agents = futures_util::future::join_all(AGENTS.map(|(provider, name)| agent_row(host, provider, name))).await;
     json!({"agents": agents})
+}
+
+/// One harness's row. Its check runs alongside the others' and is given up after [`STATUS_WAIT`]
+/// (signed in `null`), so a slow `gh auth status` never holds a reply past `client::TIMEOUT`.
+async fn agent_row(host: &impl Host, provider: &'static str, name: &str) -> Value {
+    let installed = host.installed(provider);
+    let check = async {
+        if provider == "github" {
+            let (signed_in, account) = host.github().await;
+            (signed_in, host.github_env(), account.filter(|_| signed_in == Some(true)))
+        } else {
+            let (signed_in, environment) = host.login_state(provider).await;
+            (signed_in, environment, None)
+        }
+    };
+    let (signed_in, environment, account) = if installed { tokio::time::timeout(STATUS_WAIT, check).await.unwrap_or((None, false, None)) } else { (None, false, None) };
+    let sign_in = logins().get(provider).map(progress_json);
+    let mut agent = json!({"provider": provider, "name": name, "installed": installed, "signedIn": signed_in, "signIn": sign_in});
+    if environment {
+        agent["signedInVia"] = json!("environment");
+    }
+    if let Some(account) = account {
+        agent["account"] = json!(account);
+    }
+    agent
 }
 
 /// A parsed `agents.signIn.*` call.
@@ -231,6 +248,13 @@ pub(crate) async fn serve(host: &impl Host, method: &str, call: Call) -> Result<
             None
         }
         Call::SignOut(provider) => {
+            if host.github_env() {
+                return Err(GITHUB_ENV.into());
+            }
+            // Until its task recorded how it ended: its CLI, its check or `setup-git` may still run.
+            if logins().get(provider).is_some_and(|login| login.control.is_some()) {
+                return Err(SIGNING_IN.into());
+            }
             host.sign_out(provider).await?;
             host.notice(format!("{} signed {} out on this computer.", safe_label(&host.label()), name_of(provider)));
             None

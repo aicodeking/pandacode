@@ -13,43 +13,39 @@ fn gh_signs_in_with_its_device_flow_for_https_git() {
 fn gh_auth_status_gives_only_signed_in_and_the_active_login() {
     // gh 2.40 and later: every account, the active one first, with a masked token.
     let current = "github.com\n  ✓ Logged in to github.com account octo-cat (keyring)\n  - Active account: true\n  - Git operations protocol: https\n  - Token: gho_************************************\n  - Token scopes: 'gist', 'read:org', 'repo', 'workflow'\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n";
-    assert_eq!(github_status_from(true, current), (Some(true), Some("octo-cat".into())));
+    assert_eq!(crate::github::auth_status(true, current), (Some(true), Some("octo-cat".into())));
     // Older gh.
     let older = "github.com\n  ✓ Logged in to github.com as octocat (/home/agent/.config/gh/hosts.yml)\n  ✓ Git operations for github.com configured to use https protocol.\n  ✓ Token: *******************\n";
-    assert_eq!(github_status_from(true, older), (Some(true), Some("octocat".into())));
+    assert_eq!(crate::github::auth_status(true, older), (Some(true), Some("octocat".into())));
     // Signed out, or a token GitHub no longer takes.
-    assert_eq!(github_status_from(false, "You are not logged into any GitHub hosts. To log in, run: gh auth login\n"), (Some(false), None));
+    assert_eq!(crate::github::auth_status(false, "You are not logged into any GitHub hosts. To log in, run: gh auth login\n"), (Some(false), None));
     let invalid = "github.com\n  X Failed to log in to github.com account octocat (default)\n  - Active account: true\n  - The token in default is invalid.\n";
-    assert_eq!(github_status_from(false, invalid), (Some(false), None));
+    assert_eq!(crate::github::auth_status(false, invalid), (Some(false), None));
     // Anything else (no network, say) can't be told; a success without a known line is signed in.
-    assert_eq!(github_status_from(false, "error connecting to api.github.com\n"), (None, None));
-    assert_eq!(github_status_from(true, "something new\n"), (Some(true), None));
+    assert_eq!(crate::github::auth_status(false, "error connecting to api.github.com\n"), (None, None));
+    assert_eq!(crate::github::auth_status(true, "something new\n"), (Some(true), None));
     // Never anything but a login-shaped name.
-    assert_eq!(github_status_from(true, "Logged in to github.com account <img src=x> (keyring)\n").1, None);
-    assert_eq!(github_status_from(true, "Logged in to github.com account gho_SECRET:x (keyring)\n").1, None);
+    assert_eq!(crate::github::auth_status(true, "Logged in to github.com account <img src=x> (keyring)\n").1, None);
+    assert_eq!(crate::github::auth_status(true, "Logged in to github.com account gho_SECRET:x (keyring)\n").1, None);
+    // gh 2.40+: an invalid active account is signed out, even beside a valid inactive one.
+    let mixed = "github.com\n  X Failed to log in to github.com account octocat (keyring)\n  - Active account: true\n  - The token in keyring is invalid.\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n";
+    assert_eq!(crate::github::auth_status(false, mixed), (Some(false), None));
+    // The active account is the one counted, wherever it is listed.
+    let second = "github.com\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n";
+    assert_eq!(crate::github::auth_status(true, second), (Some(true), Some("octocat".into())));
+    // Older gh's invalid token.
+    assert_eq!(crate::github::auth_status(false, "github.com\n  X github.com: authentication failed\n  - The github.com token in /home/a/.config/gh/hosts.yml is no longer valid.\n"), (Some(false), None));
 }
 
 #[test]
-fn only_github_is_signed_out_from_here_and_with_the_full_grant() {
-    let parse = |params: Value| (crate::remote::methods::find("agents.signIn.signOut").unwrap().parse)(&params);
-    assert!(parse(json!({"provider": "github"})).is_ok());
-    for bad in [json!({"provider": "claude"}), json!({"provider": "codex"})] {
-        assert_eq!(parse(bad.clone()).err().as_deref(), Some(ONLY_GITHUB_SIGN_OUT), "{bad}");
-    }
-    assert_eq!(parse(json!({})).err().as_deref(), Some(UNKNOWN_HARNESS));
-    assert_eq!(handlers::parse_call("agents.signIn.signOut", &json!({"provider": "github"})), Ok(handlers::Call::SignOut("github")));
-    let method = crate::remote::methods::find("agents.signIn.signOut").unwrap();
-    assert_eq!(method.access, Access::Full);
-    assert!(!method.read_only);
-    assert_eq!(crate::remote::grants::method_access(method.name), "full");
-    // GitHub's code is entered on its page: nothing for gh's stdin.
-    assert!(handlers::parse_call("agents.signIn.code", &json!({"provider": "github", "code": "ABCD-1234"})).is_err());
-    for text in [ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, &not_installed("GitHub"), &still_ending("GitHub")] {
+fn a_token_in_the_environment_is_how_github_signs_in() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| std::ffi::OsString::from(value));
+    assert!(github_env_token(env(&[("GH_TOKEN", "x")])));
+    assert!(github_env_token(env(&[("GITHUB_TOKEN", "x")])));
+    assert!(!github_env_token(env(&[("GH_TOKEN", "")])));
+    assert!(!github_env_token(env(&[("HOME", "/x")])));
+    for text in [GITHUB_ENV, SIGNING_IN] {
         assert!(known_error(text), "{text}");
-    }
-    for failure in FAILURES {
-        let reason = remote_reason("github", failure);
-        assert!(known_reason(reason) && !reason.contains("terminal") && !reason.contains("Claude") && !reason.contains("Codex"), "{reason}");
     }
 }
 
@@ -61,12 +57,29 @@ mod relay {
 
     /// A host with only gh installed: its fake `gh auth login` prints gh's device code and page, then
     /// waits for one line (GitHub approving the code) and saves a "login" (a file the status reads).
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct GhHost {
         scope: Scope,
         saved: std::path::PathBuf,
         calls: Arc<Mutex<Vec<&'static str>>>,
+        /// Device access changes as the sign-in's login is checked (after GitHub approved it).
+        lose_access: bool,
+        lost: Arc<std::sync::atomic::AtomicBool>,
+        /// A token in the environment signs gh in.
+        env: bool,
+        /// Every harness installed, and `gh auth status` takes 25 s.
+        slow: bool,
     }
+
+    impl GhHost {
+        fn new(scope: Scope) -> Self {
+            let saved = std::env::temp_dir().join(format!("pandacode-gh-login-{}", uuid::Uuid::new_v4()));
+            GhHost { scope, saved, ..Default::default() }
+        }
+    }
+
+    /// The sign-in tests share the one GitHub row (`logins()["github"]`), so they run one at a time.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     impl Host for GhHost {
         fn admit(&self, method: &str) -> Result<()> {
@@ -76,19 +89,30 @@ mod relay {
             "Laptop".into()
         }
         fn installed(&self, provider: &'static str) -> bool {
-            provider == "github"
+            provider == "github" || self.slow
         }
         fn command(&self, provider: &'static str) -> Result<tokio::process::Command> {
             assert_eq!(provider, "github");
             sh(format!("echo '  - Token: gho_SECRET'; printf '! First copy your one-time code: 1A2B-C3D4\\nOpen this URL to continue in your web browser: https://github.com/login/device\\n'; read approved; touch '{}'", self.saved.display()))()
         }
-        fn login_state(&self, _: &'static str) -> impl Future<Output = (Option<bool>, bool)> + Send {
-            let saved = self.saved.exists();
+        fn login_state(&self, provider: &'static str) -> impl Future<Output = (Option<bool>, bool)> + Send {
+            let saved = provider == "github" && self.saved.exists();
+            if saved && self.lose_access {
+                self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             async move { (Some(saved), false) }
         }
         fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
-            let saved = self.saved.exists();
-            async move { (Some(saved), saved.then(|| "octocat".to_owned())) }
+            let (saved, slow) = (self.saved.exists() || self.env, self.slow);
+            async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                }
+                (Some(saved), saved.then(|| "octocat".to_owned()))
+            }
+        }
+        fn github_env(&self) -> bool {
+            self.env
         }
         fn after_sign_in(&self, provider: &'static str) -> impl Future<Output = ()> + Send {
             assert_eq!(provider, "github");
@@ -101,7 +125,8 @@ mod relay {
             async { Ok(()) }
         }
         fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static {
-            || None
+            let lost = self.lost.clone();
+            move || lost.load(std::sync::atomic::Ordering::SeqCst).then_some(ACCESS_CHANGED)
         }
         fn notice(&self, _: String) {}
     }
@@ -149,8 +174,9 @@ mod relay {
 
     #[tokio::test]
     async fn a_whole_github_sign_in_cancel_and_sign_out_through_the_relay_path() {
-        let saved = std::env::temp_dir().join(format!("pandacode-gh-login-{}", uuid::Uuid::new_v4()));
-        let host = GhHost { scope: Scope::Full, saved: saved.clone(), calls: Arc::default() };
+        let _one = ONE_AT_A_TIME.lock().await;
+        let host = GhHost::new(Scope::Full);
+        let saved = host.saved.clone();
         let first = github(&ask(&host, "status", None).await.unwrap());
         assert_eq!((&first["name"], &first["installed"], &first["signedIn"]), (&json!("GitHub"), &json!(true), &json!(false)));
         assert!(first.get("account").is_none());
@@ -188,5 +214,43 @@ mod relay {
         }
         assert_eq!(*host.calls.lock().unwrap(), ["setup-git", "logout"], "nothing ran for Control");
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[tokio::test]
+    async fn access_lost_as_github_approves_saves_nothing_more_here() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let host = GhHost { lose_access: true, ..GhHost::new(Scope::Full) };
+        let run = ask(&host, "start", None).await.unwrap()["startedRun"].as_u64().unwrap();
+        status_until(&host, |gh| gh["signIn"]["userCode"] == "1A2B-C3D4" && gh["signIn"]["run"] == run).await;
+        // Sign-out is refused while it runs.
+        assert_eq!(ask(&host, "signOut", None).await.unwrap_err(), SIGNING_IN);
+        approve();
+        let done = github(&status_until(&host, |gh| gh["signIn"]["run"] == run && gh["signIn"]["settled"] == true).await);
+        assert_eq!(done["signIn"]["message"], ACCESS_CHANGED_SAVED);
+        assert!(host.calls.lock().unwrap().is_empty(), "no setup-git once access changed");
+        let _ = std::fs::remove_file(&host.saved);
+    }
+
+    #[tokio::test]
+    async fn a_token_in_the_environment_shows_and_refuses_sign_in_and_out() {
+        let _one = ONE_AT_A_TIME.lock().await;
+        let host = GhHost { env: true, ..GhHost::new(Scope::Full) };
+        let row = github(&ask(&host, "status", None).await.unwrap());
+        assert_eq!((&row["signedIn"], &row["signedInVia"]), (&json!(true), &json!("environment")));
+        assert_eq!(ask(&host, "start", None).await.unwrap_err(), GITHUB_ENV);
+        assert_eq!(ask(&host, "signOut", None).await.unwrap_err(), GITHUB_ENV);
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_gh_status_never_holds_the_reply() {
+        let host = GhHost { slow: true, ..GhHost::new(Scope::Full) };
+        let started = tokio::time::Instant::now();
+        let reply = serve(&host, "agents.signIn.status", handlers::Call::Status).await.unwrap();
+        assert!(started.elapsed() < crate::remote::client::TIMEOUT / 2, "{:?}", started.elapsed());
+        let rows = reply["agents"].as_array().unwrap();
+        assert_eq!(rows.iter().map(|row| row["provider"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "codex", "github"]);
+        assert_eq!((&rows[0]["signedIn"], &rows[1]["signedIn"]), (&json!(false), &json!(false)));
+        assert_eq!(rows[2]["signedIn"], Value::Null, "given up: unknown");
     }
 }

@@ -10,7 +10,7 @@ test('GitHub: the row shows its account; a sign-in shows gh’s code and GitHub�
   const row = panel.locator('[data-agent-row="dev-nas:github"]');
   await expect(row).toContainText('GitHub on Home NAS');
   await expect(row).toContainText('Not signed in');
-  await expect(panel.getByRole('button', { name: 'Sign GitHub out on Home NAS' })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' })).toHaveCount(0);
 
   await panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' }).click();
   const status = panel.locator('[data-key="dev-nas:github:status"]');
@@ -32,7 +32,16 @@ test('GitHub: the row shows its account; a sign-in shows gh’s code and GitHub�
   await expect(panel.getByLabel('One-time code for GitHub on Home NAS')).toHaveCount(0);
   await expect(panel.getByRole('button', { name: 'Sign in again on Home NAS (GitHub)' })).toBeFocused();
 
-  await panel.getByRole('button', { name: 'Sign GitHub out on Home NAS' }).click();
+  // Sign out asks first; Stay signed in keeps it.
+  await panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' }).click();
+  await expect(panel.getByText('Sign GitHub out on Home NAS? Remote tasks on Home NAS won’t be able to clone private repos until GitHub is signed in again.')).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Stay signed in' })).toBeFocused();
+  await panel.getByRole('button', { name: 'Stay signed in' }).click();
+  await expect(row).toContainText('Signed in as octocat');
+  await expect(panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' })).toBeFocused();
+  expect(await calls(page, 'signOut')).toEqual([]);
+  await panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' }).click();
+  await panel.locator('[data-agent-sign-out-confirm="dev-nas:github"]').click();
   await expect(row).toContainText('Not signed in');
   await expect(panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' })).toBeFocused();
   expect((await calls(page, 'signOut')).map((call: any) => [call.deviceId, call.provider])).toEqual([['dev-nas', 'github']]);
@@ -80,7 +89,7 @@ test('a start that failed on gh’s sign-in offers Sign in to GitHub, which open
   const explained = 'Sign in to GitHub on Studio iMac as the user PandaCode runs as: sudo -u agent -i gh auth login';
   const strip = await failOnGh(page, explained);
   // The message (with its command, for a host too old to sign gh in from here) stays.
-  await expect(strip.getByRole('alert')).toHaveText(`Studio iMac · Could not start: ${explained}`);
+  await expect(strip.getByRole('alert')).toHaveText(`Studio iMac · GitHub isn’t signed in on Studio iMac for the user PandaCode runs as. ${explained}`);
   await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
   await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
   const panel = page.getByRole('tabpanel', { name: 'Remote access' });
@@ -92,4 +101,35 @@ test('other start failures offer no GitHub sign-in', async ({ page }) => {
   const strip = await failOnGh(page, 'Could not fetch from GitHub: timed out');
   await expect(strip.getByRole('alert')).toHaveText('Studio iMac · Could not start: Could not fetch from GitHub: timed out');
   await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+});
+
+test('the failed-start strip wraps its whole reason and leads with what is wrong, for each host wording', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 800 });
+  const detail = "GitHub isn't signed in on Studio iMac for the user PandaCode runs as (agent). Sign in from Settings → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login";
+  const strip = await failOnGh(page, detail);
+  const text = strip.locator('.remote-start-text');
+  await expect(text).toHaveText(`Studio iMac · ${detail}`);
+  await expect(text).toHaveAttribute('title', `Studio iMac · ${detail}`);
+  await expect(strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' })).toBeVisible();
+  // Not cut: its whole text fits its box (it wraps onto more lines).
+  expect(await text.evaluate(el => el.scrollWidth <= el.clientWidth && getComputedStyle(el).whiteSpace !== 'nowrap')).toBe(true);
+});
+
+test('an older viewer’s placeholder never shows', async ({ page }) => {
+  const strip = await failOnGh(page, 'Sign in to GitHub on Studio iMac as the user PandaCode runs as: sudo -u <that user> -i gh auth login');
+  await expect(strip.getByRole('alert')).toHaveText('Studio iMac · GitHub isn’t signed in on Studio iMac for the user PandaCode runs as (run gh auth login as that user).');
+});
+
+test('Sign in to GitHub on a host waiting for approval focuses its Refresh; a later Settings visit doesn’t jump to GitHub', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__agentPending = ['dev-studio']; });
+  const strip = await failOnGh(page, 'Sign in to GitHub on Studio iMac as the user PandaCode runs as: sudo -u agent -i gh auth login');
+  await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
+  const panel = page.getByRole('tabpanel', { name: 'Remote access' });
+  await expect(panel.locator('[data-key="dev-studio:retry"]')).toBeFocused();
+  await page.evaluate(() => { (window as any).__agentPending = []; });
+  await page.getByRole('button', { name: /^back/i }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Connections', exact: true }).click(); await page.getByRole('tab', { name: 'Remote access' }).click();
+  await expect(panel.locator('[data-agent-row="dev-studio:github"]')).toBeVisible();
+  await expect(panel.locator('[data-key="dev-studio:github:start"]')).not.toBeFocused();
 });
