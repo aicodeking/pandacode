@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import './file-mentions.css';
 import { fileIcon, icon, isImeKey } from './dom';
 import { hidePopover, showPopover } from './popover-motion';
@@ -64,8 +65,8 @@ function mentionToken(textarea: HTMLTextAreaElement): Token | undefined {
 export function mountFileMentions(textarea: HTMLTextAreaElement, options: Options): { refresh(): void; dispose(): void } {
   const panel = document.createElement('section');
   panel.className = 'file-mention-menu floating-menu';
-  panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', 'Mention a file');
-  panel.innerHTML = `<header>${icon('file')}<strong>Project files</strong><span>@</span></header><div class="file-mention-list" id="file-mentions-${++pickerId}" role="listbox" aria-label="Project files"></div><p class="file-mention-status" role="status" aria-live="polite"></p><footer><span>↑ ↓ navigate</span><span>Tab or ↵ mention</span></footer>`;
+  panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', t('Mention a file'));
+  panel.innerHTML = `<header>${icon('file')}<strong>${t('Project files')}</strong><span>@</span></header><div class="file-mention-list" id="file-mentions-${++pickerId}" role="listbox" aria-label="${t('Project files')}"></div><p class="file-mention-status" role="status" aria-live="polite"></p><footer><span>${t('↑ ↓ navigate')}</span><span>${t('Tab or ↵ mention')}</span></footer>`;
   const list = panel.querySelector<HTMLElement>('.file-mention-list')!;
   const status = panel.querySelector<HTMLElement>('.file-mention-status')!;
   const controlled = textarea.getAttribute('aria-controls');
@@ -150,7 +151,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
         row.className = 'file-mention-option'; row.dataset.filePath = file.path;
         row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app || file.settings ? file.name : file.path;
         const copy = document.createElement('span'), name = document.createElement('strong'), directory = document.createElement('small');
-        name.textContent = file.isDir ? file.name + '/' : file.name; directory.textContent = file.detail ?? (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Project root');
+        name.textContent = file.isDir ? file.name + '/' : file.name; directory.textContent = file.detail ?? (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : t('Project root'));
         copy.append(name, directory); row.innerHTML = file.icon ? icon(file.icon) : fileIcon(file.name, file.isDir); row.append(copy); rows.set(file.path, row);
         if (file.mention && !file.app) row.classList.add('file-mention-reference');
         if (file.isDir) row.classList.add('file-mention-folder');
@@ -174,7 +175,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     const title = apps ? (apps === files.length ? 'Apps' : references ? 'Apps, files and GitHub' : 'Apps and files') : references ? 'Files and GitHub' : 'Project files';
     panel.querySelector('header strong')!.textContent = title;
     list.setAttribute('aria-label', title);
-    status.textContent = loading ? 'Searching…' : error || (files.length === hints ? 'No matching files in this project.' : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
+    status.textContent = loading ? 'Searching…' : error || (files.length === hints ? t('No matching files in this project.') : [plain ? `${plain === 40 ? 'Top ' : ''}${plain} file${plain === 1 ? '' : 's'}` : '', folders ? `${folders} folder${folders === 1 ? '' : 's'}` : '', references ? `${references} on GitHub` : '', apps ? `${apps} app${apps === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · '));
     // A lone Settings hint: Tab closes and Enter opens Settings (keydown), so the footer says that.
     panel.lastElementChild!.lastElementChild!.textContent = hints && files.length === hints ? '↵ open Settings' : 'Tab or ↵ mention';
     position();
@@ -263,7 +264,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     const suffix = textarea.value.slice(current.end);
     const insertion = reference + (/^\s/.test(suffix) ? '' : ' ');
     if (textarea.maxLength >= 0 && textarea.value.length - (current.end - current.start) + insertion.length > textarea.maxLength) {
-      status.textContent = 'There is not enough room for this reference. Shorten your message first.'; return;
+      status.textContent = t('There is not enough room for this reference. Shorten your message first.'); return;
     }
     textarea.setRangeText(insertion, current.start, current.end, 'end');
     if (/^\s/.test(suffix)) textarea.setSelectionRange(current.start + reference.length + 1, current.start + reference.length + 1);
