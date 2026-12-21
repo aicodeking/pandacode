@@ -476,7 +476,7 @@ test('workspace startup leaves optional composer controls to post-paint work', a
   }
 });
 
-test('the immediate workspace JavaScript stays under 433 KiB gzip and leaves heavy chunks lazy', async t => {
+test('the immediate workspace JavaScript stays under 436 KiB gzip and leaves heavy chunks lazy', async t => {
   const html = await readFile(new URL('index.html', distDir), 'utf8');
   const entry = html.match(/<script[^>]+src="([^"]+)"/)?.[1];
   assert.ok(entry, 'built entry script exists');
@@ -511,8 +511,7 @@ test('the immediate workspace JavaScript stays under 433 KiB gzip and leaves hea
   assert.deepEqual(featureFiles.filter(file => seen.has(new URL(`assets/${file}`, distDir).href)), [], 'workspace startup graph must leave feature modules lazy');
   t.diagnostic(`${seen.size} workspace JavaScript chunks, ${bytes} bytes gzip`);
   assert.ok(seen.size <= 21, `workspace JavaScript uses ${seen.size} chunks (limit 21)`);
-  // 431 KiB: the composer-docked agent questions and approvals added ~0.55 KiB eager (upstream had 8 B of headroom at 430).
-  // +2 KiB: native computer use added the queue/steer origin and outcome tallies, which must load eagerly.
-  const limit = 433 * 1024;
+  // 436 KiB: 433 on main (computer use) plus ~2.3 KiB eager for the localization core (t(), locale loader and language picker).
+  const limit = 436 * 1024;
   assert.ok(bytes < limit, `workspace JavaScript totals ${bytes} bytes gzip (limit ${limit})`);
 });

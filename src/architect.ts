@@ -1,3 +1,4 @@
+import { t } from './i18n.ts';
 import './architect.css';
 import { renderTurnChanges, captureChangeCards, restoreChangeCards } from './turn-changes';
 import { call, getToolOutput } from './bridge';
@@ -46,9 +47,9 @@ export function openArchitectSetup(anchor: HTMLElement, load: () => Promise<Setu
   panel.className = 'architect-setup-popover floating-menu';
   panel.id = `team-setup-${crypto.randomUUID()}`;
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'Architect & workers');
+  panel.setAttribute('aria-label', t('Architect & workers'));
   panel.tabIndex = -1;
-  panel.innerHTML = `<header class="architect-setup-heading"><h2>Architect & workers</h2><button type="button" class="icon-button" aria-label="Close dialog">${icon('close')}</button></header><div class="architect-setup-scroll"><div id="architect-setup-host"><p class="architect-loading" role="status">Loading team setup…</p></div></div>`;
+  panel.innerHTML = `<header class="architect-setup-heading"><h2>${t('Architect & workers')}</h2><button type="button" class="icon-button" aria-label="${t('Close dialog')}">${icon('close')}</button></header><div class="architect-setup-scroll"><div id="architect-setup-host"><p class="architect-loading" role="status">${t('Loading team setup…')}</p></div></div>`;
   const host = panel.querySelector<HTMLElement>('#architect-setup-host')!;
   let closed = false, frame = 0, setup: SetupController | undefined;
   const expanded = anchor.getAttribute('aria-expanded'), controls = anchor.getAttribute('aria-controls');
@@ -148,7 +149,7 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   const setupHelp = 'Applies to the next architect turn. Existing workers keep their models.';
   const parallelHelp = 'Maximum simultaneous assignments. The architect dispatches independent work; overlapping writes or dependencies may wait.';
   const guidanceHelp = 'Extra instructions for the lead, added to the built-in architect rules and sent with them. Leave it empty to use the guidance from Settings → Agent teams, or the built-in rules alone when none is set.';
-  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="Add worker profile">${icon('plus')} Add</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Workers have full access; approvals are automatic (deploy and scheduling go back to the lead).</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
+  host.innerHTML = `<form class="architect-setup"><section class="architect-config-section"><div class="architect-section-label"><h3>Architect</h3><span>Plans & reviews</span></div><button class="architect-model" type="button" aria-label="Choose architect model" aria-haspopup="dialog" aria-expanded="false">${modelMarkup(architect, providers)}</button><div class="architect-guidance"><label for="team-guidance">Lead guidance</label>${infoMark(guidanceHelp, 'Lead guidance')}<span class="sr-only" id="team-guidance-help">${escape(guidanceHelp)}</span><textarea id="team-guidance" name="leadGuidance" rows="3" aria-describedby="team-guidance-help" placeholder="Extra instructions for the lead, on top of the built-in team rules.">${escape(config.leadGuidance ?? '')}</textarea><button type="button" class="secondary-button architect-guidance-reset">Reset to default</button></div></section><section class="architect-config-section"><div class="architect-section-label"><h3>Workers</h3><button type="button" class="architect-add" aria-label="${t("Add")} worker profile">${icon('plus')} ${t("Add")}</button></div><div class="architect-profiles"></div></section><section class="architect-parallel"><div class="architect-parallel-controls"><label for="team-parallel">At once</label>${infoMark(parallelHelp, 'How parallel workers run')}<span id="team-parallel-help" class="sr-only">${parallelHelp}</span></div><div class="architect-parallel-controls"><label><input id="team-unlimited" type="checkbox" aria-label="Unlimited workers" aria-describedby="team-parallel-help" ${config.maxParallel === 0 ? 'checked' : ''}>Unlimited</label><input id="team-parallel" name="maxParallel" aria-label="Workers at once" aria-describedby="team-parallel-help" type="number" min="1" step="1" value="${config.maxParallel || 3}" ${config.maxParallel === 0 ? 'hidden' : ''} ${config.maxParallel === 0 ? 'disabled' : ''} required></div></section><p class="architect-workspace-note"><span class="architect-workspace-line">Write scopes decide who edits what; overlaps wait.</span><span class="architect-workspace-line">Workers have full access; approvals are automatic (deploy and scheduling go back to the lead).</span></p>${task.resumeId && !team ? '<p class="architect-workspace-note">A fresh architect context enables delegation. Your saved conversation stays here.</p>' : ''}${team ? `<p class="architect-workspace-note">Next architect turn ${infoMark(setupHelp, 'When team changes apply')}<span class="sr-only">${setupHelp}</span></p>` : ''}<p class="architect-setup-error" role="alert" hidden></p><div class="architect-setup-footer">${canDisable ? '<button class="secondary-button architect-disable" type="button">Use a single agent</button>' : '<span>Remembered for new tasks</span>'}<button class="primary-button" type="submit">${team && !canDisable ? 'Apply setup' : 'Save setup'}</button></div></form>`;
   const form = host.querySelector<HTMLFormElement>('form')!;
   const guidanceField = host.querySelector<HTMLTextAreaElement>('#team-guidance')!;
   const profiles = host.querySelector<HTMLElement>('.architect-profiles')!;
@@ -169,7 +170,7 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   const savedProfiles = mountTeamProfiles(libraryHost, { library, pendingSetup: team?.pendingSetup, read: readSetup, busy: setBusy,
     validate: setup => guidanceProblem(setup.config.leadGuidance),
     apply: setup => {
-      if (!team && task.resumeId && setup.architect.provider !== task.provider) throw new Error('Use a new task to switch the architect harness.');
+      if (!team && task.resumeId && setup.architect.provider !== task.provider) throw new Error(t('Use a new task to switch the architect harness.'));
       picker?.(); Object.assign(config, structuredClone(setup.config)); delete config.council; delete config.designMode; Object.assign(architect, structuredClone(setup.architect));
       renderProfiles(); refreshModelLabels();
       guidanceField.value = config.leadGuidance ?? '';
@@ -207,7 +208,7 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
   void Promise.allSettled([...new Set(providers.filter(p => p.installed).map(p => p.id))].map(options.loadModels)).then(refreshModelLabels);
   host.querySelector<HTMLButtonElement>('.architect-model')!.addEventListener('click', event => choose(event.currentTarget as HTMLButtonElement, architect, Boolean(team) || !task.resumeId));
   host.querySelector('.architect-add')!.addEventListener('click', () => {
-    picker?.(); config.workers.push({ ...config.workers[config.workers.length - 1], id: crypto.randomUUID(), name: `Worker ${config.workers.length + 1}` }); renderProfiles(); savedProfiles.changed();
+    picker?.(); config.workers.push({ ...config.workers[config.workers.length - 1], id: crypto.randomUUID(), name: t`Worker ${config.workers.length + 1}` }); renderProfiles(); savedProfiles.changed();
     profiles.lastElementChild?.querySelector<HTMLInputElement>('input')?.select();
   });
   const parallel = host.querySelector<HTMLInputElement>('#team-parallel')!;
@@ -235,8 +236,8 @@ export function mountArchitectSetup(host: HTMLElement, options: SetupOptions): S
     config.leadGuidance = guidanceField.value.trim() || null;
     const problem = disable ? null : guidanceProblem(config.leadGuidance);
     if (problem) { error.textContent = problem; error.hidden = false; return; }
-    if (!disable && !unlimited.checked && (!Number.isSafeInteger(config.maxParallel) || config.maxParallel < 1)) { error.textContent = 'Choose a whole worker count or Unlimited.'; error.hidden = false; return; }
-    if (!disable && config.workers.some(p => !p.name.trim())) { error.textContent = 'Give each worker profile a name.'; error.hidden = false; return; }
+    if (!disable && !unlimited.checked && (!Number.isSafeInteger(config.maxParallel) || config.maxParallel < 1)) { error.textContent = t('Choose a whole worker count or Unlimited.'); error.hidden = false; return; }
+    if (!disable && config.workers.some(p => !p.name.trim())) { error.textContent = t('Give each worker profile a name.'); error.hidden = false; return; }
     const profileId = disable ? null : savedProfiles.selectedId();
     setBusy(true);
     try { await options.save(disable ? null : config, architect, profileId); }
@@ -322,7 +323,7 @@ export class ArchitectView {
   private teamMessages?: TeamMessages;
   constructor(private options: { setup: (anchor: HTMLElement) => void; loadModels: (provider: ProviderId) => Promise<ProviderModel[]>; updated: (team: TeamSnapshot) => void; report: (error: unknown) => void; onVisibleWorkerChange?: () => void; onFork?: (sessionId: string, messageId: number) => Promise<void>; fileContext?: (sessionId: string) => FileLinkContext | undefined; assist?: (sessionId: string, kind: 'review' | 'route') => void; remote?: (sessionId: string) => boolean; leadMode?: (sessionId: string) => string | null; refetchTeam?: (sessionId: string) => void }) {
     this.host.className = 'architect-host'; this.host.hidden = true;
-    this.trigger.className = 'architect-trigger'; this.trigger.type = 'button'; this.trigger.setAttribute('aria-label', 'Open workers'); this.trigger.setAttribute('aria-expanded', 'false');
+    this.trigger.className = 'architect-trigger'; this.trigger.type = 'button'; this.trigger.setAttribute('aria-label', t('Open workers')); this.trigger.setAttribute('aria-expanded', 'false');
     this.trigger.addEventListener('click', () => this.panel ? this.close() : this.open()); this.host.append(this.trigger);
     this.host.addEventListener('keydown', event => { if (event.key === 'Escape' && this.panel) { event.preventDefault(); event.stopPropagation(); this.closeAndReturn(); } });
     bindMessageActions(this.host, {
@@ -335,7 +336,7 @@ export class ArchitectView {
   private paintAssist(): void {
     const button = this.panel?.querySelector<HTMLButtonElement>('.architect-assist'); if (!button) return;
     button.hidden = !this.assistEnabled || !this.options.assist || Boolean(this.options.remote?.(this.taskId));
-    button.textContent = this.selected ? 'Review with Jev' : 'Suggest worker';
+    button.textContent = this.selected ? t('Review with Jev') : t('Suggest worker');
   }
   private setTeam(team: TeamSnapshot | null): void {
     const before = this.selectedWorkerSessionId();
@@ -444,7 +445,7 @@ export class ArchitectView {
       else this.live.delete(event.sessionId);
     }
     // Stale unknown terminal events must not accumulate stream objects forever.
-    while (this.live.size > 8) { const entry = [...this.live].find(([, value]) => value.ended && !value.inputs.size && !value.approvals.size); if (!entry) break; this.live.delete(entry[0]); }
+    while (this.live.size > 8) { const entry = [...this.live].find(([t, value]) => value.ended && !value.inputs.size && !value.approvals.size); if (!entry) break; this.live.delete(entry[0]); }
     if (['approval', 'approval_cancelled', 'input_request', 'input_cancelled', 'done'].includes(event.kind)) this.paint();
     if (event.sessionId === this.worker()?.sessionId) this.schedule();
   }
@@ -550,7 +551,7 @@ export class ArchitectView {
   async openWorker(workerId: string, subagentId?: string, from?: HTMLElement): Promise<void> {
     this.returnFocus = from && !this.panel?.contains(from) ? from : this.returnFocus;
     const worker = this.team?.workers.find(worker => worker.id === workerId);
-    if (!worker) throw new Error('This worker is no longer available.');
+    if (!worker) throw new Error(t('This worker is no longer available.'));
     if (subagentId) {
       this.close();
       if (!this.childAgents) {
@@ -598,7 +599,7 @@ export class ArchitectView {
     const done = team.workers.filter(w => w.status === 'completed' || w.abandoned).length;
     const asking = team.workers.some(w => !w.abandoned && this.needsInput(w.sessionId));
     const progress = asking ? 'Needs you' : team.workers.length ? `${done}/${team.workers.length}` : 'Ready';
-    const trigger = `${icon('team')}<span>Architect & workers</span><small>${progress}</small>${icon('chevron')}`;
+    const trigger = `${icon('team')}<span>${t('Architect & workers')}</span><small>${progress}</small>${icon('chevron')}`;
     if (this.trigger.dataset.painted !== trigger) { this.trigger.innerHTML = trigger; this.trigger.dataset.painted = trigger; }
     this.trigger.dataset.status = asking ? 'waiting' : team.status;
     if (!this.panel) return;
@@ -668,7 +669,7 @@ export class ArchitectView {
       if (queue.textContent !== (queueReason ?? '')) { queue.textContent = queueReason ?? ''; queue.dataset.tip = queueReason ?? ''; }
       if (error.textContent !== (worker.error ?? '')) { error.textContent = worker.error ?? ''; error.title = worker.error ?? ''; }
       panel.querySelector<HTMLElement>('.architect-assignment p')!.textContent = worker.assignment;
-      panel.querySelector<HTMLElement>('.architect-assignment small')!.textContent = worker.readOnly ? 'Read only · no writes' : worker.files.length ? `Write scope: ${worker.files.join(', ')}` : 'Write scope: shared checkout';
+      panel.querySelector<HTMLElement>('.architect-assignment small')!.textContent = worker.readOnly ? t('Read only · no writes') : worker.files.length ? t`Write scope: ${worker.files.join(', ')}` : t('Write scope: shared checkout');
       const checkpoint = panel.querySelector<HTMLDetailsElement>('.architect-worker-checkpoint')!;
       checkpoint.hidden = !worker.checkpoint;
       if (checkpoint.dataset.workerId !== worker.id) { checkpoint.open = false; checkpoint.dataset.workerId = worker.id; }
@@ -765,7 +766,7 @@ export class ArchitectView {
       if (live.ended || live.liveMsgSeq !== undefined || page.messages.some(message => message.role === 'assistant' && message.content === live.text)) retireWorkerBody(live);
     };
     const empty = panel.querySelector<HTMLElement>('.architect-worker-empty')!, retry = panel.querySelector<HTMLButtonElement>('.architect-history-retry')!;
-    if (initial) empty.textContent = 'Loading worker…';
+    if (initial) empty.textContent = t('Loading worker…');
     retry.hidden = true; this.historyLoading = true;
     let loaded = false;
     try {
@@ -826,7 +827,7 @@ export class ArchitectView {
       history.querySelectorAll<HTMLDetailsElement>('details[data-tool-key]').forEach(tool => { tool.open = openedTools.has(tool.dataset.toolKey!); });
       applyLivePage(page);
       const live = this.live.get(worker.sessionId);
-      empty.textContent = !this.historyMessages.size && !live?.text ? worker.error || worker.summary || (worker.status === 'queued' ? '' : 'Waiting for the worker’s first response.') : '';
+      empty.textContent = !this.historyMessages.size && !live?.text ? worker.error || worker.summary || (worker.status === 'queued' ? '' : t('Waiting for the worker’s first response.')) : '';
       this.paintLive();
       if (initial) scroll.scrollTop = scroll.scrollHeight; else restore();
       loaded = true;
