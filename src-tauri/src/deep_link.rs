@@ -11,6 +11,39 @@ use tauri::{AppHandle, Manager};
 #[cfg(any(target_os = "macos", test))]
 use tauri::Url;
 
+/// The latest linked task, held until the workspace page has subscribed to task events.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct PendingDeepLinkQueue {
+    ready: bool,
+    task: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PendingDeepLinkQueue {
+    /// Returns the task to emit now, or keeps it for the next `mark_ready`.
+    /// The newest link always replaces one still waiting.
+    pub(crate) fn deliver_or_queue(&mut self, task_id: String, has_main_webview: bool) -> Option<String> {
+        if self.ready && has_main_webview {
+            self.task = None;
+            return Some(task_id);
+        }
+        self.task = Some(task_id);
+        None
+    }
+
+    /// The page has subscribed: returns the waiting task once.
+    pub(crate) fn mark_ready(&mut self) -> Option<String> {
+        self.ready = true;
+        self.task.take()
+    }
+
+    /// The page reloaded or closed. A waiting task stays for the next page.
+    pub(crate) fn mark_unavailable(&mut self) {
+        self.ready = false;
+    }
+}
+
 /// Opens the task each `pandacode://open` link names. Other links are ignored.
 #[cfg(target_os = "macos")]
 pub fn open_urls(app: &AppHandle, urls: &[Url]) {
@@ -73,7 +106,7 @@ fn open(app: &AppHandle, id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::requested_session;
+    use super::{requested_session, PendingDeepLinkQueue};
     use tauri::Url;
 
     fn id(link: &str) -> Option<String> {
@@ -84,6 +117,33 @@ mod tests {
     fn reads_the_session_from_an_open_link() {
         let uuid = "1d7ccb3a-409e-4ee8-87af-44ee349b6cc5";
         assert_eq!(id(&format!("pandacode://open?session={uuid}")).as_deref(), Some(uuid));
+    }
+
+    #[test]
+    fn deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload() {
+        let mut links = PendingDeepLinkQueue::default();
+        // Cold start: the page exists before it subscribes, and only the newest link opens.
+        assert_eq!(links.deliver_or_queue("a".into(), false), None);
+        assert_eq!(links.deliver_or_queue("b".into(), true), None);
+        assert_eq!(links.mark_ready().as_deref(), Some("b"));
+        assert_eq!(links.mark_ready(), None);
+
+        // Look main up by its own label, as get_webview does, whatever else its window hosts.
+        let webviews = ["main", "browser-guest"];
+        assert_eq!(links.deliver_or_queue("a".into(), webviews.contains(&"main")).as_deref(), Some("a"));
+        assert_eq!(links.task, None);
+
+        links.mark_unavailable();
+        assert_eq!(links.deliver_or_queue("b".into(), true), None);
+        assert_eq!(links.deliver_or_queue("c".into(), true), None);
+        links.mark_unavailable();
+        assert_eq!(links.mark_ready().as_deref(), Some("c"), "a second reload keeps the waiting link");
+        assert_eq!(links.mark_ready(), None);
+
+        // A link that found no webview must not replay after a newer one was delivered.
+        assert_eq!(links.deliver_or_queue("old".into(), false), None);
+        assert_eq!(links.deliver_or_queue("new".into(), true).as_deref(), Some("new"));
+        assert_eq!(links.mark_ready(), None);
     }
 
     #[test]

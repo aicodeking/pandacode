@@ -3,13 +3,16 @@
 
 use std::path::Path;
 
-use super::profile::TaskProfile;
+use super::{profile::TaskProfile, ErrorReply};
+
+/// No helper to stop.
+pub(crate) fn stop_all() {}
 
 pub(super) struct OnnxProfiler;
 
 impl OnnxProfiler {
-    pub(super) fn load(_dir: &Path) -> Result<Self, String> {
-        Err("This build of PandaCode has no ONNX profiler.".into())
+    pub(super) fn load(_dir: &Path) -> Result<Self, ErrorReply> {
+        Err(ErrorReply::engine("This build of PandaCode has no ONNX profiler."))
     }
 
     #[cfg(test)]

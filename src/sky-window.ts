@@ -482,6 +482,8 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
       armResume();
       return;
     }
+    // A wheel can interrupt a queued retry without a pointer wake. The resumed draw gets its own retry.
+    if (resumeIn) retried = false;
     // The growth signal, sampled once here and nowhere else (`sampleGrowth`): it decides this frame's interval, and the
     // release needs no timer of its own, since every paint compares the height again.
     sampleGrowth(now);

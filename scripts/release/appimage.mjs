@@ -12,11 +12,12 @@
 // AppImage on GTK's Wayland backend with GDK_BACKEND=wayland.
 import { execFile } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { chmod, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { sidecars } from './sidecars.mjs';
 
 const execute = promisify(execFile);
 const MAX_OUTPUT = 16 * 1024 * 1024;
@@ -106,7 +107,7 @@ async function readHeader(appImage, offset) {
  * Rebuild an AppImage without the Wayland libraries copied from the build host and
  * with an overridable GDK_BACKEND. Returns false when there was nothing to change.
  */
-export async function repackAppImage(appImage, { command = execute, log = () => {} } = {}) {
+export async function repackAppImage(appImage, { releaseTarget, command = execute, log = () => {} } = {}) {
   const offset = await appImageOffset(appImage, command);
   const header = parseSquashfsHeader(await readHeader(appImage, offset));
   const work = await mkdtemp(join(tmpdir(), 'pandacode-appimage-'));
@@ -118,6 +119,18 @@ export async function repackAppImage(appImage, { command = execute, log = () => 
       throw new Error(`Could not unpack ${appImage}: ${error.stderr?.trim() || error.message}`);
     }
     const root = join(work, 'squashfs-root');
+    // mksquashfs preserves the extracted modes. Repair them before signing
+    // even if neither the Wayland libraries nor the GTK hook need changes.
+    let fixedModes = false;
+    for (const { filename } of sidecars(releaseTarget)) {
+      const path = join(root, 'usr/bin', filename);
+      const file = await lstat(path);
+      if (!file.isFile() || !file.size) throw new Error(`Invalid AppImage executable: ${filename}.`);
+      if (process.platform !== 'win32' && (file.mode & 0o777) !== 0o755) {
+        await chmod(path, 0o755);
+        fixedModes = true;
+      }
+    }
     const removed = [];
     for (const directory of ['usr/lib', 'usr/lib64', 'usr/lib/x86_64-linux-gnu', 'usr/lib/aarch64-linux-gnu']) {
       let names;
@@ -133,7 +146,7 @@ export async function repackAppImage(appImage, { command = execute, log = () => 
       }
     }
     const hookRewritten = await rewriteGtkHook(root);
-    if (!removed.length && !hookRewritten) {
+    if (!removed.length && !hookRewritten && !fixedModes) {
       log('No bundled Wayland libraries and GDK_BACKEND already overridable; leaving the AppImage unchanged.');
       return false;
     }

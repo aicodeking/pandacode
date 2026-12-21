@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 
 const IDENTITY: &str = "PandaCode Local Signing";
+/// The engine programs shipped beside PandaCode's own executable (src-tauri/engines).
+pub(crate) const ENGINE_HELPERS: [&str; 2] = ["pandacode-speech", "pandacode-profiler"];
 
 /// `.../X.app/Contents/MacOS/bin` → `.../X.app`; `None` when not running from an app bundle.
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -212,21 +214,26 @@ mod mac {
             return Ok(());
         }
         let (keychain, hash) = identity()?;
-        run(
-            CODESIGN,
-            &[
-                "--force",
-                "--deep",
-                "--preserve-metadata=identifier,entitlements,flags,runtime",
-                "--sign",
-                &hash,
-                "--keychain",
-                utf8(&keychain)?,
-                bundle,
-            ],
-            None,
-            SIGN,
-        )?;
+        // Inside out: the engine helpers beside the app, then the bundle that seals them.
+        let macos = Path::new(bundle).join("Contents/MacOS");
+        let helpers = super::ENGINE_HELPERS.map(|name| macos.join(name));
+        for path in helpers.iter().map(PathBuf::as_path).filter(|path| path.is_file()).chain([Path::new(bundle)]) {
+            run(
+                CODESIGN,
+                &[
+                    "--force",
+                    "--deep",
+                    "--preserve-metadata=identifier,entitlements,flags,runtime",
+                    "--sign",
+                    &hash,
+                    "--keychain",
+                    utf8(&keychain)?,
+                    utf8(path)?,
+                ],
+                None,
+                SIGN,
+            )?;
+        }
         run(CODESIGN, &["--verify", "--deep", "--strict", bundle], None, SIGN)?;
         Ok(())
     }
@@ -430,7 +437,9 @@ mod tests {
         let bundle = root.join("Scratch.app");
         let macos = bundle.join("Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
-        std::fs::copy("/usr/bin/true", macos.join("scratch")).unwrap();
+        for name in ["scratch", super::ENGINE_HELPERS[0], super::ENGINE_HELPERS[1]] {
+            std::fs::copy("/usr/bin/true", macos.join(name)).unwrap();
+        }
         std::fs::write(
             bundle.join("Contents/Info.plist"),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
@@ -444,6 +453,10 @@ mod tests {
         let details = String::from_utf8_lossy(&codesign(&["-dvv"]).stderr).into_owned();
         assert_eq!(signer(&details), Signer::Ours, "{details}");
         assert!(details.contains("runtime"), "hardened runtime flag kept: {details}");
+        for name in super::ENGINE_HELPERS {
+            let output = Command::new("/usr/bin/codesign").arg("-dvv").arg(macos.join(name)).output().unwrap();
+            assert_eq!(signer(&String::from_utf8_lossy(&output.stderr)), Signer::Ours, "{name}");
+        }
         ensure_signed(&bundle).unwrap(); // Already ours: nothing to do.
         std::fs::remove_dir_all(&root).unwrap();
     }

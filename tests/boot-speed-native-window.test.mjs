@@ -26,6 +26,37 @@ test('show and close find native windows regardless of how many webviews they ho
   assert.match(source('src-tauri/src/app_menu.rs'), /fn close_focused\([^{]+\{\s*let windows = app\.windows\(\)/);
 });
 
+test('dock and launcher open tasks in main even when it also hosts browser-guest', () => {
+  for (const [file, command] of [['agents_dock.rs', 'agents_dock_open_task'], ['overlay.rs', 'overlay_open_task']]) {
+    const rust = source('src-tauri/src/' + file);
+    const start = rust.indexOf(`pub async fn ${command}(`);
+    assert.ok(start >= 0, command);
+    const open = rust.slice(start, rust.indexOf('\n}\n', start));
+    assert.match(open, /\.get_webview\("main"\)[\s\S]*?main\.window\(\)[\s\S]*?unminimize\(\)[\s\S]*?show\(\)[\s\S]*?set_focus\(\)[\s\S]*?main\s*\.emit\(\s*"overlay-open-task"/, command);
+    assert.doesNotMatch(open, /get_webview_window/, command);
+  }
+});
+
+test('a task link reaches main beside browser-guest and waits out a page reload', () => {
+  const start = desktop.indexOf('fn deliver_deep_link_task(');
+  const deliver = desktop.slice(start, desktop.indexOf('\n}\n', start));
+  assert.match(deliver, /PendingDeepLinkQueue[\s\S]*?app\.get_webview\("main"\)[\s\S]*?deliver_or_queue\([\s\S]*?emit\("overlay-open-task"/);
+  assert.doesNotMatch(deliver, /get_webview_window/);
+  assert.match(desktop, /fn take_pending_deep_link\([\s\S]*?\.mark_ready\(\)/);
+  // The page's three ends (closed, crashed, reloaded) all reset the queue with the tray.
+  assert.match(desktop, /fn workspace_page_gone\([^{]+\{\s*tray::workspace_unavailable\(\);[\s\S]*?mark_unavailable\(\)/);
+  assert.equal(desktop.match(/tray::workspace_unavailable\(\)/g).length, 1);
+  assert.equal(desktop.match(/ workspace_page_gone\((?:app|webview\.app_handle\(\))\);/g).length, 3);
+});
+
+test('every startup order entry is a function that keeps its symbol', () => {
+  const rust = source('src-tauri/src/main.rs') + desktop;
+  const order = source('src-tauri/macos-startup.order').split('\n').filter(line => line && !line.startsWith('#'));
+  assert.equal(order[0], '_main');
+  const exported = [...rust.matchAll(/export_name = "(\w+)"\)\]\n#\[inline\(never\)\]/g)].map(match => '_' + match[1]);
+  assert.deepEqual(order.slice(1).sort(), exported.sort());
+});
+
 test('the sole native window owns the editor before WebKit and keeps the configured title bar', () => {
   const early = startup.slice(startup.indexOf('fn open_main_window_early('), startup.indexOf('enum Attach'));
   assert.match(early, /WindowBuilder::from_config/);

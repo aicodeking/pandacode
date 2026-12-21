@@ -247,11 +247,14 @@ jobs:
         run: |
           npm ci
           npm run build:selfhost
+      # Unit-test harness binaries in deps/ cannot serve as the app's sibling engines.
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
         env:
           PANDACODE_REQUIRE_RELAY_TEST: '1'
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # libasound2-plugins (installed above) defines `jack`, which lists with no JACK server, so the
@@ -268,13 +271,14 @@ jobs:
         # and require the jack/oss fallback line, which the test skips silently if jack is missing.
         # `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
+          npm run engines:build -- release
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"
 
   router:
-    # x86_64 Linux builds without ONNX Runtime (see `panda_onnx` in src-tauri/build.rs), so Panda Router's
-    # ONNX parity tests run here, on a target that links it.
+    # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
+    # executable the desktop app launches, with the pinned assets below.
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
     timeout-minutes: 45
@@ -309,6 +313,7 @@ jobs:
           ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45 tokenizer.json
           EOF
           echo "PANDA_ROUTER_ASSETS=$PWD/.panda-router" >> "$GITHUB_ENV"
+      - run: npm run engines:build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- panda_router model_routing
 
   computer:
@@ -331,14 +336,16 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
-      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian::'
+      - run: npm run engines:build
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.
     # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS (see the comment
-    # there; an empty value adds no CMake arguments). Clippy covers the same targets as the Linux job;
-    # tests stay on Linux, except a fast platform-specific unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
+    # there; an empty value adds no CMake arguments). All rows lint the workspace and test the engine
+    # crates, including the x86_64 profiler stub. App tests stay on Linux, except a platform-specific
+    # unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
     # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
     name: Rust clippy (${{ matrix.target }})
     strategy:
@@ -499,7 +506,9 @@ jobs:
         if: matrix.target == 'windows-aarch64'
         run: node --test scripts/release/ci-startup-smoke.test.mjs
       - run: npm run build
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
       # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
       # Skipped on Intel Mac, whose 210-min budget
@@ -545,6 +554,7 @@ jobs:
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
+          npm run engines:build -- release
           # shellcheck disable=SC2086 # CGU_OVERRIDE must split into its two arguments
           cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"

@@ -11,8 +11,9 @@
 //! check keeps working unchanged. Whichever side checked last wins; that is deliberate.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use tauri::Manager;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
 const MAX_VERSION: usize = 64;
@@ -36,6 +37,33 @@ pub(crate) struct HostUpdateState {
     /// Whether the webview (or a remote check) has published anything yet. Until it has, the status
     /// answers the running version and how this copy was installed instead of blank values.
     pub(crate) published: bool,
+}
+
+/// Set while an update replaces the app's files: no speech or profiler helper may start, because
+/// Windows cannot overwrite a running executable.
+static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn engines_held() -> bool {
+    ENGINES_HELD.load(Ordering::SeqCst)
+}
+
+/// Before an install: stops the helpers and keeps them stopped until the install fails
+/// (`release_engines`) or the app restarts. Blocks until they are gone.
+pub(crate) fn hold_engines(app: &tauri::AppHandle) {
+    ENGINES_HELD.store(true, Ordering::SeqCst);
+    stop_engines(app);
+}
+
+pub(crate) fn release_engines() {
+    ENGINES_HELD.store(false, Ordering::SeqCst);
+}
+
+/// Stops the running helpers and waits for them.
+pub(crate) fn stop_engines(app: &tauri::AppHandle) {
+    if let Some(voice) = app.try_state::<crate::voice::Voice>() {
+        voice.stop_engine();
+    }
+    crate::panda_router::stop_profilers();
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -167,6 +195,10 @@ fn install_supported(linux: bool, appimage: bool) -> bool {
 #[tauri::command]
 pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
+        // The page's install failed or never began. A phone's install owns the hold itself.
+        if phase.as_deref() != Some("installing") && !state.restarting {
+            release_engines();
+        }
         state.published = true;
         if !current.trim().is_empty() {
             state.current = bounded(current.trim(), MAX_VERSION);

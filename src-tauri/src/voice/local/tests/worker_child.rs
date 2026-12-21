@@ -90,9 +90,9 @@ fn idle_unload_never_cancels_an_in_flight_request() {
 #[test]
 fn no_speech_from_the_vad_falls_back_to_the_raw_audio() {
     let pcm = vec![0.5f32; 8];
-    assert_eq!(audio::speech_or_raw::<()>(Ok(None), pcm.clone()), pcm);
-    assert_eq!(audio::speech_or_raw(Err(()), pcm.clone()), pcm);
-    assert_eq!(audio::speech_or_raw::<()>(Ok(Some(vec![1.0])), pcm), vec![1.0]);
+    assert_eq!(engine_audio::speech_or_raw::<()>(Ok(None), pcm.clone()), pcm);
+    assert_eq!(engine_audio::speech_or_raw(Err(()), pcm.clone()), pcm);
+    assert_eq!(engine_audio::speech_or_raw::<()>(Ok(Some(vec![1.0])), pcm), vec![1.0]);
 }
 
 #[test]

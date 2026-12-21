@@ -19,20 +19,21 @@ function trayListenerSource() {
 }
 const code = trayListenerSource();
 
-function mount({ webMode = false, known = [], subscribed = Promise.resolve(() => undefined) } = {}) {
-  const runs = [], reloads = [], selected = [], calls = [];
-  const state = { view: 'board', boardPanel: false, sessions: known.map(id => ({ id })) };
+function mount({ webMode = false, known = [], subscribed = Promise.resolve(() => undefined), readyError } = {}) {
+  const runs = [], reloads = [], selected = [], calls = [], warnings = [];
+  const state = { view: 'board', boardPanel: false, generation: 0, sessions: known.map(id => ({ id })) };
   let open;
   const scope = {
     webMode, state,
     run: work => { runs.push(work); },
     subscribe: (name, callback) => { assert.equal(name, 'tray-open-session'); open = callback; return subscribed; },
-    call: name => { calls.push(name); return Promise.resolve(); },
+    call: async name => { calls.push(name); if (readyError) throw readyError; },
+    console: { warn: (...args) => warnings.push(args) },
     reloadSessions: () => new Promise(resolve => { reloads.push(resolve); }),
     selectSession: async (id, focusComposer) => { selected.push([id, focusComposer]); },
   };
   new Function(...Object.keys(scope), code)(...Object.values(scope));
-  return { state, reloads, selected, calls, open: id => open(id), settled: () => Promise.all(runs) };
+  return { state, reloads, selected, calls, warnings, open: id => open(id), settled: () => Promise.all(runs) };
 }
 
 test('a missing task still waiting for the task list never opens over a known task picked after it', async () => {
@@ -47,6 +48,19 @@ test('a missing task still waiting for the task list never opens over a known ta
   await tray.settled();
   assert.deepEqual(tray.selected, [['B', true]], 'A is dropped');
   assert.equal(tray.state.boardPanel, false, 'A leaves the view alone');
+});
+
+test('a missing task waiting for the task list leaves a manual thread switch and the board alone', async () => {
+  const tray = mount({ known: ['C'] });
+  tray.open('A');
+  assert.equal(tray.reloads.length, 1);
+  tray.state.sessionId = 'C';
+  tray.state.generation++;
+  tray.state.sessions.push({ id: 'A' });
+  tray.reloads[0]();
+  await tray.settled();
+  assert.deepEqual(tray.selected, []);
+  assert.equal(tray.state.boardPanel, false);
 });
 
 test('a missing task with nothing picked after it opens once the task list arrives', async () => {
@@ -70,4 +84,14 @@ test('the desktop reports its tray listener only once it is subscribed, and a br
   const web = mount({ webMode: true });
   await web.settled();
   assert.deepEqual(web.calls, []);
+});
+
+test('a rejected tray_listener_ready warns once and leaves the listener setup resolved', async () => {
+  const readyError = new Error('unavailable');
+  const tray = mount({ readyError });
+  await tray.settled();
+  assert.deepEqual(tray.calls, ['tray_listener_ready']);
+  assert.equal(tray.warnings.length, 1);
+  assert.match(tray.warnings[0][0], /tray/i);
+  assert.equal(tray.warnings[0][1], readyError);
 });

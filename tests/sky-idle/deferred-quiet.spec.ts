@@ -83,9 +83,14 @@ test('a pointer move after the retry is spent gets one new retry, then the sky r
 
 test('a pointer move while the reader holds the retry frame resets the spent retry', async ({ page }) => {
   await openDeferred(page);
-  // The wheel turns the queued retry frame into a wait for the hold's end, with the retry still marked as spent; only
-  // `wake` clears that mark, so the frame that ends the hold may retry its own deferred draw.
-  // Counted from that draw, since a hold's wait can end a hair early and be armed again.
+  // Move during the hold. Count from the resumed draw since the hold timer can fire early and be armed again.
   const retries = await framesPerTimer(page, [{ on: 'frames', send: 'wheel' }, { on: 'timers', send: 'pointer' }, { on: 'draws' }], 1);
   expect(retries, 'the resumed draw retries once').toEqual([1]);
+});
+
+test('wheel-only hold expiry restores one deferred retry', async ({ page }) => {
+  await openDeferred(page);
+  // Interrupt a queued retry and let the hold expire without a pointer wake.
+  const retries = await framesPerTimer(page, [{ on: 'frames', send: 'wheel' }, { on: 'timers' }, { on: 'draws' }], 1);
+  expect(retries).toEqual([1]);
 });

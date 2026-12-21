@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::panda_router::{self, Mode, PoolModel, Preferences, Route, Router, TaskContext, Tier, Tiers};
+use crate::panda_router::{self, ErrorKind, ErrorReply, Mode, PoolModel, Preferences, Route, Router, TaskContext, Tier, Tiers};
 
 const SETTINGS_FILE: &str = "model-routing.json";
 /// Profiler files of earlier releases, removed once the current ones load.
@@ -417,7 +417,7 @@ struct Runtime {
     failed_at: Mutex<Option<Instant>>,
     /// The loaded ONNX router and when it last routed; dropped after `IDLE_UNLOAD`, reloaded on use.
     onnx: tokio::sync::Mutex<Option<Loaded>>,
-    /// Verified files that ONNX Runtime still could not load: keyword heuristic for the rest of
+    /// The profiler helper could not start or load verified files: keyword heuristic for the rest of
     /// this process, with no re-downloads.
     unusable: OnceLock<String>,
 }
@@ -698,7 +698,8 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
     if let Some(router) = touch(&mut *rt.onnx.lock().await) {
         return router;
     }
-    if rt.unusable.get().is_some() {
+    // An update is replacing the helper: not a reason to give up on it.
+    if rt.unusable.get().is_some() || crate::app_updates::engines_held() {
         return HEURISTIC.clone();
     }
     if let Some(reason) = unsupported_os() {
@@ -723,7 +724,7 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
     let load_dir = dir.clone();
     let loaded = match tokio::task::spawn_blocking(move || Router::load(&load_dir)).await {
         Ok(result) => result,
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(ErrorReply::engine(e.to_string())),
     };
     match loaded {
         Ok(router) => {
@@ -735,8 +736,9 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
             watch_idle(rt);
             router
         }
-        // `read_verified` reports bad or unreadable files this way; anything else is ONNX Runtime.
-        Err(error) if error.contains("sha256") || error.contains("cannot read") => {
+        // Only the helper's own check of the files says this. A helper that is missing, crashed or
+        // timed out is an `EngineFailure`, which never deletes a good download.
+        Err(error) if error.kind == ErrorKind::CorruptAsset => {
             // Corrupt or stale files: remove them so Retry downloads fresh copies, but not on
             // every dispatch.
             for (file, _) in panda_router::ASSETS {
@@ -748,6 +750,8 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
             }
             HEURISTIC.clone()
         }
+        // Stopped for an update while loading.
+        Err(_) if crate::app_updates::engines_held() => HEURISTIC.clone(),
         Err(error) => {
             let _ = rt.unusable.set(format!("The profiler could not start: {error}"));
             HEURISTIC.clone()
@@ -764,9 +768,9 @@ pub struct Job {
 
 /// Routes every job over `pool`, one at a time: padded ONNX batches drift slightly from single
 /// routes (int8 activation scaling), and a single route takes milliseconds. Uses the user's tier list.
-pub fn route_with(router: &Router, prefs: &Preferences, pool: &[PoolModel], jobs: Vec<Job>) -> Result<Vec<Route>, String> {
+pub fn route_with(router: &Router, prefs: &Preferences, pool: &[PoolModel], jobs: impl AsRef<[Job]>) -> Result<Vec<Route>, String> {
     let tiers = tiers();
-    jobs.iter().map(|j| router.route(&j.text, &j.ctx, pool, prefs, &j.failed, &tiers)).collect()
+    jobs.as_ref().iter().map(|j| router.route(&j.text, &j.ctx, pool, prefs, &j.failed, &tiers)).collect()
 }
 
 /// Routes for teams. None while routing is off.
@@ -781,7 +785,20 @@ pub async fn route_jobs(pool: Vec<PoolModel>, jobs: Vec<Job>, mode: Option<Mode>
 
 async fn run(rt: &'static Runtime, prefs: Preferences, pool: Vec<PoolModel>, jobs: Vec<Job>, wait: bool) -> Result<Vec<Route>, String> {
     let router = router(rt, wait).await;
-    tokio::task::spawn_blocking(move || route_with(&router, &prefs, &pool, jobs)).await.map_err(|e| e.to_string())?
+    let (routes, failed) = tokio::task::spawn_blocking(move || match route_with(&router, &prefs, &pool, &jobs) {
+        Err(error) if router.is_onnx() => {
+            eprintln!("The task profiler failed; routing with the keyword heuristic: {error}");
+            (route_with(&HEURISTIC, &prefs, &pool, &jobs), true)
+        }
+        routes => (routes, false),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if failed {
+        // The next route loads it again, which tells bad files from a broken helper.
+        *rt.onnx.lock().await = None;
+    }
+    routes
 }
 
 /// A routing pool from (provider, model, name) entries: a `default` entry is dropped when the same

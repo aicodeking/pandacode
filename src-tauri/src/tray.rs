@@ -717,6 +717,23 @@ mod tests {
     }
 
     #[test]
+    fn closing_before_first_frame_preserves_pending_native_draft() {
+        let main = StartupMain::launching();
+        main.registered();
+        let draft = crate::boot_composer::LaunchDraft::default();
+        // No menus and no tray yet: the first frame has not arrived.
+        let quits = |has_webview| close_quits(false, false, main.protects_native_editor(has_webview, &draft));
+        assert!(quits(false) && quits(true), "nothing to lose");
+        draft.install(1);
+        assert!(!quits(false), "the editor is visible before WebKit attaches");
+        assert!(!quits(true), "attaching WebKit does not commit the draft");
+        draft.release(2);
+        assert!(!quits(false) && !quits(true), "another window cannot release this draft");
+        draft.release(1);
+        assert!(quits(false) && quits(true), "the handoff finished");
+    }
+
+    #[test]
     fn failed_tray_setup_keeps_close_safe_until_the_retry_hands_off_the_draft() {
         let main = StartupMain::launching();
         let draft = crate::boot_composer::LaunchDraft::default();

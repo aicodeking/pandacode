@@ -142,7 +142,6 @@ pub use crash_guard::handle as handle_crash_guard;
 pub use disclaim::handle as handle_disclaim_exec;
 
 pub use usage_keychain::handle_usage_keychain_helper;
-pub use voice::local::handle_speech_worker;
 
 use providers::{AgentEvent, RunConfig, RunInput};
 use serde::Serialize;
@@ -13753,8 +13752,42 @@ async fn list_local_servers() -> Result<Vec<local_servers::LocalServer>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Process-wide setup that must happen before any thread or child process starts.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_environment")]
+#[inline(never)]
 pub fn prepare_environment() {
     providers::widen_process_path();
+}
+
+/// The helper `name` beside this executable, and nowhere else: never `PATH`, where anything could
+/// answer to the name. Starting a missing one fails with its path.
+pub(crate) fn engine_helper(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    // A symlink to the program (`/usr/local/bin/pandacode`) must not move where helpers come from.
+    #[cfg(unix)]
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let helper = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    // Test binaries run from `target/<profile>/deps`, one folder below the helpers.
+    #[cfg(any(test, debug_assertions))]
+    if let (false, Some(profile), Some(file)) = (helper.is_file(), helper.ancestors().nth(2), helper.file_name()) {
+        let built = profile.join(file);
+        if built.is_file() {
+            return built;
+        }
+    }
+    helper
+}
+
+#[cfg(test)]
+mod engine_helper_tests {
+    #[test]
+    fn helpers_are_absolute_siblings_never_a_path_lookup() {
+        for name in crate::local_signing::ENGINE_HELPERS {
+            let helper = super::engine_helper(name);
+            let target = std::env::current_exe().unwrap().canonicalize().unwrap();
+            assert!(helper.is_absolute(), "{}", helper.display());
+            assert!(target.ancestors().skip(1).take(2).any(|dir| helper.canonicalize().is_ok_and(|h| h.parent() == Some(dir)) || helper.parent() == Some(dir)), "{}", helper.display());
+        }
+    }
 }
 
 /// Open-file soft limits to try, highest first. Finder gives an app 256, about 45 workers' worth.
@@ -13767,6 +13800,8 @@ fn open_file_targets(soft: libc::rlim_t, hard: libc::rlim_t) -> Vec<libc::rlim_t
 
 /// Raises this process's soft open-file limit; agents and tools it spawns inherit it. A failure
 /// only logs: the app still runs at the old limit.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_file_limit")]
+#[inline(never)]
 pub fn raise_open_file_limit() {
     #[cfg(unix)]
     {
@@ -13814,8 +13849,12 @@ mod open_file_limit_tests {
 /// Re-signs the app bundle with the local identity (after an update installs, and before,
 /// to wait out the startup pass); a no-op outside a macOS app bundle.
 #[tauri::command]
-async fn local_sign_app() -> Result<()> {
-    tauri::async_runtime::spawn_blocking(local_signing::sign_running_app)
+async fn local_sign_app(app: tauri::AppHandle) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // The page calls this right before it installs an update (src/app-updates.ts).
+        app_updates::hold_engines(&app);
+        local_signing::sign_running_app()
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -13826,6 +13865,8 @@ async fn local_sign_app() -> Result<()> {
 struct EarlySettings(Mutex<Option<std::thread::JoinHandle<Result<()>>>>);
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_settings_start")]
+#[inline(never)]
 fn start_workspace_settings(app: &tauri::App) {
     let Ok(dir) = app.path().app_data_dir() else { return };
     let handle = app.handle().clone();
@@ -13837,13 +13878,17 @@ fn start_workspace_settings(app: &tauri::App) {
     }
 }
 
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_settings")]
+#[inline(never)]
 fn load_workspace_settings(app: tauri::AppHandle, dir: &std::path::Path) -> Result<()> {
     boot_mark("common-start");
     secret_store::setup(dir);
     providers::setup_cli(dir)?;
     boot_mark("setup-cli");
     announce_provider_versions(app);
-    providers::sweep_cline_mcp_settings(dir);
+    // Only day-old folders go, so it may run beside a new Cline task.
+    let data = dir.to_path_buf();
+    background_startup("cline-mcp-sweep", move || providers::sweep_cline_mcp_settings(&data));
     connections::setup(dir)?;
     // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
     if let Err(error) = pandaos::setup(dir) {
@@ -13864,6 +13909,8 @@ fn load_workspace_settings(app: tauri::AppHandle, dir: &std::path::Path) -> Resu
 /// storage, credentials, the cloud-run resume loop, Connect hosting, bots and archiving.
 /// Returns the app data dir. GUI-only startup (overlay, tray, appearance, VM idle watch)
 /// stays with the desktop's `run()`.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_common")]
+#[inline(never)]
 fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     // Watch serve's existing hidden main as well as future desktop views.
     #[cfg(any(windows, target_os = "linux"))]
@@ -13991,25 +14038,27 @@ fn wake_schedulers() {
 /// How long after setup the startup signing pass waits: past a cold launch's first window.
 const LOCAL_SIGNING_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
 
-#[cfg(target_os = "macos")]
-#[derive(Default)]
-struct PendingDeepLink {
-    ready: bool,
-    task: Option<String>,
-}
-
+/// Opens a linked task in the workspace page, or keeps it until the page asks. Looks up the
+/// webview, not its window: main can also host the browser's guest.
 #[cfg(target_os = "macos")]
 fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
-    let Some(state) = app.try_state::<Mutex<PendingDeepLink>>() else { return };
-    let main = app.get_webview_window("main");
-    let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match main.filter(|_| pending.ready) {
-        Some(main) => {
-            drop(pending);
-            let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
-        }
-        None => pending.task = Some(task),
+    let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() else { return };
+    let main = app.get_webview("main");
+    let ready = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).deliver_or_queue(task, main.is_some());
+    if let (Some(main), Some(task)) = (main, ready) {
+        let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
     }
+}
+
+/// The workspace page reloaded, crashed or closed: task links wait for the next one.
+fn workspace_page_gone(app: &tauri::AppHandle) {
+    tray::workspace_unavailable();
+    #[cfg(target_os = "macos")]
+    if let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() {
+        state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_unavailable();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 /// The desktop calls this after it has subscribed to overlay task events.
@@ -14017,10 +14066,9 @@ fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
 fn take_pending_deep_link(app: tauri::AppHandle) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let state = app.state::<Mutex<PendingDeepLink>>();
-        let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.ready = true;
-        pending.task.take()
+        let state = app.state::<Mutex<deep_link::PendingDeepLinkQueue>>();
+        let task = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_ready();
+        task
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -14034,6 +14082,8 @@ const APP_QUITTING_EVENT: &str = "app-quitting";
 
 /// Run-loop events shared by the desktop and serve: an exit request stops local agents
 /// (cloud runs keep going on their machines) within a deadline, then the process exits.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_run_event")]
+#[inline(never)]
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if matches!(event, tauri::RunEvent::Ready) {
         boot_mark("ready-event");
@@ -14049,7 +14099,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             tauri::WindowEvent::Focused(focused) => crash_guard::window_focused(label, *focused),
             tauri::WindowEvent::Destroyed => {
                 if label == "main" {
-                    tray::workspace_unavailable();
+                    workspace_page_gone(app);
                 }
                 crash_guard::window_focused(label, false);
                 memory_release::evict(app, label);
@@ -14107,6 +14157,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             eprintln!("Could not tell the window PandaCode is quitting: {error}");
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
+        panda_router::stop_profilers();
         if let Some(web) = app.try_state::<web_server::WebServer>() { web.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -14170,6 +14221,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // An agent sign-in's CLI and what it started run in their own process group.
         remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);
+        app_updates::stop_engines(app);
         providers::shutdown_all();
         if matches!(shutdown_stage, Some(0 | 1)) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -14188,6 +14240,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
 
 /// The app context, expanded once: each `generate_context!` embeds an Info.plist static,
 /// and a second expansion (serve mode) would define the same symbol twice.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_context")]
+#[inline(never)]
 fn app_context() -> tauri::Context<tauri::Wry> {
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
@@ -14269,6 +14323,8 @@ mod window_fit_tests {
 
 /// The workspace window's own setup: native appearance, the close listeners that hide it instead of
 /// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_main_window")]
+#[inline(never)]
 pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     fit_main_window_to_work_area(app, window);
     setup_workspace_appearance(window);
@@ -14966,6 +15022,8 @@ fn start_tray(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_run")]
+#[inline(never)]
 pub fn run() {
     #[cfg(target_os = "macos")]
     early_startup::disable_text_input_autofill_default();
@@ -15005,7 +15063,7 @@ pub fn run() {
     {
         builder = builder.on_web_content_process_terminate(|webview| {
             if webview.label() == "main" {
-                tray::workspace_unavailable();
+                workspace_page_gone(webview.app_handle());
             }
             crash_guard::on_web_content_process_terminate(webview);
         });
@@ -15053,7 +15111,7 @@ pub fn run() {
             if webview.label() == "main" {
                 boot_mark(match payload.event() {
                     tauri::webview::PageLoadEvent::Started => {
-                        tray::workspace_unavailable();
+                        workspace_page_gone(webview.app_handle());
                         "page-started"
                     }
                     tauri::webview::PageLoadEvent::Finished => "page-finished",
@@ -15081,7 +15139,7 @@ pub fn run() {
             // A failure here is not a crash: say why and exit, never a relaunch into it.
             boot_mark("crash-guard");
             #[cfg(target_os = "macos")]
-            app.manage(Mutex::new(PendingDeepLink::default()));
+            app.manage(Mutex::new(deep_link::PendingDeepLinkQueue::default()));
             let ready = (|| -> Result<()> {
                 let dir = setup_common(app)?;
                 boot_mark("setup-common");

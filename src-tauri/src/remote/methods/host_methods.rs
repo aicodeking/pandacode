@@ -71,7 +71,15 @@ async fn real_install(app: &tauri::AppHandle) -> std::result::Result<(), String>
     let updater = app.updater().map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Err(NOTHING.into()) };
     // Progress is ignored: the phone watched `host.updateStatus` already.
-    update.download_and_install(|_, _| {}, || {}).await.map_err(|error| error.to_string())
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(|error| error.to_string())?;
+    // Only now, so dictation and routing keep working through a long download.
+    let handle = app.clone();
+    crate::blocking(move || {
+        app_updates::hold_engines(&handle);
+        Ok(())
+    })
+    .await?;
+    update.install(bytes).map_err(|error| error.to_string())
 }
 
 /// Runs one check through the shared gate, records the outcome, and answers the status. `check` is
@@ -180,7 +188,11 @@ fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
     let handle = app.clone();
     tauri::async_runtime::spawn(crate::disclaim::carried(async move {
         tokio::time::sleep(std::time::Duration::from_millis(RESTART_DELAY_MS)).await;
-        match install(&handle).await {
+        let installed = install(&handle).await;
+        if installed.is_err() {
+            app_updates::release_engines();
+        }
+        match installed {
             // ExitRequested with the restart code, so the clean shutdown (agents stopped, the page
             // told) runs and crash recovery does not treat this as a crash.
             Ok(()) => handle.restart(),

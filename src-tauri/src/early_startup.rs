@@ -179,9 +179,10 @@ impl StartupMain {
 
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn protects_native_editor(&self, has_webview: bool, draft: &boot_composer::LaunchDraft) -> bool {
+        // The editor accepts text from first paint, before the menus exist, and
+        // attaching WebKit only starts the handoff: protect it until the commit.
         // The Dock can reopen a kept editor even when tray setup failed.
-        // Attaching WebKit starts the handoff. Only a commit finishes it.
-        self.menus_started.load(Ordering::Acquire) && (!has_webview || draft.pending())
+        draft.pending() || (!has_webview && self.menus_started.load(Ordering::Acquire))
     }
 
     fn shutdown(&self) {

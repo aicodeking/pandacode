@@ -1,0 +1,13 @@
+[package]
+name = "pandacode-engine-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Shared stdio protocols for PandaCode's on-demand engines"
+license-file = "../../../LICENSE"
+repository = "https://github.com/aicodeking/pandacode"
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"

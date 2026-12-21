@@ -1,0 +1,40 @@
+// Local npm desktop commands keep Tauri's normal options and output locations.
+// Official builds use build.mjs, which also signs and checks the downloads.
+import { parseArgs } from 'node:util';
+import { isMain, targets } from './common.mjs';
+import { buildSidecars, externalBin } from './sidecars.mjs';
+
+export async function prepareTauri(args, build = buildSidecars, platform = process.platform, arch = process.arch) {
+  const [command, ...flags] = args;
+  if (!['build', 'dev'].includes(command)) return args;
+  // Cargo's --profile (package:fast) follows the first separator. Preserve
+  // the second one so parseArgs ignores flags meant for the app itself.
+  const separator = flags.indexOf('--');
+  const { values } = parseArgs({
+    args: flags.filter((_, i) => i !== separator), strict: false, allowPositionals: true,
+    options: {
+      target: { type: 'string', short: 't' }, profile: { type: 'string' },
+      debug: { type: 'boolean', short: 'd' }, release: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'V' },
+    },
+  });
+  if (values.help || values.version) return args;
+  const target = Object.keys(targets).find(key => values.target
+    ? targets[key].triple === values.target
+    : targets[key].platform === platform && targets[key].arch === arch);
+  if (!target) return args; // Leave other architectures to the upstream CLI.
+  const debug = command === 'dev' ? !values.release : values.debug;
+  const profile = values.profile ?? (debug ? 'debug' : 'release');
+  await build(target, { profile, stage: true });
+  return [command, '--config', JSON.stringify({ bundle: { externalBin: externalBin(target, profile) } }), ...flags];
+}
+
+if (isMain(import.meta.url)) {
+  const cli = await import('@tauri-apps/cli');
+  try {
+    await cli.run(await prepareTauri(process.argv.slice(2)), 'npm run tauri');
+  } catch (error) {
+    cli.logError(error.message);
+    process.exitCode = 1;
+  }
+}
