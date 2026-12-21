@@ -39,12 +39,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The icon's right-click menu; "Stop computer actions" is listed only while computer use is
-/// on (the menu bar counterpart of the stop hotkey: it stops what agents are doing now, and
-/// computer use stays on).
+/// The icon's right-click menu, in the persisted UI language so it is never English for a zh user.
+/// "Stop computer actions" is listed only while computer use is on (the menu bar counterpart of
+/// the stop hotkey: it stops what agents are doing now, and computer use stays on).
 fn menu(app: &AppHandle, computer_use: bool) -> tauri::Result<Menu<tauri::Wry>> {
-    let show = MenuItem::with_id(app, "show", "Open PandaCode", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit PandaCode", true, None::<&str>)?;
+    let (open, quit_label) = crate::ui_language::tray_labels();
+    let show = MenuItem::with_id(app, "show", open, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
     if computer_use {
         let stop = MenuItem::with_id(app, STOP_COMPUTER, "Stop computer actions", true, None::<&str>)?;
         return Menu::with_items(app, &[&stop, &show, &quit]);
@@ -79,6 +80,21 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+/// The frontend picked another language: rebuild the menu and retitle the launcher.
+pub(crate) fn apply_language(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id(ID) {
+        match menu(app, crate::computer::settings().enabled) {
+            Ok(menu) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Err(error) => eprintln!("Menu bar menu rebuild failed: {error}"),
+        }
+    }
+    if let Some(window) = app.get_webview_window("launcher") {
+        let _ = window.set_title(crate::ui_language::launcher_title());
+    }
 }
 
 /// Updates the icon title off the caller's thread, so callers may hold any lock.
