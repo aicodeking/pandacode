@@ -64,7 +64,7 @@ pub(super) const WEB_SYNC_COMMANDS: &[&str] = &[
     "support_details", "local_models_cancel_install", "local_monitor_preferences", "model_health_list",
     "model_health_clear", "app_update_install_supported", "tray_seen", "set_queue_hold", "list_app_tools",
     "agent_ui_request_active", "resolve_agent_ui_action", "user_stylesheet_read", "web_server_status",
-    "web_server_rotate_token", "app_version",
+    "web_server_rotate_token", "app_version", "set_ui_language",
 ];
 
 /// Async web-allowed commands reviewed to start no process (no Git, `gh`, provider CLI,
