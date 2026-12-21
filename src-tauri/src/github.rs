@@ -140,16 +140,20 @@ fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
     command.args(args);
     Ok(command)
 }
+/// A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one.
+pub(crate) fn valid_github_login(text: &str) -> bool {
+    (1..=39).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !text.starts_with('-') && !text.ends_with('-') && !text.contains("--")
+}
+
 /// What `gh auth status` printed (`ok`: it exited 0): signed in (`None` when that can't be told,
 /// a network error say) and the active account's login. gh 2.40 and later list every account
 /// signed in to github.com, each with `Active account: true|false`; only the active one counts, so
-/// an invalid active account is signed out even when another one is valid. Nothing else is kept:
-/// gh shows a masked token and its scopes.
+/// an invalid active account is signed out even when another one is valid, and one gh couldn't
+/// check (`Timeout trying to log in…`) is unknown, never another account's state. Nothing else is
+/// kept: gh shows a masked token and its scopes.
 pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>) {
     static HEADER: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(Logged in to|Failed to log in to) github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})?").unwrap());
-    static LOGIN: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"github\.com (?:account|as) ([A-Za-z0-9][A-Za-z0-9-]{0,38})(?:\s|$)").unwrap());
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:Logged in to|Failed to log in to|Timeout trying to log in to) github\.com (?:(?:account|as) (\S+)|using token)").unwrap());
     // One block per account: its header line and the lines up to the next header, or to the next
     // unindented line (another host's section, `mycorp.ghe.com` say, whose lines are not github.com's).
     let mut blocks: Vec<String> = Vec::new();
@@ -165,10 +169,16 @@ pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>
             block.push_str(line);
         }
     }
-    let active = blocks.iter().find(|block| block.contains("Active account: true")).or_else(|| blocks.first());
+    // gh 2.40+ marks the active account: only that one. An older gh lists one account per host.
+    let modern = blocks.iter().any(|block| block.contains("Active account:"));
+    let active = if modern { blocks.iter().find(|block| block.contains("Active account: true")) } else { blocks.first() };
+    let login = |block: &str| HEADER.captures(block.lines().next()?).and_then(|found| found.get(1)).map(|login| login.as_str().to_owned()).filter(|login| valid_github_login(login));
     match active {
+        Some(block) if block.contains("Timeout trying to log in") => (None, login(block)),
         Some(block) if block.contains("Failed to log in") || block.contains("is invalid") || block.contains("no longer valid") => (Some(false), None),
-        Some(block) => (Some(true), block.lines().next().and_then(|line| LOGIN.captures(line)).map(|found| found[1].to_owned())),
+        Some(block) => (Some(true), login(block)),
+        // Accounts listed, none of them active: can't be told.
+        None if modern => (None, None),
         None if text.contains("not logged in") || text.contains("authentication failed") || text.contains("is invalid") => (Some(false), None),
         None if ok => (Some(true), None),
         None => (None, None),
@@ -335,7 +345,7 @@ pub fn status(root: &Path) -> GithubStatus {
             );
             let (signed_in, login) = auth_status(output.status.success(), &report);
             status.authenticated = signed_in == Some(true);
-            status.login = login;
+            status.login = login.filter(|_| status.authenticated);
             if !status.authenticated {
                 status.error = Some("Sign in with `gh auth login` to connect GitHub.".into());
                 return status;

@@ -38,9 +38,21 @@ impl super::Store {
         self.db.query_row(super::sql::UNSTARTED_COPY_SQL, [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
-    /// The window took the row `id` as its task (a start whose reply was lost): it is no longer a
-    /// copy that may be deleted, whatever the start's outcome.
-    pub(crate) fn adopt_start_copy(&self, id: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET remote_start_copy=0 WHERE id=?1", [id]).map(|_| ()).map_err(|e| e.to_string())
+    /// Whether the mirror row `id` has its host task.
+    pub(crate) fn start_linked(&self, id: &str) -> Result<bool> {
+        self.db.query_row("SELECT remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
+    /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)
+    /// becomes an idle task of this computer that shows `error`. A row that is linked, or already
+    /// put back, stays as it is.
+    pub(crate) fn keep_unstarted(&self, id: &str, error: &str) -> Result<()> {
+        self.in_transaction_immediate(|| {
+            let rows = self
+                .db
+                .execute("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',draft=0 WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL", [id])
+                .map_err(|e| e.to_string())?;
+            if rows == 0 { Ok(()) } else { self.message(id, "error", error) }
+        })
     }
 }

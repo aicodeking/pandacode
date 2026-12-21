@@ -73,7 +73,8 @@ const loginText = (agent: RemoteAgent, where: string) => githubToken(agent) ? `$
   : !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
 /** A GitHub row to bring into view and focus once it shows (a failed start's "Sign in to GitHub" action), by computer. */
 let wantedGithub: string | undefined, headingShown = false;
-/** Computers whose GitHub sign-in was reached from a failed start: a sign-in there that ends done says to press Retry. */
+/** Computers whose GitHub sign-in was reached from a failed start: the next sign-in there that ends done says to press
+ * Retry. Cleared by that sign-in and when the section closes (Settings closed), so a later, unrelated one doesn't. */
 const fromStrip = new Set<string>();
 const renders = new Set<() => void>();
 /** Focuses `deviceId`'s GitHub row (its Sign in button) in Agent sign-in as soon as it shows. */
@@ -438,6 +439,8 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       const deviceCode = DEVICE_CODE.includes(agent.provider);
       if (run?.url && ownRun && active(run) && (!deviceCode || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, deviceCode ? run.userCode : undefined]); }
       if (run?.state === 'done' && watched.has(k) && agent.provider === 'github' && fromStrip.delete(deviceId)) retryHint.add(k);
+      // "Signed in … press Retry" holds only while the row is signed in.
+      if (agent.signedIn !== true) retryHint.delete(k);
       if (run?.state === 'done' && watched.has(k)) { watched.delete(k); started.delete(k); delete codes[k]; host.notify(`${agent.name} is signed in on ${nameOf(deviceId)}`); }
     }
     views[deviceId] = { agents: reply.agents, failures: 0 };
@@ -562,7 +565,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     else if (data.agentSignOut) { const k = data.agentSignOut; acted(k); confirmingOut.add(k); focusNext = `${k}:keep`; render(); }
     else if (data.agentSignOutConfirm) {
       const k = data.agentSignOutConfirm, [deviceId, provider] = split(k);
-      acted(k); pending.set(k, 'signOut'); focusNext = `${k}:status`; render();
+      acted(k); retryHint.delete(k); pending.set(k, 'signOut'); focusNext = `${k}:status`; render();
       void call(deviceId, 'signOut', provider);
     }
     else if (data.agentRetry) {
@@ -583,5 +586,5 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   }, { signal: listening.signal });
   render();
   renders.add(render);
-  return { update, dispose: () => { disposed = true; wantedGithub = undefined; renders.delete(render); listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
+  return { update, dispose: () => { disposed = true; wantedGithub = undefined; fromStrip.clear(); renders.delete(render); listening.abort(); for (const timer of Object.values(timers)) window.clearTimeout(timer); } };
 }

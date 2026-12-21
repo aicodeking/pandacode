@@ -221,9 +221,9 @@ mod lifecycle {
     /// A sign-in that asks for a code but never reads its stdin.
     const DEAF: &str = "printf 'visit: https://claude.com/cai/oauth?x=1\\nPaste code here if prompted > '; exec sleep 600";
 
-    /// `begin` with PandaCode's timeout and no notices; the new sign-in's task.
+    /// `begin_then` with PandaCode's timeout and no notices; the new sign-in's task.
     pub(super) async fn go<V: Future<Output = Option<bool>> + Send>(provider: &'static str, command: impl FnOnce() -> Result<tokio::process::Command>, verify: impl FnOnce() -> V + Send + 'static) -> Result<Option<tokio::task::JoinHandle<()>>> {
-        Ok(begin(provider, hooks(TIMEOUT), command, verify, |_| {}).await?.map(|(_, task)| task))
+        Ok(begin_then(provider, hooks(TIMEOUT), command, verify, || async {}, |_| {}).await?.map(|(_, task)| task))
     }
 
     /// The progress `ended` reports, through a channel.
@@ -334,7 +334,7 @@ mod lifecycle {
     #[tokio::test]
     async fn a_stuck_cli_times_out_is_killed_and_frees_the_slot() {
         let (ended, last) = ended();
-        let (_, task) = begin("t-stuck", hooks(Duration::from_millis(300)), sh(WAITS), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-stuck", hooks(Duration::from_millis(300)), sh(WAITS), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         task.await.unwrap();
         assert_eq!(progress("t-stuck"), Progress::failed(TIMED_OUT));
         assert_eq!(last.await.unwrap(), Progress::failed(TIMED_OUT), "the end is reported");
@@ -438,7 +438,7 @@ mod lifecycle {
         let off = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let check = { let off = off.clone(); move || off.load(Ordering::SeqCst).then_some(HOSTING_OFF) };
         let (ended, last) = ended();
-        let (_, task) = begin("t-hosting", Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check }, sh(script), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-hosting", Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check }, sh(script), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-hosting", |l| l.progress.url.is_some()).await;
         let pid = background_pid(&file);
         off.store(true, Ordering::SeqCst);
@@ -452,7 +452,7 @@ mod lifecycle {
     async fn a_timed_out_sign_in_stops_what_it_started() {
         let (script, file) = spawner("timeout");
         let (ended, last) = ended();
-        let (_, task) = begin("t-timeout", hooks(Duration::from_secs(3)), sh(script), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-timeout", hooks(Duration::from_secs(3)), sh(script), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         ends_within(Duration::from_secs(10), task).await;
         assert_eq!(progress("t-timeout"), Progress::failed(TIMED_OUT));
         assert_eq!(last.await.unwrap(), Progress::failed(TIMED_OUT));
@@ -489,7 +489,7 @@ mod lifecycle {
     async fn signing_out_of_pandacode_connect_stops_a_running_sign_in_and_what_it_started() {
         let (script, file) = spawner("signout");
         let (ended, last) = ended();
-        let (_, task) = begin("t-signout", hooks(TIMEOUT), sh(script), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-signout", hooks(TIMEOUT), sh(script), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-signout", |l| l.progress.url.is_some()).await;
         let pid = background_pid(&file);
         // The real sign-out path every sign-out and account change takes (local, headless, a relay
@@ -514,7 +514,7 @@ mod lifecycle {
             stop_where(SIGNED_OUT, |provider| provider == "t-out-late");
             async { Some(true) }
         };
-        let (_, task) = begin("t-out-late", hooks(TIMEOUT), sh(script), verify, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-out-late", hooks(TIMEOUT), sh(script), verify, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-out-late", |l| l.progress.state == "needs-code").await;
         assert!(send_code("t-out-late", "good".into()));
         ends_within(Duration::from_secs(10), task).await;
@@ -534,7 +534,7 @@ mod lifecycle {
             move || stop_reason(watch_keys(&current.lock().unwrap(), true, &mut watched.lock().unwrap()))
         };
         // The poll never runs during the test: only the call's own check can watch the new device.
-        let (_, task) = begin("t-call", Hooks { timeout: Duration::from_secs(60), every: Duration::from_secs(3600), check }, sh(WAITS), || async { Some(true) }, |_| {}).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-call", Hooks { timeout: Duration::from_secs(60), every: Duration::from_secs(3600), check }, sh(WAITS), || async { Some(true) }, || async {}, |_| {}).await.unwrap().unwrap();
         wait_until("t-call", |l| l.progress.url.is_some()).await;
         // A device granted Full calls in (its status, say): watched before the reply shows the link.
         current.lock().unwrap().insert(key("caller"));
@@ -552,7 +552,7 @@ mod lifecycle {
     async fn a_cancel_that_crosses_a_finishing_sign_in_keeps_it_done() {
         let script = "printf 'visit: https://claude.com/cai/oauth?x=1\\nPaste code here if prompted > '; read a; exit 0";
         let (ended, last) = ended();
-        let (_, task) = begin("t-cross", hooks(TIMEOUT), sh(script), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-cross", hooks(TIMEOUT), sh(script), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-cross", |l| l.progress.state == "needs-code").await;
         // The code finishes the sign-in; the Cancel right behind it arrives as the CLI exits.
         assert!(send_code("t-cross", "good".into()));
@@ -565,7 +565,7 @@ mod lifecycle {
     #[tokio::test]
     async fn a_stopped_sign_in_replaced_before_it_ends_keeps_its_reason() {
         let (ended, last) = ended();
-        let (run, task) = begin("t-replaced", hooks(TIMEOUT), sh(WAITS), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (run, task) = begin_then("t-replaced", hooks(TIMEOUT), sh(WAITS), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-replaced", |l| l.progress.url.is_some()).await;
         {
             let mut logins = logins();
@@ -585,7 +585,7 @@ mod lifecycle {
         let check = { let lost = lost.clone(); move || lost.load(Ordering::SeqCst).then_some(ACCESS_CHANGED) };
         let verify = { let lost = lost.clone(); move || { lost.store(true, Ordering::SeqCst); async { Some(true) } } };
         let (ended, last) = ended();
-        let (_, task) = begin("t-late", Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check }, sh(DEVICE), verify, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-late", Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check }, sh(DEVICE), verify, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-late", |l| l.progress.user_code.is_some()).await;
         assert!(send_code("t-late", "go".into()));
         ends_within(Duration::from_secs(10), task).await;
@@ -597,7 +597,7 @@ mod lifecycle {
 
     #[tokio::test]
     async fn begin_returns_the_run_it_recorded() {
-        let (run, task) = begin("t-run", hooks(TIMEOUT), sh(WAITS), || async { Some(true) }, |_| {}).await.unwrap().unwrap();
+        let (run, task) = begin_then("t-run", hooks(TIMEOUT), sh(WAITS), || async { Some(true) }, || async {}, |_| {}).await.unwrap().unwrap();
         assert!((1..=(1u64 << 53) - 1).contains(&run), "{run}");
         assert_eq!(logins()["t-run"].run, run);
         assert_eq!(progress_json(&logins()["t-run"])["run"], run);
@@ -626,7 +626,7 @@ mod lifecycle {
             }
         };
         let (ended, last) = ended();
-        let (_, task) = begin("t-grant", Hooks { timeout: Duration::from_secs(60), every: GRANT_CHECK, check }, sh(WAITS), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-grant", Hooks { timeout: Duration::from_secs(60), every: GRANT_CHECK, check }, sh(WAITS), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-grant", |l| l.progress.url.is_some()).await;
         // Another device is granted Full mid-sign-in (it can read the link) and checked a few times.
         current.lock().unwrap().insert(key("late"));
@@ -686,7 +686,7 @@ mod lifecycle {
         let (ended, last) = ended();
         // The poll never runs during the test: only the Code path's own check can see the change.
         let hooks = Hooks { timeout: Duration::from_secs(60), every: Duration::from_secs(3600), check };
-        let (_, task) = begin("t-lost-code", hooks, sh(asks_and_records(&file)), || async { Some(true) }, ended).await.unwrap().unwrap();
+        let (_, task) = begin_then("t-lost-code", hooks, sh(asks_and_records(&file)), || async { Some(true) }, || async {}, ended).await.unwrap().unwrap();
         wait_until("t-lost-code", |l| l.progress.state == "needs-code").await;
         lost.store(true, Ordering::SeqCst);
         // What the Code method does: check grants (check_all_now: check_now for each harness), then pass the code.
@@ -703,10 +703,10 @@ mod lifecycle {
     #[tokio::test]
     async fn a_code_or_cancel_for_an_older_run_is_refused_and_changes_nothing() {
         let asks = "printf 'visit: https://claude.com/cai/oauth?x=1\\nPaste code here if prompted > '; read a; read b";
-        let (old, first) = begin("t-stale", hooks(TIMEOUT), sh(asks), || async { Some(true) }, |_| {}).await.unwrap().unwrap();
+        let (old, first) = begin_then("t-stale", hooks(TIMEOUT), sh(asks), || async { Some(true) }, || async {}, |_| {}).await.unwrap().unwrap();
         cancel("t-stale", Some(old)).unwrap();
         ends_within(Duration::from_secs(10), first).await;
-        let (new, second) = begin("t-stale", hooks(TIMEOUT), sh(asks), || async { Some(true) }, |_| {}).await.unwrap().unwrap();
+        let (new, second) = begin_then("t-stale", hooks(TIMEOUT), sh(asks), || async { Some(true) }, || async {}, |_| {}).await.unwrap().unwrap();
         assert_ne!(old, new);
         wait_until("t-stale", |l| l.progress.state == "needs-code").await;
         // A device still showing the old run sends its code and Cancel.

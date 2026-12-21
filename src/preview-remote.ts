@@ -133,14 +133,15 @@ export async function previewRemoteStart(args: Record<string, any>, emit: (name:
     activeStarts.set(key, cancel);
     if (w.__remoteStartManual) w.__remoteStartNext = next; else setTimeout(next, w.__remoteStartStep ?? 250);
   });
-  const send = (stage: string, percent: number | null = null, detail: string | null = null) => emit('remote://start-progress', { deviceId: args.deviceId, startId: args.startId ?? null, repo, stage, percent, detail });
+  const send = (stage: string, percent: number | null = null, detail: string | null = null, reason?: string) => emit('remote://start-progress', { deviceId: args.deviceId, startId: args.startId ?? null, repo, stage, percent, detail, ...(reason ? { reason } : {}) });
   try {
     await step();
     for (const [stage, percent] of [['finding', null], ['downloading', null], ['downloading', 12], ['downloading', 58], ['downloading', 100], ['preparing', null]] as const) {
       send(stage, percent); await step();
     }
+    // `__remoteStartFailReason`: the error frame's `reason` (`gh_signed_out`), absent when unset.
     const failure = w.__remoteStartFail;
-    if (failure) { w.__remoteStartFail = undefined; send('error', null, failure); throw new Error(failure); }
+    if (failure) { const reason = w.__remoteStartFailReason; w.__remoteStartFail = w.__remoteStartFailReason = undefined; send('error', null, failure, reason); throw new Error(failure); }
     // `__remoteStartBusy`: the host's checkout was busy, so it reports the worktree it used instead.
     send('starting', null, w.__remoteStartBusy ?? null); await step();
   } finally { activeStarts.delete(key); }

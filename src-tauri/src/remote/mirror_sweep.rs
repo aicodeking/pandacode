@@ -1,17 +1,17 @@
 //! A failed remote start's fresh mirror row: deleted at once ([`drop_unstarted`]), or, when the
 //! deletion is refused, at the next restart (`storage::sql::DELETE_UNSTARTED_COPIES_SQL`, which says
-//! which rows that removes and why).
+//! which rows that removes and why). One that holds something of the user's is kept as a local task.
 use super::lock;
-use crate::{AppState, Result};
+use crate::{storage::Store, AppState, Result};
 
 /// Deletes a mirror row that never got its host task, if `Store::unstarted_copy` allows it (the
 /// rule restart cleanup also uses). `start_turn` marked it running, which `task_deletion` refuses;
 /// that guard is for local work, which this row never had, so its turn is ended first. A row the
-/// rule keeps (the window adopted it, or it holds a queued follow-up) stays, idle, and shows its
-/// error. Every other deletion guard still applies. If one refuses (PandaCode closing, say), the
-/// row gets its status back, so it is not an idle task that looks finished, and the next restart's
-/// cleanup removes it.
-pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String>> {
+/// rule keeps (it holds a message or a queued follow-up, say) becomes an idle local task with
+/// `error` in its transcript (`Store::keep_unstarted`). Every other deletion guard still applies.
+/// If one refuses (PandaCode closing, say), the row gets its status back, so it is not an idle task
+/// that looks finished, and the next restart's cleanup removes it.
+pub(super) fn drop_unstarted(state: &AppState, local: &str, error: &str) -> Result<Vec<String>> {
     let ended = {
         let store = lock(state)?;
         let status: String = store.db.query_row("SELECT status FROM sessions WHERE id=?1", [local], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -21,9 +21,10 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String
             .map_err(|e| e.to_string())?;
         (rows != 0).then_some(status)
     };
-    let error = match crate::task_deletion::delete_state_if(state, local, |store| store.unstarted_copy(local)) {
-        Ok(deleted) => return Ok(deleted.map(|deleted| deleted.deleted_session_ids).unwrap_or_default()),
-        Err(error) => error,
+    let refused = match crate::task_deletion::delete_state_if(state, local, |store| store.unstarted_copy(local)) {
+        Ok(Some(deleted)) => return Ok(deleted.deleted_session_ids),
+        Ok(None) => return lock(state)?.keep_unstarted(local, &format!("This task could not start on the other computer: {error}")).map(|()| Vec::new()),
+        Err(refused) => refused,
     };
     if let Some(status) = ended {
         let restored = lock(state).and_then(|store| {
@@ -33,15 +34,12 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str) -> Result<Vec<String
             eprintln!("PandaCode Connect: could not restore task {local}'s status after its deletion was refused: {restore}");
         }
     }
-    Err(error)
+    Err(refused)
 }
 
-/// The window took a start's row as its task before the start settled (its reply was lost): from
-/// now on a failure keeps it, idle with its error, instead of deleting it.
-pub(super) fn adopt(state: &AppState, local: &str) {
-    if let Err(error) = lock(state).and_then(|store| store.adopt_start_copy(local)) {
-        eprintln!("PandaCode Connect: could not keep task {local} whose start reply was lost: {error}");
-    }
+/// Whether a failed start's row was kept as a local task with follow-ups queued.
+pub(super) fn kept_queue(store: &Store, local: &str) -> bool {
+    store.db.query_row("SELECT remote_device IS NULL AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id) FROM sessions WHERE id=?1", [local], |r| r.get(0)).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -50,6 +48,9 @@ mod tests {
     use crate::{storage::Store, AppState};
     use std::collections::HashMap;
     use std::sync::{atomic::AtomicU8, Arc, Mutex};
+
+    const FAILED: &str = "Could not fetch from GitHub: timed out";
+    const SHOWN: &str = "This task could not start on the other computer: Could not fetch from GitHub: timed out";
 
     fn state_at(path: &std::path::Path) -> (AppState, String) {
         let store = Store::open(path).unwrap();
@@ -94,7 +95,7 @@ mod tests {
             assert_eq!(store.session(&local).unwrap().status, "running");
             (draft, local)
         };
-        assert_eq!(abandon(&state, &local, true), vec![local.clone()], "it reports the deleted row");
+        assert_eq!(abandon(&state, &local, true, FAILED), vec![local.clone()], "it reports the deleted row");
         let store = state.store.lock().unwrap();
         assert!(store.session(&local).is_err(), "the row the start made is gone");
         let kept = store.session(&draft).unwrap();
@@ -153,7 +154,7 @@ mod tests {
                 (draft.clone(), copy_of(&store, &project, &draft))
             };
             state.shutdown.store(1, std::sync::atomic::Ordering::SeqCst);
-            abandon(&state, &local, true);
+            abandon(&state, &local, true, FAILED);
             let store = state.store.lock().unwrap();
             let left = store.session(&local).expect("PandaCode closing refuses the deletion");
             assert_eq!(left.status, "running", "its status is back, not an idle task that looks finished");
@@ -166,51 +167,94 @@ mod tests {
         remove_db(&path);
     }
 
+    /// A New task's worktree draft and the copy a start made of it.
+    fn started(state: &AppState, project: &str) -> (String, String) {
+        let store = state.store.lock().unwrap();
+        let draft = worktree_draft(&store, project);
+        let local = copy_of(&store, project, &draft);
+        (draft, local)
+    }
+
+    /// The lost reply answers `pending` (`start_linked` is false) and changes nothing; the window
+    /// waits, so the start's failure or cancel, heard later, deletes the copy.
     #[test]
-    fn a_lost_reply_then_a_failure_keeps_the_adopted_row_idle() {
-        let path = temp_db();
-        let local = {
-            let (state, project) = state_at(&path);
-            let local = {
-                let store = state.store.lock().unwrap();
-                let draft = worktree_draft(&store, &project);
-                copy_of(&store, &project, &draft)
-            };
-            // The reply was lost: `start` returned the row and the window selected it.
-            super::adopt(&state, &local);
-            // Later `resume_start` hears the start failed.
-            assert!(abandon(&state, &local, true).is_empty(), "nothing deleted");
+    fn a_lost_reply_then_a_failure_or_cancel_deletes_the_copy() {
+        for outcome in [FAILED, crate::remote::start::CANCELLED] {
+            let (state, project) = crate::concurrent_task_tests::test_state();
+            let (draft, local) = started(&state, &project);
+            let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), created: true, cancel: Default::default(), busy: true, cancelling: false };
+            let mut viewer = super::super::Viewer::default();
+            viewer.starts.insert(local.clone(), start);
+            let lost = super::super::after_start(&mut viewer, &local, true, Err(crate::remote::client::TIMED_OUT.into()));
+            assert_eq!(lost, super::super::AfterStart::Lost(Some("s1".into())));
+            assert!(!state.store.lock().unwrap().start_linked(&local).unwrap(), "the reply says pending");
+            assert_eq!(abandon(&state, &local, true, outcome), vec![local.clone()]);
             let store = state.store.lock().unwrap();
-            let kept = store.session(&local).expect("the adopted row stays");
-            assert_eq!((kept.status.as_str(), kept.remote_device.map(|device| device.id).as_deref()), ("idle", Some("host")), "idle, not running, still showing its start");
-            local
+            assert!(store.session(&local).is_err(), "no empty task is left");
+            assert!(store.session(&draft).unwrap().draft, "the draft stays, its prompt with it");
+        }
+    }
+
+    #[test]
+    fn a_lost_reply_that_links_is_a_task() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (_, local) = started(&state, &project);
+        super::super::attach(&state, &local, "h1").unwrap();
+        assert!(state.store.lock().unwrap().start_linked(&local).unwrap());
+        assert!(abandon(&state, &local, true, FAILED).is_empty(), "a late failure changes nothing");
+        let store = state.store.lock().unwrap();
+        assert!(store.session(&local).unwrap().remote_device.is_some());
+        assert!(!super::kept_queue(&store, &local));
+    }
+
+    /// `(remote_device, remote_session, marker, draft, status)`.
+    fn row(store: &Store, id: &str) -> (Option<String>, Option<String>, i64, bool, String) {
+        store.db.query_row("SELECT remote_device,remote_session,remote_start_copy,draft,status FROM sessions WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap()
+    }
+
+    #[test]
+    fn a_kept_copy_is_a_local_task_with_its_error_also_after_a_restart() {
+        let path = temp_db();
+        let (queued, answered) = {
+            let (state, project) = state_at(&path);
+            let (_, queued) = started(&state, &project);
+            let (_, answered) = started(&state, &project);
+            {
+                let store = state.store.lock().unwrap();
+                store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,created_at,updated_at) VALUES('q1',?1,0,'and then',1,1)", [&queued]).unwrap();
+                store.message(&answered, "user", "hi").unwrap();
+            }
+            assert!(abandon(&state, &queued, true, FAILED).is_empty(), "nothing deleted");
+            assert!(abandon(&state, &answered, true, FAILED).is_empty(), "nothing deleted");
+            assert!(abandon(&state, &queued, true, FAILED).is_empty(), "a repeat adds no second error");
+            let store = state.store.lock().unwrap();
+            assert!(super::kept_queue(&store, &queued) && !super::kept_queue(&store, &answered));
+            (queued, answered)
         };
-        let store = Store::open(&path).unwrap();
-        assert_eq!(store.session(&local).unwrap().status, "idle", "a restart keeps it too");
-        drop(store);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            for (id, messages) in [(&queued, vec![("error", SHOWN)]), (&answered, vec![("user", "hi"), ("error", SHOWN)])] {
+                assert_eq!(row(&store, id), (None, None, 0, false, "idle".into()));
+                let saved = store.messages(id, None).unwrap();
+                assert_eq!(saved.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect::<Vec<_>>(), messages);
+            }
+            let follow_up: String = store.db.query_row("SELECT text FROM queued_messages WHERE session_id=?1", [&queued], |r| r.get(0)).unwrap();
+            assert_eq!(follow_up, "and then");
+        }
         remove_db(&path);
     }
 
     #[test]
-    fn a_copy_with_a_queued_follow_up_is_kept_at_failure_and_restart() {
+    fn a_restart_whose_cleanup_fails_still_opens_and_makes_the_copy_a_draft() {
         let path = temp_db();
         let local = {
             let (state, project) = state_at(&path);
-            let local = {
-                let store = state.store.lock().unwrap();
-                let draft = worktree_draft(&store, &project);
-                let local = copy_of(&store, &project, &draft);
-                store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,created_at,updated_at) VALUES('q1',?1,0,'and then',1,1)", [&local]).unwrap();
-                local
-            };
-            assert!(abandon(&state, &local, true).is_empty(), "nothing deleted");
-            assert_eq!(state.store.lock().unwrap().session(&local).unwrap().status, "idle");
+            let (_, local) = started(&state, &project);
+            state.store.lock().unwrap().db.execute_batch("CREATE TRIGGER refuse_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
             local
         };
-        let store = Store::open(&path).unwrap();
-        assert!(store.session(&local).is_ok(), "a restart keeps it");
-        let queued: String = store.db.query_row("SELECT text FROM queued_messages WHERE session_id=?1", [&local], |r| r.get(0)).unwrap();
-        assert_eq!(queued, "and then", "and its queued follow-up");
+        let store = Store::open(&path).expect("a failed cleanup never stops PandaCode opening");
+        assert_eq!(row(&store, &local), (None, None, 0, true, "idle".into()));
         drop(store);
         remove_db(&path);
     }

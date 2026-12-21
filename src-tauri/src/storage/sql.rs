@@ -156,8 +156,7 @@ pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) 
 /// A remote start's leftover row that may be deleted, the one rule for both deleters: restart
 /// cleanup ([`DELETE_UNSTARTED_COPIES_SQL`]) and a failed start's (`remote::mirror_sweep`, through
 /// [`UNSTARTED_COPY_SQL`]). Only a row `remote::mirror::mirror_row` made fresh for a start and
-/// marked `remote_start_copy=1`, cleared when it is linked to its host task or the window adopted
-/// it (a start whose reply was lost). Its prompt was never this row's: the window keeps and
+/// marked `remote_start_copy=1`, cleared when it is linked to its host task. Its prompt was never this row's: the window keeps and
 /// restores the typed text under the draft's id. The row must also hold nothing of its own: no
 /// messages, no queued follow-up, no description, no title the user or a parent gave it, not a
 /// machine thread, no team or architect links. A reused draft is never marked, so it may hold the

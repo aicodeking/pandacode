@@ -9,11 +9,11 @@
 //! rebuilding it) or an agents method's error (`agents::known_error`), as one line of at most 800
 //! characters with its `Next:` steps whole; anything else becomes a generic line for the action,
 //! without the host's text. The webview opens the link here.
+use super::methods::agents::{provider, PROVIDERS};
 use super::{client, host::valid_id};
 use crate::Result;
 use serde_json::{json, Map, Value};
 
-const PROVIDERS: [&str; 3] = ["claude", "codex", "github"];
 const STATES: [&str; 5] = ["starting", "waiting", "needs-code", "done", "failed"];
 /// Longest error passed on: the host's refusals name a device id and its whole grant command.
 const MAX_ERROR: usize = 800;
@@ -22,9 +22,9 @@ const MAX_RUN: u64 = (1 << 53) - 1;
 
 /// The method and params for an action the webview asks for. A code or cancel names the run the
 /// webview shows (`run`), so the host refuses it for any newer run another device started.
-fn request(action: &str, provider: Option<&str>, code: Option<&str>, run: Option<u64>) -> Result<(&'static str, Value)> {
-    let named = provider;
-    let provider = || named.filter(|p| PROVIDERS.contains(p)).ok_or("Sign-in from another computer is available for Claude Code, Codex and GitHub.");
+fn request(action: &str, named: Option<&str>, code: Option<&str>, run: Option<u64>) -> Result<(&'static str, Value)> {
+    let known = named.and_then(provider);
+    let provider = || known.map(|p| p.id).ok_or("Sign-in from another computer is available for Claude Code, Codex and GitHub.");
     let run = run.filter(|n| (1..=MAX_RUN).contains(n));
     let with_run = |mut params: Value| {
         if let Some(run) = run {
@@ -36,7 +36,7 @@ fn request(action: &str, provider: Option<&str>, code: Option<&str>, run: Option
         "status" => ("agents.signIn.status", json!({})),
         "start" => ("agents.signIn.start", json!({"provider": provider()?})),
         "cancel" => ("agents.signIn.cancel", with_run(json!({"provider": provider()?}))),
-        "signOut" if named == Some("github") => ("agents.signIn.signOut", json!({"provider": "github"})),
+        "signOut" if known.is_some_and(|p| p.can_sign_out) => ("agents.signIn.signOut", json!({"provider": provider()?})),
         "signOut" => return Err("Only GitHub can be signed out from another computer.".into()),
         "code" => {
             let code = crate::account_sign_in::valid_code(code.unwrap_or_default())?;
@@ -46,42 +46,19 @@ fn request(action: &str, provider: Option<&str>, code: Option<&str>, run: Option
     })
 }
 
-/// A one-time code as `provider` shows it: GitHub's is exactly `XXXX-XXXX` (capitals or digits).
-fn user_code(provider: &str, text: &str) -> Option<String> {
-    let shaped = if provider == "github" {
-        text.len() == 9 && text.bytes().enumerate().all(|(at, b)| if at == 4 { b == b'-' } else { b.is_ascii_uppercase() || b.is_ascii_digit() })
-    } else {
-        (4..=32).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    };
-    shaped.then(|| text.to_owned())
+/// A one-time code, if it has the shape `id`'s have.
+fn user_code(id: &str, text: &str) -> Option<String> {
+    provider(id).filter(|p| (p.code_shaped)(text)).map(|_| text.to_owned())
 }
 
-/// A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one.
-fn github_login(text: &str) -> Option<String> {
-    let ok = (1..=39).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !text.starts_with('-') && !text.ends_with('-') && !text.contains("--");
-    ok.then(|| text.to_owned())
+/// `id`'s own sign-in page, by exact scheme, host and path, else `None`: Codex's device page
+/// (no query), Claude's OAuth authorize page on claude.ai or claude.com (any query), or GitHub's
+/// device page (that exact link). Any other link, even on those hosts, is dropped.
+fn sign_in_link(id: &str, candidate: &str) -> Option<String> {
+    (provider(id)?.sign_in_link)(candidate)
 }
 
 /// A sign-in's progress, keeping only what passes the checks; `None` for anything unknown.
-/// `provider`'s own sign-in page, by exact scheme, host and path, else `None`: Codex's device page
-/// (no query), Claude's OAuth authorize page on claude.ai or claude.com (any query), or GitHub's
-/// device page (that exact link). Any other link, even on those hosts, is dropped.
-fn sign_in_link(provider: &str, candidate: &str) -> Option<String> {
-    use crate::account_sign_in::GITHUB_DEVICE;
-    if provider == "github" {
-        return (candidate == GITHUB_DEVICE).then(|| GITHUB_DEVICE.to_owned());
-    }
-    let checked = crate::account_sign_in::allowed(candidate)?;
-    let url = tauri::Url::parse(&checked).ok()?;
-    let (host, path) = (url.host_str()?, url.path());
-    let exact = match provider {
-        "codex" => host == "auth.openai.com" && path == "/codex/device" && url.query().is_none(),
-        "claude" => matches!((host, path), ("claude.ai", "/oauth/authorize") | ("claude.com", "/cai/oauth/authorize")),
-        _ => false,
-    };
-    (exact && url.fragment().is_none()).then_some(checked)
-}
-
 fn clean_progress(provider: &str, progress: &Value) -> Option<Value> {
     let state = progress["state"].as_str().filter(|s| STATES.contains(s))?;
     let mut out = Map::new();
@@ -115,25 +92,20 @@ fn clean_reply(reply: &Value) -> Value {
     let agents: Vec<Value> = PROVIDERS
         .iter()
         .filter_map(|provider| {
-            let agent = reply["agents"].as_array()?.iter().find(|a| a["provider"] == *provider)?;
-            let name = match *provider {
-                "codex" => "Codex",
-                "github" => "GitHub",
-                _ => "Claude Code",
-            };
+            let agent = reply["agents"].as_array()?.iter().find(|a| a["provider"] == provider.id)?;
             let mut out = json!({
-                "provider": provider,
-                "name": name,
+                "provider": provider.id,
+                "name": provider.name,
                 "installed": agent["installed"].as_bool() == Some(true),
                 "signedIn": agent["signedIn"].as_bool(),
-                "signIn": clean_progress(provider, &agent["signIn"]),
+                "signIn": clean_progress(provider.id, &agent["signIn"]),
             });
             // Only the one known value: signed in through environment credentials alone.
             if agent["signedInVia"] == "environment" {
                 out["signedInVia"] = json!("environment");
             }
             // GitHub's account: a login-shaped name, only while signed in.
-            if let Some(account) = agent["account"].as_str().filter(|_| *provider == "github" && out["signedIn"] == true).and_then(github_login) {
+            if let Some(account) = agent["account"].as_str().filter(|_| provider.can_sign_out && out["signedIn"] == true).filter(|login| crate::github::valid_github_login(login)) {
                 out["account"] = json!(account);
             }
             Some(out)

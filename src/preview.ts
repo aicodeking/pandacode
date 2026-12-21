@@ -2035,7 +2035,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       // `note`: the worktree note `task.startStatus` carries for the resumed start (remote/mirror.rs `resume_start`).
       w.__remoteStartAttach = async (note?: string) => { holdPreviewRemoteStart(String(args.sessionId ?? args.startId ?? ''), undefined); session(s.id).status = 'idle'; await invoke('send_message', { sessionId: s.id, text: args.prompt, imageIds: args.imageIds ?? [] }); emit('sessions-changed', {}); if (note) emit('remote://start-note', { sessionId: s.id, note }); };
       emit('sessions-changed', {});
-      return { sessionId: s.id } as T;
+      return { sessionId: s.id, pending: true } as T;
     }
     await invoke('send_message', { sessionId: s.id, text: args.prompt, imageIds: args.imageIds ?? [] });
     emit('sessions-changed', {});

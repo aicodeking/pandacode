@@ -1663,16 +1663,18 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
                 // Made before the cancel arrived: the user asked for it to stop.
                 Cancel::Started(session) => {
                     remote(&app).lock().viewer.starts.remove(&local);
-                    if let Err(error) = linked(&app, &state, &local, &session, true) {
-                        eprintln!("PandaCode Connect: could not link a remote task: {error}");
+                    match linked(&app, &state, &local, &session, true) {
+                        Ok(()) => attached(&app, &device, &start_id),
+                        Err(error) => eprintln!("PandaCode Connect: could not link a remote task: {error}"),
                     }
                     let _ = app.emit("sessions-changed", ());
                 }
-                outcome => {
-                    if let Err(error) = settle_cancel(&app, &state, &local, outcome) {
-                        eprintln!("PandaCode Connect: could not cancel a start on {}: {error}", super::device_label(&device));
-                    }
-                }
+                outcome => match settle_cancel(&app, &state, &local, outcome) {
+                    // The window still shows Stopping…: this frame ends its wait and gives the prompt back.
+                    Ok(reply) if reply["cancelled"] == true => failed(&app, &device, &start_id, super::start::CANCELLED, false),
+                    Ok(_) => {}
+                    Err(error) => eprintln!("PandaCode Connect: could not cancel a start on {}: {error}", super::device_label(&device)),
+                },
             }
             if let Some(start) = remote(&app).lock().viewer.starts.get_mut(&local) {
                 start.busy = false;
@@ -1695,8 +1697,9 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
             }
             StartState::Done(session, note) => {
                 let stop_now = remote(&app).lock().viewer.starts.remove(&local).is_some_and(|start| start.cancelling);
-                if let Err(error) = linked(&app, &state, &local, &session, stop_now) {
-                    eprintln!("PandaCode Connect: could not link a remote task: {error}");
+                match linked(&app, &state, &local, &session, stop_now) {
+                    Ok(()) => attached(&app, &device, &start_id),
+                    Err(error) => eprintln!("PandaCode Connect: could not link a remote task: {error}"),
                 }
                 // The note the lost `task.start` reply carried, shown under the prompt as then.
                 if let Some(note) = note {
@@ -1704,11 +1707,11 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
                 }
             }
             StartState::Failed(error) => {
-                let error = start_error(&device, error);
+                let (error, gh) = start_error(&device, error);
                 remote(&app).lock().viewer.starts.remove(&local);
                 not_started(&app, &state, &local, created, &error);
                 super::diagnostics::record("start.failed", error.chars().take(200).collect::<String>());
-                let _ = app.emit("remote://start-progress", json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "error", "percent": null, "detail": error}));
+                failed(&app, &device, &start_id, &error, gh);
             }
         }
         let _ = app.emit("sessions-changed", ());
@@ -1720,6 +1723,18 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
 /// says what it waits for.
 fn waiting_for(app: &tauri::AppHandle, device: &str, start_id: &str, repo: Option<&str>) {
     let _ = app.emit("remote://start-progress", json!({"deviceId": device, "startId": start_id, "repo": repo, "stage": "starting", "percent": null, "detail": format!("Waiting for {}…", super::device_label(device))}));
+}
+
+/// Ends the window's wait for a start whose reply was lost: it did not happen, so the prompt goes
+/// back to the composer. `gh`: because GitHub isn't signed in there ([`start_error`]).
+fn failed(app: &tauri::AppHandle, device: &str, start_id: &str, error: &str, gh: bool) {
+    let _ = app.emit("remote://start-progress", json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "error", "percent": null, "detail": error, "reason": gh.then_some(super::start::GH_SIGNED_OUT)}));
+}
+
+/// Ends the window's wait for a start whose reply was lost: its mirror is linked, so the window
+/// opens it, even when the host task has already ended and sends no more events.
+fn attached(app: &tauri::AppHandle, device: &str, start_id: &str) {
+    let _ = app.emit("remote://start-progress", json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "starting", "percent": null, "detail": null, "attached": true}));
 }
 
 /// Links a started mirror; one the user stopped meanwhile is stopped on its host now. The
@@ -1822,14 +1837,15 @@ pub(super) fn link(store: &Store, local: &str, session: &str) -> Result<()> {
 }
 
 /// Puts back what a start that did not happen left, while the row still waits for its
-/// host task: a new row goes, a reused draft is a local draft again. Returns the ids it deleted.
-fn abandon(state: &AppState, local: &str, created: bool) -> Vec<String> {
+/// host task: a new row goes (one that holds something of the user's becomes a local task that
+/// shows `error`), a reused draft is a local draft again. Returns the ids it deleted.
+fn abandon(state: &AppState, local: &str, created: bool, error: &str) -> Vec<String> {
     let waiting = lock(state).ok().and_then(|store| store.db.query_row("SELECT remote_device IS NOT NULL AND remote_session IS NULL FROM sessions WHERE id=?1", [local], |r| r.get::<_, bool>(0)).ok()).unwrap_or(false);
     if !waiting {
         return Vec::new();
     }
     let changed = if created {
-        sweep::drop_unstarted(state, local).map(|deleted| (true, deleted))
+        sweep::drop_unstarted(state, local, error).map(|deleted| (true, deleted))
     } else {
         lock(state).and_then(|store| store.db.execute(
             "UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL",
@@ -1907,6 +1923,11 @@ pub async fn remote_start_task(
     let (local, note) = commit(&app, request).await?.start.await.map_err(|e| e.to_string())??;
     let mut session = serde_json::to_value(lock(&state)?.session(&local)?).map_err(|e| e.to_string())?;
     session["sessionId"] = json!(local);
+    // Not linked yet (the reply was lost): the window waits for `resume_start`'s frame and keeps
+    // the prompt until then. A linked row is the window's to open now.
+    if !lock(&state)?.start_linked(&local)? {
+        session["pending"] = json!(true);
+    }
     if let Some(note) = note {
         session["note"] = json!(note);
     }
@@ -2062,8 +2083,8 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
         // `resume_start` asks the host by `startId` how it went once it is back; meanwhile the
         // row says what it waits for. The subscribe round is what gets that going.
         AfterStart::Lost(kept) => {
-            // `start` returns Ok: the window selects this row and drops its draft's text.
-            sweep::adopt(&state, &local);
+            // `remote_start_task` answers `pending`: the window waits, so a failure still deletes
+            // this row; `link` makes it a task.
             if let Some(start_id) = kept {
                 waiting_for(&app, &device_id, &start_id, Some(&repo));
             }
@@ -2073,7 +2094,7 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
             Ok(())
         }
         AfterStart::Link { session, stop_now } => linked(&app, &state, &local, &session, stop_now),
-        AfterStart::Failed(error) => Err(start_error(&device_id, error)),
+        AfterStart::Failed(error) => Err(start_error(&device_id, error).0),
     };
     if let Err(error) = linked {
         not_started(&app, &state, &local, created, &error);
@@ -2087,10 +2108,13 @@ async fn start(app: tauri::AppHandle, local: String, created: bool, device_id: S
     Ok((local, note))
 }
 
-/// A failed start's error as shown: an older host sends gh's own sign-in error, explained
-/// here without its user (a newer host names it).
-fn start_error(device: &str, error: String) -> String {
-    super::start::gh_sign_in(&error, &super::device_label(device), None).unwrap_or(error)
+/// A failed start's error as shown, and whether it is that GitHub isn't signed in there: then the
+/// text is this app's own (`start::explain_gh`), never the host's.
+fn start_error(device: &str, error: String) -> (String, bool) {
+    match super::start::explain_gh(&error, &super::device_label(device)) {
+        Some(explained) => (explained, true),
+        None => (error, false),
+    }
 }
 
 /// Whether a mirror is a machine thread (docs/machine-orchestration.md).
@@ -2103,11 +2127,14 @@ fn machine_thread(store: &Store, local: &str) -> bool {
 /// row is put back (`abandon`).
 fn not_started(app: &tauri::AppHandle, state: &AppState, local: &str, created: bool, error: &str) {
     if !lock(state).is_ok_and(|store| machine_thread(&store, local)) {
-        let deleted = abandon(state, local, created);
+        let deleted = abandon(state, local, created, error);
         if !deleted.is_empty() {
             // As `task_deletion` announces a deletion, so the sidebar drops the row.
             let _ = app.emit("sessions-deleted", serde_json::json!({ "sessionIds": deleted }));
             let _ = app.emit("sessions-changed", ());
+        } else if created && lock(state).is_ok_and(|store| sweep::kept_queue(&store, local)) {
+            // A follow-up meant for the other computer never runs here by itself.
+            crate::headless::hold_queue(app, local, "failed");
         }
         return;
     }

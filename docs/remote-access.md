@@ -1423,13 +1423,13 @@ To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own comp
 4. **Claude Code**: its page opens in your browser. Sign in there, paste the code the page shows into
    the field here and press **Submit**.
 5. **GitHub**: like Codex, gh's one-time code shows and is copied, then `https://github.com/login/device`
-   opens. Enter the code there and authorize; the row then shows **Signed in as <login>**. Signing
-   in also runs `gh auth setup-git`, which replaces any github.com credential helper that user
-   already had in their git config. **Sign out** next to it asks first (remote tasks there can't
+   opens. Enter the code there and authorize; the row then shows **Signed in as `<login>`**. Signing
+   in also runs `gh auth setup-git`, so plain `git` uses the login, unless that user's git config
+   already has a github.com credential helper, which is then left as it is. **Sign out** next to it asks first (remote tasks there can't
    clone private repos until GitHub is signed in again), then signs gh out there (`gh auth logout
    --hostname github.com`, with `--user <login>` on gh 2.40 and later). gh may hold more than one
    account: when it switches to another one, you're told `GitHub on <computer> is now signed in as
-   <other>; press Sign out again to remove it too`, and focus goes back to **Sign out**. When
+   <other>. Press Sign out again to remove it too.`, and focus goes back to **Sign out**. When
    `GH_TOKEN` or `GITHUB_TOKEN` is set in the host's environment, gh uses it and refuses to sign in
    or out: the row says GitHub is signed in with that token and shows no **Sign in again** or
    **Sign out** (remove the variable on the host to sign in from here).
@@ -1441,17 +1441,19 @@ To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own comp
 
 A New task sent to a server whose gh isn't signed in fails with `GitHub isn't signed in on <computer>
 for the user PandaCode runs as (<user>). Sign in from Settings → Connections → Remote access → Agent
-sign-in, or run: sudo -u <user> -i gh auth login` (without the user and the command when the host
-doesn't know which user it runs as). An older host sends gh's own error; the strip then leads with
-`GitHub isn't signed in on <computer> for the user PandaCode runs as.` A `sudo -u <that user> …`
-placeholder command is never shown. For these failures the strip above the composer names the
-computer once, wraps to show the whole message (other failures stay on one line) and offers **Sign in to GitHub on <computer>**, which opens this section and
+sign-in, or run: sudo -u <user> -i gh auth login` (without the user, and ending ``or run `gh auth login` on <computer> as that user.``, when the host
+doesn't know which user it runs as). For an older host, which sends only gh's own error, it says
+``<computer> runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on
+<computer>, or run `gh auth login` on <computer> as the user PandaCode runs as.`` This computer writes
+these texts itself, never showing the host's. For these failures the strip above the composer shows the
+whole message, wrapped (other failures stay on one line), and offers **Sign in to GitHub on `<computer>`**, which opens this section and
 focuses that computer's GitHub row (or, when that computer refuses this device, for example while
 it waits for approval, its **Refresh**). On a host too old for GitHub sign-in from here (its agents list has no GitHub row), the
 action focuses a note in that computer's block instead: `<computer> runs an older PandaCode without
 GitHub sign-in here. Update PandaCode on <computer>, or run gh auth login there as the user
-PandaCode runs as.` A GitHub sign-in reached from the strip that ends done says `Signed in. Go back
-to the task and press Retry.` The host's GitHub texts that say "that computer" show its name, and
+PandaCode runs as.` The next GitHub sign-in reached from the strip that ends done says `Signed in. Go back
+to the task and press Retry.` That line goes once the row is no longer signed in (a sign-out, say),
+and a later sign-in says it only if it was reached from the strip again (closing Settings forgets it). The host's GitHub texts that say "that computer" show its name, and
 ones that already name GitHub get no second `GitHub on <computer>:` prefix.
 
 Signs the host's own Claude Code, Codex and GitHub CLI in from another computer (its Settings → Connections →
@@ -1471,7 +1473,8 @@ setup (the one tasks launch without a pool account) with the saved provider envi
   (`XXXX-XXXX`) and `https://github.com/login/device` instead of opening a browser, then waits for
   the code to be authorized and exits. Only that exact link and that code shape are passed on (the
   other computer checks both again). When gh exits successfully the host runs `gh auth setup-git
-  --hostname github.com`, so plain `git` uses the login too (a failure there is only logged). The
+  --hostname github.com`, so plain `git` uses the login too (a failure there is only logged),
+  unless that user's git config already has a github.com credential helper, which is kept. The
   status is `gh auth status --hostname github.com`, of which only signed in and the active
   account's login are kept (never its token line or scopes); it is unknown (`null`) when gh can't
   tell, a network error say. `agents.signIn.signOut` runs `gh auth logout --hostname github.com` (`--user <login>` on gh 2.40 and later).

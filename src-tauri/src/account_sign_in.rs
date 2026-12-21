@@ -243,8 +243,13 @@ pub(crate) const GITHUB_DEVICE: &str = "https://github.com/login/device";
 /// The code `gh auth login --web` prints on the label's own line (`! First copy your one-time code:
 /// ABCD-1234`), once printed in full: GitHub's shape exactly, two groups of four capitals or digits.
 fn github_code(text: &str) -> Option<String> {
-    static SHAPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"one-time code: ([A-Z0-9]{4}-[A-Z0-9]{4})\s").unwrap());
-    SHAPE.captures(text).map(|found| found[1].to_owned())
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"one-time code: (\S+)\s").unwrap());
+    LABEL.captures(text).map(|found| found[1].to_owned()).filter(|code| github_code_shaped(code))
+}
+
+/// GitHub's one-time code shape exactly: `XXXX-XXXX`, capitals or digits.
+pub(crate) fn github_code_shaped(text: &str) -> bool {
+    text.len() == 9 && text.bytes().enumerate().all(|(at, b)| if at == 4 { b == b'-' } else { b.is_ascii_uppercase() || b.is_ascii_digit() })
 }
 
 fn labelled_code(text: &str) -> Option<String> {

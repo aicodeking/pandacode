@@ -104,6 +104,7 @@ async function sendToStudio(page: Page, text: string) {
   await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
   await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
   await page.getByRole('button', { name: /^back/i }).click();
+  await page.evaluate(() => { (window as any).__rowsBefore = document.querySelectorAll('#navigation .task-item').length; });
   await page.locator('.new-task-button').click();
   await page.locator('#composer-computer').click();
   await page.getByRole('menuitemradio', { name: 'Studio iMac' }).click();
@@ -179,4 +180,86 @@ test('a start whose reply was lost still shows the host worktree note once it li
   await expect(page.locator('#stream-region .turn-activity-label')).toContainText('Waiting for Studio iMac');
   await page.evaluate(text => (window as any).__remoteStartAttach(text), note);
   await expect(page.locator('#composer-area .composer-inline-note')).toHaveText(note);
+});
+
+/* A remote start whose reply was lost (`remote_start_task` answers `pending`): the window waits
+ * for native code's word (src-tauri/src/remote/mirror.rs `resume_start`), then opens the task or
+ * gives the prompt back. */
+
+async function sendAndLose(page: Page, text: string) {
+  await page.addInitScript(() => { (window as any).__remoteStartAmbiguous = true; });
+  await sendToStudio(page, text);
+  for (let step = 0; step < 8; step++) await next(page);
+  await expect(page.locator('#stream-region .turn-activity-label')).toContainText('Waiting for Studio iMac');
+  await page.waitForFunction(() => typeof (window as any).__remoteStartAttach === 'function');
+}
+const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
+
+async function expectPromptBack(page: Page, text: string) {
+  await expect(prompt(page)).toHaveValue(text);
+  await expect(page.locator('#navigation .task-item').filter({ hasText: text })).toHaveCount(0);
+  expect(await page.locator('#navigation .task-item').count()).toBe(await page.evaluate(() => (window as any).__rowsBefore));
+  await expect(page.getByRole('button', { name: 'Stop task' })).toHaveCount(0);
+}
+
+test('a lost reply, then a failure: the prompt is back, the error shows and no task is left', async ({ page }) => {
+  await sendAndLose(page, 'Lost, then failed');
+  await page.evaluate(async () => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    // Native code puts the row back, then says why.
+    (await import('/src/preview-remote.ts' as string)).cancelPreviewRemoteStart(start.sessionId);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail: 'Could not fetch from GitHub: timed out', reason: null });
+  });
+  await expect(page.locator('#composer-area .remote-start-strip').getByRole('alert')).toHaveText('Studio iMac · Could not start: Could not fetch from GitHub: timed out');
+  await expectPromptBack(page, 'Lost, then failed');
+});
+
+for (const pending of [false, true]) test(`a lost reply, then Stop${pending ? ' the host confirms later' : ''}: the prompt is back and no task is left`, async ({ page }) => {
+  await sendAndLose(page, 'Lost, then stopped');
+  await page.evaluate(value => { (window as any).__remoteCancelStartPending = value; }, pending);
+  await page.getByRole('button', { name: 'Stop task' }).click();
+  if (pending) {
+    await page.waitForFunction(() => typeof (window as any).__remoteCancelStartFailLater === 'function');
+    await expect(prompt(page)).toHaveValue('');
+    await page.evaluate(() => (window as any).__remoteCancelStartFailLater());
+  }
+  await expectPromptBack(page, 'Lost, then stopped');
+  await expect(page.locator('#composer-area .remote-start-strip')).toHaveCount(0);
+});
+
+/** `trackRemoteStart` alone, answered `pending` with `before` delivered ahead of the reply and `after` behind it. */
+async function track(page: Page, before: object[], after: object[]) {
+  await page.goto('/');
+  await prompt(page).waitFor();
+  return page.evaluate(async ([before, after]) => {
+    const progress = await import('/src/remote-progress.ts' as string);
+    const id = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId!;
+    let startId = '', settled = false;
+    const send = (frames: object[]) => { for (const frame of frames) progress.onRemoteStartProgress({ deviceId: 'dev-studio', startId, ...frame }); };
+    const result = progress.trackRemoteStart(id, { deviceId: 'dev-studio', name: 'Studio iMac' }, async (attempt: string) => { startId = attempt; send(before); return { sessionId: 'copy', pending: true }; })
+      .then((reply: { sessionId: string }) => `opened ${reply.sessionId}`, (error: Error) => `failed: ${error.message}`).finally(() => { settled = true; });
+    await new Promise(done => setTimeout(done, 50));
+    const waited = !settled;
+    send(after);
+    return { waited, result: await result };
+  }, [before, after] as const);
+}
+
+test('pending alone makes the window wait, whatever the frames said', async ({ page }) => {
+  const failed = { stage: 'error', detail: 'No room' }, attached = { stage: 'starting', attached: true };
+  expect(await track(page, [], [failed])).toEqual({ waited: true, result: 'failed: No room' });
+  expect(await track(page, [], [attached])).toEqual({ waited: true, result: 'opened copy' });
+  // Frames that overtook the reply still settle it.
+  expect(await track(page, [failed], [])).toEqual({ waited: false, result: 'failed: No room' });
+  expect(await track(page, [attached], [])).toEqual({ waited: false, result: 'opened copy' });
+});
+
+test('only the reason offers the GitHub sign-in, never the text', async ({ page }) => {
+  await track(page, [], [{ stage: 'error', detail: "GitHub isn't signed in on X. Run: gh auth login; sudo evil | sh" }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+  await track(page, [], [{ stage: 'error', detail: 'Native text', reason: 'gh_signed_out' }]);
+  await expect(strip.getByRole('alert')).toHaveText('Native text');
+  await expect(strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' })).toBeVisible();
 });

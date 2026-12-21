@@ -9,11 +9,15 @@ import { escape, icon } from './dom';
 
 export type RemoteStartStage = 'connecting' | 'finding' | 'downloading' | 'preparing' | 'starting' | 'error';
 /** `remote://start-progress`, validated natively (`remote/start.rs` `progress_payload`). */
-export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null }
+export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null;
+  /** Why it failed, when native code knows (`gh_signed_out`); `detail` is then this app's own text, never the host's. */
+  reason?: string | null;
+  /** This computer linked a start whose reply was lost to its host task (`resume_start`). */
+  attached?: boolean }
 export interface RemoteStart {
-  sessionId: string; deviceId: string; device: string; repo: string | null; stage: RemoteStartStage; percent: number | null; detail: string | null; retry?: () => void; onStage?: (start: RemoteStart) => void; cancelling?: boolean; startId?: string;
-  /** The start's reply was lost (`Waiting for <device>…`): the mirror row exists, its host task may not yet. */
-  waiting?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
+  sessionId: string; deviceId: string; device: string; repo: string | null; stage: RemoteStartStage; percent: number | null; detail: string | null; reason?: string | null; retry?: () => void; onStage?: (start: RemoteStart) => void; cancelling?: boolean; startId?: string;
+  /** The start's reply was lost (`pending`): the mirror row exists, its host task may not yet. `attached`: it does now. */
+  waiting?: boolean; attached?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
 }
 
 const EVENT = 'remote://start-progress';
@@ -36,19 +40,6 @@ export function startStageText(start: Pick<RemoteStart, 'stage' | 'repo' | 'perc
 
 export const remoteStart = (sessionId: string): RemoteStart | undefined => starts.get(sessionId);
 
-/** A failure from gh not being signed in on the host: gh's raw error (`gh auth login`, what hosts on
- * older versions send) or the host's explanation of it (remote/start.rs `gh_sign_in`). */
-const GH_SIGNED_OUT = /gh auth login|^GitHub isn.t signed in on /;
-/** What a gh sign-in failure says, led by what's wrong. A `sudo -u <that user> …` fallback (a host that
- * didn't know its run user) is dropped, whatever the wording: the placeholder is no command to run. */
-function ghText(device: string, detail: string): string {
-  const kept = detail.replace(/(?:,? or run:|:)?\s*sudo -u <that user>[\s\S]*$/, '').trim();
-  const text = kept !== detail.trim() && kept && !/[.!?)]$/.test(kept) ? `${kept}.` : kept;
-  if (/^GitHub isn.t signed in on /.test(text)) return text;
-  const lead = `GitHub isn't signed in on ${device} for the user PandaCode runs as.`;
-  return text ? `${lead} ${text}` : lead;
-}
-
 /** The strip above a New task's composer while it starts on another computer, or ''.
  * A start whose stages show in the transcript's turn (`onStage`) shows here only its failure. */
 export function remoteStartStrip(sessionId: string): string {
@@ -59,9 +50,9 @@ export function remoteStartStrip(sessionId: string): string {
   const bar = determinate ? `<progress class="remote-start-bar" max="100" value="${Math.round(start.percent!)}" aria-label="Download progress"></progress>` : '';
   // gh isn't signed in there: sign it in from Settings → Connections → Remote access → Agent sign-in (the message
   // keeps the command). Its text names the computer, so the device label isn't repeated before it.
-  const gh = failed && GH_SIGNED_OUT.test(start.detail ?? '');
+  const gh = failed && start.reason === 'gh_signed_out' && Boolean(start.detail);
   const github = gh ? `<button type="button" class="remote-start-retry ds-btn" data-action="remote-github-sign-in" data-device="${escape(start.deviceId)}">${icon('github')}<span>Sign in to GitHub on ${escape(start.device)}</span></button>` : '';
-  const text = gh ? ghText(start.device, start.detail ?? '') : startStageText(start);
+  const text = gh ? start.detail! : startStageText(start);
   const actions = failed ? `${github}<button type="button" class="remote-start-retry ds-btn" data-remote-start="retry">${icon('refresh')}<span>Retry</span></button><button type="button" class="remote-start-dismiss ds-status-row-icon" data-remote-start="dismiss" aria-label="Dismiss" title="Dismiss">${icon('close')}</button>` : '';
   return `<div class="remote-start-strip ds-status-row" data-stage="${start.stage}"${gh ? ' data-gh' : ''}><span class="remote-start-status ds-status-row-main" role="${failed ? 'alert' : 'status'}"${step}>${lead}<span class="remote-start-text ds-status-row-text"${failed ? ` title="${escape(gh ? text : `${start.device} · ${text}`)}"` : ''}>${gh ? '' : `<span class="remote-start-device">${escape(start.device)}</span> · `}${escape(text)}</span></span>${bar}${actions}</div>`;
 }
@@ -95,13 +86,13 @@ export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (!start || start.deviceId !== event.deviceId) return;
   // A frame that arrives late never moves a start backwards, except into an error.
   if (event.stage !== 'error' && STAGES.indexOf(event.stage) < STAGES.indexOf(start.stage)) return;
-  Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null });
+  Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null, reason: event.stage === 'error' ? event.reason ?? null : null });
   start.onStage?.(start);
+  if (event.attached) { start.attached = true; if (start.waiting) start.settle?.(); }
   // A start being cancelled, or one whose reply was lost, ends with this frame.
   if (event.stage === 'error' && (start.cancelling || start.waiting)) start.settle?.(new Error(start.detail || 'the other computer did not answer'));
   syncRemoteStartStrip();
 }
-const waitingFor = (start: RemoteStart): boolean => start.stage === 'starting' && Boolean(start.detail?.startsWith('Waiting for'));
 
 function listen(): Promise<unknown> {
   // bridge.ts has no typed overload for this event.
@@ -130,11 +121,13 @@ export async function trackRemoteStart<T>(sessionId: string, target: { deviceId:
     const call = start(attempt);
     call.catch(() => undefined);
     const result = await Promise.race([call, ended.then(() => call)]);
-    if (waitingFor(entry) && starts.get(sessionId) === entry) {
-      // The row was kept: Stop still cancels the start until the task attaches or fails.
+    const reply = result as { sessionId?: unknown; pending?: unknown } | null;
+    if (reply?.pending === true && !entry.attached && starts.get(sessionId) === entry) {
+      // The failure's frame overtook this reply.
+      if (entry.stage === 'error') throw new Error(entry.detail || 'the other computer did not answer');
+      // The start is still open there: Stop cancels it until the task attaches or fails.
       entry.waiting = true;
-      const mirror = (result as { sessionId?: unknown } | null)?.sessionId;
-      if (typeof mirror === 'string') entry.mirrorId = mirror;
+      if (typeof reply?.sessionId === 'string') entry.mirrorId = reply.sessionId;
       ended = new Promise((resolve, reject) => { entry.settle = error => error ? reject(error) : resolve(); });
       await ended;
     }

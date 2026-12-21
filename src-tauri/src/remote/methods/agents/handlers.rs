@@ -5,6 +5,15 @@ use super::*;
 use crate::remote::methods::{Access, Ctx, Method, Reply, Run};
 use tauri::Emitter;
 
+/// A harness's login in a reply; the default is unknown.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub(crate) signed_in: Option<bool>,
+    pub(crate) environment: bool,
+    /// The account's login (GitHub only).
+    pub(crate) account: Option<String>,
+}
+
 /// What the methods need from the app.
 pub(crate) trait Host: Clone + Send + Sync + 'static {
     /// The grant check `host::handle` runs before any method; run again here so a test drives it too.
@@ -22,21 +31,26 @@ pub(crate) trait Host: Clone + Send + Sync + 'static {
     fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static;
     /// Records a notice where this computer's user looks.
     fn notice(&self, text: String);
-    /// GitHub's sign-in: signed in (`None` when that can't be told) and the account's login.
-    fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
-        let state = self.login_state("github");
-        async move { (state.await.0, None) }
+    /// [`Host::login_state`] as a reply shows it: possibly a kept answer, and with the account.
+    fn shown_state(&self, provider: &'static str) -> impl Future<Output = Shown> + Send {
+        let state = self.login_state(provider);
+        async move {
+            let (signed_in, environment) = state.await;
+            Shown { signed_in, environment, account: None }
+        }
     }
-    /// Whether GitHub signs in here with a token in the environment, which gh uses first.
-    fn github_env(&self) -> bool {
-        false
+    /// Why `provider` can't be signed in or out from here now: gh uses a token in the environment
+    /// first and refuses both.
+    fn blocked(&self, provider: &'static str) -> Option<&'static str> {
+        let _ = provider;
+        None
     }
     /// Runs once `provider`'s sign-in finished and passed every check, before it is recorded done.
     fn after_sign_in(&self, provider: &'static str) -> impl Future<Output = ()> + Send {
         let _ = provider;
         async {}
     }
-    /// Signs `provider` (GitHub) out here.
+    /// Signs `provider` out here (one that `can_sign_out`: GitHub).
     fn sign_out(&self, provider: &'static str) -> impl Future<Output = Result<()>> + Send {
         let _ = provider;
         async { Err(SIGN_OUT_FAILED.into()) }
@@ -60,22 +74,19 @@ impl Host for AppHost {
     }
 
     fn installed(&self, provider: &'static str) -> bool {
-        if provider == "github" {
-            return crate::providers::tool_path("gh").is_some();
-        }
-        crate::providers::executable(provider).is_some()
+        if uses_gh(provider) { crate::providers::tool_path("gh") } else { crate::providers::executable(provider) }.is_some()
     }
 
     fn command(&self, provider: &'static str) -> Result<tokio::process::Command> {
-        if provider == "github" {
-            let mut command = gh(login_args(provider)).ok_or_else(|| not_installed(name_of(provider)))?;
-            quiet_browser(&mut command);
-            die_with_parent(&mut command);
-            return Ok(command);
-        }
-        let path = crate::providers::executable(provider).ok_or_else(|| not_installed(name_of(provider)))?;
-        let mut command = crate::providers::provider_command(provider, &path)?;
-        command.args(login_args(provider));
+        let missing = || not_installed(name_of(provider));
+        let mut command = if uses_gh(provider) {
+            gh(login_args(provider)).ok_or_else(missing)?
+        } else {
+            let path = crate::providers::executable(provider).ok_or_else(missing)?;
+            let mut command = crate::providers::provider_command(provider, &path)?;
+            command.args(login_args(provider));
+            command
+        };
         quiet_browser(&mut command);
         die_with_parent(&mut command);
         Ok(command)
@@ -85,25 +96,33 @@ impl Host for AppHost {
         login_state(provider)
     }
 
-    fn github(&self) -> impl Future<Output = (Option<bool>, Option<String>)> + Send {
-        cached_github_status()
+    async fn shown_state(&self, provider: &'static str) -> Shown {
+        if uses_gh(provider) {
+            let (signed_in, account) = cached_github_status().await;
+            return Shown { signed_in, environment: self.blocked(provider).is_some(), account };
+        }
+        let (signed_in, environment) = login_state(provider).await;
+        Shown { signed_in, environment, account: None }
     }
 
-    fn github_env(&self) -> bool {
-        github_env_token(|name| std::env::var_os(name))
+    fn blocked(&self, provider: &'static str) -> Option<&'static str> {
+        (uses_gh(provider) && github_env_token(|name| std::env::var_os(name))).then_some(GITHUB_ENV)
     }
 
     async fn after_sign_in(&self, provider: &'static str) {
-        if provider == "github" {
+        if uses_gh(provider) {
             // A status read started before the sign-in finished keeps nothing.
             bump_github_status(None);
-            setup_git().await;
+            setup_git(None).await;
         }
     }
 
     async fn sign_out(&self, provider: &'static str) -> Result<()> {
+        if !uses_gh(provider) {
+            return Err(ONLY_GITHUB_SIGN_OUT.into());
+        }
         // Access is checked again right before gh's logout, after the status read it awaits.
-        if provider == "github" { github_sign_out(|| self.admit(SIGN_OUT)).await } else { Err(ONLY_GITHUB_SIGN_OUT.into()) }
+        github_sign_out(|| self.admit(SIGN_OUT)).await
     }
 
     fn watch(&self) -> impl FnMut() -> Option<&'static str> + Send + 'static {
@@ -126,10 +145,10 @@ impl Host for AppHost {
 /// it. It stops once any device watched with Full access loses it or hosting is off.
 async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> {
     let (name, label) = (name_of(provider), safe_label(&host.label()));
-    if provider == "github" && host.github_env() {
-        return Err(GITHUB_ENV.into());
+    if let Some(reason) = host.blocked(provider) {
+        return Err(reason.into());
     }
-    let replacing = if provider == "github" { host.github().await.0 } else { host.login_state(provider).await.0 } == Some(true);
+    let replacing = host.shown_state(provider).await.signed_in == Some(true);
     let ended = {
         let (host, label) = (host.clone(), label.clone());
         move |progress: &Progress| host.notice(ended_text(name, &label, progress, replacing))
@@ -164,22 +183,13 @@ async fn status_reply(host: &impl Host) -> Value {
 /// (signed in `null`), so a slow `gh auth status` never holds a reply past `client::TIMEOUT`.
 async fn agent_row(host: &impl Host, provider: &'static str, name: &str) -> Value {
     let installed = host.installed(provider);
-    let check = async {
-        if provider == "github" {
-            let (signed_in, account) = host.github().await;
-            (signed_in, host.github_env(), account.filter(|_| signed_in == Some(true)))
-        } else {
-            let (signed_in, environment) = host.login_state(provider).await;
-            (signed_in, environment, None)
-        }
-    };
-    let (signed_in, environment, account) = if installed { tokio::time::timeout(STATUS_WAIT, check).await.unwrap_or((None, false, None)) } else { (None, false, None) };
+    let shown = if installed { tokio::time::timeout(STATUS_WAIT, host.shown_state(provider)).await.unwrap_or_default() } else { Shown::default() };
     let sign_in = logins().get(provider).map(progress_json);
-    let mut agent = json!({"provider": provider, "name": name, "installed": installed, "signedIn": signed_in, "signIn": sign_in});
-    if environment {
+    let mut agent = json!({"provider": provider, "name": name, "installed": installed, "signedIn": shown.signed_in, "signIn": sign_in});
+    if shown.environment {
         agent["signedInVia"] = json!("environment");
     }
-    if let Some(account) = account {
+    if let Some(account) = shown.account.filter(|_| shown.signed_in == Some(true)) {
         agent["account"] = json!(account);
     }
     agent
@@ -213,20 +223,18 @@ impl std::fmt::Debug for Call {
 pub(crate) fn parse_call(method: &str, p: &Value) -> Result<Call> {
     Ok(match method {
         STATUS => Call::Status,
-        START => Call::Start(provider_param(p)?),
+        START => Call::Start(provider_param(p)?.id),
         CODE => {
             let provider = provider_param(p)?;
-            match provider {
-                "claude" => {}
-                "github" => return Err(GITHUB_NO_CODE.into()),
-                _ => return Err(CODEX_NO_CODE.into()),
+            if let Some(reason) = provider.no_code {
+                return Err(reason.into());
             }
             let code = valid_code(p.get("code").and_then(Value::as_str).unwrap_or_default())?.to_owned();
-            Call::Code { provider, run: run_param(p)?, code }
+            Call::Code { provider: provider.id, run: run_param(p)?, code }
         }
-        CANCEL => Call::Cancel { provider: provider_param(p)?, run: run_param(p)? },
+        CANCEL => Call::Cancel { provider: provider_param(p)?.id, run: run_param(p)? },
         SIGN_OUT => match provider_param(p)? {
-            "github" => Call::SignOut("github"),
+            provider if provider.can_sign_out => Call::SignOut(provider.id),
             _ => return Err(ONLY_GITHUB_SIGN_OUT.into()),
         },
         _ => return Err("Unknown method.".into()),
@@ -253,8 +261,8 @@ pub(crate) async fn serve(host: &impl Host, method: &str, call: Call) -> Result<
             None
         }
         Call::SignOut(provider) => {
-            if host.github_env() {
-                return Err(GITHUB_ENV.into());
+            if let Some(reason) = host.blocked(provider) {
+                return Err(reason.into());
             }
             // Held for the whole sign-out: a GitHub sign-in can't start meanwhile.
             let _hold = SignOutHold::take()?;
