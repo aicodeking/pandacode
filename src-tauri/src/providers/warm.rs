@@ -271,6 +271,8 @@ fn key_with_disabled(
         "namedConnection": connection,
         "provider": config.provider, "model": config.model, "effort": config.reasoning_effort,
         "mode": config.mode, "cwd": external_path(&config.cwd), "resume": config.resume_id,
+        // A folder added to or removed from the project changes the command line.
+        "extraDirs": config.extra_dirs,
         "instructions": config.instructions, "tools": tools,
         // Claude's fast mode rides `--settings` on the command line.
         "serviceTier": config.codex_settings.as_ref().map(|settings| settings["serviceTier"].clone()),
@@ -560,6 +562,7 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
         let disabled = crate::skill_manager::disabled_for(&config.session_id);
         config = prepared(config, &disabled);
         config.cwd = external_path(&config.cwd);
+        config.extra_dirs = config.extra_dirs.iter().map(|dir| external_path(dir)).collect();
         let stdio = local_stdio();
         let exe_path = launch_executable(&config);
         let stamped = exe_path.as_deref().map(stamped_executable);

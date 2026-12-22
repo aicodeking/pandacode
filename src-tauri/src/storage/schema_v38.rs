@@ -501,6 +501,60 @@ fn ensure_project_columns(db: &mut Connection) -> Result<()> {
     upgrade.commit().map_err(|e| e.to_string())
 }
 
+/// Version 38's additive multi-folder tables (docs/multi-folder.md): a project's ordered folders
+/// with one primary (`projects.path` follows it), a task's per-folder checkouts, and the GitHub
+/// links of a task's other repositories. The primary's link stays in `task_links`, so releases
+/// through v0.3.194 keep their single-link readers and their writes.
+const SCHEMA_38_FOLDERS: &str = "
+CREATE TABLE IF NOT EXISTS project_folders(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,path TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0,is_primary INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(project_id,path),UNIQUE(path));
+CREATE TABLE IF NOT EXISTS session_repos(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,path TEXT NOT NULL,worktree_path TEXT,worktree_branch TEXT,PRIMARY KEY(session_id,path));
+CREATE TABLE IF NOT EXISTS task_repo_links(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,kind TEXT NOT NULL CHECK(kind IN ('issue','pull')),repo TEXT NOT NULL,number INTEGER NOT NULL,url TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT '',checked_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,kind,repo));
+CREATE INDEX IF NOT EXISTS task_repo_links_number ON task_repo_links(kind,number);";
+
+/// Every project without folder rows gets its path as the primary folder, so a database saved
+/// before folders existed reads exactly as it did.
+const SCHEMA_38_FOLDER_BACKFILL: &str = "INSERT OR IGNORE INTO project_folders(project_id,path,position,is_primary) SELECT id,path,0,1 FROM projects WHERE NOT EXISTS(SELECT 1 FROM project_folders WHERE project_id=projects.id);";
+
+/// The tables `SCHEMA_38_FOLDERS` creates.
+const FOLDER_TABLES: [&str; 3] = ["project_folders", "session_repos", "task_repo_links"];
+const FOLDER_INDEX: &str = "task_repo_links_number";
+
+fn schema_object_present(db: &Connection, kind: &str, name: &str) -> Result<bool> {
+    db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)")
+        .and_then(|mut statement| statement.query_row(params![kind, name], |row| row.get(0)))
+        .map_err(|e| e.to_string())
+}
+
+/// Whether the additive folder tables and their index exist.
+fn folder_tables_present(db: &Connection) -> Result<bool> {
+    for table in FOLDER_TABLES {
+        if !schema_object_present(db, "table", table)? {
+            return Ok(false);
+        }
+    }
+    schema_object_present(db, "index", FOLDER_INDEX)
+}
+
+/// Adds the multi-folder tables and seeds each project's primary folder inside the caller's
+/// transaction. Every statement is idempotent, so a partially created set completes.
+fn add_folder_tables(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA_38_FOLDERS).map_err(|e| e.to_string())?;
+    db.execute_batch(SCHEMA_38_FOLDER_BACKFILL).map_err(|e| e.to_string())
+}
+
+/// Adds the multi-folder tables on every writable open. A database that already has them takes
+/// one read; a race with another open re-runs the idempotent batch under the write lock.
+fn ensure_folder_tables(db: &mut Connection) -> Result<()> {
+    if folder_tables_present(db)? {
+        return Ok(());
+    }
+    let upgrade = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    add_folder_tables(&upgrade)?;
+    upgrade.commit().map_err(|e| e.to_string())
+}
+
 /// The additive upgrade inside `Store::open`'s migration transaction. `bots::upgrade` owns
 /// the bot tables and their indexes (tables added to `bots::SCHEMA` after a database passed
 /// version 29 are otherwise created only when bots start). On failure, its savepoint is rolled
@@ -508,6 +562,7 @@ fn ensure_project_columns(db: &mut Connection) -> Result<()> {
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
     add_project_columns(migration)?;
+    add_folder_tables(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -624,10 +679,12 @@ fn repair_v38_objects_with(
         return Ok(());
     }
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
-    // Check the additive column even when every v38 object exists. If base objects
-    // need repair, the repair transaction adds it after restoring the projects table.
+    // Check the additive column and the additive folder tables even when every v38 object
+    // exists. If base objects need repair, the repair transaction adds both after restoring the
+    // projects table.
     if !missing_base {
         ensure_project_columns(db)?;
+        ensure_folder_tables(db)?;
     }
     // Avoid the write lock when only unbuildable indexes are missing.
     let fatal = legacy || missing_base || trackers < V38_TRACKER_OBJECTS;
@@ -669,6 +726,7 @@ fn repair_v38_objects_in_transaction(
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
     add_project_columns(&repair)?;
+    add_folder_tables(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

@@ -24,6 +24,12 @@ pub fn valid_permission_mode(mode: &str) -> bool {
 // selected mode, including restrictive modes chosen before this default changed.
 pub const DEFAULT_PERMISSION_MODE: &str = "full";
 
+// Links stored under the legacy '' repo key belong to whichever folder is
+// primary, so moving the primary is refused while any of them exist.
+const PRIMARY_LINKS_REFUSAL: &str =
+    "This project has tasks with linked GitHub items. Settle them before changing the primary folder.";
+
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -149,6 +155,80 @@ pub struct TaskLink {
     pub title: String,
     pub state: String,
     pub checked_at: i64,
+}
+/// One folder of a multi-folder project; `projects.path` always equals the primary row's path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub path: String,
+    pub position: i64,
+    pub is_primary: bool,
+}
+/// A task's working folder: the project folder itself, or a checkout recorded for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepoFolder {
+    pub path: PathBuf,
+    pub label: String,
+    pub is_primary: bool,
+    pub worktree: Option<PathBuf>,
+    pub branch: Option<String>,
+}
+/// Folder display names: the basename, parent-qualified only where basenames
+/// collide, with as many parent levels as the collision needs (`/a/john/x` and
+/// `/b/john/x` stay `john/x`; a shared parent grows another level).
+pub fn folder_labels(paths: &[PathBuf]) -> Vec<String> {
+    let base = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| p.to_string_lossy().to_string())
+    };
+    // The last `levels` components joined with '/', fewer when the path is shorter.
+    let qualified = |p: &Path, levels: usize| -> String {
+        let mut parts = vec![base(p)];
+        let mut parent = p.parent();
+        while parts.len() < levels {
+            match parent {
+                Some(ancestor) if !ancestor.as_os_str().is_empty() => {
+                    parts.push(base(ancestor));
+                    parent = ancestor.parent();
+                }
+                _ => break,
+            }
+        }
+        parts.reverse();
+        parts.join("/")
+    };
+    let basenames: Vec<String> = paths.iter().map(|p| base(p)).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for name in &basenames {
+        *counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            if counts[basenames[index].as_str()] <= 1 {
+                return basenames[index].clone();
+            }
+            // Grow parent levels until this spelling differs from every other
+            // colliding path's; the common case settles at one level.
+            let mut levels = 1;
+            loop {
+                let label = qualified(p, levels + 1);
+                if paths.iter().enumerate().all(|(other, q)| {
+                    other == index
+                        || counts[basenames[other].as_str()] <= 1
+                        || basenames[other] != basenames[index]
+                        || qualified(q, levels + 1) != label
+                }) {
+                    return label;
+                }
+                levels += 1;
+                if levels + 1 > p.components().count() {
+                    return label;
+                }
+            }
+        })
+        .collect()
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,8 +359,8 @@ pub(crate) use schema_v38::{
     V38_BOT_INDEXES, V38_SCHEMA_INDEXES, V38_TRACKER_INDEXES, V38_TRACKER_TABLES,
     V38_TRACKER_TRIGGERS,
 };
-/// The newest `PRAGMA user_version`. Hot-query indexes and trackers are additive
-/// at version 37 so releases through v0.3.151 can still open the database.
+/// The newest `PRAGMA user_version`. Hot-query indexes, trackers and the multi-folder
+/// tables are additive at version 37 so releases through v0.3.194 can still open the database.
 pub const SCHEMA_VERSION: i64 = 37;
 /// Most error rows one dismiss call may remove; the same limit as `DISMISS_BATCH` in src/thread-errors.ts (keep the two equal).
 pub const MAX_DISMISS_ERROR_IDS: usize = 500;
@@ -902,7 +982,7 @@ impl Store {
                     }
                 }
                 migration.execute_batch("CREATE INDEX IF NOT EXISTS machine_threads_reported_by ON machine_threads(reported_by) WHERE reported_by IS NOT NULL;
-                  PRAGMA user_version=36;").map_err(|e| e.to_string())?;
+                  PRAGMA user_version=36;").map_err(|e|e.to_string())?;
             }
             if version < 37 {
                 // Whether a remote device last saved each schedule, so the team gate is checked
@@ -1105,13 +1185,28 @@ impl Store {
         branch: &str,
     ) -> Result<Session> {
         crate::terminal::refuse_live_harness(sid)?;
-        let changed = self.db.execute(
+        let transaction = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let changed = transaction.execute(
             "UPDATE sessions SET worktree_path=?2,worktree_branch=?3,updated_at=?4 WHERE id=?1 AND worktree_path IS NULL AND resume_id IS NULL AND status NOT IN ('running','waiting') AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?1)",
             params![sid, path.to_string_lossy(), branch, now()],
         ).map_err(|e| e.to_string())?;
         if changed == 0 {
             return Err("This conversation already started. Create a new task in a worktree instead.".into());
         }
+        // The project's primary folder is pinned (a session_repos row for the
+        // checkout) in the same transaction, so a later primary change cannot
+        // relabel the attached task.
+        let project_id: String = transaction
+            .query_row("SELECT project_id FROM sessions WHERE id=?1", [sid], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if let Some(primary) = self
+            .project_folders(&project_id)?
+            .into_iter()
+            .find(|folder| folder.is_primary)
+        {
+            self.set_session_repo(sid, Path::new(&primary.path), Some(path), Some(branch))?;
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
         self.session(sid)
     }
 
@@ -1315,3 +1410,11 @@ mod ademark_tests {
         assert!(!plan.iter().any(|step| step.starts_with("SCAN sessions")), "{plan:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "storage_folder_tests.rs"]
+mod folder_tests;
+
+#[cfg(test)]
+#[path = "storage_identity_tests.rs"]
+mod identity_tests;
