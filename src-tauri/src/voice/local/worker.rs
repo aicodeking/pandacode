@@ -28,8 +28,12 @@ pub struct WorkerCommand {
 }
 
 impl WorkerCommand {
+    /// An unresolved helper leaves `program` empty, which `Child::spawn` refuses.
     pub fn current() -> Self {
-        Self { program: crate::engine_helper(PROGRAM), args: Vec::new(), env: Vec::new() }
+        let program = crate::engine_helper(PROGRAM)
+            .inspect_err(|error| eprintln!("Could not find {PROGRAM}: {error}"))
+            .unwrap_or_default();
+        Self { program, args: Vec::new(), env: Vec::new() }
     }
 }
 
@@ -47,6 +51,11 @@ impl Child {
     fn spawn(command: &WorkerCommand, cpu_only: bool) -> Result<Self, Failure> {
         // The caller holds the engine lock, so `Worker::unload` stops a child that just got past this.
         if crate::app_updates::engines_held() {
+            return Err(Failure::Died);
+        }
+        // A relative program would be looked up on `PATH`.
+        if !command.program.is_absolute() {
+            eprintln!("Could not start {PROGRAM}: no absolute path ({:?})", command.program);
             return Err(Failure::Died);
         }
         let mut process = command_for(command, cpu_only)
@@ -108,7 +117,7 @@ impl Child {
     }
 }
 
-fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
+pub(super) fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
     let mut cmd = Command::new(&command.program);
     cmd.args(&command.args)
         .stdin(Stdio::piped())
@@ -117,6 +126,8 @@ fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
     for (k, v) in &command.env {
         cmd.env(k, v);
     }
+    // A ggml abort must not run whatever `gdb` or `lldb` is on `PATH` for a backtrace.
+    cmd.env("GGML_NO_BACKTRACE", "1");
     if cpu_only {
         cmd.env(CPU_ONLY_ENV.0, CPU_ONLY_ENV.1);
     }

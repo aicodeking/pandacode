@@ -4,36 +4,53 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 
-// Runs the shipped menu bar listener (src/main.ts, `tray-open-session`) without starting the full app in Node.
+// Runs the shipped menu bar listener, launcher/dock open and thread removal (src/main.ts) without starting the full app in Node.
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-function trayListenerSource() {
+function shippedSource() {
   const found = [];
   const visit = node => {
-    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(source) === 'trayOpenGen')) found.push(node);
+    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(source) === 'overlayOpenRequest')) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['openOverlayTask', 'removeDeletedSessions'].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 2, 'main.ts has the generation counter and one tray-open-session listener');
+  assert.equal(found.length, 4, 'main.ts has one shared open counter, one tray-open-session listener, openOverlayTask and removeDeletedSessions');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join('\n'));
 }
-const code = trayListenerSource();
+const code = shippedSource();
 
-function mount({ webMode = false, known = [], subscribed = Promise.resolve(() => undefined), readyError } = {}) {
-  const runs = [], reloads = [], selected = [], calls = [], warnings = [];
-  const state = { view: 'board', boardPanel: false, generation: 0, sessions: known.map(id => ({ id })) };
+// Stands in for every app service these paths touch but the tests do not look at.
+const inert = new Proxy(() => undefined, { get: (_, key) => key === 'then' ? undefined : inert, apply: () => inert });
+
+function mount({ webMode = false, known = [], sessionId = '', subscribed = Promise.resolve(() => undefined), readyError } = {}) {
+  const runs = [], reloads = [], selected = [], calls = [], warnings = [], workers = [];
+  const state = {
+    view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
+    streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
+  };
   let open;
   const scope = {
-    webMode, state,
+    webMode, state, sessionsReload: 0, queuedOverlayTask: undefined,
     run: work => { runs.push(work); },
     subscribe: (name, callback) => { assert.equal(name, 'tray-open-session'); open = callback; return subscribed; },
     call: async name => { calls.push(name); if (readyError) throw readyError; },
     console: { warn: (...args) => warnings.push(args) },
     reloadSessions: () => new Promise(resolve => { reloads.push(resolve); }),
-    selectSession: async (id, focusComposer) => { selected.push([id, focusComposer]); },
+    // Like openThread, takes the thread and bumps the generation before its first await.
+    selectSession: async (id, focusComposer) => { selected.push([id, focusComposer]); state.sessionId = id; state.generation++; },
+    clearOpenSession: () => { state.sessionId = ''; },
+    ensureArchitectView: async () => ({ openWorker: async id => { workers.push(id); } }),
   };
-  new Function(...Object.keys(scope), code)(...Object.values(scope));
-  return { state, reloads, selected, calls, warnings, open: id => open(id), settled: () => Promise.all(runs) };
+  const names = new Proxy(scope, {
+    has: (_, key) => typeof key === 'string' && (key in scope || !(key in globalThis)),
+    get: (_, key) => key === Symbol.unscopables ? undefined : key in scope ? scope[key] : inert,
+  });
+  const shipped = new Function('names', `with (names) { ${code}\nreturn { openOverlayTask, removeDeletedSessions }; }`)(names);
+  return {
+    state, scope, reloads, selected, calls, warnings, workers, open: id => open(id), settled: () => Promise.all(runs),
+    overlay: event => { runs.push(shipped.openOverlayTask(event)); }, remove: ids => shipped.removeDeletedSessions(ids),
+  };
 }
 
 test('a missing task still waiting for the task list never opens over a known task picked after it', async () => {
@@ -61,6 +78,89 @@ test('a missing task waiting for the task list leaves a manual thread switch and
   await tray.settled();
   assert.deepEqual(tray.selected, []);
   assert.equal(tray.state.boardPanel, false);
+});
+
+test('a newer launcher pick supersedes a menu bar pick still waiting, whichever list arrives first', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const tray = mount();
+    tray.open('A');
+    tray.overlay({ sessionId: 'B' });
+    assert.equal(tray.reloads.length, 2, 'both wait for the task list');
+    for (const index of order) tray.reloads[index]();
+    await tray.settled();
+    assert.deepEqual(tray.selected, [['B', true]]);
+  }
+});
+
+test('a newer menu bar pick supersedes a launcher pick still waiting, whichever list arrives first', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const tray = mount();
+    tray.overlay({ sessionId: 'B' });
+    tray.open('A');
+    assert.equal(tray.reloads.length, 2, 'both wait for the task list');
+    for (const index of order) tray.reloads[index]();
+    await tray.settled();
+    assert.deepEqual(tray.selected, [['A', true]]);
+  }
+});
+
+test('a menu bar pick stops an older launcher pick from opening its worker', async () => {
+  const tray = mount({ known: ['A'] });
+  let viewReady;
+  const asked = new Promise(resolve => {
+    tray.scope.ensureArchitectView = () => { resolve(); return new Promise(ready => { viewReady = ready; }); };
+  });
+  tray.overlay({ sessionId: 'B', workerId: 'W' });
+  tray.reloads[0]();
+  await asked;
+  tray.open('missing'); // Still waiting for the list, so only the shared order can stop W.
+  viewReady({ openWorker: async id => { tray.workers.push(id); } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(tray.workers, []);
+  tray.reloads[1]();
+  await tray.settled();
+  assert.deepEqual(tray.selected, [['B', true], ['missing', true]]);
+});
+
+test('a menu bar pick drops an older launcher pick queued during startup', async () => {
+  const tray = mount({ known: ['A'] });
+  tray.scope.queuedOverlayTask = { sessionId: 'B' };
+  tray.open(undefined);
+  assert.deepEqual(tray.scope.queuedOverlayTask, { sessionId: 'B' }, 'a malformed event drops nothing');
+  tray.open('A');
+  await tray.settled();
+  assert.equal(tray.scope.queuedOverlayTask, undefined);
+});
+
+test('deleting the open thread does not cancel a menu bar pick waiting for the task list', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' });
+  tray.open('A');
+  tray.remove(['C']);
+  assert.equal(tray.state.sessionId, '');
+  assert.equal(tray.state.generation, 1, 'the deselection bumped the generation');
+  tray.reloads[0]();
+  await tray.settled();
+  assert.deepEqual(tray.selected, [['A', true]]);
+});
+
+test('a manual switch after the open thread was deleted still cancels the waiting menu bar pick', async () => {
+  const tray = mount({ known: ['C', 'D'], sessionId: 'C' });
+  tray.open('A');
+  tray.remove(['C']);
+  tray.state.sessionId = 'D';
+  tray.state.generation++;
+  tray.reloads[0]();
+  await tray.settled();
+  assert.deepEqual(tray.selected, []);
+});
+
+test('deleting the open thread still cancels a waiting launcher pick', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' });
+  tray.overlay({ sessionId: 'B' });
+  tray.remove(['C']);
+  tray.reloads[0]();
+  await tray.settled();
+  assert.deepEqual(tray.selected, []);
 });
 
 test('a missing task with nothing picked after it opens once the task list arrives', async () => {

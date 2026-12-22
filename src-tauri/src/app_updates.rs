@@ -39,31 +39,30 @@ pub(crate) struct HostUpdateState {
     pub(crate) published: bool,
 }
 
-/// Set while an update replaces the app's files: no speech or profiler helper may start, because
-/// Windows cannot overwrite a running executable.
+/// Set while an update replaces the app's files, and from quitting on: no speech or profiler
+/// helper may start. Windows cannot overwrite a running executable, and none may outlive the app.
 static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn engines_held() -> bool {
-    ENGINES_HELD.load(Ordering::SeqCst)
+    let held = ENGINES_HELD.load(Ordering::SeqCst);
+    // Tests share this process: a test's hold must not refuse the helpers of tests beside it.
+    #[cfg(test)]
+    let held = held && tests::HOLDS_ENGINES.get();
+    held
 }
 
-/// Before an install: stops the helpers and keeps them stopped until the install fails
+/// Before an install or exit: stops the helpers and keeps them stopped until the install fails
 /// (`release_engines`) or the app restarts. Blocks until they are gone.
 pub(crate) fn hold_engines(app: &tauri::AppHandle) {
     ENGINES_HELD.store(true, Ordering::SeqCst);
-    stop_engines(app);
-}
-
-pub(crate) fn release_engines() {
-    ENGINES_HELD.store(false, Ordering::SeqCst);
-}
-
-/// Stops the running helpers and waits for them.
-pub(crate) fn stop_engines(app: &tauri::AppHandle) {
     if let Some(voice) = app.try_state::<crate::voice::Voice>() {
         voice.stop_engine();
     }
     crate::panda_router::stop_profilers();
+}
+
+pub(crate) fn release_engines() {
+    ENGINES_HELD.store(false, Ordering::SeqCst);
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -256,6 +255,59 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};
+    use pandacode_engine_protocol::speech::Failure;
+
+    thread_local! {
+        /// Whether this thread's test owns the hold (see `engines_held`).
+        pub(super) static HOLDS_ENGINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Holds the engines for one test. `test_lock` keeps publishing tests, which release the
+    /// hold, out until it drops.
+    struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl EngineHold {
+        fn new() -> Self {
+            let hold = Self(test_lock());
+            HOLDS_ENGINES.set(true);
+            ENGINES_HELD.store(true, Ordering::SeqCst);
+            hold
+        }
+    }
+
+    impl Drop for EngineHold {
+        fn drop(&mut self) {
+            release_engines();
+            HOLDS_ENGINES.set(false);
+        }
+    }
+
+    #[test]
+    fn update_hold_blocks_helpers_until_install_fails() {
+        // Without model files a helper that starts answers with its own error.
+        let dir = std::env::temp_dir().join(format!("pandacode-engine-hold-{}", uuid::Uuid::new_v4()));
+        let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
+        let profiler = || Router::load(&dir).err().unwrap();
+        let _hold = EngineHold::new();
+        let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
+
+        publish("installing");
+        assert!(engines_held());
+        assert_eq!(speech(), Failure::Died);
+        if ONNX_AVAILABLE {
+            let error = profiler();
+            assert_eq!(error.kind, ErrorKind::EngineFailure);
+            assert!(error.message.contains("installing an update"), "{error}");
+        }
+
+        publish("error");
+        assert!(!engines_held());
+        assert!(matches!(speech(), Failure::Engine(_)), "the speech helper runs again");
+        if ONNX_AVAILABLE {
+            assert_eq!(profiler().kind, ErrorKind::CorruptAsset, "the profiler runs again and misses its files");
+        }
+    }
 
     #[test]
     fn linux_installs_only_over_an_appimage() {

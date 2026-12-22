@@ -7,7 +7,7 @@ import { buildSidecars, externalBin } from './sidecars.mjs';
 export async function prepareTauri(args, build = buildSidecars, platform = process.platform, arch = process.arch) {
   const [command, ...flags] = args;
   if (!['build', 'dev'].includes(command)) return args;
-  // Cargo's --profile (package:fast) follows the first separator. Preserve
+  // Read build flags on either side of the first Cargo separator. Preserve
   // the second one so parseArgs ignores flags meant for the app itself.
   const separator = flags.indexOf('--');
   const { values } = parseArgs({
@@ -15,6 +15,7 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
     options: {
       target: { type: 'string', short: 't' }, profile: { type: 'string' },
       debug: { type: 'boolean', short: 'd' }, release: { type: 'boolean' },
+      offline: { type: 'boolean', default: false }, frozen: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'V' },
     },
   });
@@ -25,7 +26,7 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
   if (!target) return args; // Leave other architectures to the upstream CLI.
   const debug = command === 'dev' ? !values.release : values.debug;
   const profile = values.profile ?? (debug ? 'debug' : 'release');
-  await build(target, { profile, stage: true });
+  await build(target, { profile, stage: true, offline: values.offline, frozen: values.frozen });
   return [command, '--config', JSON.stringify({ bundle: { externalBin: externalBin(target, profile) } }), ...flags];
 }
 

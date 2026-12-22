@@ -3,7 +3,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { root, targetConfig, isMain } from './common.mjs';
+import { root, targetConfig, targets, isMain } from './common.mjs';
 import { sidecars } from './sidecars.mjs';
 
 export function assertHostedRunner(env, target, platform = process.platform) {
@@ -15,9 +15,19 @@ export function assertHostedRunner(env, target, platform = process.platform) {
   }
 }
 
+const windowsHelpers = new Set(Object.keys(targets)
+  .filter(key => targets[key].platform === 'win32')
+  .flatMap(key => sidecars(key).map(engine => engine.filename)));
+
 export function installedWindowsApp(entries, target) {
   if (entries.length > 100) throw new Error('Too many NSIS installation entries.');
   const expected = ['pandacode.exe', ...sidecars(target).map(engine => engine.filename)];
+  for (const entry of entries) {
+    const filename = entry.name.toLowerCase();
+    if (windowsHelpers.has(filename) && !expected.includes(filename)) {
+      throw new Error(`NSIS must not install ${filename} on ${target}.`);
+    }
+  }
   for (const filename of expected) {
     const matches = entries.filter(entry => entry.name.toLowerCase() === filename);
     if (matches.length !== 1 || !matches[0].isFile()) throw new Error(`NSIS must install exactly one ${filename}.`);

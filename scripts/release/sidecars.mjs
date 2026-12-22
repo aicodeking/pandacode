@@ -23,11 +23,14 @@ export function externalBin(target, profile) {
 // A plain cargo test uses target/<profile>/deps. Leave the native executables
 // alongside that directory. Only Tauri builds use an explicit --target and stage.
 export async function buildSidecars(target, {
-  profile = 'debug', stage = false, env = process.env, runCommand = run, tauriDir = join(root, 'src-tauri'),
+  profile = 'debug', stage = false, offline = false, frozen = false,
+  env = process.env, runCommand = run, tauriDir = join(root, 'src-tauri'),
 } = {}) {
   const { triple, platform } = targetConfig(target);
   const engines = sidecars(target, profile);
   const args = ['build', '--manifest-path', 'src-tauri/Cargo.toml', '--locked'];
+  if (offline) args.push('--offline');
+  if (frozen) args.push('--frozen');
   if (profile === 'release') args.push('--release');
   if (profile === 'fast-release') args.push('--profile', profile);
   if (stage) args.push('--target', triple);

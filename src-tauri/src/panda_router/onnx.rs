@@ -48,6 +48,10 @@ struct Helper {
 
 impl Helper {
     fn start(program: &Path) -> Result<Self, ErrorReply> {
+        // A relative program would be looked up on `PATH`.
+        if !program.is_absolute() {
+            return Err(ErrorReply::engine(format!("{PROGRAM} has no absolute path: {}", program.display())));
+        }
         let mut command = Command::new(program);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         #[cfg(windows)]
@@ -111,7 +115,7 @@ pub(super) struct OnnxProfiler {
 
 impl OnnxProfiler {
     pub(super) fn load(dir: &Path) -> Result<Self, ErrorReply> {
-        Self::load_with(crate::engine_helper(PROGRAM), dir)
+        Self::load_with(crate::engine_helper(PROGRAM)?, dir)
     }
 
     fn load_with(program: PathBuf, dir: &Path) -> Result<Self, ErrorReply> {
@@ -188,11 +192,10 @@ mod tests {
     fn a_missing_or_crashing_helper_never_reads_as_corrupt_files() {
         let dir = std::env::temp_dir().join(format!("panda-router-helper-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut programs = vec![dir.join("missing-helper")];
-        // Exits at once without a hello.
-        #[cfg(unix)]
-        programs.push(["/usr/bin/true", "/bin/true"].iter().map(PathBuf::from).find(|p| p.is_file()).unwrap());
-        for program in programs {
+        // `true` exits at once without a hello.
+        let exits = ["/usr/bin/true", "/bin/true"].map(PathBuf::from).into_iter().find(|p| cfg!(unix) && p.is_file());
+        assert_eq!(exits.is_some(), cfg!(unix));
+        for program in std::iter::once(dir.join("missing-helper")).chain(exits) {
             let error = OnnxProfiler::load_with(program.clone(), &dir).err().unwrap();
             assert_eq!(error.kind, ErrorKind::EngineFailure, "{}: {error}", program.display());
         }
@@ -200,5 +203,15 @@ mod tests {
         let error = OnnxProfiler::load(&dir).err().unwrap();
         assert_eq!(error.kind, ErrorKind::CorruptAsset, "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_relative_helper_path_is_never_started() {
+        // `cargo` is on `PATH` here, so only the check can refuse it.
+        for program in ["", PROGRAM, "cargo", "./cargo"] {
+            let error = OnnxProfiler::load_with(program.into(), Path::new("/")).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::EngineFailure);
+            assert!(error.message.contains("no absolute path"), "{program:?}: {error}");
+        }
     }
 }

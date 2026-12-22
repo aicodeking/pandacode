@@ -64,6 +64,13 @@ mod worker_child;
 mod engine_audio;
 use engine_audio::RunError;
 
+impl super::Voice {
+    /// Loads `model` in a fresh real helper, for the update hold's test (`app_updates`).
+    pub(crate) fn start_speech_helper(model: &Path) -> Result<(), Failure> {
+        Worker::new(WorkerCommand::current()).load(model, &|| false).map(drop)
+    }
+}
+
 /// The real helper without a model: `--echo` exists in debug builds of it only.
 fn echo_command() -> WorkerCommand {
     let command = WorkerCommand { args: vec!["--echo".into()], ..WorkerCommand::current() };

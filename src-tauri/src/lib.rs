@@ -13759,22 +13759,34 @@ pub fn prepare_environment() {
 }
 
 /// The helper `name` beside this executable, and nowhere else: never `PATH`, where anything could
-/// answer to the name. Starting a missing one fails with its path.
-pub(crate) fn engine_helper(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
+/// answer to the name. Fails when this executable's own path is unknown.
+pub(crate) fn engine_helper(name: &str) -> std::io::Result<PathBuf> {
+    engine_helper_from(std::env::current_exe(), name)
+}
+
+fn engine_helper_from(exe: std::io::Result<PathBuf>, name: &str) -> std::io::Result<PathBuf> {
+    let exe = exe?;
+    // Before `canonicalize`, which would resolve a relative path against the working directory.
+    if !exe.is_absolute() || exe.parent().is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot locate {name} beside {}", exe.display())));
+    }
     // A symlink to the program (`/usr/local/bin/pandacode`) must not move where helpers come from.
     #[cfg(unix)]
     let exe = exe.canonicalize().unwrap_or(exe);
     let helper = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    // Test binaries run from `target/<profile>/deps`, one folder below the helpers.
+    // Test binaries run from `target/<profile>/deps`, or since Cargo 1.100 from
+    // `target/<profile>/build/<package>/<hash>/out`; the helpers are in `target/<profile>`.
     #[cfg(any(test, debug_assertions))]
-    if let (false, Some(profile), Some(file)) = (helper.is_file(), helper.ancestors().nth(2), helper.file_name()) {
-        let built = profile.join(file);
-        if built.is_file() {
-            return built;
+    if !helper.is_file() {
+        let below = helper.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "deps" || name == "build"));
+        if let (Some(profile), Some(file)) = (below.and_then(std::path::Path::parent), helper.file_name()) {
+            let built = profile.join(file);
+            if built.is_file() {
+                return Ok(built);
+            }
         }
     }
-    helper
+    Ok(helper)
 }
 
 #[cfg(test)]
@@ -13782,10 +13794,19 @@ mod engine_helper_tests {
     #[test]
     fn helpers_are_absolute_siblings_never_a_path_lookup() {
         for name in crate::local_signing::ENGINE_HELPERS {
-            let helper = super::engine_helper(name);
+            let helper = super::engine_helper(name).unwrap();
             let target = std::env::current_exe().unwrap().canonicalize().unwrap();
             assert!(helper.is_absolute(), "{}", helper.display());
-            assert!(target.ancestors().skip(1).take(2).any(|dir| helper.canonicalize().is_ok_and(|h| h.parent() == Some(dir)) || helper.parent() == Some(dir)), "{}", helper.display());
+            assert!(target.ancestors().skip(1).take(5).any(|dir| helper.canonicalize().is_ok_and(|h| h.parent() == Some(dir)) || helper.parent() == Some(dir)), "{}", helper.display());
+        }
+    }
+
+    #[test]
+    fn an_unknown_executable_path_never_becomes_a_bare_name() {
+        let name = crate::local_signing::ENGINE_HELPERS[0];
+        assert!(super::engine_helper_from(Err(std::io::Error::other("no /proc")), name).is_err());
+        for exe in ["", "pandacode", "./pandacode", "bin/pandacode", std::path::MAIN_SEPARATOR_STR] {
+            assert!(super::engine_helper_from(Ok(exe.into()), name).is_err(), "{exe:?}");
         }
     }
 }
@@ -14157,7 +14178,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             eprintln!("Could not tell the window PandaCode is quitting: {error}");
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
-        panda_router::stop_profilers();
+        // Held, not just stopped: a route or dictation still in flight must not start another helper.
+        app_updates::hold_engines(app);
         if let Some(web) = app.try_state::<web_server::WebServer>() { web.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -14221,7 +14243,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // An agent sign-in's CLI and what it started run in their own process group.
         remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);
-        app_updates::stop_engines(app);
+        app_updates::hold_engines(app);
         providers::shutdown_all();
         if matches!(shutdown_stage, Some(0 | 1)) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);

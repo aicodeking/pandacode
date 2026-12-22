@@ -1,7 +1,7 @@
 //! PandaOrchestrator v4 int8 Ettin inference and calibrated head decoding.
 use std::{path::Path, sync::LazyLock};
 
-use ort::{error::ErrorCode, session::Session, value::Tensor};
+use ort::{session::Session, value::Tensor};
 use pandacode_engine_protocol::profiler::{read_assets, ErrorReply, Profile, Profiler, MAX_TOKENS};
 use serde::Deserialize;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
@@ -40,6 +40,7 @@ fn heads() -> Result<Heads, ErrorReply> {
 static ENVIRONMENT: LazyLock<Result<ort::environment::Environment, String>> = LazyLock::new(|| {
     ort::init()
         .with_name("panda-router")
+        .with_telemetry(false)
         .build()
         .map_err(|e| e.to_string())
 });
@@ -50,22 +51,13 @@ pub(super) struct OnnxProfiler {
     temperatures: Temperatures,
 }
 
-fn model_error(code: ErrorCode, message: &str) -> ErrorReply {
-    let message = format!("cannot load model.int8.onnx: {message}");
-    match code {
-        ErrorCode::NoModel | ErrorCode::InvalidProtobuf | ErrorCode::InvalidGraph => {
-            ErrorReply::corrupt(message)
-        }
-        _ => ErrorReply::engine(message),
-    }
-}
-
-impl Profiler for OnnxProfiler {
-    fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self, ErrorReply> {
+impl OnnxProfiler {
+    /// `read_assets` checked the hashes of these bytes, so no failure here is `CorruptAsset`:
+    /// that would delete good files and download the same ones again.
+    fn from_verified(model: &[u8], tokenizer: &[u8]) -> Result<Self, ErrorReply> {
         let heads = heads()?;
-        let (model, tok) = read_assets(model_path, tokenizer_path)?;
-        let mut tokenizer = Tokenizer::from_bytes(&tok)
-            .map_err(|e| ErrorReply::corrupt(format!("tokenizer.json: {e}")))?;
+        let mut tokenizer = Tokenizer::from_bytes(tokenizer)
+            .map_err(|e| ErrorReply::engine(format!("tokenizer.json: {e}")))?;
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length: heads.max_len,
@@ -76,7 +68,7 @@ impl Profiler for OnnxProfiler {
             .map_err(|e| ErrorReply::engine(format!("tokenizer truncation: {e}")))?;
         tokenizer.with_padding(None);
         if tokenizer.token_to_id("[PAD]").is_none() {
-            return Err(ErrorReply::corrupt("tokenizer.json has no [PAD] token"));
+            return Err(ErrorReply::engine("tokenizer.json has no [PAD] token"));
         }
         let env = ENVIRONMENT
             .as_ref()
@@ -92,13 +84,20 @@ impl Profiler for OnnxProfiler {
             })
             .map_err(|e| ErrorReply::engine(format!("onnx session: {e}")))?;
         let session = builder
-            .commit_from_memory(&model)
-            .map_err(|e| model_error(e.code(), e.message()))?;
+            .commit_from_memory(model)
+            .map_err(|e| ErrorReply::engine(format!("cannot load model.int8.onnx: {e}")))?;
         Ok(Self {
             tokenizer,
             session,
             temperatures: heads.temperatures,
         })
+    }
+}
+
+impl Profiler for OnnxProfiler {
+    fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self, ErrorReply> {
+        let (model, tokenizer) = read_assets(model_path, tokenizer_path)?;
+        Self::from_verified(&model, &tokenizer)
     }
 
     fn token_ids(&self, text: &str) -> Result<Vec<u32>, ErrorReply> {
@@ -200,24 +199,25 @@ mod tests {
     use pandacode_engine_protocol::profiler::ErrorKind;
 
     #[test]
-    fn only_invalid_models_are_corrupt() {
-        for code in [
-            ErrorCode::InvalidGraph,
-            ErrorCode::InvalidProtobuf,
-            ErrorCode::NoModel,
+    fn only_unverified_files_are_corrupt() {
+        let missing = Path::new("/nonexistent/model.int8.onnx");
+        let error = OnnxProfiler::load(missing, missing).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::CorruptAsset, "{}", error.message);
+
+        // Bytes past the hash check that still do not load are the engine's failure.
+        let tokenizer = |token: &str| {
+            format!(r#"{{"model":{{"type":"WordLevel","vocab":{{"{token}":0}},"unk_token":"{token}"}}}}"#)
+        };
+        for (tokenizer, expected) in [
+            ("not json".to_owned(), "tokenizer.json: "),
+            (tokenizer("[UNK]"), "no [PAD] token"),
+            (tokenizer("[PAD]"), "cannot load model.int8.onnx"),
         ] {
-            assert_eq!(model_error(code, "bad model").kind, ErrorKind::CorruptAsset);
-        }
-        for code in [
-            ErrorCode::RuntimeException,
-            ErrorCode::ExecutionProviderFailure,
-            ErrorCode::GenericFailure,
-            ErrorCode::EngineError,
-        ] {
-            assert_eq!(
-                model_error(code, "cannot read sha256").kind,
-                ErrorKind::EngineFailure
-            );
+            let error = OnnxProfiler::from_verified(b"not a model", tokenizer.as_bytes())
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, ErrorKind::EngineFailure, "{}", error.message);
+            assert!(error.message.contains(expected), "{}", error.message);
         }
     }
 

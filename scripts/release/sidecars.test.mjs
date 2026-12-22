@@ -81,11 +81,28 @@ test('the checked-in config never depends on staged engines or signing credentia
   assert.equal(bundle.createUpdaterArtifacts, undefined);
 });
 
+test('helper builds pass the requested offline and frozen flags to Cargo alongside --locked', async () => {
+  for (const [options, flags] of [
+    [{ offline: true }, ['--offline']],
+    [{ frozen: true }, ['--frozen']],
+    [{ offline: true, frozen: true }, ['--offline', '--frozen']],
+  ]) {
+    const calls = [];
+    const runCommand = async (command, args) => calls.push([command, ...args]);
+    await buildSidecars('linux-x86_64', { ...options, runCommand });
+    assert.deepEqual(calls, [['cargo', 'build', '--manifest-path', 'src-tauri/Cargo.toml', '--locked', ...flags, '-p', 'pandacode-speech']]);
+  }
+});
+
 test('local desktop builds stage the selected profile, forwarding Tauri and Cargo options', async () => {
-  for (const [args, profile, target] of [
+  for (const [args, profile, target, offline = false, frozen = false] of [
+    [['build', '--', '--offline'], 'release', 'linux-x86_64', true, false],
+    [['build', '--', '--frozen'], 'release', 'linux-x86_64', false, true],
+    [['build', '--offline', '--', '--profile', 'fast-release', '--frozen'], 'fast-release', 'linux-x86_64', true, true],
+    [['dev', '--frozen', '--', '--', '--offline'], 'debug', 'linux-x86_64', false, true],
     [['dev'], 'debug', 'linux-x86_64'],
     [['dev', '--release'], 'release', 'linux-x86_64'],
-    [['dev', '--', '--', '--profile', 'personal', '--help'], 'debug', 'linux-x86_64'],
+    [['dev', '--', '--', '--profile', 'personal', '--help', '--offline', '--frozen'], 'debug', 'linux-x86_64'],
     [['build', '--bundles', 'appimage'], 'release', 'linux-x86_64'],
     [['build', '--debug'], 'debug', 'linux-x86_64'],
     [['build', '--', '--profile', 'fast-release'], 'fast-release', 'linux-x86_64'],
@@ -93,7 +110,7 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
   ]) {
     const calls = [];
     const result = await prepareTauri(args, async (...call) => calls.push(call), 'linux', 'x64');
-    assert.deepEqual(calls, [[target, { profile, stage: true }]]);
+    assert.deepEqual(calls, [[target, { profile, stage: true, offline, frozen }]]);
     assert.deepEqual(result.slice(0, 2), [args[0], '--config']);
     assert.deepEqual(result.slice(3), args.slice(1));
     const expected = [`target/sidecars/${profile}/pandacode-speech`];

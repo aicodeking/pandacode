@@ -409,6 +409,7 @@ let architectSetupCleanup: (() => void) | undefined;
 let jevTestCleanup: (() => void) | undefined;
 let jevTestRequest = 0;
 let architectSetupRequest = 0;
+/** One order for every open asked from outside the window (menu bar, launcher, Agents dock): the newest wins. */
 let overlayOpenRequest = 0;
 let jevDecisionsEnabled = false;
 function setJevAvailability(enabled: boolean): void {
@@ -7159,7 +7160,7 @@ async function loadSessions({ reconcileStreams = false }: { reconcileStreams?: b
       } else if (state.sessionId && !selected && !deletedSessions.has(state.sessionId) && (reconciledIds.has(state.sessionId) || (reconcileStreams && selectedId === state.sessionId && detailResult.status === 'rejected'))) {
         const vanishedId = state.sessionId;
         subagents.forget(vanishedId); tilePages.delete(vanishedId); sendFirst.delete(vanishedId);
-        ++state.generation; ++overlayOpenRequest;
+        ++state.generation;
         closeMenus(); subagents.close(false); architectView?.close();
         clearOpenSession(); state.messages = []; state.messagesLoading = false; state.messagesError = '';
         state.attachments = []; state.hasOlder = false; state.boardPanel = false;
@@ -7210,7 +7211,7 @@ function removeDeletedSessions(ids: string[]): void {
     for (const imageId of sentImageCache.messageImageIds(state.messages)) sentImages.delete(imageId);
     wakeOpenTraces.clear(); mirroredRows.clear();
     design.leaveFullView();
-    ++state.generation; ++overlayOpenRequest;
+    ++state.generation;
     closeMenus(); subagents.close(false); architectView?.close();
     clearOpenSession(); state.messages = []; state.messagesLoading = false; state.messagesError = '';
     state.attachments = []; state.hasOlder = false; state.boardPanel = false;
@@ -12515,14 +12516,14 @@ function listenAfterBoot(): void {
   }).then(() => undefined));
   // The menu bar item is the desktop's: a connected browser tab never follows it to another task.
   // Main holds a menu bar selection until this listener is on (`tray_listener_ready`). While the task list loads,
-  // a newer menu bar pick or a manual thread switch supersedes the pending selection.
-  let trayOpenGen = 0;
+  // a newer menu bar, launcher or dock pick or a manual thread switch supersedes the pending selection. The open thread
+  // closing by itself (deleted, vanished) does not.
   if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', sessionId => run((async () => {
     if (typeof sessionId !== 'string') return;
-    const gen = ++trayOpenGen;
-    const initialGeneration = state.generation;
+    const request = ++overlayOpenRequest, initialGeneration = state.generation;
+    queuedOverlayTask = undefined;
     if (!state.sessions.some(s => s.id === sessionId)) await reloadSessions();
-    if (gen !== trayOpenGen || state.generation !== initialGeneration) return;
+    if (request !== overlayOpenRequest || (state.sessionId && state.generation !== initialGeneration)) return;
     if (state.view !== 'conversation') state.boardPanel = true;
     await selectSession(sessionId, true);
   })())).then(() => call('tray_listener_ready').catch(error => console.warn('Could not report tray listener readiness', error))));

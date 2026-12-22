@@ -62,6 +62,8 @@ test('NSIS installs one regular app and its target-specific helper files within 
   const extras = Array.from({ length: 98 }, (_, i) => file(`other${i}`));
   assert.equal(installedWindowsApp([app, speech, ...extras], 'windows-x86_64'), app.name);
   assert.equal(installedWindowsApp([app, speech, profiler], 'windows-aarch64'), app.name);
+  assert.throws(() => installedWindowsApp([app, speech, profiler], 'windows-x86_64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app, speech, file('PandaCode-Profiler.EXE')], 'windows-x86_64'), /pandacode-profiler/);
   assert.throws(() => installedWindowsApp([app, speech, profiler, ...extras], 'windows-aarch64'), /Too many/);
   assert.throws(() => installedWindowsApp([app, speech], 'windows-aarch64'), /pandacode-profiler/);
   assert.throws(() => installedWindowsApp([app], 'windows-x86_64'), /pandacode-speech/);

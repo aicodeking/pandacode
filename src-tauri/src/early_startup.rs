@@ -193,7 +193,7 @@ impl StartupMain {
 pub(crate) fn stop_main_window(app: &tauri::AppHandle) {
     if let Some(main) = app.try_state::<StartupMain>() {
         main.shutdown();
-        tray::workspace_unavailable();
+        workspace_page_gone(app);
     }
 }
 
