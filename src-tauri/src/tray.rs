@@ -442,6 +442,12 @@ pub(crate) fn workspace_unavailable() {
     lock(&TASKS).listener_ready = false;
 }
 
+/// A newer pick elsewhere (launcher, agents dock, link) replaces a tray click still waiting for
+/// the page, which would otherwise open over it.
+pub(crate) fn clear_pending_open() {
+    lock(&TASKS).pending_open = None;
+}
+
 fn open_session(tasks: &Mutex<TrayTasks>, session_id: String, has_webview: bool, show: impl FnOnce()) -> Option<String> {
     {
         let mut tasks = lock(tasks);
@@ -819,6 +825,17 @@ mod tests {
         assert_eq!(attached.listener_ready().as_deref(), Some("b"));
         assert_eq!(attached.unseen, BTreeMap::from([("a".into(), false)]));
         assert_eq!(attached.listener_ready(), None, "a repeated handshake cannot replay the click");
+    }
+
+    /// The only test that uses the shared `TASKS`.
+    #[test]
+    fn a_newer_pick_elsewhere_drops_the_waiting_tray_task() {
+        assert_eq!(open_session(&TASKS, "older".into(), false, || {}), None);
+        clear_pending_open();
+        assert_eq!(lock(&TASKS).listener_ready(), None, "the older tray pick must not replay");
+        // Later tray clicks still open.
+        assert_eq!(open_session(&TASKS, "later".into(), true, || {}).as_deref(), Some("later"));
+        workspace_unavailable();
     }
 
     #[test]

@@ -57,9 +57,10 @@ Settings → Agents → Model routing:
   30 to 90%, compared with the lower bound of P. A saved 0.8 (the old default)
   becomes 0.5; any other saved value is kept.
 - **Profiler**: *Ready*, *Downloading…*, *Not downloaded* or *Failed*, with
-  **Download** (or **Retry**). *Keyword heuristic: …* (no button) means the profiler
-  cannot run on this system — a build without the profiler (Intel Mac, x86_64 Linux,
-  x86_64 Windows), macOS older than 13.4, or the helper failed to start or load verified files —
+  **Download** (or **Retry**). *Failed* covers a failed download and a helper that could
+  not start or load its files; the keyword heuristic routes until **Retry** succeeds.
+  *Keyword heuristic: …* (no button) means the profiler cannot run on this system — a build
+  without the profiler (Intel Mac, x86_64 Linux, x86_64 Windows) or macOS older than 13.4 —
   and the heuristic routes for the rest of the session.
 - **Route**: describe a task to see the pick and the alternatives, with
   P(success) and estimated cost.

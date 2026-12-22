@@ -5,8 +5,12 @@ import { isMain, targets } from './common.mjs';
 import { buildSidecars, externalBin } from './sidecars.mjs';
 
 export async function prepareTauri(args, build = buildSidecars, platform = process.platform, arch = process.arch) {
-  const [command, ...flags] = args;
+  // Only global verbosity flags can precede a build. Stop at -- or any
+  // unknown option so its value can't be mistaken for the subcommand.
+  const commandIndex = args.findIndex(arg => arg !== '--verbose' && !/^-v+$/.test(arg));
+  const command = args[commandIndex];
   if (!['build', 'dev'].includes(command)) return args;
+  const flags = args.slice(commandIndex + 1);
   // Read build flags on either side of the first Cargo separator. Preserve
   // the second one so parseArgs ignores flags meant for the app itself.
   const separator = flags.indexOf('--');
@@ -27,7 +31,8 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
   const debug = command === 'dev' ? !values.release : values.debug;
   const profile = values.profile ?? (debug ? 'debug' : 'release');
   await build(target, { profile, stage: true, offline: values.offline, frozen: values.frozen });
-  return [command, '--config', JSON.stringify({ bundle: { externalBin: externalBin(target, profile) } }), ...flags];
+  const config = JSON.stringify({ bundle: { externalBin: externalBin(target, profile) } });
+  return [...args.slice(0, commandIndex + 1), '--config', config, ...flags];
 }
 
 if (isMain(import.meta.url)) {

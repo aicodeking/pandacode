@@ -14064,6 +14064,7 @@ const LOCAL_SIGNING_DELAY: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(target_os = "macos")]
 fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
     let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() else { return };
+    tray::clear_pending_open();
     let main = app.get_webview("main");
     let ready = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).deliver_or_queue(task, main.is_some());
     if let (Some(main), Some(task)) = (main, ready) {
@@ -14179,7 +14180,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
         // Held, not just stopped: a route or dictation still in flight must not start another helper.
-        app_updates::hold_engines(app);
+        app_updates::hold_engines_for_shutdown(app);
         if let Some(web) = app.try_state::<web_server::WebServer>() { web.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -14243,7 +14244,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // An agent sign-in's CLI and what it started run in their own process group.
         remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);
-        app_updates::hold_engines(app);
+        app_updates::hold_engines_for_shutdown(app);
         providers::shutdown_all();
         if matches!(shutdown_stage, Some(0 | 1)) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -15165,6 +15166,8 @@ pub fn run() {
             let ready = (|| -> Result<()> {
                 let dir = setup_common(app)?;
                 boot_mark("setup-common");
+                #[cfg(target_os = "macos")]
+                deep_link::open_early_link(app.handle());
                 app.manage(voice::Voice::new(dir.clone()));
                 agents_dock::setup(app.handle(), &dir)?;
                 boot_mark("agents-dock");

@@ -265,15 +265,3 @@ impl Failure {
         }
     }
 }
-
-/// For the parent: each attempt spawns its own process. Set CPU_ONLY_ENV on the CPU
-/// attempt before spawn (ggml reads it at initialization). Never retry cancellation.
-pub fn load_with_fallback<T>(
-    mut attempt: impl FnMut(Backend) -> Result<T, Failure>,
-) -> Result<T, Failure> {
-    match attempt(Backend::Auto) {
-        Err(Failure::Cancelled) => Err(Failure::Cancelled),
-        Err(_) => attempt(Backend::Cpu),
-        ok => ok,
-    }
-}

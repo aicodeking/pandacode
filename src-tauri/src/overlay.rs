@@ -1131,6 +1131,7 @@ pub async fn overlay_open_task(
     window.unminimize().map_err(|e| e.to_string())?;
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
+    crate::tray::clear_pending_open();
     main.emit("overlay-open-task", target)
         .map_err(|e| e.to_string())
 }

@@ -55,5 +55,9 @@ fn macos_startup_order() {
     }
     println!("cargo:rerun-if-changed=macos-startup.order");
     let order = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("macos-startup.order");
-    println!("cargo:rustc-link-arg-bin=pandacode=-Wl,-order_file,{}", order.display());
+    // `-Xlinker` passes each argument whole; `-Wl,` would split a checkout path at its commas.
+    for argument in ["-order_file".into(), order.display().to_string()] {
+        println!("cargo:rustc-link-arg-bin=pandacode=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=pandacode={argument}");
+    }
 }

@@ -653,6 +653,7 @@ pub async fn agents_dock_open_task(
         window.unminimize().map_err(|error| error.to_string())?;
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
+        crate::tray::clear_pending_open();
         main.emit(
             "overlay-open-task",
             serde_json::json!({ "sessionId": session_id }),

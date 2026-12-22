@@ -190,6 +190,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_crashing_helper_never_reads_as_corrupt_files() {
+        let _tests = crate::app_updates::test_lock();
         let dir = std::env::temp_dir().join(format!("panda-router-helper-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         // `true` exits at once without a hello.
@@ -203,6 +204,28 @@ mod tests {
         let error = OnnxProfiler::load(&dir).err().unwrap();
         assert_eq!(error.kind, ErrorKind::CorruptAsset, "{error}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_ends_a_helper_that_is_still_loading() {
+        let _tests = crate::app_updates::test_lock();
+        // `cat` says nothing until it is written to, so the load waits for its hello.
+        let helper = Helper::start(Path::new("/bin/cat")).unwrap();
+        let process = helper.process.clone();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let load = Request::Load { model_path: "/model".into(), tokenizer_path: "/tokenizer".into() };
+            let _ = done.send(helper.request(load, LOAD_TIMEOUT));
+        });
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "still loading");
+        assert!(lock(&process).try_wait().unwrap().is_none(), "still running");
+        // Tests beside this one keep their helpers.
+        lock(&RUNNING).retain(|other| other.as_ptr() == Arc::as_ptr(&process));
+        stop_all();
+        assert!(lock(&process).try_wait().unwrap().is_some(), "gone when stop_all returns");
+        let error = result.recv_timeout(Duration::from_secs(10)).expect("the load ends with its helper").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::EngineFailure, "{error}");
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //! macOS hands the link to the running app as `RunEvent::Opened`; the scheme is declared in
 //! `Info.plist`. Opening a link only shows a task: it never sends, starts or changes anything.
 
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use tauri::{AppHandle, Manager};
 #[cfg(any(target_os = "macos", test))]
@@ -41,6 +43,37 @@ impl PendingDeepLinkQueue {
     /// The page reloaded or closed. A waiting task stays for the next page.
     pub(crate) fn mark_unavailable(&mut self) {
         self.ready = false;
+    }
+}
+
+/// The id of the latest link macOS delivered before `setup()` managed the store and the queue.
+#[cfg(target_os = "macos")]
+static EARLY: Mutex<Option<String>> = Mutex::new(None);
+
+/// Takes the id a link asked for before setup, once.
+#[cfg(any(target_os = "macos", test))]
+fn take_early(early: &Mutex<Option<String>>) -> Option<String> {
+    early.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+}
+
+/// Returns the id to open now, or keeps it for setup. The newest link always replaces an older one.
+#[cfg(any(target_os = "macos", test))]
+fn open_or_keep(early: &Mutex<Option<String>>, id: String, set_up: bool) -> Option<String> {
+    let mut early = early.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *early = None;
+    if set_up {
+        return Some(id);
+    }
+    *early = Some(id);
+    None
+}
+
+/// Opens the link that arrived before setup, now that the store and the queue are managed.
+/// Its window was already asked to show.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_early_link(app: &AppHandle) {
+    if let Some(task) = take_early(&EARLY).and_then(|id| resolve(app, &id)) {
+        crate::deliver_deep_link_task(app, task);
     }
 }
 
@@ -95,7 +128,8 @@ fn resolve(app: &AppHandle, id: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn open(app: &AppHandle, id: &str) {
-    let task = resolve(app, id);
+    let set_up = app.try_state::<crate::AppState>().is_some() && app.try_state::<Mutex<PendingDeepLinkQueue>>().is_some();
+    let task = open_or_keep(&EARLY, id.to_owned(), set_up).and_then(|id| resolve(app, &id));
     // Like a Dock click, show even for an unknown id and retry attachment
     // if Keep Editing left just the native window.
     crate::tray::show(app);
@@ -106,7 +140,8 @@ fn open(app: &AppHandle, id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{requested_session, PendingDeepLinkQueue};
+    use super::{open_or_keep, requested_session, take_early, PendingDeepLinkQueue};
+    use std::sync::Mutex;
     use tauri::Url;
 
     fn id(link: &str) -> Option<String> {
@@ -144,6 +179,30 @@ mod tests {
         assert_eq!(links.deliver_or_queue("old".into(), false), None);
         assert_eq!(links.deliver_or_queue("new".into(), true).as_deref(), Some("new"));
         assert_eq!(links.mark_ready(), None);
+    }
+
+    #[test]
+    fn a_link_before_setup_waits_for_the_queue_and_the_newest_wins() {
+        let early = Mutex::new(None);
+        for link in ["pandacode://open?session=a", "pandacode://open?session=b", "pandacode://open?session=../etc"] {
+            // As `open_urls` does: only a valid link gets this far.
+            if let Some(id) = id(link) {
+                assert_eq!(open_or_keep(&early, id, false), None, "{link}");
+            }
+        }
+        let mut links = PendingDeepLinkQueue::default();
+        let waiting = take_early(&early).expect("the link survives until setup");
+        assert_eq!(links.deliver_or_queue(waiting, true), None);
+        assert_eq!(links.mark_ready().as_deref(), Some("b"));
+        assert_eq!(take_early(&early), None, "a link opens once");
+    }
+
+    #[test]
+    fn a_link_after_setup_opens_at_once_and_drops_an_early_one() {
+        let early = Mutex::new(None);
+        assert_eq!(open_or_keep(&early, "old".into(), false), None);
+        assert_eq!(open_or_keep(&early, "new".into(), true).as_deref(), Some("new"));
+        assert_eq!(take_early(&early), None);
     }
 
     #[test]

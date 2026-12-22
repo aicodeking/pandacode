@@ -39,28 +39,42 @@ pub(crate) struct HostUpdateState {
     pub(crate) published: bool,
 }
 
-/// Set while an update replaces the app's files, and from quitting on: no speech or profiler
-/// helper may start. Windows cannot overwrite a running executable, and none may outlive the app.
+/// Set while an update replaces the app's files: no speech or profiler helper may start.
+/// Windows cannot overwrite a running executable.
 static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
+/// Set from quitting on and never cleared: a late update status or failed install, which lift
+/// `ENGINES_HELD`, must not let a helper start that would outlive the app.
+static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn engines_held() -> bool {
-    let held = ENGINES_HELD.load(Ordering::SeqCst);
+    let held = ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) || ENGINES_HELD.load(Ordering::SeqCst);
     // Tests share this process: a test's hold must not refuse the helpers of tests beside it.
     #[cfg(test)]
     let held = held && tests::HOLDS_ENGINES.get();
     held
 }
 
-/// Before an install or exit: stops the helpers and keeps them stopped until the install fails
+/// Before an install: stops the helpers and keeps them stopped until the install fails
 /// (`release_engines`) or the app restarts. Blocks until they are gone.
 pub(crate) fn hold_engines(app: &tauri::AppHandle) {
     ENGINES_HELD.store(true, Ordering::SeqCst);
+    stop_engines(app);
+}
+
+/// On exit: stops the helpers for good. Blocks until they are gone.
+pub(crate) fn hold_engines_for_shutdown(app: &tauri::AppHandle) {
+    ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    stop_engines(app);
+}
+
+fn stop_engines(app: &tauri::AppHandle) {
     if let Some(voice) = app.try_state::<crate::voice::Voice>() {
         voice.stop_engine();
     }
     crate::panda_router::stop_profilers();
 }
 
+/// Lifts an install's hold, never the one for shutdown.
 pub(crate) fn release_engines() {
     ENGINES_HELD.store(false, Ordering::SeqCst);
 }
@@ -268,10 +282,10 @@ mod tests {
     struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
 
     impl EngineHold {
-        fn new() -> Self {
+        fn new(flag: &AtomicBool) -> Self {
             let hold = Self(test_lock());
             HOLDS_ENGINES.set(true);
-            ENGINES_HELD.store(true, Ordering::SeqCst);
+            flag.store(true, Ordering::SeqCst);
             hold
         }
     }
@@ -279,6 +293,7 @@ mod tests {
     impl Drop for EngineHold {
         fn drop(&mut self) {
             release_engines();
+            ENGINES_SHUTTING_DOWN.store(false, Ordering::SeqCst);
             HOLDS_ENGINES.set(false);
         }
     }
@@ -289,7 +304,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pandacode-engine-hold-{}", uuid::Uuid::new_v4()));
         let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
         let profiler = || Router::load(&dir).err().unwrap();
-        let _hold = EngineHold::new();
+        let _hold = EngineHold::new(&ENGINES_HELD);
         let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
 
         publish("installing");
@@ -307,6 +322,30 @@ mod tests {
         if ONNX_AVAILABLE {
             assert_eq!(profiler().kind, ErrorKind::CorruptAsset, "the profiler runs again and misses its files");
         }
+    }
+
+    #[test]
+    fn late_update_publish_and_failed_install_cannot_release_shutdown_hold() {
+        let dir = std::env::temp_dir().join(format!("pandacode-shutdown-hold-{}", uuid::Uuid::new_v4()));
+        let refused = |after: &str| {
+            assert!(engines_held(), "{after}");
+            assert_eq!(crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err(), Failure::Died, "{after}");
+            if ONNX_AVAILABLE {
+                // A profiler that started would report its missing files as corrupt.
+                assert_eq!(Router::load(&dir).err().unwrap().kind, ErrorKind::EngineFailure, "{after}");
+            }
+        };
+        let _hold = EngineHold::new(&ENGINES_SHUTTING_DOWN);
+        for phase in ["downloading", "ready", "current", "error"] {
+            // Quitting during an install holds both; the publish lifts only the install's.
+            ENGINES_HELD.store(true, Ordering::SeqCst);
+            app_update_publish(String::new(), None, None, Some(phase.into()));
+            assert!(!ENGINES_HELD.load(Ordering::SeqCst), "{phase}");
+            refused(phase);
+        }
+        ENGINES_HELD.store(true, Ordering::SeqCst);
+        release_engines();
+        refused("failed install");
     }
 
     #[test]

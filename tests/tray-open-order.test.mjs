@@ -4,18 +4,19 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
 
-// Runs the shipped menu bar listener, launcher/dock open and thread removal (src/main.ts) without starting the full app in Node.
+// Runs the shipped menu bar listener, launcher/dock open, project switches and thread removal (src/main.ts) without starting the full app in Node.
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
 function shippedSource() {
   const found = [];
   const visit = node => {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => item.name.getText(source) === 'overlayOpenRequest')) found.push(node);
-    if (ts.isFunctionDeclaration(node) && ['openOverlayTask', 'removeDeletedSessions'].includes(node.name?.text)) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject'].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
+    if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(source) === 'mountAgentsDock') found.push(node);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 4, 'main.ts has one shared open counter, one tray-open-session listener, openOverlayTask and removeDeletedSessions');
+  assert.equal(found.length, 7, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join('\n'));
 }
 const code = shippedSource();
@@ -29,12 +30,14 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
     streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
   };
-  let open;
+  let open, dock;
   const scope = {
-    webMode, state, sessionsReload: 0, queuedOverlayTask: undefined,
+    webMode, state, sessionsReload: 0, queuedOverlayTask: undefined, openingProjectForTask: undefined,
     run: work => { runs.push(work); },
     subscribe: (name, callback) => { assert.equal(name, 'tray-open-session'); open = callback; return subscribed; },
-    call: async name => { calls.push(name); if (readyError) throw readyError; },
+    call: async name => { calls.push(name); if (readyError) throw readyError; return name === 'add_project' ? { id: 'added' } : []; },
+    listedSessions: () => state.sessions, projectTitle: project => project.id,
+    mountAgentsDock: (_, deps) => { dock = deps; },
     console: { warn: (...args) => warnings.push(args) },
     reloadSessions: () => new Promise(resolve => { reloads.push(resolve); }),
     // Like openThread, takes the thread and bumps the generation before its first await.
@@ -46,10 +49,11 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     has: (_, key) => typeof key === 'string' && (key in scope || !(key in globalThis)),
     get: (_, key) => key === Symbol.unscopables ? undefined : key in scope ? scope[key] : inert,
   });
-  const shipped = new Function('names', `with (names) { ${code}\nreturn { openOverlayTask, removeDeletedSessions }; }`)(names);
+  const shipped = new Function('names', `with (names) { ${code}\nreturn { openOverlayTask, removeDeletedSessions, selectProject, addProject }; }`)(names);
   return {
     state, scope, reloads, selected, calls, warnings, workers, open: id => open(id), settled: () => Promise.all(runs),
     overlay: event => { runs.push(shipped.openOverlayTask(event)); }, remove: ids => shipped.removeDeletedSessions(ids),
+    dock: id => dock.openTask(id), selectProject: shipped.selectProject, addProject: shipped.addProject,
   };
 }
 
@@ -101,6 +105,45 @@ test('a newer menu bar pick supersedes a launcher pick still waiting, whichever 
     for (const index of order) tray.reloads[index]();
     await tray.settled();
     assert.deepEqual(tray.selected, [['A', true]]);
+  }
+});
+
+test('an in-window Agents dock pick and a menu bar pick share one order, whichever list arrives first', async () => {
+  for (const [first, second] of [['open', 'dock'], ['dock', 'open']]) {
+    for (const order of [[0, 1], [1, 0]]) {
+      const tray = mount();
+      tray[first]('A');
+      tray[second]('B');
+      assert.equal(tray.reloads.length, 2, 'both wait for the task list');
+      for (const index of order) tray.reloads[index]();
+      await tray.settled();
+      assert.deepEqual(tray.selected, [['B', true]], `${second} after ${first}`);
+    }
+  }
+});
+
+test('an in-window Agents dock pick drops an older launcher pick queued during startup', async () => {
+  const tray = mount();
+  tray.scope.queuedOverlayTask = { sessionId: 'A' };
+  tray.dock('B');
+  tray.reloads[0]();
+  await tray.settled();
+  assert.equal(tray.scope.queuedOverlayTask, undefined);
+  assert.deepEqual(tray.selected, [['B', true]]);
+});
+
+test('choosing or opening a project with no threads cancels a waiting menu bar pick', async () => {
+  for (const choose of ['selectProject', 'addProject']) {
+    for (const sessionId of ['', 'C']) {
+      const tray = mount({ known: ['C'], sessionId });
+      tray.open('A');
+      await tray[choose]('empty');
+      assert.equal(tray.state.sessionId, '', 'the empty project has no thread open');
+      tray.reloads[0]();
+      await tray.settled();
+      assert.deepEqual(tray.selected, [], choose);
+      assert.equal(tray.state.boardPanel, false);
+    }
   }
 });
 

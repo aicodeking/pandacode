@@ -149,34 +149,6 @@ fn speech_serves_in_order_and_stops_at_shutdown() {
     assert!(input.is_empty());
 }
 
-#[test]
-fn gpu_failure_retries_once_except_for_cancellation() {
-    use s::{Backend, Failure};
-    for fail in [
-        Failure::TimedOut,
-        Failure::Died,
-        Failure::Engine("GPU init failed".into()),
-        Failure::Cancelled,
-    ] {
-        let cancelled = fail == Failure::Cancelled;
-        let mut first = Some(fail);
-        let mut attempts = Vec::new();
-        let result = s::load_with_fallback(|backend| {
-            attempts.push(backend);
-            first.take().map_or(Ok(backend), Err)
-        });
-        if cancelled {
-            assert_eq!(attempts, [Backend::Auto]);
-            assert_eq!(result, Err(Failure::Cancelled));
-        } else {
-            assert_eq!(attempts, [Backend::Auto, Backend::Cpu]);
-            assert_eq!(result, Ok(Backend::Cpu));
-        }
-    }
-    assert_eq!(s::load_with_fallback(Ok), Ok(Backend::Auto));
-    assert_eq!(s::CPU_ONLY_ENV, ("TRANSCRIBE_BACKENDS", "cpu"));
-}
-
 fn load() -> p::Request {
     p::Request::Load {
         model_path: "model".into(),

@@ -96,6 +96,10 @@ test('helper builds pass the requested offline and frozen flags to Cargo alongsi
 
 test('local desktop builds stage the selected profile, forwarding Tauri and Cargo options', async () => {
   for (const [args, profile, target, offline = false, frozen = false] of [
+    [['--verbose', 'build', '--', '--offline'], 'release', 'linux-x86_64', true, false],
+    [['-v', 'dev', '--', '--frozen'], 'debug', 'linux-x86_64', false, true],
+    [['-vv', '--verbose', 'build', '-d', '-t', 'aarch64-apple-darwin'], 'debug', 'darwin-aarch64'],
+    [['-vvv', 'dev', '--release', '--', '--profile', 'fast-release'], 'fast-release', 'linux-x86_64'],
     [['build', '--', '--offline'], 'release', 'linux-x86_64', true, false],
     [['build', '--', '--frozen'], 'release', 'linux-x86_64', false, true],
     [['build', '--offline', '--', '--profile', 'fast-release', '--frozen'], 'fast-release', 'linux-x86_64', true, true],
@@ -111,14 +115,19 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     const calls = [];
     const result = await prepareTauri(args, async (...call) => calls.push(call), 'linux', 'x64');
     assert.deepEqual(calls, [[target, { profile, stage: true, offline, frozen }]]);
-    assert.deepEqual(result.slice(0, 2), [args[0], '--config']);
-    assert.deepEqual(result.slice(3), args.slice(1));
+    const insertAt = args.findIndex(arg => arg === 'build' || arg === 'dev') + 1;
+    assert.deepEqual(result.slice(0, insertAt + 1), [...args.slice(0, insertAt), '--config']);
+    assert.deepEqual(result.slice(insertAt + 2), args.slice(insertAt));
     const expected = [`target/sidecars/${profile}/pandacode-speech`];
     if (target === 'darwin-aarch64') expected.push(`target/sidecars/${profile}/pandacode-profiler`);
-    assert.deepEqual(JSON.parse(result[2]), { bundle: { externalBin: expected } });
+    assert.deepEqual(JSON.parse(result[insertAt + 1]), { bundle: { externalBin: expected } });
   }
-  for (const args of [['info'], ['build', '--help'], ['dev', '-V'], ['build', '--target', 'unsupported']]) {
-    assert.deepEqual(await prepareTauri(args, assert.fail), args);
+  for (const args of [
+    ['info'], ['build', '--help'], ['dev', '-V'], ['build', '--target', 'unsupported'],
+    ['-v', '--', 'dev'], ['--verbose', '--unknown', 'build'], ['-vv', 'help', 'build'],
+    ['--help', 'dev'], ['-v', 'build', '--help'], ['--verbose'],
+  ]) {
+    assert.deepEqual(await prepareTauri(args, assert.fail, 'linux', 'x64'), args);
   }
 });
 

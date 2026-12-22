@@ -927,7 +927,7 @@ function mountBootPrompt(): void {
 }
 // Design-system gallery (src/redesign/gallery.ts): browser preview only, with `?ds`.
 if (preview && new URLSearchParams(location.search).has('ds')) void import('./redesign/gallery').then(gallery => gallery.mountGallery());
-mountAgentsDock(document.querySelector<HTMLElement>('#agents-dock-host')!, { openTask: id => run((async () => { await reloadSessions(); await selectSession(id, true); })()) });
+mountAgentsDock(document.querySelector<HTMLElement>('#agents-dock-host')!, { openTask: id => run(openOverlayTask({ sessionId: id })) });
 // Local monitor HUD mounts in afterBootPaint so local-models-catalog stays out of the startup graph.
 publishSpringEasings();
 syncPulses();
@@ -7037,6 +7037,7 @@ function clearOpenSession(): void {
   design.resetThread();
 }
 async function selectProject(id: string): Promise<void> {
+  ++overlayOpenRequest; // An empty project leaves no thread open, so the generation alone would not stop a waiting menu bar pick.
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id); return; }
   // The departing thread saves its docked panel, never Full View's forced Design tab.
@@ -7260,6 +7261,7 @@ async function addProject(path: string): Promise<void> {
     notify(`Opened ${projectTitle(added)}`); return;
   }
   design.leaveFullView(); leaveDraft(''); saveThreadPanel();
+  ++overlayOpenRequest; // As in selectProject.
   const generation = ++state.generation; activateProject(added.id, false); setProjectFilter(added.id); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = []; state.hasOlder = false;
   closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
   notify(`Opened ${projectTitle(added)}`);
@@ -12516,7 +12518,7 @@ function listenAfterBoot(): void {
   }).then(() => undefined));
   // The menu bar item is the desktop's: a connected browser tab never follows it to another task.
   // Main holds a menu bar selection until this listener is on (`tray_listener_ready`). While the task list loads,
-  // a newer menu bar, launcher or dock pick or a manual thread switch supersedes the pending selection. The open thread
+  // a newer menu bar, launcher or dock pick or a manual thread or project switch supersedes the pending selection. The open thread
   // closing by itself (deleted, vanished) does not.
   if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', sessionId => run((async () => {
     if (typeof sessionId !== 'string') return;
@@ -12566,6 +12568,7 @@ type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string }
 let overlayReady = false, queuedOverlayTask: OverlayTask | undefined, pendingDeepLink: Promise<string | null> | undefined;
 async function openOverlayTask(event: OverlayTask): Promise<void> {
   const request = ++overlayOpenRequest, initialGeneration = state.generation;
+  queuedOverlayTask = undefined;
   await reloadSessions();
   if (request !== overlayOpenRequest || initialGeneration !== state.generation) return;
   if (state.view !== 'conversation') state.boardPanel = true;
