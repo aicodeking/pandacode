@@ -7,7 +7,7 @@ resolver = "2"
 
 [package]
 name = "pandacode"
-version = "0.3.198"
+version = "0.3.199"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
