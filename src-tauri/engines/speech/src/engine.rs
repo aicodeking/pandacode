@@ -1,7 +1,6 @@
-//! Child-process side of the speech worker: transcribe-cpp behind the `Handler` protocol.
-//! Only `__speech-worker` runs this; the app process never links a model into memory.
+//! Native speech inference, confined to the standalone child process.
 use super::audio::{speech_only, speech_or_raw, transcribe_chunked, RunError};
-use super::worker::{Backend, Handler, LoadRequest, Loaded, TranscribeRequest};
+use pandacode_engine_protocol::speech::{Backend, Handler, LoadRequest, Loaded, TranscribeRequest};
 use transcribe_cpp as tc;
 
 #[derive(Default)]
@@ -15,11 +14,10 @@ fn classify(error: tc::Error) -> RunError {
         tc::Error::InputTooLong(_) => RunError::Split {
             partial: String::new(),
         },
-        tc::Error::OutputTruncated { partial, .. } | tc::Error::OutputRepetition { partial, .. } => {
-            RunError::Split {
-                partial: partial.map(|t| t.text).unwrap_or_default(),
-            }
-        }
+        tc::Error::OutputTruncated { partial, .. }
+        | tc::Error::OutputRepetition { partial, .. } => RunError::Split {
+            partial: partial.map(|t| t.text).unwrap_or_default(),
+        },
         other => RunError::Fatal(other.to_string()),
     }
 }
@@ -76,7 +74,11 @@ impl Handler for Engine {
     }
 
     fn transcribe(&mut self, request: TranscribeRequest, pcm: Vec<f32>) -> Result<String, String> {
-        let audio = match request.vad_path.as_deref().filter(|_| request.filter_silence) {
+        let audio = match request
+            .vad_path
+            .as_deref()
+            .filter(|_| request.filter_silence)
+        {
             Some(path) => {
                 let found = self.speech(path, &pcm);
                 speech_or_raw(found, pcm)
@@ -94,7 +96,10 @@ impl Handler for Engine {
             ..Default::default()
         };
         transcribe_chunked(&audio, request.chunk_samples, &mut |chunk| {
-            session.run(chunk, &options).map(|t| t.text).map_err(classify)
+            session
+                .run(chunk, &options)
+                .map(|t| t.text)
+                .map_err(classify)
         })
     }
 

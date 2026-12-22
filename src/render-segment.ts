@@ -5,7 +5,9 @@ const tags = [
   'h1', 'h2', 'h3', 'h4', 'hr', 'br', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'del', 'span',
 ] as const;
 const MAGIC = 0x53524d4c, HEADER = 16, MAX_STRING = 1_048_576, MAX_DEPTH = 64;
-const MAX_OPS = 100_000, MAX_EXPANDED_CHARS = 16_777_216;
+/** All strings together, in UTF-8 bytes, as render_ir.rs MAX_STRING_TABLE_BYTES caps them. */
+const MAX_STRING_TABLE_BYTES = 1024 * 1024;
+const MAX_STRINGS = 65_536, MAX_OPS = 100_000, MAX_EXPANDED_CHARS = 16_777_216;
 
 export type RenderOp =
   | { op: 'OpenAllowedTag'; tagId: number }
@@ -48,6 +50,7 @@ function checkLink(href: string, kind: number) {
 /** Validate at both trust boundaries. A caller can also construct a segment
  * directly or mutate a decoded one before handing it to the DOM builder. */
 function validate({ strings, ops }: DecodedRenderSegment, forDom = false): number {
+  check(strings.length <= MAX_STRINGS, 'string count');
   check(ops.length <= MAX_OPS, 'op count');
   let depth = 0, size = 0, expanded = 0;
   const links = new Set<number>();
@@ -102,13 +105,16 @@ export function decodeRenderSegment(bytes: Uint8Array): DecodedRenderSegment {
   check(view.getUint16(4, true) === 1 && view.getUint16(6, true) === 0, 'version or flags');
   offset = 8;
   const stringCount = u32(), opCount = u32();
+  check(stringCount <= MAX_STRINGS, 'string count');
   check(opCount <= MAX_OPS, 'op count');
   check(stringCount * 4 + opCount <= bytes.length - HEADER, 'truncated frame');
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const strings: string[] = [], ops: RenderOp[] = [];
+  let tableBytes = 0;
   for (let i = 0; i < stringCount; i++) {
     const length = u32();
     check(length <= MAX_STRING && length <= bytes.length - offset, 'string length');
+    check((tableBytes += length) <= MAX_STRING_TABLE_BYTES, 'string table size');
     strings.push(decoder.decode(bytes.subarray(offset, offset + length)));
     offset += length;
   }
@@ -135,9 +141,11 @@ export function decodeRenderSegment(bytes: Uint8Array): DecodedRenderSegment {
 export function encodeRenderSegment(segment: DecodedRenderSegment): Uint8Array {
   let size = HEADER + validate(segment);
   const encoder = new TextEncoder();
+  let tableBytes = 0;
   const strings = segment.strings.map(text => {
     const data = encoder.encode(text);
     check(data.length <= MAX_STRING, 'string length');
+    check((tableBytes += data.length) <= MAX_STRING_TABLE_BYTES, 'string table size');
     size += 4 + data.length;
     return data;
   });
@@ -238,4 +246,58 @@ export function renderSegmentToFragment(segment: DecodedRenderSegment, doc: Docu
     }
   }
   return root;
+}
+
+/** lineOffsets indexes runs, with a final sentinel. Ends are exclusive UTF-16
+ * columns within a line, including its LF if present. Palette 0 is plain. */
+export interface PackedHighlights {
+  lineOffsets: Uint32Array;
+  runEnds: Uint32Array;
+  palette: Uint8Array;
+}
+
+let crcTable: Uint32Array | undefined;
+function crc32c(bytes: Uint8Array): number {
+  crcTable ??= Uint32Array.from({ length: 256 }, (_, n) => {
+    for (let bit = 0; bit < 8; ++bit) n = (n >>> 1) ^ (n & 1 ? 0x82f63b78 : 0);
+    return n;
+  });
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
+  return ~crc >>> 0;
+}
+
+/** native_render.rs LGP1 v1: UTF-8 followed by (absolute UTF-16 start,
+ * length, token id) records. Validate the envelope before allocating runs. */
+export function decodeLgpFrame(bytes: Uint8Array): PackedHighlights & { text: string } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const u32 = (at: number) => view.getUint32(at, true);
+  if (bytes.length < HEADER + 4 || u32(0) !== 0x3150474c || u32(4) !== 1) throw new Error('Invalid LGP1 header');
+  const size = u32(8), count = u32(12);
+  if (size > MAX_STRING || count > Math.min(MAX_OPS, 65_536) || HEADER + size + 9 * count + 4 !== bytes.length) {
+    throw new Error('Invalid LGP1 length or run count');
+  }
+  if (crc32c(bytes.subarray(0, -4)) !== u32(bytes.length - 4)) throw new Error('Invalid LGP1 CRC32C');
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(HEADER, HEADER + size));
+  const runEnds = new Uint32Array(count), palette = new Uint8Array(count);
+  const offsets = [0];
+  let start = 0, lineStart = 0, newline = text.indexOf('\n');
+  for (let i = 0, at = HEADER + size; i < count; i++, at += 9) {
+    const end = start + u32(at + 4), token = bytes[at + 8];
+    if (u32(at) !== start || end <= start || end > text.length || token > 11 ||
+        text.codePointAt(end - 1)! > 0xffff || (newline >= 0 && end > newline + 1)) {
+      throw new Error('Invalid LGP1 run');
+    }
+    runEnds[i] = end - lineStart;
+    palette[i] = token;
+    if (end === newline + 1) {
+      offsets.push(i + 1);
+      lineStart = end;
+      newline = text.indexOf('\n', end);
+    }
+    start = end;
+  }
+  if (start !== text.length) throw new Error('Incomplete LGP1 coverage');
+  offsets.push(count);
+  return { text, lineOffsets: Uint32Array.from(offsets), runEnds, palette };
 }

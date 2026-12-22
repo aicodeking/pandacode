@@ -121,7 +121,11 @@ fn serve(command: Command, modifiers: Modifiers) -> ! {
     }
     // Only a host is guarded; settings commands exit on their own.
     let host = matches!(command, Command::Serve | Command::SignIn { .. });
-    let built = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Recovery of the web host's hidden main may need the native restart dialog.
+    #[cfg(any(windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    let built = builder
         .setup(move |app| {
             // Tauri panics on a setup error, which the crash guard would take for a crash,
             // relaunch into the same failure and pause.

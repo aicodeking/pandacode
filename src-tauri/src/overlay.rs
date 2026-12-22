@@ -1123,14 +1123,16 @@ pub async fn overlay_open_task(
         open_target(&store, &session_id, subagent_id.as_deref(), live_child)?
     };
     hide(&app)?;
-    let window = app
-        .get_webview_window("main")
+    // browser-guest can be a second child, so main may not be a WebviewWindow.
+    let main = app
+        .get_webview("main")
         .ok_or("The workspace window is unavailable.")?;
+    let window = main.window();
     window.unminimize().map_err(|e| e.to_string())?;
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
-    window
-        .emit("overlay-open-task", target)
+    crate::tray::clear_pending_open();
+    main.emit("overlay-open-task", target)
         .map_err(|e| e.to_string())
 }
 

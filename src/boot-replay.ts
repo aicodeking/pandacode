@@ -17,10 +17,12 @@ const BOOT_SUPERSEDED_KINDS = new Set<string>(['status', 'usage', 'commands_chan
 /** Adds `event` to the held list (a new array): a delta joins the thread's previous held event when that is a delta of
  *  the same kind, and a full list drops its oldest superseded state event. Never drops anything else. */
 export function holdBootEvent(held: readonly AgentEvent[], event: AgentEvent, max = MAX_BOOT_AGENT_EVENTS): AgentEvent[] {
-  if (BOOT_DELTA_KINDS.has(event.kind) && !event.requestId && event.data === undefined && !event.tool) {
+  if (BOOT_DELTA_KINDS.has(event.kind) && event.data == null && !event.tool) {
     const last = findLastIndex(held, item => item.sessionId === event.sessionId);
     const previous = held[last];
-    if (previous && previous.kind === event.kind && !previous.requestId && previous.data === undefined && !previous.tool) {
+    if (previous && previous.kind === event.kind && previous.data == null && !previous.tool &&
+        previous.requestId === event.requestId && previous.liveMsgSeq === event.liveMsgSeq &&
+        (previous.liveOffset == null ? event.liveOffset == null : previous.liveOffset + previous.text.length === event.liveOffset)) {
       return held.map((item, index) => index === last ? { ...item, text: item.text + event.text } : item);
     }
   }

@@ -262,23 +262,25 @@ export function findCounter(host: FindCountHost) {
 
 const pendingOutputs = new WeakMap<Message, Promise<string | null>>();
 const hydratedOutput = new WeakMap<Message, string>();
-const paintedOutput = new WeakMap<HTMLDetailsElement, Message>();
-const hydrateSeq = new WeakMap<HTMLDetailsElement, number>();
+const hydration = new WeakMap<HTMLDetailsElement, { message: Message; complete: boolean }>();
 
-/** Draw the preview synchronously. Only terminal snapshots can share a full output. */
+/** Find can remount the exact snapshot it counted. Opening a running tool
+ * always asks for a fresh output, even if Find has already drawn its body. */
 export async function hydrateToolBody(tool: HTMLDetailsElement, messages: readonly Message[],
   fetchOutput?: (session: string, id: number) => Promise<string | null>,
   onHydrated?: (message: Message, html: string) => void): Promise<void> {
-  const seq = (hydrateSeq.get(tool) ?? 0) + 1;
-  hydrateSeq.set(tool, seq);
+  const previous = hydration.get(tool);
+  hydration.delete(tool);
   const body = tool.querySelector<HTMLElement>(':scope > .tool-activity-body');
   const id = tool.dataset.toolMsgId ?? body?.dataset.toolBody;
   if (!body || !id) return;
   const message = messages.find(item => String(item.id) === id);
   if (!message) return;
   // A click and its open toggle share one body, potentially several MiB.
-  if (paintedOutput.get(tool) === message && body.dataset.toolBody === undefined) return;
-  paintedOutput.delete(tool);
+  const same = previous?.message === message && body.dataset.toolBody === undefined;
+  const attempt = { message, complete: same && previous.complete };
+  hydration.set(tool, attempt);
+  if (attempt.complete) return;
   const activity = decodeToolActivity(message.content);
   const paint = (limit?: number) => {
     const html = renderToolActivity(activity ?? message.content, tool.dataset.toolKey!, undefined, id, limit);
@@ -287,15 +289,18 @@ export async function hydrateToolBody(tool: HTMLDetailsElement, messages: readon
     body.replaceChildren(...((drawn as Element).querySelector(':scope > .tool-activity-body')?.childNodes ?? []));
     return html;
   };
+  // On a reused disclosure, replace another snapshot's full output with the
+  // current preview before awaiting IPC. A failed or null fetch stays retryable.
+  const needsPreview = body.dataset.toolBody !== undefined || (previous && !same);
   if (!activity?.outputDeferred) {
-    if (body.dataset.toolBody !== undefined || seq > 1) paint();
-    paintedOutput.set(tool, message);
+    if (needsPreview) paint();
+    attempt.complete = true;
     return;
   }
   const running = activity.status === 'running';
-  let output = hydratedOutput.get(message);
+  let output = running && fetchOutput ? undefined : hydratedOutput.get(message);
   if (output === undefined) {
-    if (body.dataset.toolBody !== undefined) paint();
+    if (needsPreview) paint();
     if (!fetchOutput) return;
     let pending = pendingOutputs.get(message);
     if (!pending) {
@@ -304,24 +309,28 @@ export async function hydrateToolBody(tool: HTMLDetailsElement, messages: readon
     }
     const text = await pending;
     pendingOutputs.delete(message);
-    if (text === null || hydrateSeq.get(tool) !== seq || !tool.isConnected) return;
-    if (!running) hydratedOutput.set(message, text);
+    if (text === null || hydration.get(tool) !== attempt || !tool.isConnected) return;
+    if (!running || onHydrated) hydratedOutput.set(message, text);
     output = text;
   }
   activity.output = output;
   const html = paint(Infinity);
-  if (!running) paintedOutput.set(tool, message);
+  attempt.complete = !running;
   onHydrated?.(message, html);
 }
 
-/** Draws the lazy body of every drawn tool in `root` whose body holds `query`, so Find reaches text inside a closed tool. */
+/** Remount matching lazy bodies and eager previews with a previously counted tail. */
 export function fillMatchingToolBodies(root: HTMLElement, query: string, messages: readonly Message[], count: (message: Message, query: string) => number): void {
-  const empty = root.querySelectorAll<HTMLElement>('[data-tool-body]');
-  if (!empty.length) return;
+  const bodies = root.querySelectorAll<HTMLElement>('[data-tool-body], details[data-tool-msg-id] > .tool-activity-body');
+  if (!bodies.length) return;
   const byId = new Map(messages.map(message => [String(message.id), message]));
-  for (const body of empty) {
-    const message = byId.get(body.dataset.toolBody!), tool = body.parentElement;
-    if (message && tool instanceof HTMLDetailsElement && count(message, query)) void hydrateToolBody(tool, messages);
+  for (const body of bodies) {
+    const tool = body.parentElement;
+    if (!(tool instanceof HTMLDetailsElement)) continue;
+    const message = byId.get(body.dataset.toolBody ?? tool.dataset.toolMsgId!);
+    if (!message || (body.dataset.toolBody === undefined &&
+        (!hydratedOutput.has(message) || hydration.get(tool)?.message === message))) continue;
+    if (count(message, query)) void hydrateToolBody(tool, messages);
   }
 }
 

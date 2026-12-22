@@ -1,14 +1,186 @@
 //! Short-lived, authenticated loopback MCP for team and opt-in browser tools.
 //! No credentials or server definitions are written into the user's configuration.
 use super::*;
+use crate::memory_release::governor::{MemoryClass, MemoryGovernor, MemoryLease, GOVERNOR};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit},
     task::JoinHandle,
 };
 
 const HEADER_LIMIT: usize = 8192;
+// Raw input plus a copy of the request line and lowercase names (values
+// borrow the input). Pre-size the table once. 192 bytes covers a String
+// and &str per bucket, load factor, power-of-two rounding and control bytes.
+// The fixed slack also covers the minimum table size for tiny requests.
+const fn header_budget(fields: usize) -> usize {
+    2 * HEADER_LIMIT + 512 + 192 * fields
+}
+const HEADER_RESERVE: usize = header_budget(64);
+// Shared by every run, including warm spares. Reserve 4 MiB independently of
+// the governor: cancellation must work even under global memory pressure.
+const REGULAR_BYTES: usize = 60 * 1024 * 1024;
+const CONTROL_LIMIT: usize = 64 * 1024;
+const CONTROL_SLOTS: usize = 8;
+const CONTROL_PROBES: usize = 32;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+// Each probe covers the entire parser for up to 64 fields even under pressure.
+const CONTROL_BYTES: usize = (4 * 1024 * 1024 - CONTROL_PROBES * HEADER_RESERVE) / CONTROL_SLOTS;
+static INGRESS: Ingress = Ingress::new(&GOVERNOR);
+// Bounds concurrent 503 write+drain tasks so a flood can neither stall the
+// accept loop nor queue unbounded rejection work. Beyond this, drop the socket.
+static REJECTIONS: Semaphore = Semaphore::const_new(16);
+
+struct Ingress<'a> {
+    governor: &'a MemoryGovernor,
+    connections: Semaphore,
+    bytes: Semaphore,
+    probes: Semaphore,
+    control: Semaphore,
+}
+
+impl<'a> Ingress<'a> {
+    const fn new(governor: &'a MemoryGovernor) -> Self {
+        Self {
+            governor,
+            connections: Semaphore::const_new(4 * host_tools::MAX_CALLS),
+            bytes: Semaphore::const_new(REGULAR_BYTES),
+            probes: Semaphore::const_new(CONTROL_PROBES),
+            control: Semaphore::const_new(CONTROL_SLOTS),
+        }
+    }
+
+    fn connect(&self) -> Option<Connection<'_>> {
+        if let Ok(slot) = self.connections.try_acquire() {
+            if let Ok(bytes) = self.bytes.try_acquire_many(HEADER_RESERVE as u32) {
+                if let Some(lease) = self.governor.try_acquire(MemoryClass::McpIngress, HEADER_RESERVE) {
+                    return Some(Connection { pool: self, slot, regular: Some((bytes, lease)) });
+                }
+            }
+        }
+        Some(Connection { pool: self, slot: self.probes.try_acquire().ok()?, regular: None })
+    }
+}
+
+struct Connection<'a> {
+    pool: &'a Ingress<'a>,
+    slot: SemaphorePermit<'a>,
+    // None starts as a header-only probe. After authentication a control
+    // permit replaces the probe, bounding body reads and dispatch separately.
+    regular: Option<(SemaphorePermit<'a>, MemoryLease<'a>)>,
+}
+
+impl Connection<'_> {
+    fn resize_regular(&mut self, total: usize) -> bool {
+        if let Some((bytes, lease)) = &mut self.regular {
+            let current = bytes.num_permits();
+            if total <= current {
+                drop(bytes.split(current - total));
+                lease.shrink(total);
+                return true;
+            }
+            if total <= REGULAR_BYTES {
+                if let Ok(extra) = self.pool.bytes.try_acquire_many((total - current) as u32) {
+                    if lease.resize(total) {
+                        bytes.merge(extra);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Called only after the complete headers have passed authentication.
+    fn admit_body(&mut self, length: usize) -> Result<(), u16> {
+        if self.regular.is_none() {
+            if length > CONTROL_LIMIT {
+                return Err(503);
+            }
+            self.slot = self.pool.control.try_acquire().map_err(|_| 503u16)?;
+            return Ok(());
+        }
+        self.reserve(length, length)
+    }
+
+    fn reserve(&mut self, wire: usize, total: usize) -> Result<(), u16> {
+        if self.resize_regular(total) {
+            return Ok(());
+        }
+        // A header might have fit but the body or decoded charge might not.
+        if wire > CONTROL_LIMIT || total > CONTROL_BYTES {
+            return Err(503);
+        }
+        if self.regular.is_some() {
+            self.slot = self.pool.control.try_acquire().map_err(|_| 503u16)?;
+            self.regular = None;
+        }
+        Ok(())
+    }
+
+    fn admit_decode(&mut self, body: &[u8]) -> Result<usize, u16> {
+        let decoded = decoded_budget(body);
+        self.reserve(body.len(), body.len().saturating_add(decoded))?;
+        Ok(decoded)
+    }
+
+    async fn respond(&mut self, context: &Context, body: Vec<u8>, ingress: tokio::time::Instant, caller: Option<&Caller>) -> HttpResponse {
+        let Ok(decoded) = self.admit_decode(&body) else {
+            return HttpResponse::empty(503);
+        };
+        let request = serde_json::from_slice::<Value>(&body);
+        let wire = body.len();
+        drop(body);
+        let Ok(request) = request else {
+            return HttpResponse::error(Value::Null, -32700, "Invalid JSON");
+        };
+        // A control slot must never enter a handler, approval or slot wait.
+        if self.regular.is_none() && !(request["jsonrpc"] == "2.0"
+            && request.get("id").is_none()
+            && request["method"] == "notifications/cancelled"
+            && valid_request_id(&request["params"]["requestId"]))
+        {
+            return HttpResponse::empty(503);
+        }
+        // Shrinking after dropping the wire cannot fail.
+        self.reserve(wire, decoded).expect("shrinking an admitted request");
+        let mut total = decoded;
+        context.dispatch(request, ingress, caller, |text| {
+            // Keep every embedded value charged through dispatch. A tool call
+            // can never fall back to cancellation capacity after classification.
+            total = total.saturating_add(decoded_budget(text.as_bytes()));
+            self.resize_regular(total)
+        }).await
+    }
+}
+
+// In addition to the wire, allow one copy for owned strings and two for
+// serde_json's doubling escape scratch, plus structural overhead for dense
+// arrays/maps. Count punctuation only outside strings so
+// embedded source code isn't mistaken for millions of JSON nodes. Reapply
+// this estimate to each unescaped JSON string immediately before parsing it.
+fn decoded_budget(body: &[u8]) -> usize {
+    let mut bytes = body.len().saturating_mul(3);
+    let mut string = false;
+    let mut escaped = false;
+    for &b in body {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if string => escaped = true,
+            b'"' => string = !string,
+            b'{' if !string => bytes = bytes.saturating_add(1024),
+            b'[' | b',' | b':' if !string => bytes = bytes.saturating_add(128),
+            _ => {}
+        }
+    }
+    bytes
+}
+
+fn valid_request_id(id: &Value) -> bool {
+    matches!(id, Value::String(s) if !s.is_empty() && s.len() <= 256) || id.is_i64() || id.is_u64()
+}
 const RESULT_LIMIT: usize = 128 * 1024;
 pub(super) const SERVER_NAME: &str = "pandacode_architect";
 /// Folder (in the app's private data) for per-run `--mcp-config` files, and the file's name.
@@ -247,25 +419,39 @@ impl Server {
             let mut clients = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
+                    _ = clients.join_next(), if !clients.is_empty() => {},
                     result = listener.accept() => {
-                        // No connection cap: every subagent of a run may sit in a slow or approval-gated
-                        // call here at once. Running out of descriptors passes, so it never ends the server.
                         let Ok((mut stream, peer)) = result else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         };
                         if !peer.ip().is_loopback() { continue; }
+                        let Some(mut connection) = INGRESS.connect() else {
+                            // Never block accept or queue unbounded rejection tasks.
+                            if let Ok(permit) = REJECTIONS.try_acquire() {
+                                clients.spawn(async move {
+                                    let _permit = permit;
+                                    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                                        let _ = HttpResponse::empty(503).write(&mut stream).await;
+                                        drain(&mut stream).await;
+                                    }).await;
+                                });
+                            }
+                            continue;
+                        };
                         let context = current(&context);
                         let caller = Caller { port: peer.port(), server_port, root: root.load(std::sync::atomic::Ordering::SeqCst) };
                         let ingress = tokio::time::Instant::now();
                         clients.spawn(async move {
-                            let mut line = String::new();
-                            let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context, &mut line)).await {
+                            let mut line = Cow::default();
+                            let response = match tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream, &context, &mut line, &mut connection)).await {
                                 // A client that gives up on a call (its own timeout) closes the
                                 // connection: the call ends here too, so its pending approval
                                 // expires and a late Approve runs nothing.
+                                // Keep the charge through dispatch, including approval and slot waits.
                                 Ok(Ok(body)) => tokio::select! {
-                                    response = context.respond_at(body, ingress, Some(&caller)) => response,
+                                    response = connection.respond(&context, body, ingress, Some(&caller)) => response,
                                     () = closed(&stream) => return,
                                 },
                                 Ok(Err(status)) => HttpResponse::empty(status),
@@ -275,11 +461,13 @@ impl Server {
                             if rejected {
                                 eprintln!("PandaCode MCP bridge: {} for {}", response.status, context.redact_line(&line));
                             }
+                            // Release any owned diagnostic before returning the header charge.
+                            drop(line);
+                            drop(connection.regular.take());
                             let _ = tokio::time::timeout(Duration::from_secs(2), response.write(&mut stream)).await;
                             if rejected { drain(&mut stream).await; }
                         });
                     },
-                    _ = clients.join_next(), if !clients.is_empty() => {},
                 }
             }
             // Dropping the JoinSet cancels pending callbacks as well as readers.
@@ -767,6 +955,7 @@ impl HttpResponse {
             408 => "Request Timeout",
             413 => "Payload Too Large",
             429 => "Too Many Requests",
+            503 => "Service Unavailable",
             _ => "Error",
         };
         let header = format!("HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", self.status, reason, self.body.len());
@@ -807,31 +996,60 @@ async fn drain(stream: &mut TcpStream) {
 }
 
 /// `line` receives the request line once it is read, for the rejection diagnostic.
-async fn read_request(stream: &mut TcpStream, context: &Context, line: &mut String) -> Result<Vec<u8>, u16> {
-    let mut bytes = Vec::with_capacity(4096);
-    let header_end;
-    loop {
-        if let Some(index) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-            header_end = index + 4;
-            if header_end > HEADER_LIMIT {
-                return Err(413);
-            }
-            break;
-        }
-        if bytes.len() >= HEADER_LIMIT {
+async fn read_request(
+    stream: &mut TcpStream, context: &Context, line: &mut Cow<'static, str>, connection: &mut Connection<'_>,
+) -> Result<Vec<u8>, u16> {
+    // Every connection, regular or probe, must finish its headers (and so
+    // authenticate) within PROBE_TIMEOUT: a silent client cannot hold a slot.
+    let length = tokio::time::timeout(PROBE_TIMEOUT, read_headers(stream, context, line, connection))
+        .await.map_err(|_| 408u16)??;
+    connection.admit_body(length)?;
+    let mut body = vec![0; length];
+    // One request per connection prevents HTTP pipelining ambiguity.
+    stream.read_exact(&mut body).await.map_err(|_| 400u16)?;
+    Ok(body)
+}
+
+async fn read_headers(
+    stream: &mut TcpStream, context: &Context, line: &mut Cow<'static, str>, connection: &mut Connection<'_>,
+) -> Result<usize, u16> {
+    // Peek to locate the boundary, consuming only headers until admission.
+    // Search the last three bytes again for a delimiter split across packets.
+    // A peek can expose a body prefix. connect() already charged the scratch.
+    let mut bytes = vec![0; HEADER_LIMIT];
+    let mut used: usize = 0;
+    let (header_end, pending) = loop {
+        if used == HEADER_LIMIT {
             return Err(413);
         }
-        let mut chunk = [0; 2048];
-        let count = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
+        let count = stream.peek(&mut bytes[used..]).await.map_err(|_| 400u16)?;
         if count == 0 {
             return Err(400);
         }
-        bytes.extend_from_slice(&chunk[..count]);
-    }
+        let start = used.saturating_sub(3);
+        let end = bytes[start..used + count].windows(4)
+            .position(|s| s == b"\r\n\r\n").map(|i| start + i + 4);
+        let consume = end.unwrap_or(used + count);
+        stream.read_exact(&mut bytes[used..consume]).await.map_err(|_| 400u16)?;
+        if let Some(end) = end {
+            break (end, used + count - end);
+        }
+        used = consume;
+    };
     let header = std::str::from_utf8(&bytes[..header_end]).map_err(|_| 400u16)?;
     let mut lines = header.split("\r\n");
     let request = lines.next().ok_or(400u16)?;
-    request.clone_into(line);
+    let count = lines.clone().filter(|line| !line.is_empty()).count();
+    let budget = header_budget(count);
+    if budget > HEADER_RESERVE && !connection.resize_regular(budget) {
+        return Err(503);
+    }
+    // Only this exact line can survive admission. Use static storage for it
+    // so the header reservation can be replaced by the body reservation.
+    *line = match request {
+        "POST /mcp HTTP/1.1" => Cow::Borrowed("POST /mcp HTTP/1.1"),
+        other => Cow::Owned(other.to_owned()),
+    };
     let mut fields = request.split(' ');
     let method = fields.next().unwrap_or_default();
     let path = fields.next();
@@ -843,7 +1061,7 @@ async fn read_request(stream: &mut TcpStream, context: &Context, line: &mut Stri
     if path != Some("/mcp") {
         return Err(404);
     }
-    let mut headers = HashMap::new();
+    let mut headers = HashMap::with_capacity(count);
     for line in lines.filter(|line| !line.is_empty()) {
         let (name, value) = line.split_once(':').ok_or(400u16)?;
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -889,19 +1107,10 @@ async fn read_request(stream: &mut TcpStream, context: &Context, line: &mut Stri
     if length > host_tools::REQUEST_LIMIT {
         return Err(413);
     }
-    let expected = header_end + length;
-    if bytes.len() > expected {
+    if pending > length {
         return Err(400);
     }
-    let received = bytes.len();
-    bytes.resize(expected, 0);
-    // Read only the remaining frame. One request per connection prevents HTTP
-    // pipelining/request-smuggling ambiguity and bounds every allocation.
-    stream
-        .read_exact(&mut bytes[received..])
-        .await
-        .map_err(|_| 400u16)?;
-    Ok(bytes[header_end..].to_vec())
+    Ok(length)
 }
 
 impl Context {
@@ -915,12 +1124,21 @@ impl Context {
         Duration::from_secs(self.client_timeout_secs.load(Ordering::Relaxed)) - MCP_REPLY_RESERVE
     }
 
+    #[cfg(test)]
     async fn respond_at(&self, bytes: Vec<u8>, ingress: tokio::time::Instant, caller: Option<&Caller>) -> HttpResponse {
         let request: Value = match serde_json::from_slice(&bytes) {
             Ok(request) => request,
             Err(_) => return HttpResponse::error(Value::Null, -32700, "Invalid JSON"),
         };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        drop(bytes);
+        self.dispatch(request, ingress, caller, |_| true).await
+    }
+
+    async fn dispatch(
+        &self, mut request: Value, ingress: tokio::time::Instant, caller: Option<&Caller>,
+        mut reserve_nested: impl FnMut(&str) -> bool,
+    ) -> HttpResponse {
+        let id = request.get_mut("id").map(Value::take).unwrap_or(Value::Null);
         if request.is_object()
             && request["jsonrpc"] == "2.0"
             && request.get("method").is_none()
@@ -932,7 +1150,7 @@ impl Context {
             return HttpResponse::error(Value::Null, -32600, "Invalid JSON-RPC request");
         }
         if request.get("id").is_none() {
-            if request["method"] == "notifications/cancelled" {
+            if request["method"] == "notifications/cancelled" && valid_request_id(&request["params"]["requestId"]) {
                 if let Ok(active) = self.active.lock() {
                     if let Some(cancel) = active.get(&request["params"]["requestId"].to_string()) {
                         cancel.notify_one();
@@ -942,10 +1160,7 @@ impl Context {
             // Notifications never invoke tool handlers.
             return HttpResponse::empty(202);
         }
-        if !matches!(&id,Value::String(s) if !s.is_empty() && s.len()<=256)
-            && !id.is_i64()
-            && !id.is_u64()
-        {
+        if !valid_request_id(&id) {
             return HttpResponse::error(Value::Null, -32600, "Invalid request ID");
         }
         let result = match request["method"].as_str().unwrap() {
@@ -1000,16 +1215,16 @@ impl Context {
                 json!({"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":tools})
             }
             "tools/call" => {
+                let mut args = request.get_mut("params")
+                    .and_then(|params| params.get_mut("arguments"))
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!({}));
                 let name = request["params"]["name"].as_str().unwrap_or_default();
                 let Some(spec) = self.host.tools.iter().find(|spec| spec["name"] == name) else {
                     return HttpResponse::error(id, -32602, "Unknown architect tool");
                 };
                 // A tool definition's own `timeoutSecs` wins over the host's per-name limit.
                 let declared = spec.get(crate::agent_tools::TIMEOUT_FIELD).is_some().then(|| crate::agent_tools::tool_timeout(spec));
-                let mut args = request["params"]
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
                     return HttpResponse::error(id, -32602, "Tool arguments must be an object");
                 }
@@ -1027,11 +1242,20 @@ impl Context {
                 // A portable listing sent arrays of objects as JSON strings; undo that for every
                 // such parameter before the handler validates against the full catalog.
                 if self.portable {
-                    if let Err(error) = schema::decode_portable_args(&spec["inputSchema"], &mut args) {
-                        return HttpResponse::error(id, -32602, &error);
+                    match schema::decode_portable_args(&spec["inputSchema"], &mut args, &mut reserve_nested) {
+                        Ok(()) => {}
+                        Err(schema::DecodeError::Budget) => return HttpResponse::empty(503),
+                        Err(schema::DecodeError::Invalid(error)) => return HttpResponse::error(id, -32602, &error),
                     }
                 }
                 if name == "pandacode_dispatch_workers" {
+                    // The architect also accepts encoded assignments from
+                    // nonportable clients. Already decoded objects cost nothing here.
+                    if let Some(assignments) = args["assignments"].as_array() {
+                        if !assignments.iter().filter_map(Value::as_str).all(reserve_nested) {
+                            return HttpResponse::empty(503);
+                        }
+                    }
                     if let Err(error) = crate::architect::normalize_dispatch_assignments(&mut args) {
                         return HttpResponse::error(id, -32602, &error);
                     }
@@ -1390,6 +1614,353 @@ mod peer {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn ingress_pair(length: usize, prefix: &[u8]) -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        client.write_all(format!("POST /mcp HTTP/1.1\r\nHost: a\r\nAuthorization: b\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n").as_bytes()).await.unwrap();
+        client.write_all(prefix).await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn header_map_and_request_line_are_charged_before_parsing() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let context = Context::new("a".into(), "b".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A noncanonical request line needs an owned diagnostic. The missing
+        // Host rejects this after building the table if admission succeeds.
+        let mut request = String::from("GET /mcp HTTP/1.1\r\n");
+        for i in 0..200 {
+            request.push_str(&format!("X-{i}: value\r\n"));
+        }
+        request.push_str("\r\n");
+        for denied in [true, false] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut connection = pool.connect().unwrap();
+            assert_eq!(g.snapshot().used, HEADER_RESERVE);
+            let held = denied.then(|| g.try_acquire(MemoryClass::McpIngress,
+                64 * 1024 * 1024 - header_budget(200) + 1).unwrap());
+            let mut line = Cow::default();
+            let result = read_request(&mut socket, &context, &mut line, &mut connection).await;
+            drop(held);
+            if denied {
+                assert_eq!(result, Err(503));
+                assert!(line.is_empty());
+                assert_eq!(g.snapshot().used, HEADER_RESERVE);
+            } else {
+                assert_eq!(result, Err(403));
+                assert_eq!(line, "GET /mcp HTTP/1.1");
+                assert_eq!(g.snapshot().used, header_budget(200));
+            }
+            drop((line, connection));
+            assert_eq!(g.snapshot().used, 0);
+            assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_rejects_before_body_and_refunds_success_error_and_cancellation() {
+        async fn read<'a>(socket: &mut TcpStream, context: &Context, line: &mut Cow<'static, str>, pool: &'a Ingress<'a>) -> Result<(Vec<u8>, Connection<'a>), u16> {
+            let mut connection = pool.connect().unwrap();
+            let body = read_request(socket, context, line, &mut connection).await?;
+            Ok((body, connection))
+        }
+        let context = Context::new("a".into(), "b".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let mut line = Cow::default();
+        let mut held: Vec<_> = (0..4).map(|_| g.try_acquire(MemoryClass::McpIngress, host_tools::REQUEST_LIMIT).unwrap()).collect();
+        assert_eq!(g.snapshot().used, 64 * 1024 * 1024);
+        assert!(g.try_acquire(MemoryClass::McpIngress, 1).is_none());
+        held[0].shrink(host_tools::REQUEST_LIMIT - HEADER_RESERVE);
+        let control = pool.control.try_acquire_many(CONTROL_SLOTS as u32).unwrap();
+        for (length, expected) in [(HEADER_RESERVE + 1, 503), (host_tools::REQUEST_LIMIT + 1, 413)] {
+            let (_open, mut socket) = ingress_pair(length, b"").await;
+            let result = tokio::time::timeout(Duration::from_secs(2), read(&mut socket, &context, &mut line, &pool)).await.unwrap();
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!(g.snapshot().used, 64 * 1024 * 1024 - HEADER_RESERVE);
+        }
+        drop(held);
+        drop(control);
+        let (_open, mut socket) = ingress_pair(2, b"{}").await;
+        let request = read(&mut socket, &context, &mut line, &pool).await.unwrap();
+        assert_eq!(request.0, b"{}");
+        assert_eq!(g.snapshot().used, 2);
+        drop(request);
+        let (client, mut socket) = ingress_pair(9, b"x").await;
+        drop(client);
+        assert_eq!(read(&mut socket, &context, &mut line, &pool).await.err(), Some(400));
+        assert_eq!(g.snapshot().used, 0);
+        let (_open, mut socket) = ingress_pair(10, b"x").await;
+        let mut pending = Box::pin(read(&mut socket, &context, &mut line, &pool));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while g.snapshot().used != 10 {
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(g.snapshot().used, 10);
+        drop(pending);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    async fn submit(pool: &Ingress<'_>, context: &Context, body: &[u8]) -> HttpResponse {
+        let (_client, mut socket) = ingress_pair(body.len(), body).await;
+        let mut connection = pool.connect().unwrap();
+        let mut line = Cow::default();
+        let body = read_request(&mut socket, context, &mut line, &mut connection).await.unwrap();
+        connection.respond(context, body, tokio::time::Instant::now(), None).await
+    }
+
+    #[tokio::test]
+    async fn cancellation_survives_saturated_ingress() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let count = Arc::new(AtomicUsize::new(0));
+        let called = count.clone();
+        let mut protected = host();
+        protected.approval_tools.insert("pandacode_delegate".into());
+        protected.handler = Arc::new(move |_, args| {
+            called.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(args) })
+        });
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let context = Context::new("a".into(), "b".into(), protected, "s".into(),
+            Arc::new(move |event| { let _ = tx.send(event); }), "ask", false);
+        let held: Vec<_> = (0..4).map(|_| g.try_acquire(MemoryClass::McpIngress, host_tools::REQUEST_LIMIT).unwrap()).collect();
+        let call = serde_json::to_vec(&call(json!("wait"), json!({}))).unwrap();
+        let mut pending = Box::pin(context.respond(call.clone(), None));
+        let approval = loop {
+            tokio::select! {
+                _ = &mut pending => panic!("approval did not wait"),
+                event = events.recv() => {
+                    let event = event.unwrap();
+                    if event.kind == "approval" { break event.request_id.unwrap(); }
+                }
+            }
+        };
+        assert!(context.approvals.lock().unwrap().contains_key(&approval));
+        assert_eq!(submit(&pool, &context, &call).await.status, 503);
+        let slots = pool.connections.try_acquire_many(pool.connections.available_permits() as u32).unwrap();
+        let cancel = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"wait"}}"#;
+        assert_eq!(submit(&pool, &context, cancel).await.status, 202);
+        let response = tokio::time::timeout(Duration::from_secs(2), pending).await.unwrap();
+        assert!(String::from_utf8_lossy(&response.body).contains("canceled"));
+        assert!(context.approvals.lock().unwrap().is_empty());
+        assert!(context.active.lock().unwrap().is_empty());
+        assert_eq!(events.recv().await.unwrap().kind, "approval_cancelled");
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        drop(held);
+        // Connection pressure alone must still restrict this lane to control.
+        assert_eq!(submit(&pool, &context, &call).await.status, 503);
+        drop(slots);
+        assert_eq!(g.snapshot().used, 0);
+        assert_eq!(pool.control.available_permits(), CONTROL_SLOTS);
+        assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES);
+        assert_eq!(pool.connections.available_permits(), 4 * host_tools::MAX_CALLS);
+    }
+
+    #[tokio::test]
+    async fn cancellation_bypasses_eight_stalled_unauthenticated_probes() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let context = Context::new("a".into(), "b".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        context.active.lock().unwrap().insert("7".into(), cancelled.clone());
+        let _slots = pool.connections.try_acquire_many(pool.connections.available_permits() as u32).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stalled = Vec::new();
+        for _ in 0..8 {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            client.write_all(b"POST /mcp HTTP/1.1\r\nHost: a\r\n").await.unwrap();
+            let mut connection = pool.connect().unwrap();
+            let context = &context;
+            stalled.push(Box::pin(async move {
+                let _client = client;
+                read_request(&mut socket, context, &mut Cow::default(), &mut connection).await
+            }));
+        }
+        tokio::time::pause();
+        for read in &mut stalled {
+            assert!(futures_util::poll!(read).is_pending());
+        }
+        assert_eq!(pool.probes.available_permits(), CONTROL_PROBES - 8);
+        assert_eq!(pool.control.available_permits(), CONTROL_SLOTS);
+        let cancel = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#;
+        assert_eq!(submit(&pool, &context, cancel).await.status, 202);
+        assert!(futures_util::poll!(Box::pin(cancelled.notified())).is_ready());
+        tokio::time::advance(PROBE_TIMEOUT).await;
+        for read in stalled {
+            assert_eq!(read.await, Err(408));
+        }
+        assert_eq!(pool.probes.available_permits(), CONTROL_PROBES);
+        assert_eq!(pool.control.available_permits(), CONTROL_SLOTS);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_regular_slots_are_released_at_the_header_deadline() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let context = Context::new("a".into(), "b".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slots = 4 * host_tools::MAX_CALLS;
+        let mut stalled = Vec::new();
+        for _ in 0..slots {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            client.write_all(b"POST /mcp HTTP/1.1\r\nHost: a\r\n").await.unwrap();
+            let mut connection = pool.connect().unwrap();
+            assert!(connection.regular.is_some());
+            let context = &context;
+            stalled.push(Box::pin(async move {
+                let _client = client;
+                read_request(&mut socket, context, &mut Cow::default(), &mut connection).await
+            }));
+        }
+        assert_eq!(pool.connections.available_permits(), 0);
+        assert!(pool.connect().unwrap().regular.is_none());
+        tokio::time::pause();
+        for read in &mut stalled {
+            assert!(futures_util::poll!(read).is_pending());
+        }
+        tokio::time::advance(PROBE_TIMEOUT + Duration::from_millis(1)).await;
+        for read in stalled {
+            assert_eq!(read.await, Err(408));
+        }
+        assert_eq!(pool.connections.available_permits(), slots);
+        assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn concurrent_escaped_bodies_cannot_exceed_ingress_class_limit() {
+        let g = MemoryGovernor::standard();
+        // Independent semaphores isolate the 64 MiB governor limit from
+        // the tighter regular lane. Hold both raw wires during admission.
+        let (a, b) = (Ingress::new(&g), Ingress::new(&g));
+        let mut first = a.connect().unwrap();
+        let mut second = b.connect().unwrap();
+        let len = 9 * 1024 * 1024;
+        let mut body = vec![b'x'; len];
+        body[..3].copy_from_slice(b"\"\\n");
+        body[len - 1] = b'"';
+        first.admit_body(len).unwrap();
+        second.admit_body(len).unwrap();
+        assert_eq!(first.admit_decode(&body), Ok(3 * len));
+        assert_eq!(g.snapshot().used, 5 * len);
+        assert_eq!(second.admit_decode(&body), Err(503));
+        assert_eq!(g.snapshot().used, 5 * len);
+        drop(first);
+        assert_eq!(second.admit_decode(&body), Ok(3 * len));
+        assert_eq!(g.snapshot().used, 4 * len);
+        drop(second);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn embedded_json_is_charged_before_portable_and_assignment_decoding() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let mut tools = host();
+        tools.tools.push(json!({"name":"pandacode_dispatch_workers","inputSchema":{"properties":{
+            "assignments":{"items":{"properties":{}}}
+        }}}));
+        // The wire and outer object fit easily. Even one unescaped value
+        // would need more than the entire 64 MiB ingress budget.
+        let dense = format!(r#"{{"items":[{}0]}}"#, "0,".repeat(524_288));
+        assert!(decoded_budget(dense.as_bytes()) > 64 * 1024 * 1024);
+        for portable in [true, false] {
+            let context = Context::new("a".into(), "b".into(), tools.clone(), "s".into(), Arc::new(|_| {}), "full", portable);
+            // A malformed suffix would produce -32602 if parsing ran first.
+            for suffix in ["", "!"] {
+                let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"pandacode_dispatch_workers","arguments":{"assignments":[format!("{dense}{suffix}")]}}
+                })).unwrap();
+                assert!(body.len() + decoded_budget(&body) < REGULAR_BYTES);
+                let mut connection = pool.connect().unwrap();
+                connection.admit_body(body.len()).unwrap();
+                assert_eq!(connection.respond(&context, body, tokio::time::Instant::now(), None).await.status, 503);
+                drop(connection);
+                assert_eq!(g.snapshot().used, 0);
+                assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_portable_charges_accumulate_until_dispatch_returns() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let mut tools = host();
+        tools.tools[0]["inputSchema"]["properties"]["tasks"] = json!({"items":{"properties":{
+            "steps":{"items":{"properties":{}}}
+        }}});
+        let context = Context::new("a".into(), "b".into(), tools, "s".into(), Arc::new(|_| {}), "full", true);
+        let step = r#"{"items":[0,1,2]}"#;
+        let task = json!({"steps":[step,step]}).to_string();
+        let body = serde_json::to_vec(&call(json!(1), json!({"tasks":[task]}))).unwrap();
+        let expected = decoded_budget(&body) + decoded_budget(task.as_bytes()) + 2 * decoded_budget(step.as_bytes());
+        let mut connection = pool.connect().unwrap();
+        connection.admit_body(body.len()).unwrap();
+        assert_eq!(connection.respond(&context, body, tokio::time::Instant::now(), None).await.status, 200);
+        assert_eq!(g.snapshot().used, expected);
+        assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES - expected);
+        drop(connection);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn control_lane_preserves_authentication_and_rejects_large_frames_before_reading() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let context = Context::new("a".into(), "b".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        let mut held: Vec<_> = (0..4).map(|_| pool.connect().unwrap()).collect();
+        for connection in &mut held {
+            connection.reserve(REGULAR_BYTES / 4, REGULAR_BYTES / 4).unwrap();
+        }
+        assert_eq!(g.snapshot().used, REGULAR_BYTES);
+        let wrong_auth = Context::new("a".into(), "other".into(), host(), "s".into(), Arc::new(|_| {}), "full", false);
+        for (context, length, expected) in [(&wrong_auth, 42, 401), (&context, CONTROL_LIMIT + 1, 503)] {
+            let (_client, mut socket) = ingress_pair(length, b"").await;
+            let mut connection = pool.connect().unwrap();
+            assert!(connection.regular.is_none());
+            let mut line = Cow::default();
+            let read = read_request(&mut socket, context, &mut line, &mut connection);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), read).await.unwrap().unwrap_err(), expected);
+        }
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+        assert_eq!(pool.control.available_permits(), CONTROL_SLOTS);
+    }
+
+    #[tokio::test]
+    async fn decoded_charge_lives_through_approval_and_refunds_on_drop() {
+        let g = MemoryGovernor::standard();
+        let pool = Ingress::new(&g);
+        let mut protected = host();
+        protected.approval_tools.insert("pandacode_delegate".into());
+        let context = Context::new("a".into(), "b".into(), protected, "s".into(), Arc::new(|_| {}), "ask", false);
+        let body = serde_json::to_vec(&call(json!(1), json!({"prompt":"x".repeat(4096)}))).unwrap();
+        let mut pending = Box::pin(submit(&pool, &context, &body));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while context.approvals.lock().unwrap().is_empty() {
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(g.snapshot().used, decoded_budget(&body));
+        assert!(g.snapshot().used >= body.len() * 3);
+        drop(pending);
+        assert_eq!(g.snapshot().used, 0);
+        assert_eq!(pool.bytes.available_permits(), REGULAR_BYTES);
+    }
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn computer_tools_answer_only_the_runs_process_tree() {

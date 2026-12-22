@@ -261,7 +261,10 @@ pub(crate) fn owned_by_current_windows_user(file: &fs::File) -> bool {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::{
         Foundation::{LocalFree, HANDLE, HLOCAL},
-        Security::{EqualSid, GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER},
+        Security::{
+            EqualSid, GetTokenInformation, TokenOwner, TokenUser, PSID, TOKEN_INFORMATION_CLASS,
+            TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
@@ -281,7 +284,7 @@ pub(crate) fn owned_by_current_windows_user(file: &fs::File) -> bool {
     const SE_FILE_OBJECT: i32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 1;
 
-    // TokenUser only contains one SID. Align the buffer for TOKEN_USER.
+    // TokenUser and TokenOwner each hold one SID. Align the buffer for their structs.
     #[repr(align(8))]
     struct Buffer([u8; 1024]);
 
@@ -290,19 +293,22 @@ pub(crate) fn owned_by_current_windows_user(file: &fs::File) -> bool {
         return false;
     }
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let query = |class: TOKEN_INFORMATION_CLASS, buffer: &mut Buffer| {
+        let mut written = 0;
+        unsafe {
+            GetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                class,
+                Some(buffer.0.as_mut_ptr().cast()),
+                buffer.0.len() as u32,
+                &mut written,
+            )
+        }
+        .is_ok()
+    };
     let mut user = Buffer([0; 1024]);
-    let mut written = 0;
-    if unsafe {
-        GetTokenInformation(
-            HANDLE(token.as_raw_handle()),
-            TokenUser,
-            Some(user.0.as_mut_ptr().cast()),
-            user.0.len() as u32,
-            &mut written,
-        )
-    }
-    .is_err()
-    {
+    let mut default_owner = Buffer([0; 1024]);
+    if !query(TokenUser, &mut user) || !query(TokenOwner, &mut default_owner) {
         return false;
     }
     let mut owner = PSID::default();
@@ -322,8 +328,13 @@ pub(crate) fn owned_by_current_windows_user(file: &fs::File) -> bool {
     let matches = status == 0
         && !owner.0.is_null()
         && unsafe {
+            // An elevated token (or an Administrator with UAC off, as on CI runners)
+            // stamps new files with its TokenOwner, BUILTIN\Administrators, not the
+            // user SID. Accept exactly those two SIDs from our own token; any other
+            // account's SID is still refused.
             let user = &*user.0.as_ptr().cast::<TOKEN_USER>();
-            EqualSid(owner, user.User.Sid).is_ok()
+            let default_owner = &*default_owner.0.as_ptr().cast::<TOKEN_OWNER>();
+            EqualSid(owner, user.User.Sid).is_ok() || EqualSid(owner, default_owner.Owner).is_ok()
         };
     if !descriptor.is_null() {
         let _ = unsafe { LocalFree(Some(HLOCAL(descriptor))) };

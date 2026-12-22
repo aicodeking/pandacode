@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -234,6 +235,7 @@ pub struct Store {
     /// on the same data folder): team reads fall back to the snapshots until the next open.
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
+    strata_cursor: Arc<AtomicUsize>,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
@@ -259,6 +261,8 @@ mod queued_unattended;
 mod schema_v38;
 mod sessions;
 mod sql;
+// Opt-in sidecar API. v37 continues to own all historical payloads.
+pub(crate) mod strata_guardian;
 mod subagents;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
@@ -358,6 +362,21 @@ fn launch_path_patterns(cwd: &Path, resolved: &Path) -> [String; 6] {
     ]
 }
 
+/// Verify one stripe per idle tick. Never create the directory or hold its
+/// writer lock between ticks.
+pub(crate) fn scrub_strata_sidecar_at(dir: &Path, cursor: &AtomicUsize) {
+    let result = strata_guardian::Strata::open_existing(dir)
+        .and_then(|mut sidecar| sidecar.scrub_next(cursor));
+    match result {
+        Ok(Some(repair)) => eprintln!(
+            "Strata repaired {:?} ({}) damaged copy: {:?}", repair.path, repair.cause, repair.damaged
+        ),
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock) =>
+            eprintln!("Strata idle scrub failed: {e}"),
+        _ => {}
+    }
+}
+
 impl Store {
     /// Launch lookups must never migrate or repair the database behind the live Store.
     pub(crate) fn open_read_only(path: &Path) -> Result<Self> {
@@ -381,6 +400,7 @@ impl Store {
             trackers_usable: false,
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable: false,
+            strata_cursor: Default::default(),
         })
     }
 
@@ -475,6 +495,15 @@ impl Store {
         let _ = self.db.execute_batch(&format!("PRAGMA analysis_limit={limit}; PRAGMA busy_timeout={timeout};"));
     }
 
+    /// Capture only the target. Filesystem IO must wait until both the store
+    /// and agent registry locks have been released.
+    pub(crate) fn strata_sidecar_target(&self) -> Option<(PathBuf, Arc<AtomicUsize>)> {
+        if !self.trackers_usable || !self.db.is_autocommit() || self.db.path().is_none_or(str::is_empty) {
+            return None;
+        }
+        Some((self.path.with_added_extension("strata"), self.strata_cursor.clone()))
+    }
+
     /// Checkpoints available WAL frames and releases unpinned pager pages, keeping cached statements.
     pub(crate) fn release_memory(&self) -> rusqlite::Result<()> {
         use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
@@ -551,6 +580,7 @@ impl Store {
             trackers_usable: recovery_version <= SCHEMA_VERSION,
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable,
+            strata_cursor: Default::default(),
         };
         tracked_recovery(&store.db, recovery_version, "team library", |_| crate::architect::profiles::initialize(&store))?;
         tracked_recovery(&store.db, recovery_version, "archived tasks", |_| store.settle_archived())?;

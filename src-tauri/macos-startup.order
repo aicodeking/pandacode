@@ -1,0 +1,13 @@
+# ld64 -order_file (build.rs): cold-launch code, in launch order, at the start of __text.
+# Each name is an `export_name` in src/main.rs or src/lib.rs with Mach-O's leading underscore.
+_main
+_pandacode_boot_main
+_pandacode_boot_file_limit
+_pandacode_boot_environment
+_pandacode_boot_run
+_pandacode_boot_context
+_pandacode_boot_settings_start
+_pandacode_boot_settings
+_pandacode_boot_common
+_pandacode_boot_run_event
+_pandacode_boot_main_window

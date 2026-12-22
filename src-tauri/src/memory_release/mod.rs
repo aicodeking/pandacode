@@ -60,6 +60,7 @@
 //! Layout: `policy` holds the pure decisions (when to release, what holds it off) and their
 //! tests; `macos` the WebKit SPI; this file wires them to the app.
 
+pub(crate) mod governor;
 mod policy;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -247,11 +248,12 @@ pub(crate) fn start(app: &tauri::AppHandle, activity: fn(&tauri::AppHandle) -> A
                 });
                 if log {
                     eprintln!(
-                        "[memory-release] elapsed_ms={} streaming={streaming} armed_by={armed_by} foreground={foreground:?} switched={switched} hid={hid} occluded={occluded} typing_idle={:.1}s pointer_idle={:.1}s decision={decision:?} outcome={}",
+                        "[memory-release] elapsed_ms={} streaming={streaming} armed_by={armed_by} foreground={foreground:?} switched={switched} hid={hid} occluded={occluded} typing_idle={:.1}s pointer_idle={:.1}s decision={decision:?} outcome={} pressure={:?}",
                         log_elapsed_ms(),
                         signals.typing_idle.as_secs_f64(),
                         signals.pointer_idle.as_secs_f64(),
-                        outcome.map_or_else(|| "-".to_owned(), |outcome| outcome.to_string())
+                        outcome.map_or_else(|| "-".to_owned(), |outcome| outcome.to_string()),
+                        governor::GOVERNOR.snapshot()
                     );
                 }
                 if outcome == Some(Outcome::Skipped(Skip::Shutdown)) || app_shutting_down(&app) {

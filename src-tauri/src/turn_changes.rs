@@ -1,6 +1,7 @@
 //! Immutable, bounded snapshots scoped to write tools from this task.
 //! Unreported writes and ambiguous shared-file edits are never attributed by checkout status.
 use crate::{
+    memory_release::governor::{MemoryClass, GOVERNOR},
     storage::{self, Store},
     Result,
 };
@@ -99,7 +100,8 @@ struct Entry {
     blob: Option<PathBuf>,
     binary: bool,
     truncated: bool,
-    /// A regular file with more than one hard link: hashed to notice a change, never stored.
+    /// A regular file with more than one hard link: never read or stored; its metadata
+    /// digest notices a change.
     linked: bool,
     /// A baseline taken after the tool's own write had landed (`late_baseline`): its bytes are
     /// the new content, so the file is listed as modified without a diff, never diffed against it.
@@ -1048,12 +1050,23 @@ fn open_entry(root: &Path, path: &str) -> std::io::Result<(File, String)> {
         "Invalid relative path",
     ))
 }
+/// What `read_bytes` opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// A single-link regular file, whose bytes were read.
+    File,
+    /// A symlink: only its target text was read.
+    Symlink,
+    /// A regular file with another hard link, never read: the digest of its
+    /// identity and change metadata stands in for a content hash.
+    Linked([u8; 32]),
+}
 #[cfg(unix)]
 fn read_bytes(
     root: &Path,
     path: &str,
     limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     use std::{
         ffi::CString,
         os::fd::{AsRawFd, FromRawFd},
@@ -1088,7 +1101,7 @@ fn read_bytes(
         bytes.truncate(size as usize);
         // Only the target bytes describe a symlink; no target is opened.
         let metadata = dir.metadata()?;
-        return Ok((bytes, metadata, true));
+        return Ok((bytes, metadata, Opened::Symlink));
     }
     let file = unsafe { File::from_raw_fd(fd) };
     let before = file.metadata()?;
@@ -1098,12 +1111,27 @@ fn read_bytes(
             "Not a regular file",
         ));
     }
+    // Checked on the open handle before any byte is read: another name may be a
+    // file outside the checkout, so only its identity and change times are kept.
+    if before.nlink() != 1 {
+        let digest = linked_digest(&[
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime() as u64,
+            before.mtime_nsec() as u64,
+            before.ctime() as u64,
+            before.ctime_nsec() as u64,
+        ]);
+        return Ok((Vec::new(), before, Opened::Linked(digest)));
+    }
     let read_limit = if before.len() > limit as u64 {
         limit.min(4096)
     } else {
         limit
     };
-    let mut bytes = Vec::with_capacity((before.len() as usize).min(read_limit));
+    let read_limit = (before.len() as usize).min(read_limit);
+    let mut bytes = Vec::with_capacity(read_limit + 1);
     (&file)
         .take(read_limit as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -1116,14 +1144,14 @@ fn read_bytes(
             "File changed while its snapshot was being read",
         ));
     }
-    Ok((bytes, after, false))
+    Ok((bytes, after, Opened::File))
 }
 #[cfg(windows)]
 fn read_bytes(
     root: &Path,
     path: &str,
     limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     use std::os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -1131,7 +1159,8 @@ fn read_bytes(
     use windows::Win32::{
         Foundation::HANDLE,
         Storage::FileSystem::{
-            GetFinalPathNameByHandleW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
         },
     };
@@ -1171,12 +1200,28 @@ fn read_bytes(
     if !actual.starts_with(&root) {
         return Err(invalid());
     }
+    // Windows files can have hard links too: count them on the open handle
+    // before any byte is read, and keep only identity and change metadata.
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| invalid())?;
+    if info.nNumberOfLinks != 1 {
+        let digest = linked_digest(&[
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime),
+        ]);
+        return Ok((Vec::new(), before, Opened::Linked(digest)));
+    }
     let read_limit = if before.len() > limit as u64 {
         limit.min(4096)
     } else {
         limit
     };
-    let mut bytes = Vec::with_capacity((before.len() as usize).min(read_limit));
+    let read_limit = (before.len() as usize).min(read_limit);
+    let mut bytes = Vec::with_capacity(read_limit + 1);
     (&file)
         .take(read_limit as u64 + 1)
         .read_to_end(&mut bytes)?;
@@ -1186,14 +1231,14 @@ fn read_bytes(
             "File changed while its snapshot was being read",
         ));
     }
-    Ok((bytes, after, false))
+    Ok((bytes, after, Opened::File))
 }
 #[cfg(not(any(unix, windows)))]
 fn read_bytes(
     _root: &Path,
     _path: &str,
     _limit: usize,
-) -> std::io::Result<(Vec<u8>, fs::Metadata, bool)> {
+) -> std::io::Result<(Vec<u8>, fs::Metadata, Opened)> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Safe checkout snapshots are currently available on macOS and Linux.",
@@ -1299,6 +1344,11 @@ fn scan_paths(
             "The task folder is unavailable; no file deletions were inferred.",
         );
     }
+    // Files are written to disk one at a time. Charge the largest live read
+    // including its growth sentinel and the Windows UTF-16 path scratch.
+    let Some(_buffers) = GOVERNOR.try_acquire(MemoryClass::TurnSnapshots, FILE_BYTES + 1 + 65536) else {
+        return Snapshot::unavailable("Change tracking is busy; snapshot memory is unavailable.");
+    };
     let mut result = Snapshot {
         directory: None,
         entries: BTreeMap::new(),
@@ -1338,12 +1388,16 @@ fn scan_paths(
         }
         let budget = FILE_BYTES.min(bytes_left);
         match read_bytes(root, &path, budget) {
-            Ok((bytes, metadata, symlink)) => {
-                let truncated =
-                    bytes.len() > budget || (!symlink && bytes.len() as u64 != metadata.len());
-                let linked = !symlink && hard_linked(&metadata);
+            Ok((bytes, metadata, opened)) => {
+                let symlink = opened == Opened::Symlink;
+                let linked = matches!(opened, Opened::Linked(_));
+                let truncated = !linked
+                    && (bytes.len() > budget || (!symlink && bytes.len() as u64 != metadata.len()));
                 let blob = (!truncated && !linked).then(|| dir.join(result.entries.len().to_string()));
-                let hash = (!truncated).then(|| Sha256::digest(&bytes).into());
+                let hash = match opened {
+                    Opened::Linked(digest) => Some(digest),
+                    _ => (!truncated).then(|| Sha256::digest(&bytes).into()),
+                };
                 let mut entry = Entry {
                     len: if symlink {
                         bytes.len() as u64
@@ -1389,18 +1443,44 @@ fn scan_paths(
     }
     result
 }
-/// Whether an opened regular file has another hard link (Unix; Windows never reports one).
-fn hard_linked(metadata: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        metadata.is_file() && metadata.nlink() > 1
+/// The digest standing in for a hard-linked file's content hash: its identity and
+/// change metadata, read from the open handle, so a change is still noticed.
+#[cfg(any(unix, windows))]
+fn linked_digest(fields: &[u64]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pandacode-linked-file-metadata");
+    for field in fields {
+        hasher.update(field.to_le_bytes());
     }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        false
-    }
+    hasher.finalize().into()
+}
+#[cfg(all(test, unix))]
+#[test]
+fn hard_links_are_refused_on_the_open_handle_before_any_byte_is_read() {
+    let base = std::env::temp_dir().join(format!("pandacode-links-{}", storage::id()));
+    let root = base.join("project");
+    fs::create_dir_all(&root).unwrap();
+    let secret = base.join("id_rsa");
+    fs::write(&secret, "PRIVATE KEY one\n").unwrap();
+    fs::write(root.join("plain.txt"), "plain\n").unwrap();
+    fs::hard_link(&secret, root.join("notes.txt")).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "plain.txt", FILE_BYTES).unwrap();
+    assert!(bytes == b"plain\n" && opened == Opened::File);
+    let (bytes, metadata, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    let Opened::Linked(first) = opened else { panic!("a hard link must not read as a file") };
+    assert!(bytes.is_empty() && metadata.is_file() && metadata.len() == 16);
+    // Same length, new content: the metadata digest still notices it (the time is
+    // set so coarse filesystem clocks cannot make both writes look alike).
+    fs::write(&secret, "PRIVATE KEY two\n").unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    File::options().write(true).open(&secret).unwrap().set_modified(old).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    assert!(bytes.is_empty() && matches!(opened, Opened::Linked(next) if next != first));
+    // Once its other name is gone the file is single-link and read normally.
+    fs::remove_file(&secret).unwrap();
+    let (bytes, _, opened) = read_bytes(&root, "notes.txt", FILE_BYTES).unwrap();
+    assert!(bytes == b"PRIVATE KEY two\n" && opened == Opened::File);
+    fs::remove_dir_all(&base).unwrap();
 }
 fn entry_equal(a: &Entry, b: &Entry) -> bool {
     a.mode == b.mode

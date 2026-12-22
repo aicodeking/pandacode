@@ -57,7 +57,9 @@ html[data-theme=dark] .sidebar .task-row::before,html[data-theme=dark] .sidebar 
   :where(html[data-streaming]:not([data-idle-shed])) .sidebar .task-item.task-oneline>.task-line>.task-indicator.running{animation:state-pulse 1.6s ease-in-out infinite}
 }
 html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator.running{background:currentColor;transition:none}
-html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator.running::before{content:none}
+/* The pseudo goes with its pulse. WebKit keeps an animation on a ::before that content:none removed: it ticked
+   ~40 wakeups/s with no pixel change for as long as the window stayed up after a stream (tests/sky-idle/idle-animations.spec.ts). */
+html[data-streaming] .sidebar .task-item.task-oneline>.task-line>.task-indicator.running::before{content:none;animation:none}
 
 /* The actions can replace an ordinary age. Leave any live state in front of them.
    On decisions, Settle/Reopen is in the existing More menu and keyboard shortcut. */

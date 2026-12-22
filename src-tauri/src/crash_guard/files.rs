@@ -66,12 +66,11 @@ fn read_options() -> OpenOptions {
     options
 }
 
-/// The bytes of a regular file of at most `max` bytes at `path` (not through a symlink);
-/// None for anything else or an error.
+/// The bytes of a regular file of at most `max` bytes at `path` (not through a symlink,
+/// `trusted` and owner-only); None for anything else or an error.
 pub fn read_private(path: &Path, max: u64) -> Option<Vec<u8>> {
     let file = read_options().open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max {
+    if !trusted(&file, true).ok()? || file.metadata().ok()?.len() > max {
         return None;
     }
     let mut bytes = Vec::new();
@@ -89,6 +88,33 @@ pub fn read_prefix(path: &Path, max: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max).read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Whether the handle is a regular file with one link, owned by this user, and (with
+/// `private`, Unix) without group or other permission bits. Checked before `narrow`: an
+/// O_NOFOLLOW/reparse-point open still reaches a hard link, and narrowing (or trusting) it
+/// would touch every other name for the same file.
+fn trusted(file: &File, private: bool) -> std::io::Result<bool> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid(2) has no preconditions.
+        let owner = meta.uid() == unsafe { libc::geteuid() };
+        Ok(meta.is_file() && meta.nlink() == 1 && owner && (!private || meta.mode() & 0o077 == 0))
+    }
+    #[cfg(windows)]
+    {
+        let _ = private;
+        Ok(meta.is_file()
+            && crate::checkout::windows_file_info(file).map_err(std::io::Error::other)?.links == 1
+            && crate::checkout::owned_by_current_windows_user(file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = private;
+        Ok(meta.is_file())
+    }
 }
 
 /// A file that existed with wider permissions keeps them through `open`: narrow it.
@@ -186,6 +212,9 @@ pub fn lock_exclusive(path: &Path, wait: std::time::Duration) -> std::io::Result
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".lock");
     let file = regular_blocking(private_options().write(true).create(true).open(path.with_file_name(name))?)?;
+    if !trusted(&file, false)? {
+        return Err(std::io::Error::other("unsafe crash lock ownership or link count"));
+    }
     narrow(&file)?;
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -257,6 +286,10 @@ pub fn open_private_log(path: &Path, max: u64) -> std::io::Result<File> {
         std::fs::rename(path, PathBuf::from(old))?;
     }
     let file = regular_blocking(log_options().open(path)?)?;
+    // A new file is accepted (single link, ours) and only then narrowed to 0600.
+    if !trusted(&file, false)? {
+        return Err(std::io::Error::other("unsafe crash log ownership or link count"));
+    }
     narrow(&file)?;
     Ok(file)
 }
@@ -398,6 +431,77 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    // Unix checks nlink; Windows checks GetFileInformationByHandle's link count.
+    // Both must refuse before narrowing, which would change the other name too.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hardlinked_journal_locks_are_refused_before_narrowing() {
+        let dir = temp_dir();
+        private_dir(&dir).unwrap();
+        let target = dir.join("ordinary");
+        std::fs::write(&target, b"unrelated").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        for name in ["loom-journal-start", "run"] {
+            let lock = dir.join(format!("{name}.lock"));
+            std::fs::hard_link(&target, &lock).unwrap();
+            let refused = lock_exclusive(&dir.join(name), std::time::Duration::ZERO).unwrap_err();
+            assert_eq!(refused.to_string(), "unsafe crash lock ownership or link count", "{name}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
+            #[cfg(unix)]
+            assert_eq!(mode(&target), 0o644);
+            std::fs::remove_file(&lock).unwrap();
+            // A private single-link lock file is still accepted.
+            drop(lock_exclusive(&dir.join(name), std::time::Duration::ZERO).unwrap());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hardlinked_crash_log_is_refused_before_narrowing() {
+        let dir = temp_dir();
+        private_dir(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"unrelated").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&victim, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let log = dir.join("serve.log");
+        std::fs::hard_link(&victim, &log).unwrap();
+        let refused = open_private_log(&log, 1 << 20).unwrap_err();
+        assert_eq!(refused.to_string(), "unsafe crash log ownership or link count");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"unrelated");
+        #[cfg(unix)]
+        assert_eq!(mode(&victim), 0o644);
+        // A new single-link log is still created, then narrowed.
+        std::fs::remove_file(&log).unwrap();
+        open_private_log(&log, 1 << 20).unwrap().write_all(b"ok").unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(&log), 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hardlinked_and_group_writable_crash_state_are_refused() {
+        let dir = temp_dir();
+        private_dir(&dir).unwrap();
+        let state = dir.join("crash-guard.json");
+        write_private_atomic(&state, b"{}").unwrap();
+        assert_eq!(read_private(&state, 64).as_deref(), Some(&b"{}"[..]));
+        let alias = dir.join("alias");
+        std::fs::hard_link(&state, &alias).unwrap();
+        assert_eq!(read_private(&state, 64), None, "hard-linked state was trusted");
+        std::fs::remove_file(&alias).unwrap();
+        assert_eq!(read_private(&state, 64).as_deref(), Some(&b"{}"[..]));
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o620)).unwrap();
+            assert_eq!(read_private(&state, 64), None, "group-writable state was trusted");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

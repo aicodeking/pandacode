@@ -1,0 +1,22 @@
+[package]
+name = "pandacode-profiler"
+version = "0.1.0"
+edition = "2021"
+description = "ONNX task profiling helper for Panda Router"
+license-file = "../../../LICENSE"
+repository = "https://github.com/aicodeking/pandacode"
+publish = false
+
+[build-dependencies]
+static_vcruntime = "=3.0.0"
+
+[dependencies]
+pandacode-engine-protocol = { path = "../protocol", version = "0.1.0" }
+filedescriptor = "=0.8.3"
+
+# No supported baseline ONNX Runtime on x86_64. Keep in sync with build.rs.
+[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "aarch64"), all(target_os = "windows", target_arch = "aarch64")))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.151"

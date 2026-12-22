@@ -1,0 +1,22 @@
+[package]
+name = "pandacode-speech"
+version = "0.1.0"
+edition = "2021"
+description = "On-device speech recognition helper for PandaCode"
+license-file = "../../../LICENSE"
+repository = "https://github.com/aicodeking/pandacode"
+publish = false
+
+[build-dependencies]
+static_vcruntime = "=3.0.0"
+
+[dependencies]
+pandacode-engine-protocol = { path = "../protocol", version = "0.1.0" }
+filedescriptor = "=0.8.3"
+
+# Keep the same CPU floors as the release jobs' TRANSCRIBE_CMAKE_ARGS.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+transcribe-cpp = { version = "=0.4.1", default-features = false, features = ["metal"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+transcribe-cpp = { version = "=0.4.1", default-features = false }

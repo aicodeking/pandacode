@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::panda_router::{self, Mode, PoolModel, Preferences, Route, Router, TaskContext, Tier, Tiers};
+use crate::panda_router::{self, ErrorKind, ErrorReply, Mode, PoolModel, Preferences, Route, Router, TaskContext, Tier, Tiers};
 
 const SETTINGS_FILE: &str = "model-routing.json";
 /// Profiler files of earlier releases, removed once the current ones load.
@@ -417,9 +417,11 @@ struct Runtime {
     failed_at: Mutex<Option<Instant>>,
     /// The loaded ONNX router and when it last routed; dropped after `IDLE_UNLOAD`, reloaded on use.
     onnx: tokio::sync::Mutex<Option<Loaded>>,
-    /// Verified files that ONNX Runtime still could not load: keyword heuristic for the rest of
-    /// this process, with no re-downloads.
+    /// This computer cannot run the profiler: keyword heuristic for the rest of this process.
     unusable: OnceLock<String>,
+    /// The profiler helper could not start or load verified files: keyword heuristic, with no
+    /// re-downloads, until `model_routing_prepare` (Settings' Retry) tries it again.
+    engine_failure: Mutex<Option<String>>,
 }
 
 struct Loaded {
@@ -464,20 +466,7 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HEURISTIC: LazyLock<Arc<Router>> = LazyLock::new(|| Arc::new(Router::heuristic()));
 
 pub fn setup(app_data: &Path) {
-    let settings = read_settings(&app_data.join(SETTINGS_FILE));
-    let _ = RUNTIME.set(Runtime {
-        root: app_data.to_path_buf(),
-        settings: Mutex::new(settings),
-        exclusions: Mutex::new(read_exclusions(&app_data.join(EXCLUSIONS_FILE))),
-        tiers: Mutex::new(read_tiers(&app_data.join(TIERS_FILE))),
-        error: Mutex::new(None),
-        downloading: AtomicBool::new(false),
-        attempts: AtomicU64::new(0),
-        download: tokio::sync::Mutex::new(()),
-        failed_at: Mutex::new(None),
-        onnx: tokio::sync::Mutex::new(None),
-        unusable: OnceLock::new(),
-    });
+    let _ = RUNTIME.set(Runtime::new(app_data));
 }
 
 fn runtime() -> Result<&'static Runtime, String> {
@@ -485,6 +474,29 @@ fn runtime() -> Result<&'static Runtime, String> {
 }
 
 impl Runtime {
+    fn new(app_data: &Path) -> Self {
+        Self {
+            root: app_data.to_path_buf(),
+            settings: Mutex::new(read_settings(&app_data.join(SETTINGS_FILE))),
+            exclusions: Mutex::new(read_exclusions(&app_data.join(EXCLUSIONS_FILE))),
+            tiers: Mutex::new(read_tiers(&app_data.join(TIERS_FILE))),
+            error: Mutex::new(None),
+            downloading: AtomicBool::new(false),
+            attempts: AtomicU64::new(0),
+            download: tokio::sync::Mutex::new(()),
+            failed_at: Mutex::new(None),
+            onnx: tokio::sync::Mutex::new(None),
+            unusable: OnceLock::new(),
+            engine_failure: Mutex::new(None),
+        }
+    }
+    fn engine_failure(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.engine_failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    /// Why routes use the keyword heuristic without trying the profiler, if they do.
+    fn gave_up(&self) -> Option<String> {
+        self.unusable.get().cloned().or_else(|| self.engine_failure().clone())
+    }
     fn settings(&self) -> Settings {
         self.settings.lock().map(|s| *s).unwrap_or_default()
     }
@@ -492,8 +504,8 @@ impl Runtime {
         self.root.join(panda_router::ASSET_DIR)
     }
     fn error(&self) -> Option<String> {
-        if let Some(reason) = self.unusable.get() {
-            return Some(reason.clone());
+        if let Some(reason) = self.gave_up() {
+            return Some(reason);
         }
         self.error.lock().ok().and_then(|e| e.clone())
     }
@@ -656,7 +668,7 @@ async fn prepare(rt: &'static Runtime) -> Result<(), String> {
 /// Starts (or joins) the download in the background while routing is on, unless one failed recently.
 fn background_download(rt: &'static Runtime) -> Option<tauri::async_runtime::JoinHandle<Result<(), String>>> {
     let recent_failure = rt.failed_at.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() < RETRY_AFTER);
-    (rt.settings().enabled && !recent_failure && rt.unusable.get().is_none() && unsupported_os().is_none()).then(|| tauri::async_runtime::spawn(prepare(rt)))
+    (rt.settings().enabled && !recent_failure && rt.gave_up().is_none() && unsupported_os().is_none()).then(|| tauri::async_runtime::spawn(prepare(rt)))
 }
 
 /// The bundled ONNX Runtime is built for macOS 13.4; older systems keep the keyword heuristic and
@@ -698,7 +710,8 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
     if let Some(router) = touch(&mut *rt.onnx.lock().await) {
         return router;
     }
-    if rt.unusable.get().is_some() {
+    // An update is replacing the helper: not a reason to give up on it.
+    if rt.gave_up().is_some() || crate::app_updates::engines_held() {
         return HEURISTIC.clone();
     }
     if let Some(reason) = unsupported_os() {
@@ -723,7 +736,7 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
     let load_dir = dir.clone();
     let loaded = match tokio::task::spawn_blocking(move || Router::load(&load_dir)).await {
         Ok(result) => result,
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(ErrorReply::engine(e.to_string())),
     };
     match loaded {
         Ok(router) => {
@@ -735,8 +748,9 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
             watch_idle(rt);
             router
         }
-        // `read_verified` reports bad or unreadable files this way; anything else is ONNX Runtime.
-        Err(error) if error.contains("sha256") || error.contains("cannot read") => {
+        // Only the helper's own check of the files says this. A helper that is missing, crashed or
+        // timed out is an `EngineFailure`, which never deletes a good download.
+        Err(error) if error.kind == ErrorKind::CorruptAsset => {
             // Corrupt or stale files: remove them so Retry downloads fresh copies, but not on
             // every dispatch.
             for (file, _) in panda_router::ASSETS {
@@ -748,8 +762,10 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
             }
             HEURISTIC.clone()
         }
+        // Stopped for an update while loading.
+        Err(_) if crate::app_updates::engines_held() => HEURISTIC.clone(),
         Err(error) => {
-            let _ = rt.unusable.set(format!("The profiler could not start: {error}"));
+            *rt.engine_failure() = Some(format!("The profiler could not start: {error}"));
             HEURISTIC.clone()
         }
     }
@@ -764,9 +780,9 @@ pub struct Job {
 
 /// Routes every job over `pool`, one at a time: padded ONNX batches drift slightly from single
 /// routes (int8 activation scaling), and a single route takes milliseconds. Uses the user's tier list.
-pub fn route_with(router: &Router, prefs: &Preferences, pool: &[PoolModel], jobs: Vec<Job>) -> Result<Vec<Route>, String> {
+pub fn route_with(router: &Router, prefs: &Preferences, pool: &[PoolModel], jobs: impl AsRef<[Job]>) -> Result<Vec<Route>, String> {
     let tiers = tiers();
-    jobs.iter().map(|j| router.route(&j.text, &j.ctx, pool, prefs, &j.failed, &tiers)).collect()
+    jobs.as_ref().iter().map(|j| router.route(&j.text, &j.ctx, pool, prefs, &j.failed, &tiers)).collect()
 }
 
 /// Routes for teams. None while routing is off.
@@ -781,7 +797,20 @@ pub async fn route_jobs(pool: Vec<PoolModel>, jobs: Vec<Job>, mode: Option<Mode>
 
 async fn run(rt: &'static Runtime, prefs: Preferences, pool: Vec<PoolModel>, jobs: Vec<Job>, wait: bool) -> Result<Vec<Route>, String> {
     let router = router(rt, wait).await;
-    tokio::task::spawn_blocking(move || route_with(&router, &prefs, &pool, jobs)).await.map_err(|e| e.to_string())?
+    let (routes, failed) = tokio::task::spawn_blocking(move || match route_with(&router, &prefs, &pool, &jobs) {
+        Err(error) if router.is_onnx() => {
+            eprintln!("The task profiler failed; routing with the keyword heuristic: {error}");
+            (route_with(&HEURISTIC, &prefs, &pool, &jobs), true)
+        }
+        routes => (routes, false),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if failed {
+        // The next route loads it again, which tells bad files from a broken helper.
+        *rt.onnx.lock().await = None;
+    }
+    routes
 }
 
 /// A routing pool from (provider, model, name) entries: a `default` entry is dropped when the same
@@ -901,14 +930,22 @@ pub fn model_routing_configure(enabled: Option<bool>, mode: Option<Mode>, min_p:
 
 #[tauri::command]
 pub async fn model_routing_prepare() -> Result<RoutingStatus, String> {
-    let rt = runtime()?;
+    Ok(retry(runtime()?).await)
+}
+
+/// Downloads a missing profiler. One that could not start gets another try now, so the status
+/// says whether it works.
+async fn retry(rt: &'static Runtime) -> RoutingStatus {
     if let Some(reason) = unsupported_os() {
         let _ = rt.unusable.set(reason);
     }
     if rt.unusable.get().is_none() {
-        let _ = prepare(rt).await;
+        let failed = rt.engine_failure().take().is_some();
+        if prepare(rt).await.is_ok() && failed {
+            router(rt, false).await;
+        }
     }
-    Ok(rt.status())
+    rt.status()
 }
 
 #[derive(Deserialize)]
@@ -1261,6 +1298,32 @@ mod tests {
         assert_eq!(unload_if_idle(&mut slot, used + IDLE_UNLOAD), None);
         assert!(slot.is_none());
         assert_eq!(unload_if_idle(&mut slot, used), None);
+    }
+
+    #[test]
+    fn retry_starts_a_profiler_that_failed_and_routes_alone_do_not() {
+        if unsupported_os().is_some() {
+            return;
+        }
+        let _tests = crate::app_updates::test_lock();
+        let root = std::env::temp_dir().join(format!("pandacode-router-retry-{}", uuid::Uuid::new_v4()));
+        let rt: &'static Runtime = Box::leak(Box::new(Runtime::new(&root)));
+        // Present but wrong files: a helper that runs says so, and nothing is downloaded.
+        std::fs::create_dir_all(rt.assets()).unwrap();
+        for (file, _) in panda_router::ASSETS {
+            std::fs::write(rt.assets().join(file), b"x").unwrap();
+        }
+        *rt.engine_failure() = Some("The profiler could not start: busy".into());
+
+        assert!(!tauri::async_runtime::block_on(router(rt, false)).is_onnx());
+        let status = rt.status();
+        assert_eq!((status.profiler, status.error.as_deref()), ("failed", Some("The profiler could not start: busy")), "Settings offers Retry");
+        assert!(assets_present(&rt.assets()), "a route after the failure leaves the helper alone");
+
+        let status = tauri::async_runtime::block_on(retry(rt));
+        assert_eq!(rt.gave_up(), None);
+        assert!(status.error.unwrap().contains("could not load"), "Retry ran the helper, which checked the files");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

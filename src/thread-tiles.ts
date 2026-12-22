@@ -1,10 +1,112 @@
 import './thread-tiles.css';
+import { loomCompileSegment, nativeDesktop } from './bridge';
 import { escape, icon, unobserveCodeScrollIn } from './dom';
 import { releaseOnEnd } from './motion';
 import { afterTypingQuiet, cancelStreamWork, scheduleStreamWork } from './stream-priority';
 import { ROWS_MARGIN } from './transcript-rows';
 import { MAX_TILES, tileAt, tileRects, tilesThatFit, type TileRect } from './tile-layout';
 import { animateMotion, prefersReducedMotion } from './reduced-motion';
+import { disposeStreamMarkdown, scanBlocks, streamMarkdown } from './streaming-markdown';
+
+// Keep only the identity of this run of appends, never the stream or a second
+// copy of its growing source in a DOM attribute. A trimmed tail moves its start.
+type TileReply = {
+  epoch: object; start: number; end: number; settled: number;
+  checked?: number; blankAt?: number;
+  tail?: HTMLElement; pending?: { text: string }; fallback?: boolean;
+};
+const painted = new WeakMap<HTMLElement, TileReply>();
+
+// Only send paragraphs, simple emphasis and ATX headings shared by the two
+// parsers. Keep links, entities, math, HTML, fences and containers with md4c.
+function simpleBlocks(value: string): boolean {
+  if (/:\/\/|www\./i.test(value)) return false;
+  return value.split('\n').every(line => {
+    if (!line) return true;
+    if (/^\s|\s$|^[-+=]|^\d+[.)]\s|^#(?!#{0,3} \S)| #+$/.test(line)) return false;
+    return !line.replace(/(\*\*?)\b[^*\n]+?\b\1/g, '').includes('*');
+  });
+}
+
+// Check only new characters until a full line follows a blank line. At that
+// point a simple paragraph must split. Leave anything else (including loose
+// lists) to the incremental renderer instead of rescanning an open block.
+function simpleBoundary(state: TileReply, rest: string): number | undefined {
+  const from = state.checked ?? 0;
+  if (rest.length <= 65_536 && !/[\0\r\t$<>\\`~_\[\]&|@^]/.test(rest.slice(from))) {
+    state.checked = rest.length;
+    const blank = state.blankAt ?? rest.indexOf('\n\n', Math.max(0, from - 1));
+    if (blank < 0) return;
+    state.blankAt = blank;
+    if (rest.indexOf('\n', Math.max(from, blank + 2)) < 0) return;
+    const boundary = scanBlocks(rest).offsets.at(-1);
+    if (boundary && simpleBlocks(rest.slice(0, boundary))) return boundary;
+  }
+  state.fallback = true;
+}
+
+function paintRemainder(output: HTMLElement, scroller: HTMLElement, state: TileReply, text: string, append: boolean): void {
+  // One request per mirror. Appends that arrive during IPC share the same
+  // immutable prefix and replace only the queued tail.
+  if (state.pending) { state.pending.text = text; return; }
+  const rest = text.slice(state.settled);
+  const boundary = nativeDesktop && !state.fallback && simpleBoundary(state, rest);
+  if (!boundary) {
+    streamMarkdown(state.tail ?? output, rest, scroller, { append });
+    return;
+  }
+  const pending = state.pending = { text };
+  const finish = (fragment?: DocumentFragment) => {
+    clearTimeout(timer);
+    if (painted.get(output) !== state || state.pending !== pending || !output.isConnected) return;
+    state.pending = undefined;
+    if (fragment) {
+      disposeStreamMarkdown(state.tail ?? output);
+      if (!state.tail) {
+        state.tail = document.createElement('div');
+        state.tail.style.display = 'contents';
+        output.replaceChildren(state.tail);
+      }
+      output.insertBefore(fragment, state.tail);
+      state.settled += boundary;
+      state.checked = state.blankAt = undefined;
+    } else state.fallback = true;
+    paintRemainder(output, scroller, state, pending.text, false);
+  };
+  // A slow or unavailable accelerator must never hold up the live reply.
+  const timer = setTimeout(() => finish(), 150);
+  void Promise.all([import('./render-segment'), loomCompileSegment(rest.slice(0, boundary))])
+    .then(([{ decodeRenderSegment, renderSegmentToFragment }, bytes]) => {
+      if (painted.get(output) !== state || state.pending !== pending || !output.isConnected) return;
+      const fragment = renderSegmentToFragment(decodeRenderSegment(bytes));
+      if (!fragment.firstChild) return;
+      for (const node of fragment.children) node.setAttribute('dir', 'auto');
+      return fragment;
+    }).then(finish, () => finish());
+}
+
+export function paintTileReply(output: HTMLElement, scroller: HTMLElement, text: string, epoch: object, end: number): void {
+  const previous = painted.get(output), start = end - text.length;
+  const append = previous?.epoch === epoch && previous.start === start && end >= previous.end;
+  if (append && end === previous.end) return;
+  if (!append && previous?.tail) {
+    disposeStreamMarkdown(previous.tail);
+    output.replaceChildren();
+  }
+  const state = append ? previous : { epoch, start, end, settled: 0 };
+  state.end = end;
+  painted.set(output, state);
+  paintRemainder(output, scroller, state, text, append);
+}
+
+export function releaseTileReply(rows: HTMLElement): void {
+  const output = rows.querySelector<HTMLElement>('.thread-mirror-live .turn-card-reply .message-content');
+  const state = output && painted.get(output);
+  if (output && state) {
+    painted.delete(output);
+    disposeStreamMarkdown(state.tail ?? output);
+  }
+}
 
 /** Up to six threads tiled in the thread area (`.work-area`). The focused tile is the real thread: the one
  * `.conversation-pane`, placed over its tile, with every composer, approval and streaming path as it always was. The
@@ -134,6 +236,7 @@ export function mountThreadTiles(host: TileHost) {
     // Nothing outlives the tile: its sky's WebGL context, canvases and still go with `dispose`, and its mirrored rows are
     // emptied so no row (or what a row holds on to) stays reachable once the tile is gone.
     cancelPaint(tile); visibility.unobserve(tile.el); tile.rowsChanged.disconnect(); tile.resize.disconnect();
+    releaseTileReply(tile.rows);
     tile.scene.dispose(); unobserveCodeScrollIn(tile.rows); tile.rows.replaceChildren(); tile.el.remove(); tiles.delete(id);
   }
   function bars(): void {
@@ -151,6 +254,7 @@ export function mountThreadTiles(host: TileHost) {
     const button = tile.bar.querySelector<HTMLElement>('.thread-tile-title')!;
     button.setAttribute('aria-label', `${isFocused ? 'Focused' : 'Focus'}: ${title}${signal.label ? `, ${signal.label}` : ''}`);
     button.setAttribute('aria-current', String(isFocused));
+    if (isFocused && !tile.mirror.hidden) releaseTileReply(tile.rows);
     tile.mirror.hidden = isFocused;
   }
 

@@ -1,5 +1,16 @@
+//! Tests that need the helper's `--echo` answers run in debug builds only: release builds of
+//! `pandacode-speech` ignore the flag on purpose.
 use super::*;
 
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_release_helper_ignores_echo() {
+    let worker = Worker::new(echo_command());
+    let failure = worker.load(Path::new("/nonexistent/model.gguf"), &|| false).unwrap_err();
+    assert!(matches!(failure, Failure::Engine(_)), "{failure:?}");
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn worker_round_trips_through_a_child_and_reuses_it() {
     let worker = Worker::new(echo_command());
@@ -19,6 +30,7 @@ fn worker_round_trips_through_a_child_and_reuses_it() {
     assert!(worker.child_pid().is_none());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn worker_falls_back_to_cpu_when_auto_load_fails() {
     let worker = Worker::new(echo_command());
@@ -26,6 +38,7 @@ fn worker_falls_back_to_cpu_when_auto_load_fails() {
     assert_eq!(loaded.backend, "echo-cpu-env");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn worker_is_killed_on_timeout_cancel_and_crash() {
     let worker = Worker::with_timeouts(echo_command(), Duration::from_millis(300), Duration::from_secs(60));
@@ -64,6 +77,22 @@ fn worker_reports_a_missing_program() {
 }
 
 #[test]
+fn a_relative_program_is_never_started() {
+    // `cargo` is on `PATH` here, and would fail as `Died` too: `Child::spawn` must not get that far.
+    for program in ["", "pandacode-speech", "cargo", "./cargo"] {
+        let worker = Worker::new(WorkerCommand { program: program.into(), args: vec![], env: vec![] });
+        assert_eq!(worker.load(Path::new("/m"), &|| false).unwrap_err(), Failure::Died, "{program:?}");
+    }
+}
+
+#[test]
+fn the_helper_never_runs_a_debugger_for_a_backtrace() {
+    let command = worker::command_for(&WorkerCommand::current(), false);
+    assert!(command.get_envs().any(|(key, value)| key == "GGML_NO_BACKTRACE" && value == Some("1".as_ref())));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn idle_unload_never_cancels_an_in_flight_request() {
     let worker = Worker::with_timeouts(echo_command(), Duration::from_millis(400), Duration::from_secs(60));
     let model = Path::new("/models/a.gguf");
@@ -90,11 +119,12 @@ fn idle_unload_never_cancels_an_in_flight_request() {
 #[test]
 fn no_speech_from_the_vad_falls_back_to_the_raw_audio() {
     let pcm = vec![0.5f32; 8];
-    assert_eq!(audio::speech_or_raw::<()>(Ok(None), pcm.clone()), pcm);
-    assert_eq!(audio::speech_or_raw(Err(()), pcm.clone()), pcm);
-    assert_eq!(audio::speech_or_raw::<()>(Ok(Some(vec![1.0])), pcm), vec![1.0]);
+    assert_eq!(engine_audio::speech_or_raw::<()>(Ok(None), pcm.clone()), pcm);
+    assert_eq!(engine_audio::speech_or_raw(Err(()), pcm.clone()), pcm);
+    assert_eq!(engine_audio::speech_or_raw::<()>(Ok(Some(vec![1.0])), pcm), vec![1.0]);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn worker_falls_back_to_cpu_after_an_auto_load_timeout() {
     let worker = Worker::with_timeouts(echo_command(), Duration::from_secs(15), Duration::from_millis(500));
@@ -113,6 +143,7 @@ fn load_timeout_grows_with_model_size() {
     assert_eq!(worker.load_timeout_for(Path::new("/nonexistent/model.gguf")), Duration::from_secs(120));
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn deleting_an_idle_model_never_cancels_a_request_for_another_model() {
     let worker = Worker::new(echo_command());

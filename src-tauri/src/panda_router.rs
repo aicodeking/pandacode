@@ -1,4 +1,4 @@
-//! Panda Router: picks the model for a task, in process. A native port of PandaOrchestrator v4.3
+//! Panda Router: picks the model for a task. A native port of PandaOrchestrator v4.3
 //! (github.com/aicodeking/PandaOrchestrator @ 83e408c): an int8 ONNX task profiler (or a keyword heuristic
 //! when the model files are not installed), the learned success head, and the v4 policy with its
 //! escalation ladder. Nothing here touches the network; `model_routing` downloads the profiler and owns
@@ -32,15 +32,14 @@ pub use tiers::Tier;
 /// User tier list: card id for rated models, `<provider>/<model>` for unrated ones (`tier_key`).
 pub type Tiers = HashMap<String, Tier>;
 
-/// Whether this build carries the ONNX profiler (see `panda_onnx` in build.rs).
+/// Whether this build ships the ONNX profiler helper (see `panda_onnx` in build.rs).
 pub const ONNX_AVAILABLE: bool = cfg!(panda_onnx);
 use profile::{TaskProfile, CATEGORIES, N_DIFFICULTY};
 
-/// Model files downloaded into the router directory: (file name, sha256 hex).
-pub const ASSETS: &[(&str, &str)] = &[
-    ("model.int8.onnx", "b52d463905808efd892c91917e3010985359e259fe7a514ae083967c98fa2216"),
-    ("tokenizer.json", "ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45"),
-];
+/// Model files downloaded into the router directory: (file name, sha256 hex), as the helper checks them.
+pub use pandacode_engine_protocol::profiler::ASSETS;
+pub use pandacode_engine_protocol::profiler::{ErrorKind, ErrorReply};
+pub(crate) use onnx::stop_all as stop_profilers;
 pub const ASSET_BASE_URL: &str = "https://raw.githubusercontent.com/aicodeking/PandaOrchestrator/83e408c794ef1d09b6d13b6ad8734e984f552402/artifacts/panda-router-v4/";
 /// Directory (under app data) for the files in `ASSETS`; versioned so v2 files are never reused.
 pub const ASSET_DIR: &str = "panda-router/v4";
@@ -169,8 +168,9 @@ pub fn tier_key(provider: &str, model: &str, name: &str) -> (String, Option<&'st
 
 impl Router {
     /// Loads the ONNX profiler from `dir` (model.int8.onnx + tokenizer.json, checked against `ASSETS`).
-    pub fn load(dir: &Path) -> Result<Router, String> {
-        cards::catalog()?;
+    /// Only `ErrorKind::CorruptAsset` says those files are bad; a missing or crashed helper does not.
+    pub fn load(dir: &Path) -> Result<Router, ErrorReply> {
+        cards::catalog().map_err(ErrorReply::engine)?;
         Ok(Router { onnx: Some(OnnxProfiler::load(dir)?) })
     }
 

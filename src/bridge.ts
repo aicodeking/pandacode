@@ -69,6 +69,33 @@ export function loomSearchCold(query: string, limit?: number): Promise<string[]>
 export function loomTelemetry(): Promise<LoomTelemetry> {
   return call('loom_telemetry');
 }
+export interface LoomMemoryGovernorStats {
+  used: number;
+  cap: number;
+  peak: number;
+  denied: number;
+  classes: [name: string, used: number, cap: number][];
+}
+/** Desktop reservation counters, in bytes. Web viewers cannot inspect host memory. */
+export function loomMemoryGovernorStats(): Promise<LoomMemoryGovernorStats> {
+  return call('loom_memory_governor_stats');
+}
+/** Optional accelerator. Leave CRC and run validation to decodeLgpFrame. */
+export async function loomCompileHighlights(language: string, source: string): Promise<Uint8Array | null> {
+  if (language.length > 32 || source.length > 1_048_576) return null;
+  try {
+    const raw = await call<unknown>('loom_compile_highlights', { language, source });
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : raw;
+    if (!(bytes instanceof Uint8Array) || bytes.length < 20) return null;
+    const header = new DataView(bytes.buffer, bytes.byteOffset, 16);
+    if (header.getUint32(0, true) !== 0x3150474c || header.getUint32(4, true) !== 1) return null;
+    const size = header.getUint32(8, true), count = header.getUint32(12, true);
+    return size <= 1_048_576 && count <= 65_536 && bytes.length === 20 + size + count * 9 ? bytes : null;
+  } catch {
+    // Older hosts, unsupported languages and rejected inputs use the local renderer.
+    return null;
+  }
+}
 
 export async function subscribe(name: 'local-models-download', callback: (event: LocalModelDownloadProgress) => void): Promise<() => void>;
 export async function subscribe(name: 'local-models-changed', callback: (event: { reason: string }) => void): Promise<() => void>;

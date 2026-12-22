@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { buildPlan, builtArtifact, checksumLine, macosSigning, notarizeDmg, notarytoolArgs, resignAppImage, verifyMacArtifacts } from './build.mjs';
 import { appImageBundleOptions } from './common.mjs';
@@ -108,31 +108,43 @@ test('macOS validates the app inside each Developer ID download and cleans up on
   const app = join(scratch, 'PandaCode.app');
   const dmg = join(scratch, 'PandaCode.dmg');
   const updater = join(scratch, 'PandaCode.app.tar.gz');
-  const makeApp = async (path, binary = 'current binary') => {
+  const makeApp = async (path, engines, problem) => {
     await mkdir(join(path, 'Contents/MacOS'), { recursive: true });
-    await writeFile(join(path, 'Contents/MacOS/pandacode'), binary);
+    await writeFile(join(path, 'Contents/MacOS/pandacode'), problem === 'binary' ? 'stale binary' : 'current binary');
+    for (const name of engines) {
+      if (problem === 'missing' && name === 'pandacode-profiler') continue;
+      await writeFile(join(path, 'Contents/MacOS', name), problem === 'stale' ? 'old' : name, { mode: 0o755 });
+    }
   };
-  await makeApp(app);
 
   for (const [name, badPayload, failure, expectedError] of [
     ['valid'],
+    ['valid Intel'],
     ['missing DMG container ticket', 'container', 'ticket', /missing ticket/],
     ['DMG container Gatekeeper rejection', 'container', 'assessment', /assessment failed/],
     ['missing DMG ticket', 'dmg', 'ticket', /missing ticket/],
     ['missing updater ticket', 'updater', 'ticket', /missing ticket/],
     ['wrong DMG binary', 'dmg', 'binary', /disk image contains a different app build/],
     ['wrong updater version', 'updater', 'version', /updater archive contains a different app build/],
+    ['missing DMG profiler', 'dmg', 'missing', /pandacode-profiler/],
+    ['wrong updater speech binary', 'updater', 'stale', /different pandacode-speech/],
+    ['wrong DMG architecture', 'dmg', 'arch', /Expected arm64 for pandacode-speech/],
+    ['unsigned updater profiler', 'updater', 'unsigned', /bad profiler signature/],
     ['Gatekeeper rejection', 'updater', 'assessment', /assessment failed/],
     ['extraction failure', 'updater', 'extraction', /extraction failed/],
     ['no updater'],
   ]) {
     await t.test(name, async () => {
+      const intel = name === 'valid Intel';
+      const releaseTarget = intel ? 'darwin-x86_64' : 'darwin-aarch64';
+      const engines = intel ? ['pandacode-speech'] : ['pandacode-speech', 'pandacode-profiler'];
+      await makeApp(app, engines);
       const payloads = new Map([[dmg, { kind: 'container' }]]);
       const checks = [];
       const unpack = async (dir, kind) => {
         const path = join(dir, 'PandaCode.app');
         payloads.set(path, { kind, dir });
-        await makeApp(path, badPayload === kind && failure === 'binary' ? 'stale binary' : undefined);
+        await makeApp(path, engines, badPayload === kind ? failure : undefined);
       };
       const commands = {
         async run(command, args) {
@@ -164,11 +176,24 @@ test('macOS validates the app inside each Developer ID download and cleans up on
             if (kind === badPayload && check === failure) throw new Error(check === 'ticket' ? 'missing ticket' : 'assessment failed');
           } else {
             assert.equal(command, '/usr/bin/codesign');
+            if (engines.includes(basename(path))) {
+              assert.deepEqual(args.slice(0, -1), ['--verify', '--strict']);
+              const { kind } = payloads.get(join(path, '../../..'));
+              checks.push([kind, 'signature ' + basename(path)]);
+              if (badPayload === kind && failure === 'unsigned' && basename(path) === 'pandacode-profiler') throw new Error('bad profiler signature');
+              return;
+            }
             assert.ok(payloads.has(path));
             checks.push([payloads.get(path).kind, 'signature']);
           }
         },
         execFileSync(command, args) {
+          if (command === '/usr/bin/lipo') {
+            assert.equal(args[0], '-archs');
+            const { kind } = payloads.get(join(args[1], '../../..'));
+            checks.push([kind, 'arch ' + basename(args[1])]);
+            return intel || (badPayload === kind && failure === 'arch') ? 'x86_64\n' : 'arm64\n';
+          }
           assert.equal(command, '/usr/libexec/PlistBuddy');
           if (args[1] === 'Print :CFBundleExecutable') return 'pandacode\n';
           assert.equal(args[1], 'Print :CFBundleShortVersionString');
@@ -177,13 +202,14 @@ test('macOS validates the app inside each Developer ID download and cleans up on
           return badPayload === kind && failure === 'version' ? '1.2.2\n' : `${releaseVersion}\n`;
         },
       };
-      const verify = () => verifyMacArtifacts({ dmg, app, releaseVersion, mode: 'developer-id', updater: name === 'no updater' ? undefined : updater }, commands);
+      const verify = () => verifyMacArtifacts({ dmg, app, releaseVersion, releaseTarget, mode: 'developer-id', updater: name === 'no updater' ? undefined : updater }, commands);
       if (expectedError) {
         await assert.rejects(verify, expectedError);
       } else {
         await verify();
         const kinds = name === 'no updater' ? ['dmg'] : ['dmg', 'updater'];
-        assert.deepEqual(checks, [['container', 'ticket'], ['container', 'assessment'], ...kinds.flatMap(kind => ['signature', 'ticket', 'assessment'].map(check => [kind, check]))]);
+        const engineChecks = engines.flatMap(name => ['arch ' + name, 'signature ' + name]);
+        assert.deepEqual(checks, [['container', 'ticket'], ['container', 'assessment'], ...kinds.flatMap(kind => ['signature', ...engineChecks, 'ticket', 'assessment'].map(check => [kind, check]))]);
       }
       for (const { dir } of payloads.values()) {
         if (!dir) continue;

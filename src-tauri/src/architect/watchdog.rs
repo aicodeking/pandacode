@@ -339,7 +339,7 @@ pub(crate) fn rescue_stranded_queued(
         if team.status == "interrupted" {
             for index in queued {
                 let worker = &mut team.workers[index];
-                worker.status = "stopped".into();
+                worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
                 worker.error = Some(super::STRANDED_INTERRUPTED_NOTE.into());
                 worker.updated_at = storage::now();
                 team.dispatch_revision += 1;
@@ -408,7 +408,7 @@ pub(super) fn settle_stale(state: &AppState, notify: &mut impl FnMut(&TeamSnapsh
         let count = stale.len();
         for index in stale {
             let worker = &mut team.workers[index];
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
             worker.updated_at = storage::now();
         }
         if let Err(error) = save(&store, &mut team) {

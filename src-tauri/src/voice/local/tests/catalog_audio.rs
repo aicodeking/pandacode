@@ -74,7 +74,7 @@ fn chunk_size_comes_from_the_catalog() {
 fn chunking_splits_fixed_chunks_and_halves_rejected_ones() {
     let pcm = vec![0.0f32; 50_000];
     let mut sizes = Vec::new();
-    let text = audio::transcribe_chunked(&pcm, Some(20_000), &mut |c| {
+    let text = engine_audio::transcribe_chunked(&pcm, Some(20_000), &mut |c| {
         sizes.push(c.len());
         Ok(format!("{}", c.len()))
     })
@@ -84,7 +84,7 @@ fn chunking_splits_fixed_chunks_and_halves_rejected_ones() {
 
     // Anything over 10k samples is "too long": halves until it fits.
     let mut sizes = Vec::new();
-    let text = audio::transcribe_chunked(&pcm[..40_000], None, &mut |c| {
+    let text = engine_audio::transcribe_chunked(&pcm[..40_000], None, &mut |c| {
         sizes.push(c.len());
         if c.len() > 10_000 { Err(RunError::Split { partial: String::new() }) } else { Ok("x".into()) }
     })
@@ -97,24 +97,24 @@ fn chunking_splits_fixed_chunks_and_halves_rejected_ones() {
 fn chunking_stops_halving_at_the_minimum_and_keeps_partial_text() {
     let pcm = vec![0.0f32; 7_000];
     let mut calls = 0;
-    let text = audio::transcribe_chunked(&pcm, None, &mut |_| {
+    let text = engine_audio::transcribe_chunked(&pcm, None, &mut |_| {
         calls += 1;
         Err(RunError::Split { partial: "partial".into() })
     })
     .unwrap();
     assert_eq!((calls, text.as_str()), (1, "partial"));
-    let error = audio::transcribe_chunked(&pcm, None, &mut |_| Err(RunError::Split { partial: " ".into() }));
+    let error = engine_audio::transcribe_chunked(&pcm, None, &mut |_| Err(RunError::Split { partial: " ".into() }));
     assert!(error.is_err());
-    let fatal = audio::transcribe_chunked(&pcm, None, &mut |_| Err(RunError::Fatal("boom".into())));
+    let fatal = engine_audio::transcribe_chunked(&pcm, None, &mut |_| Err(RunError::Fatal("boom".into())));
     assert_eq!(fatal.unwrap_err(), "boom");
-    assert_eq!(audio::transcribe_chunked(&[], None, &mut |_| unreachable!()).unwrap(), "");
+    assert_eq!(engine_audio::transcribe_chunked(&[], None, &mut |_| unreachable!()).unwrap(), "");
 }
 
 #[test]
 fn vad_segments_keep_only_speech() {
     let pcm: Vec<f32> = (0..10).map(|i| i as f32).collect();
-    assert_eq!(audio::speech_only(&pcm, &[(1, 3), (2, 5), (8, 99)]), vec![1.0, 2.0, 3.0, 4.0, 8.0, 9.0]);
-    assert!(audio::speech_only(&pcm, &[]).is_empty());
+    assert_eq!(engine_audio::speech_only(&pcm, &[(1, 3), (2, 5), (8, 99)]), vec![1.0, 2.0, 3.0, 4.0, 8.0, 9.0]);
+    assert!(engine_audio::speech_only(&pcm, &[]).is_empty());
     assert_eq!(audio::duration(16_001), Duration::from_millis(1001));
 }
 
@@ -152,6 +152,7 @@ fn frames_round_trip_and_reject_garbage() {
     assert!(worker::read_frame(&mut [4, 0, 0, 0, 1, b'\n', 0, 0].as_slice()).is_err());
 }
 
+#[cfg(debug_assertions)] // `Echo` exists in debug builds of the protocol only.
 #[test]
 fn serve_answers_each_request_in_order() {
     let mut input = Vec::new();

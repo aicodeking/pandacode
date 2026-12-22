@@ -142,12 +142,11 @@ pub use crash_guard::handle as handle_crash_guard;
 pub use disclaim::handle as handle_disclaim_exec;
 
 pub use usage_keychain::handle_usage_keychain_helper;
-pub use voice::local::handle_speech_worker;
 
 use providers::{AgentEvent, RunConfig, RunInput};
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -193,7 +192,7 @@ struct RunningAgent {
     pending_requests: Arc<Mutex<HashMap<String, AgentEvent>>>,
     started_at_ms: i64,
     subagents: Arc<Mutex<subagent_state::SubagentState>>,
-    assistant: Arc<Mutex<String>>,
+    assistant: Arc<Mutex<LiveAssistant>>,
     live_cursor: Arc<LiveCursor>,
     /// When the harness last sent anything; team watchdogs stop a turn that went silent.
     last_event: Arc<std::sync::atomic::AtomicI64>,
@@ -238,7 +237,7 @@ impl RunningAgent {
             pending_requests: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms: storage::now(),
             subagents: Arc::new(Mutex::new(subagent_state::SubagentState::default())),
-            assistant: Arc::new(Mutex::new(String::new())),
+            assistant: Arc::default(),
             live_cursor: Arc::new(LiveCursor::default()),
             last_event: Arc::new(std::sync::atomic::AtomicI64::new(storage::now())),
             output: Arc::new(memory_release::OutputClock::new(storage::now())),
@@ -302,6 +301,7 @@ impl RunningAgent {
         })
         .map_err(|_| "Agent has stopped.".to_string())?;
         remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
+        self.live_cursor.approvals_changed();
         bots::approvals_withdrawn(session_id, std::slice::from_ref(&request_id));
         store.status(
             session_id,
@@ -1550,10 +1550,186 @@ mod task_agent_tests {
 // access, or a store/agent lock. Tauri shares this state across all run sinks.
 struct LoomState {
     live: Mutex<LoomLive>,
+    journals: std::sync::OnceLock<tokio::sync::mpsc::Sender<JournalEvent>>,
+    archive: std::sync::OnceLock<ArchiveQueue>,
     dir: PathBuf,
     segments: Arc<loom::render_ir::SegmentCache>,
     #[cfg(test)]
     slot_root: PathBuf,
+}
+
+// No event payloads, paths or provider identifiers cross into the journal.
+// Syncs run on one dedicated writer, never under a store, agent or Loom lock.
+enum JournalEvent {
+    Begin(uuid::Uuid, uuid::Uuid, JournalReader),
+    Boundary(uuid::Uuid, crash_guard::journal::Transition),
+    Retire(uuid::Uuid),
+    #[cfg(test)]
+    Barrier(std::sync::mpsc::Sender<()>),
+}
+
+struct JournalScope {
+    run: uuid::Uuid,
+    retire: Option<tokio::sync::mpsc::OwnedPermit<JournalEvent>>,
+}
+
+impl Drop for JournalScope {
+    fn drop(&mut self) {
+        if let Some(slot) = self.retire.take() {
+            slot.send(JournalEvent::Retire(self.run));
+        }
+    }
+}
+
+struct JournalFeed {
+    run: uuid::Uuid,
+    tx: tokio::sync::mpsc::Sender<JournalEvent>,
+    remaining: std::sync::atomic::AtomicUsize,
+    tools: std::sync::atomic::AtomicU32,
+    // Replies and cancellations can race. Allocate and enqueue each revision
+    // together so the journal never observes a counter moving backwards.
+    approvals: Mutex<u64>,
+    terminal: Mutex<u64>,
+}
+
+impl JournalFeed {
+    fn boundary(&self, transition: impl FnOnce() -> crash_guard::journal::Transition) {
+        let mut left = self.remaining.load(Ordering::Relaxed);
+        while left > 0 {
+            match self.remaining.compare_exchange_weak(left, left - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    // A shed observation (full or disconnected channel) must not
+                    // keep its budget spent: refund the reserved slot.
+                    if self.tx.try_send(JournalEvent::Boundary(self.run, transition())).is_err() {
+                        self.remaining.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => left = actual,
+            }
+        }
+    }
+
+    fn transcript(&self, msg_seq: u64) {
+        self.boundary(|| crash_guard::journal::Transition::Transcript(msg_seq));
+    }
+
+    fn revision(&self, counter: &Mutex<u64>, transition: fn(u64) -> crash_guard::journal::Transition) {
+        let mut revision = counter.lock().unwrap_or_else(|e| e.into_inner());
+        self.boundary(|| {
+            *revision += 1;
+            transition(*revision)
+        });
+    }
+
+    // Called under the store lock, once per tool snapshot (including progress).
+    fn tool(&self) {
+        // Shed sends refund the budget but not this counter. The journal needs
+        // strictly increasing values, so once Tool(u16::MAX) is used, stop.
+        // Callers hold the store lock, so the load keeps the counter from ever wrapping.
+        if self.tools.load(Ordering::Relaxed) >= u32::from(u16::MAX) {
+            return;
+        }
+        let prev = self.tools.fetch_add(1, Ordering::Relaxed);
+        if prev >= u32::from(u16::MAX) {
+            return;
+        }
+        self.boundary(|| crash_guard::journal::Transition::Tool((prev + 1) as u16));
+    }
+}
+
+// The run's live reader advances only after a complete PCDN1 attach. Perform
+// the round trip on the writer thread so opening a thread never waits on a
+// journal sync or enters an async runtime under the agents/store locks.
+type JournalReader = Arc<Mutex<Option<crash_guard::journal::Snapshot>>>;
+
+fn attach_run_journal(
+    rt: &tokio::runtime::Runtime,
+    journal: &Mutex<crash_guard::journal::RunJournal>,
+    id: crash_guard::journal::RunId,
+    reader: &JournalReader,
+) {
+    let ack = reader.lock().unwrap_or_else(|e| e.into_inner()).map_or(0, |s| s.sequence);
+    if let Ok(snapshot) = rt.block_on(crash_guard::journal::verified_snapshot(journal, id, ack)) {
+        *reader.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+}
+
+// Drop the writer (its lock) before removing the run's files.
+fn retire_journal(root: PathBuf, journal: Option<Mutex<crash_guard::journal::RunJournal>>) {
+    drop(journal);
+    let _ = std::fs::remove_file(root.join("events.next"));
+    let _ = std::fs::remove_file(root.join("events"));
+    let _ = std::fs::remove_file(root.join("events.lock"));
+    let _ = std::fs::remove_dir(root);
+}
+
+fn write_journals(dir: PathBuf, mut rx: tokio::sync::mpsc::Receiver<JournalEvent>) {
+    use crash_guard::journal::{create_run_dir, RunId, RunJournal};
+    // Keep live syncs at normal priority and run PCDN1 on this thread.
+    // Durable writes can continue even if the attach runtime cannot start.
+    let rt = tokio::runtime::Builder::new_current_thread().build().ok();
+    let mut active = HashMap::new();
+    let mut pending = None;
+    while let Some(event) = pending.take().or_else(|| rx.blocking_recv()) {
+        match event {
+            #[cfg(test)]
+            JournalEvent::Barrier(done) => { let _ = done.send(()); }
+            JournalEvent::Begin(session, run, reader) => {
+                // A per-run lock also excludes startup sweeps by other hosts.
+                let root = dir.join(format!("loom-run-{run}"));
+                let Ok(starting) = create_run_dir(&root) else { continue };
+                let id = RunId { session: *session.as_bytes(), generation: run.as_u128() as u64 };
+                let journal = RunJournal::open(&root.join("events"), id).ok().map(Mutex::new);
+                drop(starting);
+                if let (Some(rt), Some(log)) = (&rt, &journal) {
+                    attach_run_journal(rt, log, id, &reader);
+                }
+                active.insert(run, (root, journal, id, reader));
+            }
+            JournalEvent::Boundary(run, first) => {
+                if let Some((_, Some(log), id, reader)) = active.get_mut(&run) {
+                    // Share a single sync across already-queued boundaries.
+                    // Never wait to fill a batch or reorder another run, a
+                    // barrier, or retirement. Each run admits at most 128.
+                    let mut batch = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            JournalEvent::Boundary(other, event) if other == run => batch.push(event),
+                            _ => {
+                                pending = Some(next);
+                                break;
+                            }
+                        }
+                    }
+                    let synced = match log.get_mut() {
+                        Ok(writer) if batch.len() == 1 => writer.append(first),
+                        Ok(writer) => writer.append_batch(&batch),
+                        Err(_) => Err(std::io::Error::other("journal writer poisoned")),
+                    };
+                    match (synced, &rt) {
+                        (Ok(_), Some(rt)) => attach_run_journal(rt, log, *id, reader),
+                        (Ok(_), None) => {}
+                        // The writer may be poisoned mid-rotation: retire the run so
+                        // neither the reader nor a later recovery advertises a watermark
+                        // the live run has already moved past.
+                        (Err(error), _) => {
+                            eprintln!("Loom journal write failed; retiring the run journal: {error}");
+                            *reader.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            if let Some((root, journal, _, _)) = active.remove(&run) {
+                                retire_journal(root, journal);
+                            }
+                        }
+                    }
+                }
+            }
+            JournalEvent::Retire(run) => {
+                if let Some((root, journal, _, _)) = active.remove(&run) {
+                    retire_journal(root, journal);
+                }
+            }
+        }
+    }
 }
 
 struct LoomLive {
@@ -1587,8 +1763,33 @@ struct LoomConflict {
 }
 
 impl LoomState {
+    fn journal(&self, sid: &str, run: &str, cursor: &LiveCursor) -> Option<JournalScope> {
+        let session = uuid::Uuid::parse_str(sid).ok()?;
+        let run = uuid::Uuid::parse_str(run).ok()?;
+        let tx = self.journals.get_or_init(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            let dir = self.dir.clone();
+            let _ = std::thread::Builder::new().name("loom-journal".into())
+                .spawn(move || write_journals(dir, rx));
+            tx
+        });
+        // Reserve cleanup before admitting a run. Saturation can shed
+        // optional observations, never the retirement on cancellation.
+        let retire = tx.clone().try_reserve_owned().ok()?;
+        let feed = JournalFeed {
+            run, tx: tx.clone(), remaining: 128.into(), tools: 0.into(),
+            approvals: Mutex::new(0), terminal: Mutex::new(0),
+        };
+        tx.try_send(JournalEvent::Begin(session, run, cursor.journal_reader.clone())).ok()?;
+        let scope = JournalScope { run, retire: Some(retire) };
+        cursor.journal_feed.set(feed).ok()?;
+        Some(scope)
+    }
+
     fn new(dir: &Path) -> Self {
         Self {
+            journals: Default::default(),
+            archive: Default::default(),
             live: Mutex::new(LoomLive {
                 observation: Default::default(),
                 interference: Default::default(),
@@ -1822,6 +2023,50 @@ async fn loom_compile_segment(state: State<'_, LoomState>, markdown: String) -> 
 }
 
 #[tauri::command]
+async fn loom_compile_highlights(language: String, source: String) -> Result<tauri::ipc::Response> {
+    use loom::native_render::{self, Language};
+    if source.len() > native_render::MAX_INPUT_BYTES || language.len() > 32 {
+        return Err("Highlight input too large".into());
+    }
+    let language = match language.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Language::Rust,
+        "typescript" | "ts" | "tsx" => Language::TypeScript,
+        "javascript" | "js" | "jsx" => Language::JavaScript,
+        "python" | "py" => Language::Python,
+        "json" => Language::Json,
+        "css" => Language::Css,
+        "html" => Language::Html,
+        "diff" | "patch" => Language::Diff,
+        "shell" | "sh" | "bash" | "zsh" => Language::Shell,
+        _ => return Err("Unsupported highlight language".into()),
+    };
+    let bytes = blocking(move || native_render::compile(language, &source).map_err(String::from)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Serialize)]
+struct GovernorSnapshot {
+    used: usize,
+    cap: usize,
+    peak: usize,
+    denied: usize,
+    classes: Vec<(String, usize, usize)>,
+}
+
+#[tauri::command]
+fn loom_memory_governor_stats() -> GovernorSnapshot {
+    let pressure = memory_release::governor::GOVERNOR.snapshot();
+    GovernorSnapshot {
+        used: pressure.used,
+        cap: pressure.cap,
+        peak: pressure.peak,
+        denied: pressure.denied,
+        classes: pressure.classes.into_iter()
+            .map(|(class, used, cap)| (format!("{class:?}"), used, cap)).collect(),
+    }
+}
+
+#[tauri::command]
 fn loom_interference_report(state: State<'_, LoomState>) -> Result<Vec<LoomConflict>> {
     Ok(state.live.lock().map_err(|e| e.to_string())?.conflicts())
 }
@@ -1837,36 +2082,102 @@ fn loom_open_cold(store: &Store, dir: &Path) -> Result<loom::cold_strata::ColdSt
     Ok(cold)
 }
 
-// Primary deletion has committed. A later cold open retries any missed purge.
-pub(crate) fn loom_reconcile_cold_for_store(store: &Store) {
-    let path = match store.db.query_row(
-        "SELECT file FROM pragma_database_list WHERE name='main'", [], |row| row.get::<_, String>(0),
-    ) {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("cold storage cleanup deferred: {error}");
-            return;
-        }
-    };
-    let Some(dir) = Path::new(&path).parent() else { return };
-    if dir.join("kingcode-cold.sqlite3").exists() {
-        if let Err(error) = loom_open_cold(store, dir) {
+// Only an owned path crosses to the blocking pool. Never scan the sidecar
+// or run GC on the shared connection (including remote bot operations).
+fn loom_reconcile_cold_for_store(path: PathBuf) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { return };
+        if !dir.join("kingcode-cold.sqlite3").exists() { return; }
+        let _qos = crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
+        if let Err(error) = Store::open_read_only(&path).and_then(|reader| loom_open_cold(&reader, dir)) {
             eprintln!("cold storage cleanup deferred: {error}");
         }
+    })
+}
+
+// Strata's own StrataBuffers work leases need up to 9 MiB at once while a
+// seal holds its buffers, so one seal's reservation stays below the class cap.
+// Growth slack is released before an exact retry and before sealing, so only
+// exact bytes + summary stay charged next to try_seal's summary-sized FTS5
+// scratch and Strata's work leases. A seal that still cannot fit the 64 MiB
+// class fails closed.
+const SEAL_BUFFER_BUDGET: usize = 48 * 1024 * 1024;
+
+// One StrataBuffers lease covers the payload and the summary. Each grows only
+// after the governor admits it, so a denied seal fails closed before allocating.
+// The 64 MiB bound is enforced during JSON escaping, including the row separator.
+struct ColdPayload {
+    bytes: Vec<u8>,
+    summary: String,
+    lease: memory_release::governor::MemoryLease<'static>,
+}
+
+impl ColdPayload {
+    fn new(governor: &'static memory_release::governor::MemoryGovernor) -> Self {
+        Self {
+            bytes: Vec::new(),
+            summary: String::new(),
+            lease: governor.try_acquire(memory_release::governor::MemoryClass::StrataBuffers, 0)
+                .expect("zero-sized reservation"),
+        }
+    }
+
+    // Grow geometrically when the budget allows, else exactly.
+    fn grow(&mut self, payload: usize, summary: usize) -> std::io::Result<()> {
+        if self.bytes.len().saturating_add(payload) <= self.bytes.capacity()
+            && self.summary.len().saturating_add(summary) <= self.summary.capacity()
+        {
+            return Ok(());
+        }
+        fn target(len: usize, capacity: usize, more: usize, exact: bool) -> usize {
+            let need = len.saturating_add(more);
+            if need <= capacity || exact { need.max(capacity) } else { need.max(capacity.saturating_mul(2)) }
+        }
+        for exact in [false, true] {
+            if exact {
+                self.shrink_to_fit();
+            }
+            let bytes = target(self.bytes.len(), self.bytes.capacity(), payload, exact);
+            let text = target(self.summary.len(), self.summary.capacity(), summary, exact);
+            let total = bytes.saturating_add(text);
+            if total <= SEAL_BUFFER_BUDGET && self.lease.resize(total) {
+                self.bytes.reserve_exact(bytes - self.bytes.len());
+                self.summary.reserve_exact(text - self.summary.len());
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::other("Cold storage memory budget exhausted."))
+    }
+
+    // Drop geometric slack so only exact lengths stay charged.
+    fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.summary.shrink_to_fit();
+        self.lease.shrink(self.bytes.capacity() + self.summary.capacity());
+    }
+
+    fn append_summary(&mut self, entry: loom::cold_strata::Summary<'_>) -> Result<()> {
+        use loom::cold_strata::Summary;
+        let needed = match entry {
+            Summary::User(text) | Summary::Assistant(text) | Summary::Worker(text) => text.len() + 1,
+            #[cfg(test)]
+            Summary::ToolOutput(_) => 0,
+        };
+        // append_to bounds the summary at 64 MiB; reserve only what it may write.
+        if needed <= loom::cold_strata::MAX_SESSION_BYTES.saturating_sub(self.summary.len()) {
+            self.grow(0, needed).map_err(|e| e.to_string())?;
+        }
+        entry.append_to(&mut self.summary).map_err(|e| e.to_string())
     }
 }
 
-// Enforce the bound during JSON escaping, including the row separator. Checking
-// after serialization could already have allocated several times the budget.
-#[derive(Default)]
-struct ColdPayload(Vec<u8>);
-
 impl std::io::Write for ColdPayload {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > loom::cold_strata::MAX_SESSION_BYTES - self.0.len() {
+        if bytes.len() > loom::cold_strata::MAX_SESSION_BYTES - self.bytes.len() {
             return Err(std::io::Error::other("Cold session exceeds 64 MiB."));
         }
-        self.0.extend_from_slice(bytes);
+        self.grow(bytes.len(), 0)?;
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -1874,11 +2185,20 @@ impl std::io::Write for ColdPayload {
 }
 
 fn loom_seal_snapshot(store: &Store, dir: &Path, fence: loom::ir::Fence) -> Result<()> {
+    loom_seal_snapshot_in(store, dir, fence, &memory_release::governor::GOVERNOR)
+}
+
+// Orphan reconciliation is O(sessions); it runs on maintenance opens only,
+// never on each seal. A re-archived task replaces its stale document.
+fn loom_seal_snapshot_in(
+    store: &Store,
+    dir: &Path,
+    fence: loom::ir::Fence,
+    governor: &'static memory_release::governor::MemoryGovernor,
+) -> Result<()> {
+    let _qos = crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
     use loom::cold_strata::{Summary, MAX_SESSION_BYTES};
     use std::io::Write;
-    // Never reconcile against an older transcript snapshot. Avoid creating a
-    // sidecar at all for an ineligible first seal.
-    let cold = dir.join("kingcode-cold.sqlite3").exists().then(|| loom_open_cold(store, dir)).transpose()?;
     let sid = &fence.world.0;
     let tx = store.db.unchecked_transaction().map_err(|e| e.to_string())?;
     let session = store.session(sid)?;
@@ -1892,8 +2212,7 @@ fn loom_seal_snapshot(store: &Store, dir: &Path, fence: loom::ir::Fence) -> Resu
     }
     // Read the whole transcript in order, without the UI's truncation or page
     // limits. Store the full rows, but never index tools or private team prompts.
-    let mut payload = ColdPayload::default();
-    let mut summary = String::new();
+    let mut payload = ColdPayload::new(governor);
     {
         // Do not materialize a single oversized field just to reject it.
         let mut query = tx.prepare(
@@ -1923,15 +2242,22 @@ fn loom_seal_snapshot(store: &Store, dir: &Path, fence: loom::ir::Fence) -> Resu
                 "worker" => Summary::Worker(content),
                 _ => continue,
             };
-            entry.append_to(&mut summary).map_err(|e| e.to_string())?;
+            payload.append_summary(entry)?;
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    let mut cold = match cold {
-        Some(cold) => cold,
-        None => loom_open_cold(store, dir)?,
-    };
-    cold.seal_document(&fence, &payload.0, &summary).map_err(|e| e.to_string())?;
+    // A brand-new sidecar holds no earlier document, so its first seal skips
+    // the unchanged-document probe.
+    let existed = storage::strata_guardian::cold_database_exists(&dir.join("kingcode-cold.sqlite3"))
+        .map_err(|e| e.to_string())?;
+    payload.shrink_to_fit();
+    let mut cold = loom::cold_strata::ColdStrata::open_in(dir, governor).map_err(|e| e.to_string())?;
+    if existed {
+        cold.replace_document(&fence, &payload.bytes, &payload.summary)
+    } else {
+        cold.seal_document(&fence, &payload.bytes, &payload.summary)
+    }.map_err(|e| e.to_string())?;
+    drop(payload);
     // If a deletion raced the read snapshot it may have run before the seal.
     if let Err(error) = store.require_session(sid) {
         cold.delete(sid).map_err(|e| e.to_string())?;
@@ -1950,26 +2276,121 @@ async fn loom_seal_session_cold(app: tauri::AppHandle, state: State<'_, LoomStat
     read_scan(app.state::<AppState>().store.clone(), move |store| loom_seal_snapshot(store, &dir, fence)).await
 }
 
+// Automatic archive seals and startup cleanup run one at a time on a single
+// background thread, never on the blocking pool. Repeats of a queued task
+// coalesce; a burst beyond this many distinct jobs is refused, not buffered.
+const ARCHIVE_QUEUE: usize = 32;
+
+enum ArchiveJob {
+    Seal(String),
+    // Runs in FIFO order with seals, so a reopened task loses its stale document.
+    Forget(String),
+    DrainGc,
+}
+
+struct ArchiveQueue {
+    tx: std::sync::mpsc::SyncSender<ArchiveJob>,
+    queued: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ArchiveQueue {
+    fn spawn(mut run: impl FnMut(ArchiveJob) + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(ARCHIVE_QUEUE);
+        let queued: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let pending = queued.clone();
+        // A failed spawn drops the receiver, so every enqueue reports false.
+        let _ = std::thread::Builder::new().name("loom-archive".into()).spawn(move || {
+            let _qos = crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
+            for job in rx {
+                // A request arriving during this seal queues a fresh one.
+                if let ArchiveJob::Seal(sid) = &job {
+                    pending.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
+                }
+                run(job);
+            }
+        });
+        Self { tx, queued }
+    }
+
+    /// Never blocks. False when the queue is full or its worker is gone.
+    fn enqueue(&self, job: ArchiveJob) -> bool {
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        let key = match &job {
+            ArchiveJob::Seal(sid) if queued.contains(sid) => return true,
+            ArchiveJob::Seal(sid) => Some(sid.clone()),
+            ArchiveJob::Forget(_) | ArchiveJob::DrainGc => None,
+        };
+        // A seal queued before this forget runs first; a later seal must not
+        // coalesce into it, or the forget would be the last word.
+        let forgotten = match &job {
+            ArchiveJob::Forget(sid) => Some(sid.clone()),
+            _ => None,
+        };
+        if self.tx.try_send(job).is_err() {
+            return false;
+        }
+        queued.extend(key);
+        if let Some(sid) = forgotten {
+            queued.remove(&sid);
+        }
+        true
+    }
+}
+
+fn schedule_archive(app: &tauri::AppHandle, job: ArchiveJob) {
+    let Some(state) = app.try_state::<LoomState>() else { return };
+    let queue = state.archive.get_or_init(|| {
+        let app = app.clone();
+        ArchiveQueue::spawn(move |job| run_archive_job(&app, job))
+    });
+    if !queue.enqueue(job) {
+        eprintln!("Cold archive queue is full; this task's cold copy was not updated.");
+    }
+}
+
+fn run_archive_job(app: &tauri::AppHandle, job: ArchiveJob) {
+    let Some(state) = app.try_state::<LoomState>() else { return };
+    match job {
+        ArchiveJob::Seal(sid) => {
+            let (Some(app_state), Ok(live)) = (app.try_state::<AppState>(), state.live.lock()) else { return };
+            let fence = live.fence(loom::ir::WorldId(sid), loom::ir::FenceKind::Seal);
+            drop(live);
+            // The seal rechecks eligibility on its own read-only snapshot.
+            // Expected refusals (unsettled, bot-owned, deleted) need no report.
+            let _ = scan_read_only(&app_state.store, |store| loom_seal_snapshot(store, &state.dir, fence));
+        }
+        ArchiveJob::Forget(sid) => loom_forget_cold(&state.dir, &[sid]),
+        ArchiveJob::DrainGc => {
+            if let Err(error) = loom::cold_strata::ColdStrata::drain_pending_gc(&state.dir) {
+                eprintln!("cold storage cleanup deferred: {error}");
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn loom_search_cold(app: tauri::AppHandle, state: State<'_, LoomState>, query: String, limit: Option<usize>) -> Result<Vec<String>> {
     let limit = limit.unwrap_or(20).min(storage::MAX_MISSING_IDS);
     let dir = state.dir.clone();
-    read_scan(app.state::<AppState>().store.clone(), move |store| {
-        let cold = loom_open_cold(store, &dir)?;
-        let mut hits = cold.search(&query, limit as u32).map_err(|e| e.to_string())?;
-        let missing: HashSet<_> = store.missing_sessions(&hits)?.into_iter().collect();
-        hits.retain(|id| !missing.contains(id));
-        Ok(hits)
-    }).await
+    read_scan(app.state::<AppState>().store.clone(), move |store| loom_search_cold_in(store, &dir, &query, limit)).await
+}
+
+// Read-only: orphans are hidden here and purged by maintenance, never by search.
+fn loom_search_cold_in(store: &Store, dir: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
+    let Some(cold) = loom::cold_strata::ColdStrata::open_read_only(dir).map_err(|e| e.to_string())? else {
+        return Ok(Vec::new());
+    };
+    let mut hits = cold.search(query, limit as u32).map_err(|e| e.to_string())?;
+    let missing: HashSet<_> = store.missing_sessions(&hits)?.into_iter().collect();
+    hits.retain(|id| !missing.contains(id));
+    Ok(hits)
 }
 
 fn loom_forget_cold(dir: &Path, sessions: &[String]) {
     if !dir.join("kingcode-cold.sqlite3").exists() {
         return;
     }
-    if let Err(error) = loom::cold_strata::ColdStrata::open(dir).and_then(|mut cold| {
-        sessions.iter().try_for_each(|sid| cold.delete(sid).map(|_| ()))
-    }) {
+    if let Err(error) = loom::cold_strata::ColdStrata::open(dir).and_then(|mut cold| cold.delete_many(sessions)) {
         eprintln!("Could not clean up sealed tasks: {error}");
     }
 }
@@ -1977,6 +2398,1006 @@ fn loom_forget_cold(dir: &Path, sessions: &[String]) {
 #[cfg(test)]
 mod live_loom {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_sweep_skips_a_writer_between_mkdir_and_lock() {
+        use crash_guard::journal::{create_run_dir, recover_orphans};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        let root = dir.join(format!("loom-run-{}", uuid::Uuid::new_v4()));
+        let starting = create_run_dir(&root).unwrap();
+        assert!(recover_orphans(dir).await.is_empty());
+        assert!(root.is_dir());
+        assert!(!root.join("events.lock").exists());
+        drop(starting); // A crash before opening the journal leaves an empty orphan.
+        assert!(recover_orphans(dir).await.is_empty());
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn startup_sweep_recovers_verified_watermark_and_skips_a_live_writer() {
+        use crash_guard::journal::{recover_orphans, RunId, RunJournal, Snapshot, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        let run = uuid::Uuid::new_v4();
+        let root = dir.join(format!("loom-run-{run}"));
+        let starting = crash_guard::journal::create_run_dir(&root).unwrap();
+        let path = root.join("events");
+        let (state, project) = concurrent_task_tests::test_state();
+        let task = state.store.lock().unwrap().create_session(&project, "codex", "default", "ask").unwrap();
+        let sid = &task.id;
+        state.store.lock().unwrap().db.execute("UPDATE sessions SET restart_interrupted=1 WHERE id=?1", [sid]).unwrap();
+        let id = RunId { session: *uuid::Uuid::parse_str(sid).unwrap().as_bytes(), generation: run.as_u128() as u64 };
+        let mut writer = RunJournal::open(&path, id).unwrap();
+        drop(starting);
+        writer.append(Transition::Transcript(41)).unwrap();
+        writer.append(Transition::Transcript(42)).unwrap();
+        assert!(recover_orphans(dir).await.is_empty());
+        assert!(path.exists());
+        drop(writer); // The process vanished without retiring its run.
+        std::fs::write(root.join("events.next"), b"partial rotation").unwrap();
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&path).unwrap(), b"torn").unwrap();
+        let recovered = recover_orphans(dir).await;
+        let expected = Snapshot { sequence: 2, transcript: 42, ..Default::default() };
+        assert_eq!(recovered.len(), 1);
+        assert_eq!((recovered[0].id, recovered[0].snapshot), (id, expected));
+        state.remember_journals(&recovered).unwrap();
+        let page = |before| live_message_page(&state.store, &state.agents, sid, before).unwrap();
+        assert_eq!(page(None).live.journal_watermark, Some(expected));
+        assert_eq!(page(Some(1)).live.journal_watermark, None);
+        state.store.lock().unwrap().db.execute("UPDATE sessions SET restart_interrupted=0 WHERE id=?1", [sid]).unwrap();
+        assert_eq!(page(None).live.journal_watermark, None);
+        crash_guard::journal::cleanup_recovered(&recovered);
+        assert!(!root.exists());
+        assert!(recover_orphans(dir).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn newer_generation_at_two_beats_old_eighty_on_boot_and_open() {
+        use crash_guard::journal::{create_run_dir, recover_orphans, RunId, RunJournal, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        let (state, project) = concurrent_task_tests::test_state();
+        let sid = state.store.lock().unwrap().create_session(&project, "codex", "default", "ask").unwrap().id;
+        state.store.lock().unwrap().db.execute("UPDATE sessions SET restart_interrupted=1 WHERE id=?1", [&sid]).unwrap();
+        for (generation, sequence, seconds) in [(99, 80, 1000), (1, 2, 2000)] {
+            let run = uuid::Uuid::from_u128(generation);
+            let root = dir.join(format!("loom-run-{run}"));
+            let starting = create_run_dir(&root).unwrap();
+            let path = root.join("events");
+            let id = RunId { session: *uuid::Uuid::parse_str(&sid).unwrap().as_bytes(), generation: generation as u64 };
+            let mut log = RunJournal::open(&path, id).unwrap();
+            drop(starting);
+            log.append_batch(&(1..=sequence).map(Transition::Transcript).collect::<Vec<_>>()).unwrap();
+            drop(log);
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        }
+        let mut recovered = recover_orphans(dir).await;
+        assert_eq!(recovered.len(), 2);
+        recovered.sort_by_key(|entry| entry.modified);
+        state.remember_journals(&recovered).unwrap();
+        // Late delivery of the older run or an earlier cursor in the new
+        // generation must not overwrite the winner.
+        recovered[1].snapshot.sequence = 1;
+        recovered.reverse();
+        state.remember_journals(&recovered).unwrap();
+        let bounds = boot_commands::open_page_bounds(None, None);
+        let opened = serde_json::to_value(boot_commands::open_thread_in(&state, &sid, bounds).unwrap()).unwrap();
+        let boot = serde_json::to_value(boot_commands::bootstrap_in(&state, Some(&sid), bounds).unwrap()).unwrap();
+        for thread in [&opened, &boot["activeThread"]] {
+            assert_eq!(thread["journalWatermark"]["sequence"], 2);
+            assert_eq!(thread["journalWatermark"]["transcript"], 2);
+        }
+    }
+
+    #[test]
+    fn live_pcdn1_attach_advances_on_real_messages_and_tool_snapshots() {
+        use crash_guard::journal::Snapshot;
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let state = LoomState::new(&scratch.slot_root);
+        let (tx, _) = unbounded_channel();
+        let agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        let cursor = &agent.live_cursor;
+        let sid = storage::id();
+        let scope = state.journal(&sid, &agent.run_id, cursor).unwrap();
+        let feed = cursor.journal_feed.get().unwrap();
+        let drain = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(feed.tx.try_send(JournalEvent::Barrier(tx)).is_ok());
+            rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        };
+        let append = |text| cursor.try_append(&mut agent.assistant.lock().unwrap(), text).unwrap();
+        let first = append("checking");
+        assert_eq!(append(" now").msg_seq, first.msg_seq);
+        drain();
+        assert_eq!(live_snapshot(Some(&agent)).journal_watermark,
+            Some(Snapshot { sequence: 1, transcript: first.msg_seq, ..Default::default() }));
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let project = db.add_project(&std::env::temp_dir()).unwrap();
+        let session = db.create_session(&project.id, "codex", "default", "ask").unwrap();
+        flush_assistant(&db, &session.id, &agent.assistant).unwrap();
+        feed.tool();
+        feed.tool();
+        drain();
+        let idle = live_snapshot(Some(&agent));
+        assert!(idle.live_text.is_none());
+        assert_eq!(idle.journal_watermark,
+            Some(Snapshot { sequence: 3, transcript: first.msg_seq, tools: 2, ..Default::default() }));
+        let second = append("done");
+        drain();
+        let payload = serde_json::to_value(live_snapshot(Some(&agent))).unwrap();
+        assert_eq!(payload["journalWatermark"]["sequence"], 4);
+        assert_eq!(payload["journalWatermark"]["transcript"], second.msg_seq);
+        assert_eq!(payload["journalWatermark"]["tools"], 2);
+        cursor.terminal_changed();
+        cursor.approvals_changed();
+        cursor.approvals_changed();
+        drain();
+        let updated = live_snapshot(Some(&agent)).journal_watermark.unwrap();
+        assert_eq!((updated.sequence, updated.terminal, updated.approvals), (7, 1, 2));
+        drop(scope);
+        drain();
+    }
+
+    #[test]
+    fn journal_caps_boundaries_and_retires_on_scope_drop() {
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let state = LoomState::new(&scratch.slot_root);
+        let run = storage::id();
+        let root = state.dir.join(format!("loom-run-{run}"));
+        let cursor = LiveCursor::default();
+        let scope = state.journal(&storage::id(), &run, &cursor).unwrap();
+        let feed = cursor.journal_feed.get().unwrap();
+        let drain = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(feed.tx.try_send(JournalEvent::Barrier(tx)).is_ok());
+            rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        };
+        for seq in 1..=1000 { feed.transcript(seq); }
+        drain();
+        // Initial snapshot, then at most 128 real revisions.
+        assert_eq!(std::fs::metadata(root.join("events")).unwrap().len(), 129 * 68);
+        drop(scope);
+        feed.tool();
+        drain();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn failed_journal_append_stops_publishing_a_stale_watermark() {
+        use crash_guard::journal::{Snapshot, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let state = LoomState::new(&scratch.slot_root);
+        let run = storage::id();
+        let root = state.dir.join(format!("loom-run-{run}"));
+        let cursor = LiveCursor::default();
+        let scope = state.journal(&storage::id(), &run, &cursor).unwrap();
+        let feed = cursor.journal_feed.get().unwrap();
+        let drain = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(feed.tx.try_send(JournalEvent::Barrier(tx)).is_ok());
+            rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        };
+        let watermark = || *cursor.journal_reader.lock().unwrap();
+        feed.transcript(1);
+        drain();
+        assert_eq!(watermark(), Some(Snapshot { sequence: 1, transcript: 1, ..Default::default() }));
+        // A tool count that does not advance makes `append` fail.
+        feed.tx.try_send(JournalEvent::Boundary(feed.run, Transition::Tool(0))).unwrap();
+        drain();
+        assert_eq!(watermark(), None, "a failed append kept the stale watermark");
+        assert!(!root.exists(), "the failed run's journal was left for recovery");
+        // Later boundaries of the retired run publish nothing.
+        feed.transcript(2);
+        drain();
+        assert_eq!(watermark(), None);
+        drop(scope);
+        drain();
+    }
+
+    #[test]
+    fn journal_observation_budget_is_refunded_when_the_channel_is_full() {
+        use crash_guard::journal::Transition;
+        // A single-slot channel filled once is always full, so every observation
+        // is shed. A shed observation must not keep its reserved slot.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<JournalEvent>(1);
+        tx.try_send(JournalEvent::Boundary(uuid::Uuid::new_v4(), Transition::Transcript(0))).unwrap();
+        let feed = JournalFeed {
+            run: uuid::Uuid::new_v4(),
+            tx,
+            remaining: 3.into(),
+            tools: 0.into(),
+            approvals: Mutex::new(0),
+            terminal: Mutex::new(0),
+        };
+        for _ in 0..100 {
+            feed.boundary(|| Transition::Transcript(1));
+        }
+        assert_eq!(feed.remaining.load(Ordering::Relaxed), 3);
+        // Shed tool snapshots keep counting; past u16::MAX they saturate, never panic.
+        feed.tools.store(u16::MAX as u32, Ordering::Relaxed);
+        feed.tool();
+        feed.tool();
+        assert_eq!(feed.remaining.load(Ordering::Relaxed), 3);
+
+        // A healthy feed sends Tool(u16::MAX) once and nothing after it, so the
+        // journal never sees a non-increasing tool value and is never retired.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<JournalEvent>(8);
+        let feed = JournalFeed {
+            run: uuid::Uuid::new_v4(),
+            tx,
+            remaining: 8.into(),
+            tools: (u16::MAX as u32 - 2).into(),
+            approvals: Mutex::new(0),
+            terminal: Mutex::new(0),
+        };
+        for _ in 0..5 {
+            feed.tool();
+        }
+        feed.transcript(7);
+        let mut sent = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                JournalEvent::Boundary(run, transition) if run == feed.run => sent.push(transition),
+                _ => panic!("unexpected journal event"),
+            }
+        }
+        assert_eq!(sent, [Transition::Tool(u16::MAX - 1), Transition::Tool(u16::MAX), Transition::Transcript(7)]);
+        assert_eq!(feed.remaining.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn changes_capture_survives_transient_turn_changes_insert_failure() {
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let root = scratch.slot_root.join("repo");
+        let cache = scratch.slot_root.join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "before\n").unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        let mut tracker = turn_changes::Tracker::start(root.clone(), cache);
+        let mut edit = event(&sid, "tool", "");
+        edit.tool = Some(providers::ToolActivity {
+            id: "edit-1".into(),
+            name: "Edit".into(),
+            status: "running".into(),
+            input: "notes.txt".into(),
+            output: String::new(),
+            write_paths: Some(vec!["notes.txt".into()]),
+        });
+        tracker.observe(&edit);
+        std::fs::write(root.join("notes.txt"), "after\n").unwrap();
+        edit.tool.as_mut().unwrap().status = "completed".into();
+        tracker.observe(&edit);
+        let (capture, write_times) = tracker.dated_boundary().unwrap();
+        let change_id = capture.summary.id.clone();
+        let expected_last_write = write_times.last_write_at;
+        let expected_path_time = *write_times.own_path_times.as_ref().unwrap().get("notes.txt").unwrap();
+
+        let tail = Mutex::new(LiveAssistant::default());
+        LiveCursor::default().append(&mut tail.lock().unwrap(), "final reply");
+        // The assistant reply commits; only the `turn_changes` insert aborts once.
+        store.db.execute_batch("CREATE TRIGGER reject_changes BEFORE INSERT ON turn_changes
+            BEGIN SELECT RAISE(ABORT,'injected turn_changes failure'); END;").unwrap();
+        assert_eq!(save_ordered_changes(&store, &tail, &sid, capture, write_times).unwrap(), None);
+        // The reply persisted; the capture is parked behind it, not dropped.
+        let rows = store.messages(&sid, None).unwrap();
+        assert_eq!(rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(), ["assistant"]);
+        let (deferred_id, deferred_last_write, deferred_path_time) = {
+            let buffer = tail.lock().unwrap();
+            let DeferredRecord::Changes(changes) = &buffer.deferred[0] else {
+                panic!("the capture must be deferred, not dropped");
+            };
+            (
+                changes.capture.summary.id.clone(),
+                changes.times.last_write_at,
+                *changes.times.own_path_times.as_ref().unwrap().get("notes.txt").unwrap(),
+            )
+        };
+        assert_eq!(deferred_id, change_id);
+        assert_eq!(deferred_last_write, expected_last_write);
+        assert_eq!(deferred_path_time, expected_path_time);
+
+        store.db.execute_batch("DROP TRIGGER reject_changes").unwrap();
+        // The next flush persists the exact original capture and write times.
+        flush_assistant(&store, &sid, &tail).unwrap();
+        let drained = drained_changes(&store, &tail, &sid);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1.id, change_id);
+        let rows = store.messages(&sid, None).unwrap();
+        assert_eq!(rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(), ["assistant", "changes"]);
+        assert_eq!(rows[0].content, "final reply");
+        let raw_summary: String = store.db.query_row(
+            "SELECT summary FROM turn_changes WHERE id=?1 AND session_id=?2",
+            [&change_id, &sid], |r| r.get(0),
+        ).unwrap();
+        let saved_summary: serde_json::Value = serde_json::from_str(&raw_summary).unwrap();
+        assert_eq!(saved_summary["lastWriteAt"].as_i64(), Some(expected_last_write));
+        assert_eq!(saved_summary["ownPathTimes"]["notes.txt"].as_i64(), Some(expected_path_time));
+    }
+
+    #[test]
+    fn first_thread_read_recovers_watermark_before_background_startup() {
+        use crash_guard::journal::{create_run_dir, RunId, RunJournal, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        // A file-backed store: its parent directory is the journal directory, so
+        // the read path's recovery gate derives the same directory the run lives in.
+        let store = Store::open(&dir.join("tasks.sqlite3")).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        store.db.execute("UPDATE sessions SET restart_interrupted=1 WHERE id=?1", [&sid]).unwrap();
+        let state = Arc::new(AppState {
+            store: Arc::new(Mutex::new(store)),
+            agents: Arc::new(Mutex::new(HashMap::new())),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: AtomicU8::new(0),
+        });
+
+        let run = uuid::Uuid::new_v4();
+        let root = dir.join(format!("loom-run-{run}"));
+        let starting = create_run_dir(&root).unwrap();
+        let path = root.join("events");
+        let id = RunId { session: *uuid::Uuid::parse_str(&sid).unwrap().as_bytes(), generation: run.as_u128() as u64 };
+        let mut writer = RunJournal::open(&path, id).unwrap();
+        drop(starting);
+        writer.append(Transition::Transcript(7)).unwrap();
+        drop(writer);
+
+        // No background startup ran: the first read recovers and exposes the watermark.
+        let opened = serde_json::to_value(
+            boot_commands::open_thread_in(&state, &sid, boot_commands::open_page_bounds(None, None)).unwrap(),
+        ).unwrap();
+        assert_eq!(opened["journalWatermark"]["sequence"], 1);
+        assert_eq!(opened["journalWatermark"]["transcript"], 7);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn failed_remember_journals_preserves_the_recovered_directory() {
+        use crash_guard::journal::{create_run_dir, RunId, RunJournal, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        let store = Store::open(&dir.join("tasks.sqlite3")).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        store.db.execute("UPDATE sessions SET restart_interrupted=1 WHERE id=?1", [&sid]).unwrap();
+        // A TEMP table with the wrong shape makes `CREATE TEMP TABLE IF NOT EXISTS`
+        // a no-op and the remember INSERT fail, so the gate must keep the directory.
+        store.db.execute_batch("CREATE TEMP TABLE recovered_journals(wrong INTEGER)").unwrap();
+
+        let run = uuid::Uuid::new_v4();
+        let root = dir.join(format!("loom-run-{run}"));
+        let starting = create_run_dir(&root).unwrap();
+        let path = root.join("events");
+        let id = RunId { session: *uuid::Uuid::parse_str(&sid).unwrap().as_bytes(), generation: run.as_u128() as u64 };
+        let mut writer = RunJournal::open(&path, id).unwrap();
+        drop(starting);
+        writer.append(Transition::Transcript(5)).unwrap();
+        drop(writer);
+
+        ensure_journals_recovered(&store);
+        assert!(root.exists(), "a failed remember must keep the journal directory intact");
+    }
+
+    #[test]
+    fn successful_remember_journals_removes_the_recovered_directory() {
+        use crash_guard::journal::{create_run_dir, RunId, RunJournal, Snapshot, Transition};
+        let scratch = LoomState::new(&std::env::temp_dir());
+        let dir = &scratch.slot_root;
+        let store = Store::open(&dir.join("tasks.sqlite3")).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        store.db.execute("UPDATE sessions SET restart_interrupted=1 WHERE id=?1", [&sid]).unwrap();
+
+        let run = uuid::Uuid::new_v4();
+        let root = dir.join(format!("loom-run-{run}"));
+        let starting = create_run_dir(&root).unwrap();
+        let path = root.join("events");
+        let id = RunId { session: *uuid::Uuid::parse_str(&sid).unwrap().as_bytes(), generation: run.as_u128() as u64 };
+        let mut writer = RunJournal::open(&path, id).unwrap();
+        drop(starting);
+        writer.append(Transition::Transcript(9)).unwrap();
+        drop(writer);
+
+        ensure_journals_recovered(&store);
+        assert!(!root.exists(), "a successful remember must clean up the journal directory");
+        let expected = Snapshot { sequence: 1, transcript: 9, ..Default::default() };
+        assert_eq!(AppState::recovered_journal(&store, &sid), Some(expected));
+    }
+
+    #[test]
+    fn live_pages_bound_unicode_snapshots_and_release_after_persistence() {
+        use loom::state_machine::LIVETAIL_MAX_BYTES;
+        static BUDGET: memory_release::governor::MemoryGovernor =
+            memory_release::governor::MemoryGovernor::standard();
+        let (tx, _) = unbounded_channel();
+        let mut agent = RunningAgent::new(tx, Arc::new(AtomicBool::new(false)));
+        agent.assistant = Arc::new(Mutex::new(LiveAssistant::new(&BUDGET)));
+        let append = |delta: &str| agent.live_cursor.append(&mut agent.assistant.lock().unwrap(), delta);
+        let first = append("🐼");
+        let delta = "x".repeat(LIVETAIL_MAX_BYTES - 1);
+        assert_eq!(append(&delta).offset, 2);
+        let snapshot = live_snapshot(Some(&agent));
+        assert_eq!(snapshot.live_msg_seq, Some(first.msg_seq));
+        assert_eq!(snapshot.live_offset, Some(2));
+        assert_eq!(snapshot.live_text.as_deref(), Some(delta.as_str()));
+        assert!(BUDGET.snapshot().used >= LIVETAIL_MAX_BYTES);
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        store.db.execute_batch("CREATE TRIGGER reject_response BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(flush_assistant(&store, &session.id, &agent.assistant).is_err());
+        assert!(BUDGET.snapshot().used > 0);
+        store.db.execute_batch("DROP TRIGGER reject_response;").unwrap();
+        flush_assistant(&store, &session.id, &agent.assistant).unwrap();
+        assert_eq!(BUDGET.snapshot().used, 0);
+        let saved: String = store.db.query_row("SELECT content FROM messages WHERE session_id=?1", [&session.id], |r| r.get(0)).unwrap();
+        assert_eq!(saved, delta);
+        let next = append("fresh");
+        assert_ne!(next.msg_seq, first.msg_seq);
+        assert_eq!(next.offset, 0);
+        drop(agent);
+        assert_eq!(BUDGET.snapshot().used, 0);
+    }
+
+    #[test]
+    fn reducer_rejects_stale_and_noncontiguous_text() {
+        let mut tail = LiveAssistant::default();
+        tail.append("🐼", LiveDelta { offset: 0, msg_seq: 1 });
+        tail.append("wrong offset", LiveDelta { offset: 1, msg_seq: 1 });
+        tail.append("stale", LiveDelta { offset: 2, msg_seq: 0 });
+        tail.append("!", LiveDelta { offset: 2, msg_seq: 1 });
+        assert_eq!(tail.clone(), "🐼!");
+    }
+
+    #[test]
+    fn page_charge_grows_only_at_a_real_scalar_split() {
+        use memory_release::governor::MemoryGovernor;
+        use loom::stream_pages::PAGE_BYTES;
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let mut tail = LiveAssistant::new(&BUDGET);
+        tail.push_str(&"a".repeat(PAGE_BYTES - 2));
+        assert_eq!(BUDGET.snapshot().used, PAGE_BYTES);
+        tail.push_str("é");
+        assert_eq!(BUDGET.snapshot().peak, PAGE_BYTES);
+        tail.push_str("🐼");
+        assert_eq!(BUDGET.snapshot().used, 2 * PAGE_BYTES);
+        tail.reset();
+        tail.push_str(&"a".repeat(PAGE_BYTES - 2));
+        tail.push_str("🐼");
+        assert_eq!(BUDGET.snapshot().used, 2 * PAGE_BYTES);
+    }
+
+    #[test]
+    fn denied_page_growth_persists_the_full_twenty_kib_reply() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        use loom::state_machine::LiveTextState;
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let tail = Mutex::new(LiveAssistant::new(&BUDGET));
+        let cursor = LiveCursor::default();
+        let first = "a".repeat(12 * 1024);
+        let second = "🐼".repeat(2048);
+        // 14 KiB free: 16 KiB page is denied, so the dense pending ring holds the 12 KiB reply.
+        let hold = BUDGET.try_acquire(MemoryClass::StreamTails, 64 * 1024 * 1024 - 14 * 1024).unwrap();
+        let first_event = cursor.append(&mut tail.lock().unwrap(), &first);
+        assert_eq!(BUDGET.snapshot().denied, 1);
+        // Leave 20 KiB total for the tail (8 KiB more): 32 KiB geometric growth is denied,
+        // exact 20 KiB pending growth is admitted.
+        drop(hold);
+        let _hold = BUDGET.try_acquire(MemoryClass::StreamTails, 64 * 1024 * 1024 - 20 * 1024).unwrap();
+        cursor.append(&mut tail.lock().unwrap(), &second);
+        assert_eq!(BUDGET.snapshot().denied, 2);
+        assert_eq!(tail.lock().unwrap().clone().len(), 4096);
+        store.db.execute_batch("CREATE TRIGGER reject_response BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(flush_assistant(&store, &session.id, &tail).is_err());
+        assert_eq!(tail.lock().unwrap().state, LiveTextState::Open);
+        store.db.execute_batch("DROP TRIGGER reject_response;").unwrap();
+        flush_assistant(&store, &session.id, &tail).unwrap();
+        assert_eq!(tail.lock().unwrap().state, LiveTextState::Sealed);
+        tail.lock().unwrap().append("late", first_event);
+        assert!(tail.lock().unwrap().is_empty());
+        let saved: String = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='assistant'", [&session.id], |r| r.get(0)).unwrap();
+        assert_eq!(saved.len(), 20 * 1024);
+        assert_eq!(saved, first + &second);
+        drop(_hold);
+        assert_eq!(BUDGET.snapshot().used, 0);
+    }
+
+    #[test]
+    fn denied_page_growth_keeps_failed_message_boundaries_byte_exact() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let sid = &session.id;
+        store.begin_task_turn(sid, "test").unwrap();
+        let tail = Mutex::new(LiveAssistant::new(&BUDGET));
+        let cursor = LiveCursor::default();
+        // 600 KiB free: `a` (300 KiB) fits in 304 KiB of pages, detaches to 300 KiB deferred,
+        // leaving 300 KiB free so `b` (300 KiB) is denied 304 KiB pages and uses the dense ring.
+        let full = BUDGET.try_acquire(MemoryClass::StreamTails, 64 * 1024 * 1024 - 600 * 1024).unwrap();
+        let a = "A".repeat(300 * 1024);
+        let b = "B".repeat(300 * 1024);
+        let first = cursor.append(&mut tail.lock().unwrap(), &a);
+        store.db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+            WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(save_agent_activity(&store, &tail, &mut event(sid, "message_start", ""), None).is_err());
+        {
+            let buffer = tail.lock().unwrap();
+            assert!(buffer.is_empty());
+            assert!(matches!(buffer.deferred[0], DeferredRecord::Assistant(seq, _) if seq == first.msg_seq));
+        }
+        store.db.execute_batch("DROP TRIGGER reject_reply;").unwrap();
+        let second = cursor.append(&mut tail.lock().unwrap(), &b);
+        assert_ne!(first.msg_seq, second.msg_seq);
+        assert_eq!(second.offset, 0);
+        save_agent_activity(&store, &tail, &mut event(sid, "turn_complete", ""), None).unwrap();
+        drop(full);
+        assert_eq!(BUDGET.snapshot().denied, 1);
+        assert_eq!(BUDGET.snapshot().used, 0);
+        assert!(tail.lock().unwrap().deferred.is_empty());
+        let rows = store.db.prepare("SELECT content FROM messages WHERE session_id=?1 AND role='assistant' ORDER BY id")
+            .unwrap().query_map([sid], |r| r.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], a);
+        assert_eq!(rows[1], b);
+    }
+
+    #[test]
+    fn failed_commentary_retries_before_tool_and_does_not_count_as_a_reply() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let sid = &session.id;
+        let tail = Mutex::new(LiveAssistant::default());
+        let cursor = LiveCursor::default();
+        store.db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+            WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        let mut tool = event(sid, "tool", "");
+        tool.tool = Some(read());
+        cursor.append(&mut tail.lock().unwrap(), "checking");
+        assert!(save_agent_activity(&store, &tail, &mut tool, None).is_err());
+        assert!(store.messages(sid, None).unwrap().is_empty());
+        store.db.execute_batch("DROP TRIGGER reject_reply;").unwrap();
+        flush_assistant(&store, sid, &tail).unwrap();
+        let rows = store.messages(sid, None).unwrap();
+        assert_eq!(rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(), ["assistant", "tool"]);
+        let replied: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND role='assistant'
+             AND trim(content)<>'' AND id>(SELECT COALESCE(MAX(id),0) FROM messages
+             WHERE session_id=?1 AND role IN ('user','coordination','tool')))",
+            [sid], |r| r.get(0)).unwrap();
+        assert!(!replied);
+    }
+
+    #[test]
+    fn lookup_failure_detaches_text_and_deferred_progress_preserves_the_next_reply() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let sid = &session.id;
+        let tail = Mutex::new(LiveAssistant::default());
+        let cursor = LiveCursor::default();
+        let mut tool = event(sid, "tool", "");
+        tool.tool = Some(read());
+        let first = cursor.append(&mut tail.lock().unwrap(), "before");
+        store.db.execute_batch("ALTER TABLE messages RENAME TO unavailable").unwrap();
+        assert!(save_agent_activity(&store, &tail, &mut tool, None).is_err());
+        assert!(tail.lock().unwrap().is_empty());
+        let second = cursor.append(&mut tail.lock().unwrap(), "after");
+        assert_ne!(first.msg_seq, second.msg_seq);
+        tool.tool.as_mut().unwrap().output = "updated".into();
+        assert!(save_agent_activity(&store, &tail, &mut tool, None).is_err());
+        let next = cursor.append(&mut tail.lock().unwrap(), " continued");
+        assert_eq!((next.msg_seq, next.offset), (second.msg_seq, 5));
+        let mut error = event(sid, "error", "retry");
+        assert!(save_agent_activity(&store, &tail, &mut error, None).is_err());
+        assert!(error.data.is_none());
+        assert!(save_agent_activity(&store, &tail, &mut event(sid, "note", "note"), None).is_err());
+        store.db.execute_batch("ALTER TABLE unavailable RENAME TO messages").unwrap();
+        flush_assistant(&store, sid, &tail).unwrap();
+        let rows = store.messages(sid, None).unwrap();
+        assert_eq!(rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
+            ["assistant", "tool", "assistant", "error", "system"]);
+        assert_eq!(rows[0].content, "before");
+        assert!(rows[1].content.contains("updated"));
+        assert_eq!(rows[2].content, "after continued");
+    }
+
+    fn blocked_tool_fixture() -> (Store, String, Mutex<LiveAssistant>, AgentEvent) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        let tail = Mutex::new(LiveAssistant::default());
+        let mut tool = event(&sid, "tool", "");
+        tool.tool = Some(read());
+        store.db.execute_batch("CREATE TRIGGER reject_tool BEFORE INSERT ON messages
+            WHEN NEW.role='tool' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        save_live_activity(&store, &tail, &mut tool, None).unwrap();
+        assert!(store.messages(&sid, None).unwrap().is_empty());
+        assert_eq!(tail.lock().unwrap().deferred.len(), 1);
+        (store, sid, tail, tool)
+    }
+
+    #[test]
+    fn one_failed_tool_insert_then_eight_updates_and_completion_never_stop_or_split_text() {
+        let (store, sid, tail, mut tool) = blocked_tool_fixture();
+        store.db.execute_batch("DROP TRIGGER reject_tool").unwrap();
+        let cursor = LiveCursor::default();
+        let first = cursor.append(&mut tail.lock().unwrap(), "answer");
+        for i in 1..=8 {
+            tool.tool.as_mut().unwrap().output = format!("step {i}");
+            save_live_activity(&store, &tail, &mut tool, None).unwrap();
+            let buffer = tail.lock().unwrap();
+            assert!(!buffer.retry_queue_full());
+            assert!(buffer.deferred.is_empty());
+        }
+        tool.tool.as_mut().unwrap().status = "completed".into();
+        save_live_activity(&store, &tail, &mut tool, None).unwrap();
+        let next = cursor.append(&mut tail.lock().unwrap(), " continues");
+        assert_eq!((next.msg_seq, next.offset), (first.msg_seq, 6));
+        assert!(tail.lock().unwrap().deferred.is_empty());
+        finish_transcript(&store, &sid, &tail).unwrap();
+        let rows = store.messages(&sid, None).unwrap();
+        assert_eq!(rows.iter().map(|row| row.role.as_str()).collect::<Vec<_>>(), ["tool", "assistant"]);
+        let saved: serde_json::Value = serde_json::from_str(&rows[0].content).unwrap();
+        assert_eq!(saved["status"], "completed");
+        assert_eq!(saved["output"], "step 8");
+        assert_eq!(rows[1].content, "answer continues");
+    }
+
+    #[test]
+    fn busy_tool_replaces_only_its_snapshot_and_charges_current_bytes() {
+        let (store, sid, tail, mut tool) = blocked_tool_fixture();
+        let original = tail.lock().unwrap().deferred[0].bytes();
+        for size in [9, 8, 7, 6, 5, 4, 3, 2, 1234] {
+            tool.tool.as_mut().unwrap().output = "x".repeat(size);
+            save_live_activity(&store, &tail, &mut tool, None).unwrap();
+            let buffer = tail.lock().unwrap();
+            assert_eq!(buffer.deferred.len(), 1);
+            assert_eq!(buffer.deferred[0].bytes(), original + size);
+            assert!(!buffer.retry_queue_full());
+        }
+        store.db.execute_batch("DROP TRIGGER reject_tool").unwrap();
+        flush_assistant(&store, &sid, &tail).unwrap();
+        assert!(store.messages(&sid, None).unwrap()[0].content.contains(&"x".repeat(1234)));
+    }
+
+    #[test]
+    fn terminal_flush_inserts_running_tool_before_settlement() {
+        let (store, sid, tail, _) = blocked_tool_fixture();
+        assert!(flush_assistant(&store, &sid, &tail).is_err());
+        store.db.execute_batch("DROP TRIGGER reject_tool").unwrap();
+        finish_transcript(&store, &sid, &tail).unwrap();
+        assert!(tail.lock().unwrap().deferred.is_empty());
+        let rows = store.messages(&sid, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "tool");
+        let saved: serde_json::Value = serde_json::from_str(&rows[0].content).unwrap();
+        assert_eq!(saved["status"], "failed");
+    }
+
+    #[test]
+    fn changes_wait_for_both_deferred_and_open_assistant_replies() {
+        for native_boundary in [false, true] {
+            let scratch = LoomState::new(&std::env::temp_dir());
+            let root = scratch.slot_root.join("repo");
+            let cache = scratch.slot_root.join("cache");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("notes.txt"), "before\n").unwrap();
+            let store = Store::open(Path::new(":memory:")).unwrap();
+            let project = store.add_project(&root).unwrap();
+            let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+            let mut tracker = turn_changes::Tracker::start(root.clone(), cache);
+            let mut edit = event(&sid, "tool", "");
+            edit.tool = Some(providers::ToolActivity {
+                id: "edit-1".into(),
+                name: "Edit".into(),
+                status: "running".into(),
+                input: "notes.txt".into(),
+                output: String::new(),
+                write_paths: Some(vec!["notes.txt".into()]),
+            });
+            tracker.observe(&edit);
+            std::fs::write(root.join("notes.txt"), "after\n").unwrap();
+            edit.tool.as_mut().unwrap().status = "completed".into();
+            tracker.observe(&edit);
+            let (capture, write_times) = tracker.dated_boundary().unwrap();
+            assert!(tracker.dated_boundary().is_none(), "tracker must not emit a duplicate capture");
+            let change_id = capture.summary.id.clone();
+            let expected_last_write = write_times.last_write_at;
+            let expected_path_time = *write_times.own_path_times.as_ref().unwrap().get("notes.txt").unwrap();
+            assert!(expected_last_write > 0 && expected_path_time > 0);
+
+            let tail = Mutex::new(LiveAssistant::default());
+            LiveCursor::default().append(&mut tail.lock().unwrap(), "final reply");
+            store.db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+                WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+            if native_boundary {
+                assert!(save_agent_activity(&store, &tail, &mut event(&sid, "turn_complete", ""), None).is_err());
+            } else {
+                assert!(flush_assistant(&store, &sid, &tail).is_err());
+            }
+            // Capture is preserved in the FIFO behind the failed reply, not discarded.
+            assert_eq!(save_ordered_changes(&store, &tail, &sid, capture, write_times).unwrap(), None);
+            assert!(store.messages(&sid, None).unwrap().is_empty());
+            store.db.execute_batch("DROP TRIGGER reject_reply").unwrap();
+            // Retry drains both without constructing a second capture.
+            flush_assistant(&store, &sid, &tail).unwrap();
+            let drained = drained_changes(&store, &tail, &sid);
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].1.id, change_id);
+            assert_eq!(drained[0].1.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["notes.txt"]);
+            let rows = store.messages(&sid, None).unwrap();
+            assert_eq!(rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(), ["assistant", "changes"]);
+            assert_eq!(rows[0].content, "final reply");
+            let raw_summary: String = store.db.query_row(
+                "SELECT summary FROM turn_changes WHERE id=?1 AND session_id=?2",
+                [&change_id, &sid], |r| r.get(0),
+            ).unwrap();
+            let saved_summary: serde_json::Value = serde_json::from_str(&raw_summary).unwrap();
+            assert_eq!(saved_summary["lastWriteAt"].as_i64(), Some(expected_last_write));
+            assert_eq!(saved_summary["ownPathTimes"]["notes.txt"].as_i64(), Some(expected_path_time));
+        }
+    }
+
+    #[test]
+    fn oversized_codex_file_change_never_poisons_deferred_fifo_head() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        let tail = Mutex::new(LiveAssistant::default());
+        let cursor = LiveCursor::default();
+
+        let huge_diff = format!("@@ -1,1 +1,1 @@\n+{}\n", "x".repeat(164 * 1024));
+        let make_file_change = |id: &str, status: &str, body: String| {
+            let mut activity = event(&sid, "tool", "");
+            activity.tool = Some(providers::ToolActivity {
+                id: id.into(),
+                name: "Edit".into(),
+                status: status.into(),
+                input: "src/big.rs".into(),
+                output: body,
+                write_paths: Some(vec!["src/big.rs".into()]),
+            });
+            activity
+        };
+
+        // Queue a reply and a small running tool snapshot behind a transient DB error.
+        cursor.append(&mut tail.lock().unwrap(), "before");
+        store.db.execute_batch("CREATE TRIGGER reject_all BEFORE INSERT ON messages
+            BEGIN SELECT RAISE(ABORT,'transient'); END;").unwrap();
+        let mut small = make_file_change("codex-fc-1", "running", "small".into());
+        save_live_activity(&store, &tail, &mut small, None).unwrap();
+        assert_eq!(tail.lock().unwrap().deferred.len(), 2);
+
+        // >160 KiB updates (both for the queued tool and a new tool) exceed the 96 KiB cap:
+        // fail immediately without replacing or parking at the FIFO head.
+        let mut huge_update = make_file_change("codex-fc-1", "completed", huge_diff.clone());
+        assert_eq!(
+            save_live_activity(&store, &tail, &mut huge_update, None).unwrap_err(),
+            Store::TOOL_RECORD_TOO_LARGE
+        );
+        let mut huge_new = make_file_change("codex-fc-2", "completed", huge_diff);
+        assert_eq!(
+            save_live_activity(&store, &tail, &mut huge_new, None).unwrap_err(),
+            Store::TOOL_RECORD_TOO_LARGE
+        );
+        assert_eq!(tail.lock().unwrap().deferred.len(), 2);
+        assert!(!tail.lock().unwrap().retry_queue_full());
+
+        // Clearing the transient error drains the valid records cleanly in order.
+        store.db.execute_batch("DROP TRIGGER reject_all").unwrap();
+        cursor.append(&mut tail.lock().unwrap(), "after");
+        let mut valid_next = make_file_change("codex-fc-3", "completed", "ok".into());
+        save_live_activity(&store, &tail, &mut valid_next, None).unwrap();
+        flush_assistant(&store, &sid, &tail).unwrap();
+        let rows = store.messages(&sid, None).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
+            ["assistant", "tool", "assistant", "tool"]
+        );
+        assert_eq!(rows[0].content, "before");
+        assert!(rows[1].content.contains("codex-fc-1"));
+        assert_eq!(rows[2].content, "after");
+        assert!(rows[3].content.contains("codex-fc-3"));
+
+        // Healthy DB path also rejects the oversized snapshot without poisoning subsequent writes.
+        let mut huge_direct = make_file_change("codex-fc-4", "completed", "y".repeat(165 * 1024));
+        assert_eq!(
+            save_live_activity(&store, &tail, &mut huge_direct, None).unwrap_err(),
+            Store::TOOL_RECORD_TOO_LARGE
+        );
+        assert!(tail.lock().unwrap().deferred.is_empty());
+        cursor.append(&mut tail.lock().unwrap(), "still healthy");
+        flush_assistant(&store, &sid, &tail).unwrap();
+        assert_eq!(store.messages(&sid, None).unwrap().last().unwrap().content, "still healthy");
+    }
+
+    #[test]
+    fn stream_tails_budget_charges_pending_ring_and_deferred_fifo_and_fails_closed() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let sid = store.create_session(&project.id, "codex", "default", "ask").unwrap().id;
+        let tail = Mutex::new(LiveAssistant::new(&BUDGET));
+        let cursor = LiveCursor::default();
+
+        // Part 1: Pending ring charges StreamTails and fails closed when exhausted.
+        let cap = 64 * 1024 * 1024;
+        let hold = BUDGET.try_acquire(MemoryClass::StreamTails, cap - 8 * 1024).unwrap();
+        assert!(cursor.try_append(&mut tail.lock().unwrap(), &"a".repeat(4 * 1024)).is_some());
+        assert_eq!(BUDGET.snapshot().used, cap - 4 * 1024);
+        assert!(cursor.try_append(&mut tail.lock().unwrap(), &"b".repeat(8 * 1024)).is_none());
+        {
+            let mut buffer = tail.lock().unwrap();
+            assert!(buffer.retry_queue_full());
+            assert!(buffer.take_budget_denial());
+            assert!(!buffer.take_budget_denial());
+            assert_eq!(BUDGET.snapshot().used, cap - 4 * 1024);
+            buffer.reset();
+        }
+        assert_eq!(BUDGET.snapshot().used, cap - 8 * 1024);
+        drop(hold);
+
+        // Part 2: Deferred FIFO charges StreamTails and fails closed on exhaustion.
+        let hold = BUDGET.try_acquire(MemoryClass::StreamTails, cap - 20 * 1024).unwrap();
+        store.db.execute_batch("CREATE TRIGGER reject_tool BEFORE INSERT ON messages
+            WHEN NEW.role='tool' BEGIN SELECT RAISE(ABORT,'busy'); END;").unwrap();
+        let make_tool = |id: &str| {
+            let mut t = event(&sid, "tool", "");
+            t.tool = Some(providers::ToolActivity {
+                id: id.into(),
+                name: "Read".into(),
+                status: "completed".into(),
+                input: String::new(),
+                output: "z".repeat(12 * 1024),
+                write_paths: None,
+            });
+            t
+        };
+        let mut first = make_tool("t1");
+        save_live_activity(&store, &tail, &mut first, None).unwrap();
+        let charged = tail.lock().unwrap().deferred[0].bytes();
+        assert!(charged > 12 * 1024);
+        assert_eq!(BUDGET.snapshot().used, cap - 20 * 1024 + charged);
+
+        let mut second = make_tool("t2");
+        let err = save_live_activity(&store, &tail, &mut second, None).unwrap_err();
+        assert!(err.contains("Stream memory budget exhausted"), "{err}");
+        assert!(tail.lock().unwrap().retry_queue_full());
+        assert_eq!(tail.lock().unwrap().deferred.len(), 1);
+        assert!(BUDGET.snapshot().used <= cap);
+
+        store.db.execute_batch("DROP TRIGGER reject_tool").unwrap();
+        flush_assistant(&store, &sid, &tail).unwrap();
+        assert!(tail.lock().unwrap().deferred.is_empty());
+        assert_eq!(BUDGET.snapshot().used, cap - 20 * 1024);
+        drop(hold);
+        assert_eq!(BUDGET.snapshot().used, 0);
+    }
+
+    #[test]
+    fn failed_tool_and_turn_boundaries_retry_only_uncommitted_replies_in_order() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let sid = &session.id;
+        let tail = Mutex::new(LiveAssistant::default());
+        let cursor = LiveCursor::default();
+        store.db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+            WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        let mut tool = event(sid, "tool", "");
+        tool.tool = Some(read());
+        cursor.append(&mut tail.lock().unwrap(), "first");
+        assert!(save_agent_activity(&store, &tail, &mut tool, None).is_err());
+        cursor.append(&mut tail.lock().unwrap(), "second");
+        assert!(save_agent_activity(&store, &tail, &mut event(sid, "turn_complete", ""), None).is_err());
+        store.db.execute_batch("DROP TRIGGER reject_reply;
+            CREATE TRIGGER reject_second BEFORE INSERT ON messages
+            WHEN NEW.content='second' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        cursor.append(&mut tail.lock().unwrap(), "third");
+        assert!(save_agent_activity(&store, &tail, &mut event(sid, "turn_complete", ""), None).is_err());
+        assert_eq!(tail.lock().unwrap().deferred.len(), 2);
+        store.db.execute_batch("DROP TRIGGER reject_second;").unwrap();
+        flush_assistant(&store, sid, &tail).unwrap();
+        let rows: Vec<_> = store.messages(sid, None).unwrap().into_iter()
+            .filter(|row| row.role == "assistant").map(|row| row.content).collect();
+        assert_eq!(rows, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn sustained_insert_failures_bound_the_retry_queue_without_evicting_replies() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let project = store.add_project(&std::env::temp_dir()).unwrap();
+        let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let tail = Mutex::new(LiveAssistant::default());
+        let cursor = LiveCursor::default();
+        store.db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+            WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        let mut boundary = event(&session.id, "message_start", "");
+        let mut coalescer = DesktopCoalescer::default();
+        let mut emitted = Vec::new();
+        let mut capture = |item: CoalescedEvent| {
+            emit_coalesced_to_viewers(&item, None, |payload| emitted.push(payload.event.text.clone()));
+        };
+        let now = std::time::Instant::now();
+        let mut sink = |text: &str| {
+            cursor.deliver_text(&tail, event(&session.id, "text", text), |e, live| {
+                for item in coalescer.push(e, Some(live), now, |_| providers::COALESCE_WINDOW, |_| true) {
+                    capture(item);
+                }
+            });
+        };
+        for i in 0..MAX_FAILED_REPLIES {
+            sink(&i.to_string());
+            let error = save_agent_activity(&store, &tail, &mut boundary, None).unwrap_err();
+            assert_eq!(error.contains("retry queue full"), i + 1 == MAX_FAILED_REPLIES);
+        }
+        let counters = || (cursor.live_msg_seq.load(Ordering::Relaxed),
+            cursor.assistant_utf16_len.load(Ordering::Relaxed));
+        let before = counters();
+        sink("in flight during stop");
+        assert_eq!(counters(), before);
+        assert!(tail.lock().unwrap().is_empty());
+        if let Some(item) = coalescer.flush(|_| true) { capture(item); }
+        assert_eq!(emitted, (0..MAX_FAILED_REPLIES).map(|i| i.to_string()).collect::<Vec<_>>());
+        store.db.execute_batch("DROP TRIGGER reject_reply;").unwrap();
+        flush_assistant(&store, &session.id, &tail).unwrap();
+        let rows = store.messages(&session.id, None).unwrap();
+        assert_eq!(rows.len(), MAX_FAILED_REPLIES);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.content, i.to_string());
+        }
+    }
+
+    #[test]
+    fn denied_page_growth_keeps_only_a_whole_scalar_suffix_and_the_absolute_cursor() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let mut tail = LiveAssistant::new(&BUDGET);
+        // 12 KiB free denies the initial 16 KiB page, so the dense pending ring holds the tail.
+        let hold = BUDGET.try_acquire(MemoryClass::StreamTails, 64 * 1024 * 1024 - 12 * 1024).unwrap();
+        tail.push_str("a🐼");
+        assert_eq!(BUDGET.snapshot().denied, 1);
+        drop(hold);
+        let _hold = BUDGET.try_acquire(MemoryClass::StreamTails, 64 * 1024 * 1024 - 32 * 1024).unwrap();
+        tail.push_str(&"🐼".repeat(5000));
+        tail.push_str("!");
+        assert_eq!(tail.clone(), format!("{}!", "🐼".repeat(1023)));
+        assert_eq!(tail.utf16_end(), 10004);
+        assert_eq!(tail.utf16_offset(), 10004 - 2047);
+        tail.push_str(&format!("界{}", "x".repeat(4095)));
+        assert_eq!(tail.clone(), "x".repeat(4095));
+        assert_eq!(BUDGET.snapshot().denied, 1);
+        tail.reset();
+        assert_eq!(tail.utf16_end(), 0);
+        drop(_hold);
+        assert_eq!(BUDGET.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn highlights_return_raw_lgp1_and_reject_unbounded_or_unknown_inputs() {
+        use tauri::ipc::{InvokeResponseBody, IpcResponse};
+        let source = "fn main() { /* 🐼 */ }";
+        let response = loom_compile_highlights("Rs".into(), source.into()).await.unwrap();
+        let InvokeResponseBody::Raw(bytes) = response.body().unwrap() else { panic!("expected raw LGP1") };
+        assert_eq!(bytes, loom::native_render::compile(loom::native_render::Language::Rust, source).unwrap());
+        assert!(loom_compile_highlights("unknown".into(), String::new()).await.is_err());
+        assert!(loom_compile_highlights("rust".into(), "x".repeat(loom::native_render::MAX_INPUT_BYTES + 1)).await.is_err());
+        let stats = loom_memory_governor_stats();
+        assert!(stats.used <= stats.cap);
+        assert!(stats.classes.iter().any(|(name, _, cap)| name == "StreamTails" && *cap > 0));
+    }
 
     fn read() -> providers::ToolActivity {
         providers::ToolActivity {
@@ -2197,22 +3618,34 @@ mod live_loom {
         assert!(indexed());
         assert_eq!(cold.search(sentinel, 1).unwrap().len(), 1);
         assert!(slabs() > 0);
+        let shared = Mutex::new(store);
+        let mut cleanup = bots::ColdCleanup::default();
+        let store = shared.lock().unwrap();
         match action {
-            BotCleanup::Reset => { bots::reset(&store, &bot.id).unwrap(); }
-            BotCleanup::Delete => bots::delete(&store, &bot.id).unwrap(),
+            BotCleanup::Reset => { cleanup.reset(&store, &bot.id).unwrap(); }
+            BotCleanup::Delete => cleanup.delete(&store, &bot.id).unwrap(),
             BotCleanup::FailedLog => {
                 store.db.execute_batch("CREATE TEMP TRIGGER reject_activity BEFORE INSERT ON bot_activity
                     BEGIN SELECT RAISE(ABORT, 'activity rejected'); END;").unwrap();
-                assert!(bots::reset(&store, &bot.id).unwrap_err().contains("activity rejected"));
+                assert!(cleanup.reset(&store, &bot.id).unwrap_err().contains("activity rejected"));
             }
             BotCleanup::LockedDelete => {
                 db.execute_batch("BEGIN IMMEDIATE").unwrap();
-                bots::delete(&store, &bot.id).unwrap();
-                assert!(reader.session(&nested).is_err());
-                assert!(indexed() && slabs() > 0);
-                db.execute_batch("ROLLBACK").unwrap();
-                cold = loom_open_cold(&reader, dir).unwrap();
+                cleanup.delete(&store, &bot.id).unwrap();
             }
+        }
+        drop(store);
+        assert!(indexed() && slabs() > 0);
+        let job = cleanup.schedule().unwrap();
+        // The cleanup runs independently even while foreground work has
+        // reacquired the primary connection.
+        let _foreground = shared.try_lock().unwrap();
+        tauri::async_runtime::block_on(job).unwrap();
+        if matches!(action, BotCleanup::LockedDelete) {
+            assert!(reader.session(&nested).is_err());
+            assert!(indexed() && slabs() > 0);
+            db.execute_batch("ROLLBACK").unwrap();
+            cold = loom_open_cold(&reader, dir).unwrap();
         }
         for id in [&lead, &child, &nested] {
             assert!(reader.session(id).is_err());
@@ -2231,7 +3664,7 @@ mod live_loom {
     }
 
     #[test]
-    fn bot_reset_purges_before_activity_log_failure() {
+    fn bot_reset_purges_despite_activity_log_failure() {
         check_bot_cleanup(BotCleanup::FailedLog);
     }
 
@@ -2272,28 +3705,271 @@ mod live_loom {
         assert!(cold.search("purgeword", 10).unwrap().is_empty());
         assert_eq!(cold.search("retainword", 10).unwrap(), std::slice::from_ref(&kept));
         store.db.execute("DELETE FROM sessions WHERE id=?1", [&kept]).unwrap();
+        // Sealing does not run O(N) orphan reconciliation; maintenance opens do.
         seal("replacement");
+        assert_eq!(counts(), (2, 2, 2));
+        let cold = loom_open_cold(&reader, dir).unwrap();
         assert_eq!(counts(), (1, 1, 1));
         assert!(cold.search("retainword", 10).unwrap().is_empty());
     }
 
     #[test]
+    fn cold_search_is_read_only_and_never_blocks_on_a_write_transaction() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        assert_eq!(loom_search_cold_in(&reader, dir, "hello", 20).unwrap(), Vec::<String>::new());
+        assert!(!dir.join("kingcode-cold.sqlite3").exists());
+
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        store.message(&sid, "user", "quokkaphrase lives here").unwrap();
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+        loom_seal_snapshot(&reader, dir, fence).unwrap();
+
+        let writer = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for _ in 0..20 {
+            assert_eq!(loom_search_cold_in(&reader, dir, "quokkaphrase", 20).unwrap(), vec![sid.clone()]);
+        }
+        // A deleted session is hidden even before maintenance purges it.
+        store.db.execute("DELETE FROM sessions WHERE id=?1", [&sid]).unwrap();
+        assert!(loom_search_cold_in(&reader, dir, "quokkaphrase", 20).unwrap().is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let rows: i64 = writer.query_row("SELECT count(*) FROM cold_sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "search must not purge orphans");
+    }
+
+    #[test]
+    fn cold_search_fails_fast_while_a_writer_holds_exclusive() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        store.message(&sid, "user", "wombatphrase lives here").unwrap();
+        let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+        loom_seal_snapshot(&reader, dir, fence).unwrap();
+
+        let writer = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let started = std::time::Instant::now();
+        assert!(loom_search_cold_in(&reader, dir, "wombatphrase", 20).is_err());
+        // The 50 ms busy timeout, not rusqlite's 5 s default.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(loom_search_cold_in(&reader, dir, "wombatphrase", 20).unwrap(), vec![sid]);
+    }
+
+    #[test]
+    fn completed_and_archived_sealed_tasks_remain_searchable_after_store_reopen() {
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let task = |phrase: &str| {
+            let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+            store.message(&sid, "user", &format!("{phrase} lives here")).unwrap();
+            sid
+        };
+        let archived = task("archivedpangolin");
+        let completed = task("completedpangolin");
+        store.update(&archived, None, Some(true), None, None).unwrap();
+        store.set_task_stage(&completed, "completed").unwrap();
+        for sid in [&archived, &completed] {
+            let fence = state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+            loom_seal_snapshot(&store, dir, fence).unwrap();
+        }
+        drop(store);
+
+        // Reopening settles archived tasks into completed ones.
+        let reopened = Store::open(&path).unwrap();
+        for (sid, phrase) in [(&archived, "archivedpangolin"), (&completed, "completedpangolin")] {
+            let session = reopened.session(sid).unwrap();
+            assert_eq!(session.task_stage, "completed");
+            assert!(!session.archived);
+            assert_eq!(loom_search_cold_in(&reopened, dir, phrase, 8).unwrap(), vec![sid.clone()]);
+        }
+    }
+
+    #[test]
     fn cold_seal_and_load_enforce_aggregate_byte_limit() {
         use loom::cold_strata::{ColdStrata, MAX_SESSION_BYTES};
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
         use std::io::Write;
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
         let state = LoomState::new(&std::env::temp_dir());
         let dir = &state.slot_root;
         let mut cold = ColdStrata::open(dir).unwrap();
         let fence = state.live.lock().unwrap().fence(loom::ir::WorldId("large".into()), loom::ir::FenceKind::Seal);
-        let mut payload = ColdPayload(vec![0; MAX_SESSION_BYTES + 1]);
-        assert!(cold.seal_document(&fence, &payload.0, "").is_err());
-        payload.0.pop();
-        assert!(payload.write_all(b"\n").is_err());
-        assert_eq!(payload.0.len(), MAX_SESSION_BYTES);
+        let oversized = vec![0; MAX_SESSION_BYTES + 1];
+        assert!(cold.seal_document(&fence, &oversized, "").is_err());
+        let mut payload = ColdPayload::new(&BUDGET);
+        let hold = BUDGET.try_acquire(MemoryClass::StrataBuffers, 64 * 1024 * 1024 - 16 * 1024).unwrap();
+        assert!(payload.write_all(&vec![b'a'; 8 * 1024]).is_ok());
+        assert!(payload.write_all(&vec![b'b'; 16 * 1024]).is_err());
+        assert_eq!(payload.bytes.len(), 8 * 1024);
+        drop(payload);
+        drop(hold);
+        assert_eq!(BUDGET.snapshot().used, 0);
         cold.seal_document(&fence, b"small", "").unwrap();
         let db = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
         db.execute("UPDATE cold_sessions SET byte_len=?1", [i64::try_from(MAX_SESSION_BYTES + 1).unwrap()]).unwrap();
         assert_eq!(cold.load("large").unwrap_err().to_string(), "cold session too large");
+    }
+
+    #[test]
+    fn archive_queue_serializes_coalesces_and_bounds_jobs() {
+        use std::sync::atomic::AtomicUsize;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let expected_runs = ARCHIVE_QUEUE + 1;
+        let queue = ArchiveQueue::spawn({
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let seen = seen.clone();
+            move |job| {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                let label = match job {
+                    ArchiveJob::Seal(sid) => sid,
+                    ArchiveJob::Forget(sid) => format!("forget:{sid}"),
+                    ArchiveJob::DrainGc => "gc".into(),
+                };
+                if label == "s0" && seen.lock().unwrap().is_empty() {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                let mut log = seen.lock().unwrap();
+                log.push(label);
+                if log.len() == expected_runs {
+                    let _ = done_tx.send(());
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        assert!(queue.enqueue(ArchiveJob::Seal("s0".into())));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        // While s0 is running, duplicates of a queued ID coalesce and s0 itself can re-queue.
+        assert!(queue.enqueue(ArchiveJob::Seal("s0".into())));
+        for _ in 0..5 {
+            assert!(queue.enqueue(ArchiveJob::Seal("dup".into())));
+        }
+        for i in 2..ARCHIVE_QUEUE {
+            assert!(queue.enqueue(ArchiveJob::Seal(format!("s{i}"))));
+        }
+        // Channel is now full with ARCHIVE_QUEUE distinct jobs: overflow is refused without blocking.
+        assert!(!queue.enqueue(ArchiveJob::Seal("overflow".into())));
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), expected_runs);
+        assert_eq!(log.iter().filter(|id| id.as_str() == "s0").count(), 2);
+        assert_eq!(log.iter().filter(|id| id.as_str() == "dup").count(), 1);
+        assert!(!log.iter().any(|id| id == "overflow"));
+    }
+
+    #[test]
+    fn archive_queue_runs_seal_forget_seal_in_order() {
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let queue = ArchiveQueue::spawn(move |job| {
+            let label = match job {
+                ArchiveJob::Seal(sid) => sid,
+                ArchiveJob::Forget(sid) => format!("forget:{sid}"),
+                ArchiveJob::DrainGc => "gc".into(),
+            };
+            if label == "gate" {
+                let _ = release_rx.recv();
+            }
+            let _ = log_tx.send(label);
+        });
+        assert!(queue.enqueue(ArchiveJob::Seal("gate".into())));
+        // While the gate runs, a completed-reopened-completed task queues all
+        // three jobs: the last seal must not coalesce into the first.
+        assert!(queue.enqueue(ArchiveJob::Seal("x".into())));
+        assert!(queue.enqueue(ArchiveJob::Forget("x".into())));
+        assert!(queue.enqueue(ArchiveJob::Seal("x".into())));
+        assert!(queue.enqueue(ArchiveJob::Seal("x".into())));
+        release_tx.send(()).unwrap();
+        let log: Vec<String> = (0..4)
+            .map(|_| log_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_eq!(log, ["gate", "x", "forget:x", "x"]);
+    }
+
+    #[test]
+    fn large_cold_seal_fits_one_shared_strata_buffers_budget() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        // Tool first: the next small write doubles the payload to 40 MiB of
+        // capacity, which must not crowd out the summary or try_seal's scratch.
+        store.message(&sid, "tool", &"t".repeat(20 * 1024 * 1024)).unwrap();
+        store.message(&sid, "assistant", &"a".repeat(10 * 1024 * 1024)).unwrap();
+        let fence = || state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+        loom_seal_snapshot_in(&reader, dir, fence(), &BUDGET).unwrap();
+        // Reseal takes the replace path, which also probes the unchanged document.
+        loom_seal_snapshot_in(&reader, dir, fence(), &BUDGET).unwrap();
+        let strata = BUDGET.snapshot().classes.into_iter()
+            .find(|(class, ..)| *class == MemoryClass::StrataBuffers).unwrap().1;
+        assert_eq!(strata, 0);
+        assert_eq!(BUDGET.snapshot().used, 0);
+    }
+
+    #[test]
+    fn cold_seal_reseals_and_enforces_strata_buffers_lease_and_drains_gc() {
+        use memory_release::governor::{MemoryClass, MemoryGovernor};
+        static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+        let state = LoomState::new(&std::env::temp_dir());
+        let dir = &state.slot_root;
+        let path = dir.join("tasks.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let reader = Store::open_read_only(&path).unwrap();
+        let project = store.add_project(dir).unwrap();
+        let sid = store.create_session(&project.id, "claude", "default", "ask").unwrap().id;
+        store.message(&sid, "user", "firstneedle").unwrap();
+        let fence = || state.live.lock().unwrap().fence(loom::ir::WorldId(sid.clone()), loom::ir::FenceKind::Seal);
+
+        // First seal creates the sidecar and releases StrataBuffers lease on return.
+        loom_seal_snapshot_in(&reader, dir, fence(), &BUDGET).unwrap();
+        assert_eq!(BUDGET.snapshot().used, 0);
+        // Appending a message and resealing updates via replace_document.
+        store.message(&sid, "assistant", "secondneedle").unwrap();
+        loom_seal_snapshot_in(&reader, dir, fence(), &BUDGET).unwrap();
+        assert_eq!(BUDGET.snapshot().used, 0);
+        let cold = loom::cold_strata::ColdStrata::open(dir).unwrap();
+        assert_eq!(cold.search("secondneedle", 10).unwrap(), std::slice::from_ref(&sid));
+
+        // Exhausted StrataBuffers budget fails closed before allocating payload/summary.
+        let hold = BUDGET.try_acquire(MemoryClass::StrataBuffers, 64 * 1024 * 1024 - 16).unwrap();
+        let err = loom_seal_snapshot_in(&reader, dir, fence(), &BUDGET).unwrap_err();
+        assert!(err.contains("Cold storage memory budget exhausted"), "{err}");
+        drop(hold);
+        assert_eq!(BUDGET.snapshot().used, 0);
+
+        // Startup drain_pending_gc finishes a pending cold_gc marker without waiting for a seal.
+        let db = rusqlite::Connection::open(dir.join("kingcode-cold.sqlite3")).unwrap();
+        db.execute("INSERT OR IGNORE INTO cold_gc VALUES(1)", []).unwrap();
+        assert!(loom::cold_strata::ColdStrata::drain_pending_gc(dir).unwrap());
+        assert!(!loom::cold_strata::ColdStrata::drain_pending_gc(dir).unwrap());
     }
 
     #[test]
@@ -2321,6 +3997,52 @@ mod live_loom {
     }
 }
 
+// One recovery gate per journal directory, keyed by the task database's parent
+// directory. Recovery is idempotent and serialized: whichever of the startup
+// thread or a first thread-read reaches it first completes
+// recover -> remember -> cleanup once, and later readers only see the finished
+// watermark. The recovered cursor lives on the same store connection that reads
+// it, so `remember_journals_in` uses the caller's already-held `&Store`.
+struct JournalRecovery {
+    gate: std::sync::OnceLock<()>,
+}
+
+static JOURNAL_RECOVERIES: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<JournalRecovery>>>> =
+    std::sync::OnceLock::new();
+
+fn recover_orphans_blocking(dir: &Path) -> Vec<crash_guard::journal::Recovered> {
+    // `recover_orphans` is async. Drive it on a fresh thread so a command body
+    // already running on a Tokio worker never nests a runtime.
+    let dir = dir.to_owned();
+    std::thread::spawn(move || tauri::async_runtime::block_on(crash_guard::journal::recover_orphans(&dir)))
+        .join()
+        .unwrap_or_default()
+}
+
+fn ensure_journals_recovered(store: &Store) {
+    let Some(dir) = store.path.parent().map(Path::to_owned) else { return };
+    let recovery = {
+        let recoveries = JOURNAL_RECOVERIES.get_or_init(|| Mutex::new(HashMap::new()));
+        recoveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(dir.clone())
+            .or_insert_with(|| Arc::new(JournalRecovery { gate: std::sync::OnceLock::new() }))
+            .clone()
+    };
+    recovery.gate.get_or_init(|| {
+        let recovered = recover_orphans_blocking(&dir);
+        if recovered.is_empty() { return; }
+        match AppState::remember_journals_in(store, &recovered) {
+            Ok(()) => {
+                eprintln!("Recovered {} abandoned run journals.", recovered.len());
+                crash_guard::journal::cleanup_recovered(&recovered);
+            }
+            Err(error) => eprintln!("Could not retain recovered run watermarks: {error}"),
+        }
+    });
+}
+
 struct AppState {
     store: Arc<Mutex<Store>>,
     agents: Agents,
@@ -2328,6 +4050,47 @@ struct AppState {
     shutdown: AtomicU8,
 }
 impl AppState {
+    // Keep recovered cursors on this AppState's connection only. The TEMP
+    // table vanishes at shutdown and never changes the on-disk schema.
+    #[cfg(test)]
+    fn remember_journals(&self, recovered: &[crash_guard::journal::Recovered]) -> Result<()> {
+        let store = self.store.lock().map_err(|e| e.to_string())?;
+        Self::remember_journals_in(&store, recovered)
+    }
+
+    fn remember_journals_in(store: &Store, recovered: &[crash_guard::journal::Recovered]) -> Result<()> {
+        store.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS recovered_journals(
+            session_id TEXT PRIMARY KEY, generation BLOB, modified BLOB, sequence BLOB, snapshot TEXT)").map_err(|e| e.to_string())?;
+        // UUID generations are opaque. Use the original log mtime across runs,
+        // breaking filesystem timestamp ties deterministically, never by sequence.
+        let mut insert = store.db.prepare("INSERT INTO temp.recovered_journals VALUES(?1,?2,?3,?4,?5)
+            ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation,
+                modified=excluded.modified, sequence=excluded.sequence, snapshot=excluded.snapshot
+            WHERE (excluded.generation=generation AND excluded.sequence>sequence)
+               OR (excluded.generation<>generation AND (excluded.modified,excluded.generation)>(modified,generation))")
+            .map_err(|e| e.to_string())?;
+        for crash_guard::journal::Recovered { id, snapshot, modified, .. } in recovered {
+            let sid = uuid::Uuid::from_bytes(id.session).to_string();
+            let json = serde_json::to_string(snapshot).map_err(|e| e.to_string())?;
+            // Fixed-width big-endian keys preserve unsigned ordering in SQLite.
+            let nanos = modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            insert.execute(rusqlite::params![sid, id.generation.to_be_bytes(), nanos.to_be_bytes(),
+                snapshot.sequence.to_be_bytes(), json]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn recovered_journal(store: &Store, sid: &str) -> Option<crash_guard::journal::Snapshot> {
+        ensure_journals_recovered(store);
+        // Starting the next run clears restart_interrupted, so an old run's
+        // watermark cannot become current again after the new run retires.
+        if !store.db.table_exists(Some("temp"), "recovered_journals").ok()? { return None; }
+        let json: String = store.db.query_row("SELECT j.snapshot FROM temp.recovered_journals j
+            JOIN sessions s ON s.id=j.session_id WHERE j.session_id=?1 AND s.restart_interrupted=1",
+            [sid], |row| row.get(0)).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
     /// `Store::workspace_root`, with only its rows read under the store lock: the folder checks
     /// (`canonicalize`, `is_dir`, `.git`) touch the disk and run after the lock is released.
     fn root(&self, project_id: &str, session_id: Option<&str>) -> Result<PathBuf> {
@@ -3410,6 +5173,12 @@ async fn set_task_stage(
             .map_err(|e| e.to_string())?
             .set_task_stage(&session_id, &stage)?
     };
+    // Completed tasks are the searchable cold set; any other stage reopens one.
+    if stage == "completed" {
+        seal_archived_session(app.clone(), session_id.clone());
+    } else {
+        schedule_archive(&app, ArchiveJob::Forget(session_id.clone()));
+    }
     // Reopened: machine threads that settled meanwhile are reported now.
     remote::orchestrate::retry(&app, &session_id);
     Ok(task)
@@ -3630,10 +5399,33 @@ pub(crate) async fn update_session(
         mode,
     )?;
     if restored {
+        schedule_archive(&app, ArchiveJob::Forget(session_id.clone()));
         remote::orchestrate::retry(&app, &session_id);
+    } else if archived == Some(true) {
+        seal_archived_session(app, session_id);
     }
     Ok(())
 }
+
+// The shared archive write and all admission locks have finished. The seal
+// rechecks eligibility on its own read-only snapshot, off the command path,
+// on the single serialized archive worker.
+fn seal_archived_session(app: tauri::AppHandle, session_id: String) {
+    schedule_archive(&app, ArchiveJob::Seal(session_id));
+}
+
+#[tauri::command(rename = "archive_codex_task")]
+async fn archive_codex_task_command(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    attended: Option<bool>,
+) -> Result<()> {
+    tab_scoped(attended, task_controls::archive_codex_task(state, session_id.clone(), attended)).await?;
+    seal_archived_session(app, session_id);
+    Ok(())
+}
+
 #[tauri::command]
 async fn get_tool_output(
     state: State<'_, AppState>,
@@ -3662,12 +5454,25 @@ pub(crate) struct LiveMessagePage {
     live: LiveSnapshot,
 }
 
+fn current_snapshot(store: &Store, sid: &str, agent: Option<&RunningAgent>) -> LiveSnapshot {
+    let mut live = live_snapshot(agent);
+    if agent.is_none() {
+        live.journal_watermark = AppState::recovered_journal(store, sid);
+    }
+    live
+}
+
 pub(crate) fn live_message_page(store: &Mutex<Store>, agents: &Agents, session_id: &str, before_id: Option<i64>) -> Result<LiveMessagePage> {
     // Older pages contain saved history only. Take the usual agents → store order for a
     // current page so a message boundary can't move the live text between the two reads.
     let agents = before_id.is_none().then(|| lock_agents(agents)).transpose().map_err(|e| e.to_string())?;
     let store = store.lock().map_err(|e| e.to_string())?;
-    let live = live_snapshot(agents.as_deref().and_then(|agents| agents.get(session_id)));
+    let agent = agents.as_deref().and_then(|agents| agents.get(session_id));
+    let live = if before_id.is_none() {
+        current_snapshot(&store, session_id, agent)
+    } else {
+        LiveSnapshot::default()
+    };
     drop(agents);
     Ok(LiveMessagePage { page: store.listed_message_page(session_id, before_id)?, live })
 }
@@ -3749,9 +5554,84 @@ fn blocking_snapshot<T>(work: impl FnOnce() -> T) -> T {
         work()
     }
 }
+// Both native turn_complete and the terminal fallback use this ordering
+// under the same store lock. A failed reply cannot publish a leading marker;
+// the capture waits behind it in the FIFO (Ok(None)) and is never rebuilt.
+fn save_ordered_changes(
+    store: &Store,
+    assistant: &Mutex<LiveAssistant>,
+    sid: &str,
+    capture: turn_changes::Captured,
+    write_times: turn_changes::WriteTimes,
+) -> Result<Option<i64>> {
+    let mut buffer = assistant.lock().map_err(|error| error.to_string())?;
+    // The tracker has already advanced past this capture, so a transient failure
+    // must keep an exact copy to retry instead of dropping it. Detach any open
+    // reply first so the capture queues strictly behind it.
+    let retry_capture = clone_captured(&capture);
+    let retry_times = clone_write_times(&write_times);
+    match buffer.persist_boundary(store, sid) {
+        Ok(()) => match turn_changes::persist_with_write_times(store, sid, capture, write_times) {
+            Ok(id) => Ok(Some(id)),
+            Err(error) => defer_changes(&mut buffer, retry_capture, retry_times, error),
+        },
+        Err(error) => defer_changes(&mut buffer, retry_capture, retry_times, error),
+    }
+}
+
+// The tracker is the only other copy of a capture; clone it before `persist_*`
+// consumes the originals so a failed persist can retry the exact data.
+fn clone_captured(capture: &turn_changes::Captured) -> turn_changes::Captured {
+    turn_changes::Captured {
+        summary: capture.summary.clone(),
+        details: capture.details.clone(),
+    }
+}
+
+fn clone_write_times(times: &turn_changes::WriteTimes) -> turn_changes::WriteTimes {
+    turn_changes::WriteTimes {
+        last_write_at: times.last_write_at,
+        own_path_times: times.own_path_times.clone(),
+        checkout_token: times.checkout_token.clone(),
+        own_path_tokens: times.own_path_tokens.clone(),
+    }
+}
+
+fn defer_changes(
+    buffer: &mut LiveAssistant,
+    capture: turn_changes::Captured,
+    write_times: turn_changes::WriteTimes,
+    error: String,
+) -> Result<Option<i64>> {
+    if buffer.retry_blocked || buffer.budget_denied {
+        return Err(error);
+    }
+    let queued = buffer.deferred.len();
+    let record = DeferredRecord::Changes(Box::new(DeferredChanges::new(capture, write_times)));
+    let error = buffer.defer(record, error);
+    if buffer.deferred.len() > queued { Ok(None) } else { Err(error) }
+}
+
+// Deferred captures saved by a later drain, with their summaries, for the UI.
+fn drained_changes(store: &Store, assistant: &Mutex<LiveAssistant>, sid: &str) -> Vec<(i64, turn_changes::TurnChanges)> {
+    let saved = assistant.lock().map(|mut buffer| std::mem::take(&mut buffer.saved_changes)).unwrap_or_default();
+    saved.into_iter()
+        .filter_map(|(message_id, change_id)| Some((message_id, turn_changes::summary(store, sid, &change_id).ok()?)))
+        .collect()
+}
+
+fn announce_changes(app: &tauri::AppHandle, sid: &str, saved: Vec<(i64, turn_changes::TurnChanges)>) {
+    for (message_id, summary) in saved {
+        let mut e = event(sid, "turn_changes", "");
+        e.data = Some(serde_json::json!({"messageId":message_id,"turnChanges":summary}));
+        let _ = app.emit("agent-event", e);
+    }
+}
+
 fn persist_turn_changes(
     app: &tauri::AppHandle,
     store: &Mutex<Store>,
+    assistant: &Mutex<LiveAssistant>,
     sid: &str,
     capture: turn_changes::Captured,
     write_times: turn_changes::WriteTimes,
@@ -3761,15 +5641,15 @@ fn persist_turn_changes(
         .lock()
         .map_err(|e| e.to_string())
         .and_then(|store| {
-            let message_id = turn_changes::persist_with_write_times(&store, sid, capture, write_times)?;
-            Ok((message_id, turn_changes::summary(&store, sid, &change_id)?))
+            let message_id = save_ordered_changes(&store, assistant, sid, capture, write_times)?;
+            let mut saved = drained_changes(&store, assistant, sid);
+            if let Some(message_id) = message_id {
+                saved.push((message_id, turn_changes::summary(&store, sid, &change_id)?));
+            }
+            Ok(saved)
         })
     {
-        Ok((message_id, summary)) => {
-            let mut e = event(sid, "turn_changes", "");
-            e.data = Some(serde_json::json!({"messageId":message_id,"turnChanges":summary}));
-            let _ = app.emit("agent-event", e);
-        }
+        Ok(saved) => announce_changes(app, sid, saved),
         Err(error) => {
             let _ = app.emit(
                 "agent-event",
@@ -3837,11 +5717,520 @@ fn attach_message_id(activity: &mut AgentEvent, id: i64) {
     }
 }
 
+// Each of the eight slots holds at most one 512 KiB tail (4 MiB total).
+const MAX_FAILED_REPLIES: usize = 8;
+
+// The storage limit turn_changes reports; retrying an oversized capture never helps.
+const CHANGES_TOO_LARGE: &str = "Turn change snapshot exceeded its storage limit.";
+
+// The tracker has already advanced past this capture, so it is the only copy.
+// It waits behind the replies it follows and is never rebuilt.
+struct DeferredChanges {
+    capture: turn_changes::Captured,
+    times: turn_changes::WriteTimes,
+    bytes: usize,
+}
+
+impl DeferredChanges {
+    fn new(capture: turn_changes::Captured, times: turn_changes::WriteTimes) -> Self {
+        // Count serialized bytes without allocating them.
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut count = Count(0);
+        let _ = serde_json::to_writer(&mut count, &capture.summary);
+        let _ = serde_json::to_writer(&mut count, &capture.details);
+        let times_bytes = times.own_path_times.iter().flatten().map(|(path, _)| path.len() + 8).sum::<usize>()
+            + times.own_path_tokens.iter().flatten().map(|(path, token)| path.len() + token.len()).sum::<usize>()
+            + times.checkout_token.as_ref().map_or(0, String::len);
+        let bytes = count.0.saturating_add(times_bytes);
+        Self { capture, times, bytes }
+    }
+
+    // persist_with_write_times consumes its input; a failed retry keeps this copy.
+    fn save(&self, db: &Store, sid: &str) -> Result<i64> {
+        let capture = turn_changes::Captured {
+            summary: self.capture.summary.clone(),
+            details: self.capture.details.clone(),
+        };
+        let times = turn_changes::WriteTimes {
+            last_write_at: self.times.last_write_at,
+            own_path_times: self.times.own_path_times.clone(),
+            checkout_token: self.times.checkout_token.clone(),
+            own_path_tokens: self.times.own_path_tokens.clone(),
+        };
+        turn_changes::persist_with_write_times(db, sid, capture, times)
+    }
+}
+
+enum DeferredRecord {
+    Assistant(u64, String),
+    Tool { tool_id: String, content: String },
+    Message { role: String, content: String },
+    Changes(Box<DeferredChanges>),
+}
+
+impl DeferredRecord {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Assistant(_, text) => text.len(),
+            Self::Tool { tool_id, content } => tool_id.len() + content.len(),
+            Self::Message { role, content } => role.len() + content.len(),
+            Self::Changes(changes) => changes.bytes,
+        }
+    }
+
+    // Validation that no retry can pass. Such a record never enters the queue
+    // and is never allowed to hold its head.
+    fn permanently_invalid(&self) -> bool {
+        matches!(self, Self::Tool { tool_id, content } if !Store::tool_record_fits(tool_id, content))
+    }
+
+    fn permanent_error(&self, error: &str) -> bool {
+        match self {
+            Self::Tool { .. } => error == Store::TOOL_RECORD_TOO_LARGE,
+            Self::Changes(_) => error == CHANGES_TOO_LARGE,
+            _ => false,
+        }
+    }
+
+    fn save(&self, db: &Store, sid: &str) -> Result<Option<i64>> {
+        match self {
+            Self::Assistant(_, text) => db.message(sid, "assistant", text).map(|_| None),
+            Self::Tool { tool_id, content } => db.tool_message(sid, tool_id, content).map(|_| None),
+            Self::Message { role, content } => db.insert_message(sid, role, content).map(Some),
+            Self::Changes(changes) => changes.save(db, sid).map(Some),
+        }
+    }
+}
+
+// The desktop overlay still asks the locked buffer for an owned String.
+// Flatten only for that snapshot, page hydration or a persistence boundary.
+// One StreamTails lease covers the display pages, the dense pending ring
+// and every deferred record. Each grows only after the governor admits it.
+struct LiveAssistant {
+    pages: loom::stream_pages::StreamPageDeque,
+    lease: memory_release::governor::MemoryLease<'static>,
+    state: loom::state_machine::LiveTextState,
+    generation: u64,
+    // On page denial, copy into one dense ring if the governor admits it.
+    // The ring is the only copy of pending SQLite input, capped at 512 KiB.
+    pending: VecDeque<u8>,
+    pending_end: usize,
+    pending_charge: usize,
+    // Completed messages awaiting retry never participate in the live cursor.
+    deferred: VecDeque<DeferredRecord>,
+    deferred_bytes: usize,
+    retry_blocked: bool,
+    // A denied delta leaves the reply incomplete. Refuse the rest of it and
+    // report once so the run stops; a new message starts clean.
+    budget_denied: bool,
+    budget_reported: bool,
+    // Deferred change captures saved by a later drain, for announcement.
+    saved_changes: Vec<(i64, String)>,
+}
+
+impl Default for LiveAssistant {
+    fn default() -> Self {
+        Self::new(&memory_release::governor::GOVERNOR)
+    }
+}
+
+impl LiveAssistant {
+    fn new(governor: &'static memory_release::governor::MemoryGovernor) -> Self {
+        Self {
+            pages: Default::default(),
+            lease: governor.try_acquire(memory_release::governor::MemoryClass::StreamTails, 0)
+                .expect("zero-sized reservation"),
+            state: loom::state_machine::LiveTextState::Open,
+            generation: 0,
+            pending: Default::default(),
+            pending_end: 0,
+            pending_charge: 0,
+            deferred: Default::default(),
+            deferred_bytes: 0,
+            retry_blocked: false,
+            budget_denied: false,
+            budget_reported: false,
+            saved_changes: Vec::new(),
+        }
+    }
+
+    fn live_charge(&self) -> usize {
+        self.pages.snapshot().count() * loom::stream_pages::PAGE_BYTES + self.pending_charge
+    }
+
+    // Charge a deferred record (or its replacement) before it is retained.
+    fn charge_deferred(&mut self, old: usize, new: usize) -> bool {
+        let total = self.deferred_bytes - old + new;
+        if !self.lease.resize(self.live_charge() + total) { return false; }
+        self.deferred_bytes = total;
+        true
+    }
+
+    fn pop_deferred(&mut self) {
+        if let Some(record) = self.deferred.pop_front() {
+            self.deferred_bytes -= record.bytes();
+            drop(record);
+            self.lease.shrink(self.live_charge() + self.deferred_bytes);
+        }
+    }
+
+    /// True once per denied reply: the caller stops the run.
+    fn take_budget_denial(&mut self) -> bool {
+        self.budget_denied && !std::mem::replace(&mut self.budget_reported, true)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pages.is_empty() && self.pending.is_empty()
+    }
+
+    fn retry_queue_full(&self) -> bool {
+        self.retry_blocked || self.budget_denied || self.reply_slots() >= MAX_FAILED_REPLIES
+    }
+
+    // Change captures are bounded by the governor, not by reply slots.
+    fn reply_slots(&self) -> usize {
+        self.deferred.iter().filter(|record| !matches!(record, DeferredRecord::Changes(_))).count()
+    }
+
+    fn utf16_end(&self) -> usize {
+        self.pending_end.max(self.pages.utf16_end())
+    }
+
+    fn utf16_offset(&self) -> usize {
+        if self.pending.is_empty() {
+            self.pages.utf16_offset()
+        } else {
+            self.pending_end - providers::text_utf16_len(&self.clone())
+        }
+    }
+
+    #[cfg(test)]
+    fn push_str(&mut self, delta: &str) {
+        // After a seal, the next text is a new message, as a provider would send it.
+        let sealed = self.state == loom::state_machine::LiveTextState::Sealed;
+        let msg_seq = if sealed { self.generation + 1 } else { self.generation };
+        self.append(delta, LiveDelta { offset: self.utf16_end(), msg_seq });
+    }
+
+    fn append(&mut self, delta: &str, event: LiveDelta) -> bool {
+        use loom::state_machine::{Context, Decision, Effect, LiveTextEvent, LiveTextState};
+        if delta.is_empty() || self.retry_queue_full() { return false; }
+        // A successful seal ends one generation. Only a new message opens another.
+        let (state, generation) = if self.is_empty() && (self.state == LiveTextState::Open || event.msg_seq != self.generation) {
+            (LiveTextState::Open, event.msg_seq)
+        } else {
+            (self.state, self.generation)
+        };
+        let ctx = Context {
+            generation, event_generation: event.msg_seq,
+            cursor: self.utf16_end(), offset: event.offset, ..Default::default()
+        };
+        let Decision::Commit { next, effect: Effect::Append, .. } = state.reduce(LiveTextEvent::Delta, ctx)
+            else { return false };
+        if !self.append_text(delta) {
+            self.budget_denied = true;
+            return false;
+        }
+        self.generation = generation;
+        self.state = next;
+        true
+    }
+
+    fn sealed_state(&self) -> Result<loom::state_machine::LiveTextState> {
+        use loom::state_machine::{Context, Decision, Effect, LiveTextEvent};
+        let ctx = Context {
+            generation: self.generation, event_generation: self.generation,
+            cursor: self.utf16_end(), offset: self.utf16_end(), ..Default::default()
+        };
+        let Decision::Commit { next, effect: Effect::Persist, .. } = self.state.reduce(LiveTextEvent::Seal, ctx)
+            else { return Err("Cannot seal the live reply.".into()) };
+        Ok(next)
+    }
+
+    // Mirror StreamPageDeque's scalar-aligned splits before allocation.
+    // With a 512 KiB tail a clipped first page can never be the final page.
+    fn peak_page_bytes(&self, delta: &str) -> usize {
+        use loom::{state_machine::LIVETAIL_MAX_BYTES, stream_pages::PAGE_BYTES};
+        let mut count = 0;
+        let mut room = 0;
+        for page in self.pages.snapshot() {
+            count += 1;
+            room = PAGE_BYTES - page.text.len();
+        }
+        let current = count;
+        let mut remaining = if delta.len() > LIVETAIL_MAX_BYTES {
+            // Oversized appends discard the old pages before allocating.
+            count = 0;
+            &delta[delta.ceil_char_boundary(delta.len() - LIVETAIL_MAX_BYTES)..]
+        } else {
+            &delta[delta.floor_char_boundary(room.min(delta.len()))..]
+        };
+        while !remaining.is_empty() {
+            count += 1;
+            remaining = &remaining[remaining.floor_char_boundary(PAGE_BYTES.min(remaining.len()))..];
+        }
+        current.max(count) * PAGE_BYTES
+    }
+
+    // Returns false, with nothing changed, when the governor denies growth.
+    fn append_text(&mut self, delta: &str) -> bool {
+        use loom::{state_machine::LIVETAIL_MAX_BYTES, stream_pages::PAGE_BYTES};
+        if self.pending.is_empty() {
+            let pages = self.pages.snapshot().count() * PAGE_BYTES;
+            if self.lease.resize(self.deferred_bytes + self.peak_page_bytes(delta)) {
+                self.pages.append(delta);
+                self.lease.shrink(self.deferred_bytes + self.pages.snapshot().count() * PAGE_BYTES);
+                return true;
+            }
+            // Charge the exact ring while the pages still exist, before copying.
+            // Later growth rounds to a power of two, which never passes the cap.
+            let capacity = self.pages.len().saturating_add(delta.len()).min(LIVETAIL_MAX_BYTES);
+            if !self.lease.resize(self.deferred_bytes + pages + capacity) {
+                return false;
+            }
+            self.pending_end = self.pages.utf16_end();
+            self.pending.reserve_exact(capacity);
+            self.pending_charge = capacity;
+            let mut units = 0;
+            for page in self.pages.snapshot() {
+                debug_assert_eq!(page.byte_offset, self.pages.byte_offset() + self.pending.len());
+                debug_assert_eq!(page.utf16_offset, self.pages.utf16_offset() + units);
+                units += page.utf16_len;
+                self.pending.extend(page.text.as_bytes());
+            }
+            debug_assert_eq!(self.pending.len(), self.pages.len());
+            debug_assert_eq!(units, self.pages.utf16_len());
+            self.pages.clear();
+            self.lease.shrink(self.deferred_bytes + capacity);
+        }
+        // Evict before extending, even for a single oversized delta. The
+        // ring avoids shifting half a MiB per token when the cap is hit.
+        let keep = LIVETAIL_MAX_BYTES.saturating_sub(delta.len());
+        let cut = self.pending_boundary(keep);
+        let start = delta.ceil_char_boundary(delta.len().saturating_sub(LIVETAIL_MAX_BYTES));
+        let suffix = &delta.as_bytes()[start..];
+        let needed = self.pending.len() - cut + suffix.len();
+        let mut grow_to = None;
+        if needed > self.pending.capacity() {
+            let geometric = needed.next_power_of_two().min(LIVETAIL_MAX_BYTES);
+            let mut admitted = None;
+            for target in [geometric, needed] {
+                let charge = target.max(self.pending_charge);
+                if self.lease.resize(self.deferred_bytes + charge) {
+                    self.pending_charge = charge;
+                    admitted = Some(target);
+                    break;
+                }
+            }
+            let Some(target) = admitted else { return false; };
+            grow_to = Some(target);
+        }
+        self.pending_end += providers::text_utf16_len(delta);
+        self.pending.drain(..cut);
+        if let Some(target) = grow_to {
+            self.pending.reserve_exact(target - self.pending.len());
+        }
+        self.pending.extend(suffix);
+        true
+    }
+
+    fn pending_boundary(&self, keep: usize) -> usize {
+        let mut cut = self.pending.len().saturating_sub(keep);
+        while self.pending.get(cut).is_some_and(|byte| byte & 0xc0 == 0x80) {
+            cut += 1;
+        }
+        cut
+    }
+
+    fn clone(&self) -> String {
+        if self.pending.is_empty() {
+            self.pages.flatten(loom::state_machine::LIVETAIL_MAX_BYTES)
+        } else {
+            let start = self.pending_boundary(ASSISTANT_BUFFER_RETAIN_LIMIT);
+            String::from_utf8(self.pending.range(start..).copied().collect()).unwrap()
+        }
+    }
+
+    // Drop the live reply without touching the lease. The caller re-charges.
+    fn clear_live(&mut self) {
+        self.pages.clear();
+        self.pending = Default::default();
+        self.pending_end = 0;
+        self.pending_charge = 0;
+        self.budget_denied = false;
+        self.budget_reported = false;
+    }
+
+    fn reset(&mut self) {
+        self.clear_live();
+        self.lease.shrink(self.deferred_bytes);
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for LiveAssistant {
+    fn from(text: &str) -> Self {
+        let mut assistant = Self::default();
+        assistant.push_str(text);
+        assistant
+    }
+}
+
+trait AssistantBuffer {
+    fn deferred(&self) -> Option<&VecDeque<DeferredRecord>> { None }
+
+    fn defer(&mut self, _record: DeferredRecord, error: String) -> String { error }
+
+    // Progress retries the closed records without sealing a newer, open reply.
+    fn persist(&mut self, db: &Store, sid: &str, seal_reply: bool) -> Result<()>;
+
+    fn persist_boundary(&mut self, db: &Store, sid: &str) -> Result<()> {
+        self.persist(db, sid, true)
+    }
+}
+
+impl LiveAssistant {
+    // `precharged` records already sit inside the lease (a detached reply
+    // moves its live charge); others are admitted before they are retained.
+    fn defer_record(&mut self, record: DeferredRecord, error: String, precharged: bool) -> String {
+        use loom::state_machine::LIVETAIL_MAX_BYTES;
+        // Charge the replacement in place of the old snapshot. Each reply slot
+        // (including the ID) still fits one tail, so eight never exceed 4 MiB.
+        let replace = match &record {
+            DeferredRecord::Tool { tool_id, .. } => self.deferred.iter().position(|queued|
+                matches!(queued, DeferredRecord::Tool { tool_id: id, .. } if id == tool_id)),
+            _ => None,
+        };
+        let changes = matches!(record, DeferredRecord::Changes(_));
+        let bytes = record.bytes();
+        let mut denied = false;
+        if record.permanently_invalid() {
+            // Retrying cannot succeed. Never park it ahead of later replies.
+        } else if self.retry_blocked || self.budget_denied || (!changes && bytes > LIVETAIL_MAX_BYTES) {
+            self.retry_blocked = true;
+        } else if let Some(index) = replace {
+            let old = self.deferred[index].bytes();
+            if self.charge_deferred(old, bytes) {
+                self.deferred[index] = record;
+            } else {
+                denied = true;
+            }
+        } else if !changes && self.reply_slots() + usize::from(!self.is_empty()) >= MAX_FAILED_REPLIES {
+            // Leave room to detach any open reply.
+            self.retry_blocked = true;
+        } else if precharged {
+            self.deferred_bytes += bytes;
+            self.deferred.push_back(record);
+        } else if self.charge_deferred(0, bytes) {
+            self.deferred.push_back(record);
+        } else {
+            denied = true;
+        }
+        // Release anything a rejected precharged record still held.
+        self.lease.shrink(self.live_charge() + self.deferred_bytes);
+        if denied {
+            self.retry_blocked = true;
+            return format!("Stream memory budget exhausted. Stopping the run. {error}");
+        }
+        if self.retry_queue_full() {
+            return format!("Assistant reply retry queue full. Stopping the run. {error}");
+        }
+        error
+    }
+}
+
+impl AssistantBuffer for LiveAssistant {
+    fn deferred(&self) -> Option<&VecDeque<DeferredRecord>> { Some(&self.deferred) }
+
+    fn defer(&mut self, record: DeferredRecord, error: String) -> String {
+        self.defer_record(record, error, false)
+    }
+
+    fn persist_boundary(&mut self, db: &Store, sid: &str) -> Result<()> {
+        let Err(error) = self.persist(db, sid, true) else { return Ok(()) };
+        // A provider boundary closes the generation even if SQLite refused
+        // it or a preceding reply. Keep the full input, not the 4 KiB view.
+        if !self.is_empty() {
+            let next = self.sealed_state()?;
+            let text = if self.pending.is_empty() {
+                self.pages.flatten(loom::state_machine::LIVETAIL_MAX_BYTES)
+            } else {
+                String::from_utf8(std::mem::take(&mut self.pending).into()).map_err(|e| e.to_string())?
+            };
+            self.state = next;
+            // The text is no larger than the live charge it replaces.
+            self.clear_live();
+            return Err(self.defer_record(DeferredRecord::Assistant(self.generation, text), error, true));
+        }
+        Err(error)
+    }
+
+    fn persist(&mut self, db: &Store, sid: &str, seal_reply: bool) -> Result<()> {
+        while let Some(record) = self.deferred.front() {
+            if let DeferredRecord::Assistant(generation, _) = record {
+                debug_assert!(*generation <= self.generation);
+            }
+            if !record.permanently_invalid() {
+                match record.save(db, sid) {
+                    Ok(id) => {
+                        if let (DeferredRecord::Changes(changes), Some(id)) = (record, id) {
+                            self.saved_changes.push((id, changes.capture.summary.id.clone()));
+                        }
+                    }
+                    // A permanent validation error must not wedge later replies.
+                    Err(error) if record.permanent_error(&error) => {
+                        eprintln!("Dropped a deferred transcript record: {error}");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            self.pop_deferred();
+        }
+        self.retry_blocked = false;
+        if !seal_reply || self.is_empty() { return Ok(()); }
+        let next = self.sealed_state()?;
+        if self.pending.is_empty() {
+            db.message(sid, "assistant", &self.pages.flatten(loom::state_machine::LIVETAIL_MAX_BYTES))?;
+        } else {
+            let text = std::str::from_utf8(self.pending.make_contiguous()).map_err(|e| e.to_string())?;
+            db.message(sid, "assistant", text)?;
+        }
+        // A plain flush can retry in place. Only a provider boundary detaches a failed reply.
+        self.state = next;
+        self.reset();
+        Ok(())
+    }
+}
+
+// Existing persistence fixtures also exercise plain string inputs.
+#[cfg(test)]
+impl AssistantBuffer for String {
+    fn persist(&mut self, db: &Store, sid: &str, seal_reply: bool) -> Result<()> {
+        if !seal_reply || self.is_empty() { return Ok(()); }
+        db.message(sid, "assistant", self)?;
+        if self.capacity() > ASSISTANT_BUFFER_RETAIN_LIMIT {
+            *self = String::new();
+        } else {
+            self.clear();
+        }
+        Ok(())
+    }
+}
+
 const ASSISTANT_BUFFER_RETAIN_LIMIT: usize = 4096;
 
 /// Access both counters only while holding the assistant buffer lock.
 #[derive(Default)]
 struct LiveCursor {
+    journal_feed: std::sync::OnceLock<JournalFeed>,
+    journal_reader: JournalReader,
     assistant_utf16_len: std::sync::atomic::AtomicUsize,
     live_msg_seq: std::sync::atomic::AtomicU64,
 }
@@ -3853,27 +6242,56 @@ struct LiveDelta {
 }
 
 impl LiveCursor {
-    fn append(&self, assistant: &mut String, delta: &str) -> LiveDelta {
+    fn approvals_changed(&self) {
+        if let Some(feed) = self.journal_feed.get() {
+            feed.revision(&feed.approvals, crash_guard::journal::Transition::Approvals);
+        }
+    }
+
+    fn terminal_changed(&self) {
+        if let Some(feed) = self.journal_feed.get() {
+            feed.revision(&feed.terminal, crash_guard::journal::Transition::Terminal);
+        }
+    }
+
+    fn deliver_text(&self, tail: &Mutex<LiveAssistant>, event: AgentEvent, deliver: impl FnOnce(AgentEvent, LiveDelta)) {
+        let Some(delta) = tail.lock().ok().and_then(|mut text| self.try_append(&mut text, &event.text))
+            else { return };
+        deliver(event, delta);
+    }
+
+    #[cfg(test)]
+    fn append(&self, assistant: &mut LiveAssistant, delta: &str) -> LiveDelta {
+        self.try_append(assistant, delta).expect("delta accepted")
+    }
+
+    fn try_append(&self, assistant: &mut LiveAssistant, delta: &str) -> Option<LiveDelta> {
+        if delta.is_empty() || assistant.retry_queue_full() { return None; }
         // Persistence clears the assistant buffer at message boundaries. Allocate the next
         // sequence when that buffer starts again, including when a new run replaces this one.
         static NEXT_MSG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (offset, msg_seq) = if assistant.is_empty() {
             let msg_seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-            self.live_msg_seq.store(msg_seq, Ordering::Relaxed);
             (0, msg_seq)
         } else {
             (self.assistant_utf16_len.load(Ordering::Relaxed), self.live_msg_seq.load(Ordering::Relaxed))
         };
-        self.assistant_utf16_len.store(offset + delta.encode_utf16().count(), Ordering::Relaxed);
-        assistant.push_str(delta);
-        bounded_tail(assistant, 512 * 1024);
-        LiveDelta { offset, msg_seq }
+        let event = LiveDelta { offset, msg_seq };
+        if !assistant.append(delta, event) { return None; }
+        if offset == 0 {
+            if let Some(feed) = self.journal_feed.get() { feed.transcript(msg_seq); }
+        }
+        self.live_msg_seq.store(msg_seq, Ordering::Relaxed);
+        self.assistant_utf16_len.store(assistant.utf16_end(), Ordering::Relaxed);
+        Some(event)
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_watermark: Option<crash_guard::journal::Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3884,16 +6302,18 @@ struct LiveSnapshot {
 }
 
 fn live_snapshot(agent: Option<&RunningAgent>) -> LiveSnapshot {
-    agent.and_then(|agent| {
-        let text = agent.assistant.lock().ok()?;
-        if text.is_empty() { return None; }
-        let offset = agent.live_cursor.assistant_utf16_len.load(Ordering::Relaxed).saturating_sub(text.encode_utf16().count());
-        Some(LiveSnapshot {
-            live_text: Some(text.clone()),
-            live_msg_seq: Some(agent.live_cursor.live_msg_seq.load(Ordering::Relaxed)),
-            live_offset: (offset > 0).then_some(offset),
-        })
-    }).unwrap_or_default()
+    let Some(agent) = agent else { return LiveSnapshot::default() };
+    let mut snapshot = LiveSnapshot::default();
+    if let Ok(text) = agent.assistant.lock() {
+        snapshot.journal_watermark = *agent.live_cursor.journal_reader.lock().unwrap_or_else(|e| e.into_inner());
+        if !text.is_empty() {
+            let offset = text.utf16_offset();
+            snapshot.live_text = Some(text.clone());
+            snapshot.live_msg_seq = Some(agent.live_cursor.live_msg_seq.load(Ordering::Relaxed));
+            snapshot.live_offset = (offset > 0).then_some(offset);
+        }
+    }
+    snapshot
 }
 
 /// The saved content of a classified failure: the error row's text with the failure class (and,
@@ -3916,17 +6336,15 @@ fn turn_failure_content(activity: &AgentEvent) -> Option<String> {
     Some(envelope.to_string())
 }
 
-fn flush_assistant(db: &Store, sid: &str, assistant: &Mutex<String>) -> Result<()> {
-    let mut text = assistant.lock().map_err(|error| error.to_string())?;
-    if !text.is_empty() {
-        db.message(sid, "assistant", &text)?;
-        if text.capacity() > ASSISTANT_BUFFER_RETAIN_LIMIT {
-            drop(std::mem::take(&mut *text));
-        } else {
-            text.clear();
-        }
-    }
-    Ok(())
+fn finish_transcript(db: &Store, sid: &str, assistant: &Mutex<LiveAssistant>) -> Result<()> {
+    // A partially drained queue may have inserted running tools even if
+    // a later record failed. Settle those too, preserving the flush error.
+    let flushed = flush_assistant(db, sid, assistant);
+    flushed.and(db.finish_tools(sid))
+}
+
+fn flush_assistant(db: &Store, sid: &str, assistant: &Mutex<impl AssistantBuffer>) -> Result<()> {
+    assistant.lock().map_err(|error| error.to_string())?.persist(db, sid, true)
 }
 
 /// Heavy body events (`text`, `thinking`, `tool`, `message_start`) are only sent to the desktop
@@ -4152,7 +6570,7 @@ mod desktop_emit_tests {
             for timer_flush in [false, true] {
                 let mut coalescer = DesktopCoalescer::default();
                 let now = std::time::Instant::now();
-                let mut assistant = String::new();
+                let mut assistant = LiveAssistant::default();
                 let cursor = LiveCursor::default();
                 let mut push = |coalescer: &mut DesktopCoalescer, text, visible| {
                     let live = cursor.append(&mut assistant, text);
@@ -4247,12 +6665,35 @@ mod desktop_emit_tests {
     }
 }
 
-fn save_agent_activity(
+// A queued tool is still owned by the run. A transient insert error must
+// not permanently fail the turn if a later snapshot or final flush succeeds.
+fn save_live_activity(
     db: &Store,
-    assistant: &Mutex<String>,
+    assistant: &Mutex<LiveAssistant>,
     activity: &mut AgentEvent,
     usage: Option<&ContextUsage>,
 ) -> Result<()> {
+    let saved = save_agent_activity(db, assistant, activity, usage);
+    if saved.as_ref().is_err_and(|error| error != Store::TOOL_RECORD_TOO_LARGE) && activity.kind == "tool" {
+        if let Some(tool) = &activity.tool {
+            if assistant.lock().is_ok_and(|buffer| !buffer.retry_queue_full()
+                && buffer.deferred.iter().any(|record|
+                    matches!(record, DeferredRecord::Tool { tool_id, .. } if *tool_id == tool.id)))
+            {
+                return Ok(());
+            }
+        }
+    }
+    saved
+}
+
+fn save_agent_activity(
+    db: &Store,
+    assistant: &Mutex<impl AssistantBuffer>,
+    activity: &mut AgentEvent,
+    usage: Option<&ContextUsage>,
+) -> Result<()> {
+    let boundary = || assistant.lock().map_err(|e| e.to_string())?.persist_boundary(db, &activity.session_id);
     match activity.kind.as_str() {
         "goal" => {
             let goal = activity
@@ -4289,7 +6730,7 @@ fn save_agent_activity(
             Ok(())
         }
         "goal_input" => {
-            flush_assistant(db, &activity.session_id, assistant)?;
+            boundary()?;
             db.message(&activity.session_id, "user", &activity.text)
                 .map(|_| ())
         }
@@ -4303,59 +6744,62 @@ fn save_agent_activity(
         // Provider message boundaries separate commentary from subsequent
         // replies even when no tool call appears between them. Persist the
         // previous text before forwarding the boundary; the marker is not a row.
-        "message_start" | "turn_complete" => flush_assistant(db, &activity.session_id, assistant),
-        // PandaCode's own line about the run, never the agent's reply: readers of a worker's
-        // report and of a thread's last reply take `assistant` rows only.
-        "note" => {
-            bounded_tail(&mut activity.text, 8192);
-            let flushed = flush_assistant(db, &activity.session_id, assistant);
-            flushed.and(db.message(&activity.session_id, "system", &activity.text))
-        }
-        "tool" | "error" => {
-            // Tool progress can arrive after the agent has begun its next
-            // response. Only a newly encountered call is a text boundary;
-            // updates must not split that response. Reuse the persisted unique
-            // tool index instead of keeping an unbounded per-turn ID cache.
+        "message_start" | "turn_complete" => boundary(),
+        "note" | "tool" | "error" => {
+            let sid = &activity.session_id;
+            let mut buffer = assistant.lock().map_err(|e| e.to_string())?;
+            // A progress update for an existing call must not split the next
+            // response, even if its original row still awaits a retry.
             let starts_tool = match &activity.tool {
-                Some(tool) => db.db.prepare_cached(
-                    "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND tool_id=?2)",
-                ).and_then(|mut query| query.query_row(
-                    rusqlite::params![activity.session_id, tool.id],
-                    |row| row.get::<_, bool>(0),
-                )).map_err(|error| error.to_string())?,
-                None => true,
+                Some(tool) if activity.kind == "tool" => {
+                    let queued = buffer.deferred().is_some_and(|records| records.iter().any(|record|
+                        matches!(record, DeferredRecord::Tool { tool_id, .. } if *tool_id == tool.id)));
+                    if queued {
+                        Ok(false)
+                    } else {
+                        db.db.prepare_cached(
+                            "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1 AND tool_id=?2)",
+                        ).and_then(|mut query| query.query_row(
+                            rusqlite::params![sid, tool.id], |row| row.get::<_, bool>(0),
+                        )).map_err(|error| error.to_string())
+                    }
+                }
+                _ => Ok(true),
             };
-            let flushed = if activity.kind == "error" || starts_tool {
-                flush_assistant(db, &activity.session_id, assistant)
-            } else {
-                Ok(())
+            let flushed = match starts_tool {
+                Ok(false) => buffer.persist(db, sid, false),
+                Ok(true) => buffer.persist_boundary(db, sid),
+                // An unknown call is conservatively a boundary. Never let the
+                // next delta merge into commentary after a failed lookup.
+                Err(error) => buffer.persist_boundary(db, sid).and(Err(error)),
             };
-            let saved = if let Some(tool) = &activity.tool {
-                serde_json::to_string(&StoredToolActivity {
-                    record_type: "tool_activity",
-                    version: 1,
-                    tool,
-                })
-                .map_err(|error| error.to_string())
-                .and_then(|content| db.tool_message(&activity.session_id, &tool.id, &content))
+            let record = if let Some(tool) = &activity.tool {
+                let content = serde_json::to_string(&StoredToolActivity {
+                    record_type: "tool_activity", version: 1, tool,
+                }).map_err(|error| error.to_string())?;
+                // SQLite can never accept this snapshot. Report the permanent
+                // error now; never park it ahead of later replies or hide it
+                // behind an earlier transient error.
+                if !Store::tool_record_fits(&tool.id, &content) {
+                    return Err(Store::TOOL_RECORD_TOO_LARGE.into());
+                }
+                DeferredRecord::Tool { tool_id: tool.id.clone(), content }
             } else {
                 bounded_tail(&mut activity.text, 8192);
-                // A classified failure is saved as its envelope (the way tool rows carry
-                // `tool_activity`), so a reloaded thread still knows the failure's class and
-                // login command; any other row stays plain text.
+                // Notes are system rows. Keep failure envelopes intact on retry.
+                let role = if activity.kind == "note" { "system".into() } else { activity.kind.clone() };
                 let content = turn_failure_content(activity).unwrap_or_else(|| activity.text.clone());
-                db.insert_message(&activity.session_id, &activity.kind, &content)
-                    .map(|id| {
-                        // The window dismisses a live error by its saved row (dismiss_error_messages);
-                        // an error never saved carries no id.
-                        if activity.kind == "error" {
-                            attach_message_id(activity, id);
-                        }
-                    })
+                DeferredRecord::Message { role, content }
             };
-            // Keep recording tool/error activity if a response write fails,
-            // while still surfacing that persistence error to the turn owner.
-            flushed.and(saved)
+            if let Err(error) = flushed {
+                return Err(buffer.defer(record, error));
+            }
+            match record.save(db, sid) {
+                Ok(Some(id)) if activity.kind == "error" => attach_message_id(activity, id),
+                Ok(_) => {}
+                Err(error) => return Err(buffer.defer(record, error)),
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -4858,7 +7302,7 @@ struct PreparedRun {
     pending_approvals: Arc<Mutex<HashSet<String>>>,
     pending_requests: Arc<Mutex<HashMap<String, AgentEvent>>>,
     subagents: Arc<Mutex<subagent_state::SubagentState>>,
-    assistant: Arc<Mutex<String>>,
+    assistant: Arc<Mutex<LiveAssistant>>,
     live_cursor: Arc<LiveCursor>,
     last_event: Arc<std::sync::atomic::AtomicI64>,
     output: Arc<memory_release::OutputClock>,
@@ -5933,6 +8377,8 @@ async fn start_prepared_run(
         let resumed_sink = resumed.clone();
         let reported_session = Arc::new(Mutex::new(None::<String>));
         let reported_sink = reported_session.clone();
+        let journal_scope = app.try_state::<LoomState>()
+            .and_then(|state| state.journal(&session_id, &run_id, &live_cursor));
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
@@ -6013,6 +8459,7 @@ async fn start_prepared_run(
                 // Any run: the old account's requests can no longer be answered, so their cards go.
                 let cancelled = settle_account_switch(&store_sink, &own_run, &e.session_id);
                 if !cancelled.is_empty() {
+                    live_cursor.approvals_changed();
                     for event in cancelled {
                         emit_coalesced(&app_sink, &coalescer_sink, event, None);
                     }
@@ -6034,25 +8481,38 @@ async fn start_prepared_run(
             }
             let mut live = None;
             if e.kind == "text" {
-                if let Ok(mut text) = assistant_sink.lock() {
-                    live = Some(live_cursor.append(&mut text, &e.text));
+                let text_sid = e.session_id.clone();
+                live_cursor.deliver_text(&assistant_sink, e, |e, delta| {
+                    if !e.text.trim().is_empty()
+                        && !visible_session::desktop_shows(&e.session_id)
+                        && !hidden_text_signalled.swap(true, Ordering::Relaxed)
+                    {
+                        let _ = app_sink.emit(
+                            "agent-event",
+                            AgentEvent {
+                                session_id: e.session_id.clone(),
+                                kind: "status".into(),
+                                text: "Generating response".into(),
+                                request_id: None,
+                                data: None,
+                                tool: None,
+                            },
+                        );
+                    }
+                    emit_coalesced(&app_sink, &coalescer_sink, e, Some(delta));
+                });
+                // A delta the stream budget refused leaves the reply incomplete: fail closed.
+                if assistant_sink.lock().is_ok_and(|mut a| a.take_budget_denial()) {
+                    if let Ok(mut slot) = errors_sink.lock() {
+                        *slot = Some("Assistant reply exceeded the stream memory budget. Stopping the run.".into());
+                    }
+                    if let Ok(registry) = lock_agents(&goal_agents_sink) {
+                        if let Some(agent) = registry.get(&text_sid) {
+                            let _ = agent.send(RunInput::Stop);
+                        }
+                    }
                 }
-                if !e.text.trim().is_empty()
-                    && !visible_session::desktop_shows(&e.session_id)
-                    && !hidden_text_signalled.swap(true, Ordering::Relaxed)
-                {
-                    let _ = app_sink.emit(
-                        "agent-event",
-                        AgentEvent {
-                            session_id: e.session_id.clone(),
-                            kind: "status".into(),
-                            text: "Generating response".into(),
-                            request_id: None,
-                            data: None,
-                            tool: None,
-                        },
-                    );
-                }
+                return;
             } else if !matches!(e.kind.as_str(), "status" | "thinking" | "commands_changed") {
                 let saved = if e.kind == "subagent" {
                     subagents_sink
@@ -6065,6 +8525,9 @@ async fn start_prepared_run(
                 ) {
                     // Locks `agents`: this sink is never called with that lock held (see its doc).
                     let saved = record_request_event(&store_sink, &own_run, team_worker, &goal_agents_sink, &mut e);
+                    if saved.is_ok() {
+                        live_cursor.approvals_changed();
+                    }
                     if saved.is_ok() && e.kind == "approval" {
                         if let Some(request_id) = &e.request_id {
                             let lasting_only = e.data.as_ref().is_some_and(|data| data[providers::LASTING_ONLY] == true);
@@ -6077,18 +8540,27 @@ async fn start_prepared_run(
                     }
                     saved
                 } else {
-                    (|| {
+                    let (saved, drained) = (|| {
                         let _mode_gate = matches!(e.kind.as_str(), "goal_input" | "user")
                             .then(crate::task_mode_gate::write);
                         let db = store_sink.lock().map_err(|error| error.to_string())?;
-                        save_agent_activity(&db, &assistant_sink, &mut e, usage.as_ref())
+                        let saved = save_live_activity(&db, &assistant_sink, &mut e, usage.as_ref());
+                        if e.kind == "tool" {
+                            if let Some(feed) = live_cursor.journal_feed.get() { feed.tool(); }
+                        }
+                        let drained = drained_changes(&db, &assistant_sink, &e.session_id);
+                        Ok::<_, String>((saved, drained))
                     })()
+                    .unwrap_or_else(|error| (Err(error), Vec::new()));
+                    announce_changes(&app_sink, &e.session_id, drained);
+                    saved
                 };
                 if let Err(error) = saved {
                     if let Ok(mut slot) = errors_sink.lock() {
                         *slot = Some(error);
                     }
-                    if matches!(e.kind.as_str(), "goal" | "goal_input") {
+                    let queue_full = assistant_sink.lock().is_ok_and(|a| a.retry_queue_full());
+                    if queue_full || matches!(e.kind.as_str(), "goal" | "goal_input") {
                         if let Ok(registry) = lock_agents(&goal_agents_sink) {
                             if let Some(agent) = registry.get(&e.session_id) {
                                 let _ = agent.send(RunInput::Stop);
@@ -6148,7 +8620,15 @@ async fn start_prepared_run(
                             .and_then(|mut tracker| tracker.dated_boundary())
                     });
                     if let Some((capture, write_times)) = capture {
-                        persist_turn_changes(&app_sink, &store_sink, &changes_sid, capture, write_times);
+                        persist_turn_changes(&app_sink, &store_sink, &assistant_sink, &changes_sid, capture, write_times);
+                        // A capture the governor refused stops the run like a full queue.
+                        if assistant_sink.lock().is_ok_and(|a| a.retry_queue_full()) {
+                            if let Ok(registry) = lock_agents(&goal_agents_sink) {
+                                if let Some(agent) = registry.get(&changes_sid) {
+                                    let _ = agent.send(RunInput::Stop);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6212,14 +8692,18 @@ async fn start_prepared_run(
         }
         let turn_duration_ms = turn_started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         // The terminal change marker must follow the final assistant response,
-        // including harnesses that emit no native completion boundary.
-        if let Err(error) = store
+        // including harnesses that emit no native completion boundary. A
+        // capture deferred behind a failed reply drains here, in FIFO order.
+        match store
             .lock()
             .map_err(|e| e.to_string())
-            .and_then(|db| flush_assistant(&db, &session_id, &assistant))
+            .and_then(|db| flush_assistant(&db, &session_id, &assistant).map(|()| drained_changes(&db, &assistant, &session_id)))
         {
-            if let Ok(mut slot) = persistence_error.lock() {
-                *slot = Some(error);
+            Ok(saved) => announce_changes(&app, &session_id, saved),
+            Err(error) => {
+                if let Ok(mut slot) = persistence_error.lock() {
+                    *slot = Some(error);
+                }
             }
         }
         if let Some(tracker) = tracker {
@@ -6228,7 +8712,7 @@ async fn start_prepared_run(
             })
             .await
             {
-                persist_turn_changes(&app, &store, &session_id, capture, write_times);
+                persist_turn_changes(&app, &store, &assistant, &session_id, capture, write_times);
             }
             turn_changes::unregister_live_tracker(&session_id, &settle_id);
         }
@@ -6348,14 +8832,12 @@ async fn start_prepared_run(
                     *slot = Some(error);
                 }
             }
-            if let Err(error) = db.finish_tools(&session_id) {
-                if let Ok(mut slot) = persistence_error.lock() {
-                    *slot = Some(error);
-                }
-            }
-            if let Err(error) = flush_assistant(&db, &session_id, &assistant) {
-                if let Ok(mut slot) = persistence_error.lock() {
-                    *slot = Some(error);
+            match finish_transcript(&db, &session_id, &assistant) {
+                Ok(()) => announce_changes(&app, &session_id, drained_changes(&db, &assistant, &session_id)),
+                Err(error) => {
+                    if let Ok(mut slot) = persistence_error.lock() {
+                        *slot = Some(error);
+                    }
                 }
             }
             successful &= persistence_error
@@ -6438,7 +8920,10 @@ async fn start_prepared_run(
         if let Some(registry) = registry.as_mut() {
             if let Some(agent) = registry.get(&session_id) {
                 if let Ok(mut approvals) = agent.approvals.lock() {
-                    approvals.clear();
+                    if !approvals.is_empty() {
+                        approvals.clear();
+                        agent.live_cursor.approvals_changed();
+                    }
                 }
                 if let Ok(mut pending) = agent.pending_requests.lock() {
                     pending.clear();
@@ -6446,6 +8931,7 @@ async fn start_prepared_run(
             }
             registry.remove(&session_id);
         }
+        drop(journal_scope);
         let (ended_stopped, done) = run_end(successful, was_stopped, unresolved.is_some());
         // Before `done`, so the window's tray_seen for the open task lands after it.
         tray::finished(&app, &session_id, ended_stopped, successful);
@@ -6816,7 +9302,10 @@ async fn answer_reply(
     if let Some(agent) = agents.get(&session_id) {
         let mut approvals = agent.approvals.lock().map_err(|e| e.to_string())?;
         let mut pending_requests = agent.pending_requests.lock().map_err(|e| e.to_string())?;
-        remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
+        if approvals.contains(&request_id) {
+            remove_pending_request(&mut approvals, Some(&mut pending_requests), &request_id);
+            agent.live_cursor.approvals_changed();
+        }
         state.store.lock().map_err(|e| e.to_string())?.status(
             &session_id,
             if approvals.is_empty() { "running" } else { "waiting" },
@@ -10979,7 +13468,7 @@ async fn start_run_script_terminal(
     let unattended = run_script_unattended(attended, request_id.as_deref(), session_id.as_deref());
     blocking_as(unattended, move || {
         let state = app.state::<AppState>();
-        let _admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
+        let admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
         if request_id
             .as_ref()
@@ -11023,6 +13512,9 @@ async fn start_run_script_terminal(
             }
             terminal::start_script(app.clone(), terms, &root, cols, rows, launch)
         })?;
+        if let Some(agent) = session_id.as_ref().and_then(|sid| admission.get(sid)) {
+            agent.live_cursor.terminal_changed();
+        }
         if let (Some(session), Some(script)) = (session_id.as_deref(), script.as_ref()) {
             scripts.launched(session, &id, script);
         }
@@ -11109,18 +13601,19 @@ async fn start_terminal(
     let terminal_id = blocking(move || {
         let app = start_app;
         let state = app.state::<AppState>();
-        let _admission = state
-            .agents
-            .lock()
-            .map_err(|_| "Agent state is unavailable.")?;
+        let admission = lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
         agent_updates::ensure_not_installing()?;
-        if login_provider.is_some() {
+        let started = if login_provider.is_some() {
             // `check_muse_login` refused an unattended caller and any task that is not Muse's.
             terminal::start_muse_login(app.clone(), terms, &root, login_session_id.as_deref(), cols, rows)
         } else {
             // Only the window's own shells send `attended: true`; anything else is unattended.
             terminal::start_as(app.clone(), terms, &root, cols, rows, Origin::from_unattended(unattended(attended)))
+        }?;
+        if let Some(agent) = login_session_id.as_ref().and_then(|sid| admission.get(sid)) {
+            agent.live_cursor.terminal_changed();
         }
+        Ok(started)
     })
     .await?;
     // terminal.list on a phone groups shells by task; the webview adopts the ones it did not
@@ -11190,7 +13683,17 @@ async fn get_terminal_activity(
 }
 #[tauri::command]
 async fn close_terminal(state: State<'_, AppState>, terminal_id: String) -> Result<()> {
-    terminal::close(&state.terminals, &terminal_id)
+    let session = terminal::output_list().into_iter()
+        .find(|info| info.id == terminal_id).and_then(|info| info.session_id);
+    terminal::close(&state.terminals, &terminal_id)?;
+    if let Some(sid) = session {
+        if let Ok(agents) = lock_agents(&state.agents) {
+            if let Some(agent) = agents.get(&sid) {
+                agent.live_cursor.terminal_changed();
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -11249,8 +13752,63 @@ async fn list_local_servers() -> Result<Vec<local_servers::LocalServer>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Process-wide setup that must happen before any thread or child process starts.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_environment")]
+#[inline(never)]
 pub fn prepare_environment() {
     providers::widen_process_path();
+}
+
+/// The helper `name` beside this executable, and nowhere else: never `PATH`, where anything could
+/// answer to the name. Fails when this executable's own path is unknown.
+pub(crate) fn engine_helper(name: &str) -> std::io::Result<PathBuf> {
+    engine_helper_from(std::env::current_exe(), name)
+}
+
+fn engine_helper_from(exe: std::io::Result<PathBuf>, name: &str) -> std::io::Result<PathBuf> {
+    let exe = exe?;
+    // Before `canonicalize`, which would resolve a relative path against the working directory.
+    if !exe.is_absolute() || exe.parent().is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot locate {name} beside {}", exe.display())));
+    }
+    // A symlink to the program (`/usr/local/bin/pandacode`) must not move where helpers come from.
+    #[cfg(unix)]
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let helper = exe.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    // Test binaries run from `target/<profile>/deps`, or since Cargo 1.100 from
+    // `target/<profile>/build/<package>/<hash>/out`; the helpers are in `target/<profile>`.
+    #[cfg(any(test, debug_assertions))]
+    if !helper.is_file() {
+        let below = helper.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "deps" || name == "build"));
+        if let (Some(profile), Some(file)) = (below.and_then(std::path::Path::parent), helper.file_name()) {
+            let built = profile.join(file);
+            if built.is_file() {
+                return Ok(built);
+            }
+        }
+    }
+    Ok(helper)
+}
+
+#[cfg(test)]
+mod engine_helper_tests {
+    #[test]
+    fn helpers_are_absolute_siblings_never_a_path_lookup() {
+        for name in crate::local_signing::ENGINE_HELPERS {
+            let helper = super::engine_helper(name).unwrap();
+            let target = std::env::current_exe().unwrap().canonicalize().unwrap();
+            assert!(helper.is_absolute(), "{}", helper.display());
+            assert!(target.ancestors().skip(1).take(5).any(|dir| helper.canonicalize().is_ok_and(|h| h.parent() == Some(dir)) || helper.parent() == Some(dir)), "{}", helper.display());
+        }
+    }
+
+    #[test]
+    fn an_unknown_executable_path_never_becomes_a_bare_name() {
+        let name = crate::local_signing::ENGINE_HELPERS[0];
+        assert!(super::engine_helper_from(Err(std::io::Error::other("no /proc")), name).is_err());
+        for exe in ["", "pandacode", "./pandacode", "bin/pandacode", std::path::MAIN_SEPARATOR_STR] {
+            assert!(super::engine_helper_from(Ok(exe.into()), name).is_err(), "{exe:?}");
+        }
+    }
 }
 
 /// Open-file soft limits to try, highest first. Finder gives an app 256, about 45 workers' worth.
@@ -11263,6 +13821,8 @@ fn open_file_targets(soft: libc::rlim_t, hard: libc::rlim_t) -> Vec<libc::rlim_t
 
 /// Raises this process's soft open-file limit; agents and tools it spawns inherit it. A failure
 /// only logs: the app still runs at the old limit.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_file_limit")]
+#[inline(never)]
 pub fn raise_open_file_limit() {
     #[cfg(unix)]
     {
@@ -11310,17 +13870,78 @@ mod open_file_limit_tests {
 /// Re-signs the app bundle with the local identity (after an update installs, and before,
 /// to wait out the startup pass); a no-op outside a macOS app bundle.
 #[tauri::command]
-async fn local_sign_app() -> Result<()> {
-    tauri::async_runtime::spawn_blocking(local_signing::sign_running_app)
+async fn local_sign_app(app: tauri::AppHandle) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // The page calls this right before it installs an update (src/app-updates.ts).
+        app_updates::hold_engines(&app);
+        local_signing::sign_running_app()
+    })
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Start disk-only settings work beside the early store and window. Join
+/// before publishing AppState. Headless and other platforms load inline.
+#[cfg(target_os = "macos")]
+struct EarlySettings(Mutex<Option<std::thread::JoinHandle<Result<()>>>>);
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_settings_start")]
+#[inline(never)]
+fn start_workspace_settings(app: &tauri::App) {
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    let handle = app.handle().clone();
+    if let Ok(worker) = std::thread::Builder::new().name("workspace-settings".into()).spawn(move || {
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        load_workspace_settings(handle, &dir)
+    }) {
+        app.manage(EarlySettings(Mutex::new(Some(worker))));
+    }
+}
+
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_settings")]
+#[inline(never)]
+fn load_workspace_settings(app: tauri::AppHandle, dir: &std::path::Path) -> Result<()> {
+    boot_mark("common-start");
+    secret_store::setup(dir);
+    providers::setup_cli(dir)?;
+    boot_mark("setup-cli");
+    announce_provider_versions(app);
+    // Only day-old folders go, so it may run beside a new Cline task.
+    let data = dir.to_path_buf();
+    background_startup("cline-mcp-sweep", move || providers::sweep_cline_mcp_settings(&data));
+    connections::setup(dir)?;
+    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
+    if let Err(error) = pandaos::setup(dir) {
+        eprintln!("PandaOS targets are unavailable: {error}");
+    }
+    account_pool::setup(dir);
+    model_routing::setup(dir);
+    model_health::setup(dir);
+    computer::setup(dir);
+    // Optional integration storage must never prevent the workspace from opening.
+    if jev::setup(dir).is_err() {
+        eprintln!("Jev settings are unavailable; browser testing remains disabled.");
+    }
+    Ok(())
 }
 
 /// State and services shared by the desktop app and `pandacode serve` (docs/headless.md):
 /// storage, credentials, the cloud-run resume loop, Connect hosting, bots and archiving.
 /// Returns the app data dir. GUI-only startup (overlay, tray, appearance, VM idle watch)
 /// stays with the desktop's `run()`.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_common")]
+#[inline(never)]
 fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
+    // Watch serve's existing hidden main as well as future desktop views.
+    #[cfg(any(windows, target_os = "linux"))]
+    crash_guard::webview::install(app.handle());
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main" && !w.create) {
+        tauri::WebviewWindowBuilder::from_config(app.handle(), config)
+            .and_then(|builder| builder.build())
+            .map_err(|e| format!("The PandaCode window could not be opened: {e}"))?;
+    }
     // Before any checkout lock: Design's recovery lock rides on every one (checkout/recovery_hook.rs).
     design::register_checkout_recovery();
     // Abandoned captures can take up to 2 s to sweep: never before the window opens. The
@@ -11336,24 +13957,14 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     if let Ok(webview_data) = app.path().app_local_data_dir() {
         crash_guard::narrow_webview_data(&webview_data);
     }
-    boot_mark("common-start");
-    secret_store::setup(&dir);
-    providers::setup_cli(&dir)?;
-    boot_mark("setup-cli");
-    announce_provider_versions(app.handle().clone());
-    providers::sweep_cline_mcp_settings(&dir);
-    connections::setup(&dir)?;
-    // A damaged pandaos.json must not block startup; the PandaOS settings report it instead.
-    if let Err(error) = pandaos::setup(&dir) {
-        eprintln!("PandaOS targets are unavailable: {error}");
-    }
-    account_pool::setup(&dir);
-    model_routing::setup(&dir);
-    model_health::setup(&dir);
-    computer::setup(&dir);
-    // Optional integration storage must never prevent the workspace from opening.
-    if jev::setup(&dir).is_err() {
-        eprintln!("Jev settings are unavailable; browser testing remains disabled.");
+    #[cfg(target_os = "macos")]
+    let settings = app.try_state::<EarlySettings>().and_then(|settings| settings.0.lock().ok()?.take());
+    #[cfg(not(target_os = "macos"))]
+    let settings: Option<std::thread::JoinHandle<Result<()>>> = None;
+    if let Some(settings) = settings {
+        settings.join().map_err(|_| "Could not load workspace settings.")??;
+    } else {
+        load_workspace_settings(app.handle().clone(), &dir)?;
     }
     // Retain the database filename and bundle identifier so upgrades reuse existing data.
     boot_mark("pre-store");
@@ -11396,6 +14007,19 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         shutdown: AtomicU8::new(0),
     });
     app.manage(LoomState::new(&dir));
+    // Finish deletions and seal intents an earlier process abandoned, off
+    // the startup path and serialized with archive seals.
+    if dir.join("kingcode-cold.sqlite3").exists() {
+        schedule_archive(app.handle(), ArchiveJob::DrainGc);
+    }
+    let journal_app = app.handle().clone();
+    background_startup("loom-journal-recovery", move || {
+        let app = journal_app.state::<AppState>();
+        let lock = app.store.lock();
+        if let Ok(store) = lock {
+            ensure_journals_recovered(&store);
+        }
+    });
     cloud_agents::init(app.handle());
     remote::setup(app.handle(), &dir);
     app.manage(browser::BrowserState::default());
@@ -11435,25 +14059,28 @@ fn wake_schedulers() {
 /// How long after setup the startup signing pass waits: past a cold launch's first window.
 const LOCAL_SIGNING_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
 
-#[cfg(target_os = "macos")]
-#[derive(Default)]
-struct PendingDeepLink {
-    ready: bool,
-    task: Option<String>,
-}
-
+/// Opens a linked task in the workspace page, or keeps it until the page asks. Looks up the
+/// webview, not its window: main can also host the browser's guest.
 #[cfg(target_os = "macos")]
 fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
-    let Some(state) = app.try_state::<Mutex<PendingDeepLink>>() else { return };
-    let main = app.get_webview_window("main");
-    let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    match main.filter(|_| pending.ready) {
-        Some(main) => {
-            drop(pending);
-            let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
-        }
-        None => pending.task = Some(task),
+    let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() else { return };
+    tray::clear_pending_open();
+    let main = app.get_webview("main");
+    let ready = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).deliver_or_queue(task, main.is_some());
+    if let (Some(main), Some(task)) = (main, ready) {
+        let _ = main.emit("overlay-open-task", serde_json::json!({ "sessionId": task }));
     }
+}
+
+/// The workspace page reloaded, crashed or closed: task links wait for the next one.
+fn workspace_page_gone(app: &tauri::AppHandle) {
+    tray::workspace_unavailable();
+    #[cfg(target_os = "macos")]
+    if let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() {
+        state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_unavailable();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 /// The desktop calls this after it has subscribed to overlay task events.
@@ -11461,10 +14088,9 @@ fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
 fn take_pending_deep_link(app: tauri::AppHandle) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let state = app.state::<Mutex<PendingDeepLink>>();
-        let mut pending = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.ready = true;
-        pending.task.take()
+        let state = app.state::<Mutex<deep_link::PendingDeepLinkQueue>>();
+        let task = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_ready();
+        task
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -11478,9 +14104,15 @@ const APP_QUITTING_EVENT: &str = "app-quitting";
 
 /// Run-loop events shared by the desktop and serve: an exit request stops local agents
 /// (cloud runs keep going on their machines) within a deadline, then the process exits.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_run_event")]
+#[inline(never)]
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if matches!(event, tauri::RunEvent::Ready) {
         boot_mark("ready-event");
+        #[cfg(target_os = "macos")]
+        if !headless::active() {
+            schedule_workspace(app, Attach::Configured);
+        }
     }
     // After a crash the relaunch comes to the front only if PandaCode was in front.
     // A closed window may never send its blur.
@@ -11488,6 +14120,9 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         match window_event {
             tauri::WindowEvent::Focused(focused) => crash_guard::window_focused(label, *focused),
             tauri::WindowEvent::Destroyed => {
+                if label == "main" {
+                    workspace_page_gone(app);
+                }
                 crash_guard::window_focused(label, false);
                 memory_release::evict(app, label);
             }
@@ -11529,6 +14164,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         if state.shutdown.swap(1, Ordering::SeqCst) == 1 {
             return;
         }
+        stop_main_window(app);
         schedules::notify_changed();
         bots::schedule::notify();
         architect::watchdog::notify();
@@ -11543,6 +14179,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             eprintln!("Could not tell the window PandaCode is quitting: {error}");
         }
         if let Some(voice) = app.try_state::<voice::Voice>() { voice.shutdown(); }
+        // Held, not just stopped: a route or dictation still in flight must not start another helper.
+        app_updates::hold_engines_for_shutdown(app);
         if let Some(web) = app.try_state::<web_server::WebServer>() { web.shutdown(); }
         jev::shutdown();
         app.state::<file_preview::FilePreviews>().shutdown();
@@ -11583,6 +14221,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             handle.exit(0);
         });
     } else if matches!(event, tauri::RunEvent::Exit) {
+        stop_main_window(app);
         crash_guard::notify_exit();
         // The Dock's Quit and logout end here without ExitRequested; the page may not get it.
         let shutdown_stage = app.try_state::<AppState>().map(|state| state.shutdown.fetch_max(1, Ordering::SeqCst));
@@ -11605,6 +14244,7 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         // An agent sign-in's CLI and what it started run in their own process group.
         remote::kill_agent_sign_ins();
         cloud::aws_screen::close(None);
+        app_updates::hold_engines_for_shutdown(app);
         providers::shutdown_all();
         if matches!(shutdown_stage, Some(0 | 1)) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -11623,6 +14263,8 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
 
 /// The app context, expanded once: each `generate_context!` embeds an Info.plist static,
 /// and a second expansion (serve mode) would define the same symbol twice.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_context")]
+#[inline(never)]
 fn app_context() -> tauri::Context<tauri::Wry> {
     #[allow(unused_mut)]
     let mut context = tauri::generate_context!();
@@ -11704,11 +14346,22 @@ mod window_fit_tests {
 
 /// The workspace window's own setup: native appearance, the close listeners that hide it instead of
 /// destroying it, and dictation's stop. `tray::show` runs it again for a window it builds back.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_main_window")]
+#[inline(never)]
 pub(crate) fn install_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     fit_main_window_to_work_area(app, window);
+    setup_workspace_appearance(window);
+    install_workspace_events(app, &window.as_ref().window());
+}
+
+fn setup_workspace_appearance(window: &tauri::WebviewWindow) {
     if let Err(error) = appearance::setup(window) {
         eprintln!("Native appearance setup failed: {error}");
     }
+}
+
+// The native window can be closed or hidden before its child exists.
+fn install_workspace_events(app: &tauri::AppHandle, window: &tauri::Window) {
     let handle = app.clone();
     window.on_window_event(move |event| {
         // A close that only hides the window (macOS, Windows with a menu bar item)
@@ -11737,6 +14390,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         loom_set_observed_sessions,
         loom_compile_segment,
+        loom_compile_highlights,
+        loom_memory_governor_stats,
         loom_interference_report,
         loom_seal_session_cold,
         loom_search_cold,
@@ -11903,6 +14558,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         agent_usage::agent_usage,
         agent_usage::agent_usage_asking_claude,
         tray::tray_seen,
+        tray::tray_listener_ready,
         usage_ledger::usage_ledger,
         capabilities::capabilities_inventory,
         capabilities::cache_alignment,
@@ -12022,7 +14678,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         task_controls::fork_codex_task,
         task_controls::fork_session_at_message,
         task_controls::get_message_content,
-        task_controls::archive_codex_task,
+        archive_codex_task_command,
         task_controls::export_task,
         task_controls::save_task_export,
         task_controls::export_debug_bundle,
@@ -12337,6 +14993,8 @@ fn report_web_cli_failure(app: &tauri::AppHandle, error: &str) {
 /// of `last_event` do not count), or that the app is shutting down.
 fn agent_stream_activity(app: &tauri::AppHandle) -> memory_release::Activity {
     use memory_release::Activity;
+    // The watcher can checkpoint the WAL under the shared store lock after
+    // this sample. Keep it at normal priority for foreground store waiters.
     let Some(state) = app.try_state::<AppState>() else { return Activity::Stopped };
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Activity::Stopped;
@@ -12356,26 +15014,39 @@ fn agent_stream_activity(app: &tauri::AppHandle) -> memory_release::Activity {
 /// How long after setup the menu bar item is built if the window never reports a frame.
 const TRAY_FALLBACK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Builds the menu bar item once, on the main thread (AppKit requires it). Until then a closed
-/// main window quits instead of hiding (`tray::main_close_quits`), as before any item existed.
-fn start_tray(app: &tauri::AppHandle) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
+/// The first frame, the fallback and Keep Editing share one main-thread install.
+/// The dialog runs on AppKit's thread and must return with Cmd+W and the tray live.
+fn install_desktop_menus(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let install = move || {
+        handle.state::<StartupMain>().install_menus_once(
+            || {
+                #[cfg(target_os = "macos")]
+                app_menu::install(&handle);
+            },
+            || start_tray(&handle),
+        );
+    };
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_some() {
+        install();
         return;
     }
-    let handle = app.clone();
-    let built = app.run_on_main_thread(move || {
-        if let Err(error) = tray::setup(&handle) {
-            eprintln!("Menu bar item is unavailable: {error}");
-        } else {
-            defer_startup(&handle, "menu-bar-item", |app| tray::refresh(&app));
-        }
-    });
-    if let Err(error) = built {
-        eprintln!("Menu bar item is unavailable: {error}");
+    if let Err(error) = app.run_on_main_thread(install) {
+        eprintln!("Could not install the desktop menus: {error}");
     }
 }
 
+fn start_tray(app: &tauri::AppHandle) {
+    if let Err(error) = tray::setup(app) {
+        eprintln!("Menu bar item is unavailable: {error}");
+    } else {
+        defer_startup(app, "menu-bar-item", |app| tray::refresh(&app));
+    }
+}
+
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_run")]
+#[inline(never)]
 pub fn run() {
     #[cfg(target_os = "macos")]
     early_startup::disable_text_input_autofill_default();
@@ -12391,8 +15062,9 @@ pub fn run() {
     boot_mark("prewarm");
     #[allow(unused_mut)]
     let mut context = app_context();
-    // macOS builds the workspace window itself, before the run loop starts (open_main_window_early).
-    #[cfg(target_os = "macos")]
+    // Desktop builds main explicitly: before the run loop on macOS, after
+    // installing renderer recovery in setup_common on Windows and Linux.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     for window in &mut context.config_mut().app.windows {
         if window.label == "main" {
             window.create = false;
@@ -12412,12 +15084,18 @@ pub fn run() {
     // A dead WKWebView content process leaves a blank window: reload it, within a limit.
     #[cfg(target_os = "macos")]
     {
-        builder = builder.on_web_content_process_terminate(crash_guard::on_web_content_process_terminate);
+        builder = builder.on_web_content_process_terminate(|webview| {
+            if webview.label() == "main" {
+                workspace_page_gone(webview.app_handle());
+            }
+            crash_guard::on_web_content_process_terminate(webview);
+        });
         // Cmd+Q quits through `app.exit(0)`, so it passes ExitRequested like the menu bar Quit.
-        // The app menu is set at the window's first frame (app_menu::install), after launch.
+        // The app menu normally follows the window's first frame, after launch.
         builder = builder.enable_macos_default_menu(false).on_menu_event(app_menu::on_menu_event);
     }
     let app = builder
+        .manage(StartupMain::launching())
         // First, as its docs require: a second launch focuses this window instead of opening another.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // `pandacode --port N` while PandaCode runs: serve the running session there.
@@ -12454,7 +15132,13 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
-                boot_mark(match payload.event() { tauri::webview::PageLoadEvent::Started => "page-started", tauri::webview::PageLoadEvent::Finished => "page-finished" });
+                boot_mark(match payload.event() {
+                    tauri::webview::PageLoadEvent::Started => {
+                        workspace_page_gone(webview.app_handle());
+                        "page-started"
+                    }
+                    tauri::webview::PageLoadEvent::Finished => "page-finished",
+                });
             }
         })
         .setup(|app| {
@@ -12478,10 +15162,12 @@ pub fn run() {
             // A failure here is not a crash: say why and exit, never a relaunch into it.
             boot_mark("crash-guard");
             #[cfg(target_os = "macos")]
-            app.manage(Mutex::new(PendingDeepLink::default()));
+            app.manage(Mutex::new(deep_link::PendingDeepLinkQueue::default()));
             let ready = (|| -> Result<()> {
                 let dir = setup_common(app)?;
                 boot_mark("setup-common");
+                #[cfg(target_os = "macos")]
+                deep_link::open_early_link(app.handle());
                 app.manage(voice::Voice::new(dir.clone()));
                 agents_dock::setup(app.handle(), &dir)?;
                 boot_mark("agents-dock");
@@ -12514,22 +15200,24 @@ pub fn run() {
             // Before the first notification shows: the plugin reports clicks only for
             // notifications shown while its action handler exists.
             notifications::setup(app.handle());
-            // The app menu and the menu bar item follow the window's first frame (`boot_painted`), at the latest
-            // TRAY_FALLBACK after setup; listing tasks in it waits a little longer still.
+            // The menus normally follow the first frame (boot_painted). Keep Editing
+            // installs them immediately. Listing tasks always waits a little longer.
             let fallback = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(TRAY_FALLBACK).await;
-                #[cfg(target_os = "macos")]
-                app_menu::install(&fallback);
-                start_tray(&fallback);
+                install_desktop_menus(&fallback);
             });
             boot_mark("tray");
             // Gives WebKit's caches back from PandaCode's own web views once streams end.
             memory_release::start(app.handle(), agent_stream_activity);
-            if let Some(window) = app.get_webview_window("main") {
-                install_main_window(app.handle(), &window);
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(window) = app.get_webview_window("main") {
+                    install_main_window(app.handle(), &window);
+                }
+                tray::main_window_ready(app.handle());
             }
-            boot_mark("setup-end");
+            boot_mark("setup_done");
             Ok(())
         })
         .invoke_handler(|invoke: tauri::ipc::Invoke<tauri::Wry>| {
@@ -12611,6 +15299,9 @@ pub fn run() {
     boot_mark("built");
     open_store_early(&app.config().identifier);
     #[cfg(target_os = "macos")]
-    open_main_window_early(&app);
+    {
+        start_workspace_settings(&app);
+        open_main_window_early(&app);
+    }
     app.run(on_run_event);
 }

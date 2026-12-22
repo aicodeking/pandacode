@@ -2,7 +2,7 @@
 //! refuses until every reviewer of a current round reaches the user's target (docs/architect-workers.md).
 //! A round is the seats sharing a number among this cycle's reviewers; rounds are derived from the
 //! workers on every check, so nothing can drift out of step with them.
-use super::{unsettled, TeamSnapshot, Worker};
+use super::{unsettled, worker_context, TeamSnapshot, Worker, WorkerEvent};
 use crate::{storage, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -477,7 +477,7 @@ fn stop_seats(team: &mut TeamSnapshot, ids: &[String], note: &str) -> Vec<String
         stops.extend(team.workers.iter().filter(|w| (w.id == *id || super::child_of(w, id)) && super::stoppable(&w.status)).map(|w| w.session_id.clone()));
         let Some(worker) = team.workers.iter_mut().find(|w| w.id == *id) else { continue };
         if unsettled(&worker.status) {
-            worker.status = "stopped".into();
+            worker.transition(WorkerEvent::Cancel, worker_context(team.generation, None));
         }
         worker.abandoned = true;
         worker.error = Some(note.into());

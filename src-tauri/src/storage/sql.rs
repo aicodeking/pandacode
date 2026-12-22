@@ -172,7 +172,8 @@ macro_rules! interrupt_teams {
         concat!("UPDATE architect_teams SET content=CASE WHEN json_type(content,'$.workers')='array' THEN ",
             interrupt_team_set!(),
             ",'$.workers',json((SELECT json_group_array(CASE
-                 WHEN type='object' AND json_extract(value,'$.status') IN ('running','waiting') THEN json(json_set(value,'$.status','stopped'))
+                 WHEN type='object' AND pandacode_cancel_worker(json_extract(value,'$.status')) IS NOT NULL
+                 THEN json(json_set(value,'$.status',pandacode_cancel_worker(json_extract(value,'$.status'))))
                  ELSE json(content -> fullkey) END) FROM json_each(content,'$.workers')))) ELSE ",
             interrupt_team_set!(),
             ") END WHERE ", $candidates, recovery_value_safe!(), " AND CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status') END IN ('running','waiting');")

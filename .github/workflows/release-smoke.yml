@@ -48,5 +48,6 @@ jobs:
         # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run.
         # `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
+          npm run engines:build -- release
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"

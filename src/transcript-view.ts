@@ -31,9 +31,9 @@ export interface TranscriptViewHost<Turn, Views> {
   captureViews(row: DrawnRow): Views | undefined;
   restoreViews(row: DrawnRow, views: Views): void;
   /** Formats rows parsed into `fragment` and puts back the open notes in `back`; answers which nodes replaced which. */
-  prepare(fragment: DocumentFragment, back: readonly (Views | undefined)[]): Map<ChildNode, ChildNode>;
+  prepare(fragment: DocumentFragment, back: readonly (Views | undefined)[], turns: readonly Turn[]): Map<ChildNode, ChildNode>;
   /** Redraws one row in place, keeping its folds and formatted text; its replies are left for `watch`. */
-  redrawRow(row: DrawnRow, html: string): DrawnRow;
+  redrawRow(row: DrawnRow, html: string, turn: Turn): DrawnRow;
   /** Rows came or went: workers (and, unless `workersOnly`, threads cards) drawn into rows after the fact catch up. */
   rowsChanged(workersOnly?: boolean): void;
   /** Measures new replies (ones `defer` names are left to their observer) and answers the writes that clamp them, to
@@ -75,8 +75,65 @@ const idle = (run: (deadline?: IdleDeadline) => void): void => {
 };
 
 
+/** Where turn grouping (turn-activity.ts groupTurns) restarts whatever came before: a user or coordination message
+ *  opens a turn, a handoff stands alone and a Changes row closes its turn. */
+type Grouped = { role: string };
+const opensTurn = (message: Grouped): boolean => message.role === 'user' || message.role === 'coordination';
+const resetsTurns = (message: Grouped): boolean => opensTurn(message) || message.role === 'handoff' || message.role === 'changes';
+
+/** An older page joined above messages already grouped into `turns`: only the page and the seam (the history's head up
+ *  to its first boundary, past which grouping it alone or under the page agrees) are grouped, never the whole history. */
+export function prependTurns<M extends Grouped, T>(group: (messages: M[]) => T[], older: readonly M[], existing: readonly M[], turns: readonly T[]): T[] {
+  let end = 0;
+  while (end < existing.length && !resetsTurns(existing[end])) end++;
+  const head = existing.slice(0, end < existing.length && !opensTurn(existing[end]) ? end + 1 : end);
+  return group([...older, ...head]).concat(turns.slice(head.length ? group(head).length : 0));
+}
+
+/** The turns of `messages.slice(0, length)` from `turns`, those of all of `messages`. A slice ending on a boundary (a
+ *  live run's saved part ends on its newest user, coordination or Changes row) groups only the turns past it again. */
+export function prefixTurns<M extends Grouped, T>(group: (messages: M[]) => T[], messages: readonly M[], length: number, turns: readonly T[]): T[] {
+  const last = messages[length - 1];
+  if (!last) return [];
+  if (!resetsTurns(last)) return group(messages.slice(0, length));
+  const opens = opensTurn(last), kept = turns.slice(0, turns.length - group(messages.slice(opens ? length - 1 : length)).length);
+  return opens ? kept.concat(group([last])) : kept;
+}
+
+/** A thread's saved turns, grouped once and kept while its messages are the same array; an older page joining above
+ *  them (`prepend`) groups just that page and the seam. Messages and turns are never changed in place. */
+export function turnGrouping<M extends Grouped, T>(group: (messages: M[]) => T[]) {
+  let source: readonly M[] | undefined, turns: T[] = [];
+  const of = (messages: readonly M[]): T[] => {
+    if (messages !== source) { turns = group(messages.slice()); source = messages; }
+    return turns;
+  };
+  return {
+    of,
+    /** The turns of `messages`' first `length`, a live run's saved part (prefixTurns). */
+    prefix: (messages: readonly M[], length: number): T[] => length === messages.length ? of(messages) : prefixTurns(group, messages, length, of(messages)),
+    /** `messages` is `older` joined above `previous`; when `previous` is what was grouped last, its turns carry over. */
+    prepend(older: readonly M[], previous: readonly M[], messages: readonly M[]): void {
+      if (previous !== source) return;
+      turns = prependTurns(group, older, previous, turns);
+      source = messages;
+    },
+  };
+}
+
+/** `ids` remembered per turn: a turn that carried over (an older page joined, a redraw) keeps its ids, so only the
+ *  page's turns and the seam are worked out again. Turns are never changed in place. */
+export function cachedTurnIds<Turn, Ids>(ids: (turn: Turn) => Ids): (turn: Turn) => Ids {
+  const known = new WeakMap<object, Ids>();
+  return turn => {
+    let found = known.get(turn as object);
+    if (found === undefined) known.set(turn as object, found = ids(turn));
+    return found;
+  };
+}
+
 export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, Views>) {
-  const scroller = host.scroller;
+  const scroller = host.scroller, idsOf = cachedTurnIds(host.turnIds);
   let view: RowsWindow<Turn, Views> = emptyWindow();
   /** Threads whose next step up is being formatted: one thread's wait must not hold up the next one opened. */
   const preparing = new Map<string, (() => void) | null>();
@@ -123,14 +180,15 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
   function prepend(from: number): void {
     noteStep();
     const shown = view, markup = host.markup(shown.sessionId);
-    const drawn = shown.turns.slice(from, drawnFrom(shown)).map(turn => parseRow(markup(turn)));
+    const turns = shown.turns.slice(from, drawnFrom(shown));
+    const drawn = turns.map(turn => parseRow(markup(turn)));
     // Turns a trim took down come back as the reader left them.
     const { back, trimmed } = takeTrimmed(shown, from);
     drawn.forEach((row, index) => { const views = back[index]; if (views) host.restoreViews(row, views); });
     const restore = holdPlace(scroller);
     let fresh = drawn;
     insertRowsAbove(scroller, firstRowNode(shown.rows, scroller), drawn, fragment => {
-      fresh = swapRowNodes(drawn, host.prepare(fragment, back));
+      fresh = swapRowNodes(drawn, host.prepare(fragment, back, turns));
     });
     view = { ...shown, first: windowAnchor(shown.ids, from), rows: [...fresh, ...shown.rows], trimmed };
     // Every write first (workers, threads cards), then the new replies' heights and their clamps, and only then the
@@ -507,7 +565,7 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     const shown = view;
     if (!onScreen(shown) || host.drawsWhole()) return false;
     const saved = host.savedTurns(shown.sessionId);
-    const ids = saved.map(host.turnIds), at = joinIndex(shown.ids.slice(drawnFrom(shown)), ids);
+    const ids = saved.map(idsOf), at = joinIndex(shown.ids.slice(drawnFrom(shown)), ids);
     if (at === undefined) return false;
     const html = host.markup(shown.sessionId)(saved[at]), [oldest, ...rest] = shown.rows;
     if (html !== oldest.html && !oldest.nodes.length) return false;
@@ -515,7 +573,7 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
     const restore = captureTranscriptAnchor(scroller, farRows.isAside);
     // The new extent first: where a worker goes depends on whether older turns are still to come.
     view = { ...shown, first: windowAnchor(ids, at), ids, turns: saved };
-    const redrawn = html !== oldest.html ? host.redrawRow(oldest, html) : undefined;
+    const redrawn = html !== oldest.html ? host.redrawRow(oldest, html, saved[at]) : undefined;
     if (redrawn) view = { ...view, rows: [redrawn, ...rest] };
     // The redrawn row lost what is drawn into it after the fact: its workers and any threads card. Then, as a step
     // does, the replies' clamps, and the reader's place last, measured at the final layout.
@@ -624,6 +682,8 @@ export function mountTranscriptView<Turn, Views>(host: TranscriptViewHost<Turn, 
       }
       notePaneSession(next.sessionId);
     },
+    /** A saved turn's ids, remembered per turn (cachedTurnIds). */
+    idsOf,
     onScreen, canShowOlder, showOlder, flushPendingStep, flushFarRows: farRows.flush, showForFind, extendFind, olderMatches, fill, scheduleTrim, joinPage, syncFarRows,
     revealTurn, rowElementForMessage, drawnRowElements, reset,
     /** Whether a step for the open thread is being formatted. */

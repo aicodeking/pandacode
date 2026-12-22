@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
-import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
+import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize, installedWindowsApp, smokeSidecars } from './ci-startup-smoke.mjs';
 
 test('Linux starts Xvfb before the bus so portal services inherit the display', () => {
   assert.deepEqual(linuxStartupCommand('/tmp/build with spaces/PandaCode.AppImage'), { command: 'xvfb-run', args: ['--auto-servernum', '--server-args=-screen 0 1440x940x24', 'dbus-run-session', '--', '/tmp/build with spaces/PandaCode.AppImage'] });
@@ -51,7 +51,44 @@ test('startup smoke refuses local, self-hosted, and mismatched systems', () => {
   assert.doesNotThrow(() => assertHostedRunner(env, 'linux-aarch64', 'linux'));
   for (const invalid of [{}, { ...env, RUNNER_ENVIRONMENT: 'self-hosted' }, { ...env, RUNNER_TEMP: 'relative' }]) assert.throws(() => assertHostedRunner(invalid, 'linux-x86_64', 'linux'), /disposable/);
   assert.throws(() => assertHostedRunner(env, 'linux-x86_64', 'win32'), /matching/);
-  assert.throws(() => assertHostedRunner(env, 'darwin-aarch64', 'darwin'), /matching/);
+  assert.doesNotThrow(() => assertHostedRunner(env, 'darwin-aarch64', 'darwin'));
+  assert.throws(() => assertHostedRunner(env, 'darwin-aarch64', 'linux'), /matching/);
+  assert.throws(() => assertHostedRunner({}, 'darwin-aarch64', 'darwin'), /disposable/);
+});
+
+test('NSIS installs one regular app and its target-specific helper files within 100 entries', () => {
+  const file = name => ({ name, isFile: () => true });
+  const app = file('PandaCode.EXE'), speech = file('pandacode-speech.exe'), profiler = file('pandacode-profiler.exe');
+  const extras = Array.from({ length: 98 }, (_, i) => file(`other${i}`));
+  assert.equal(installedWindowsApp([app, speech, ...extras], 'windows-x86_64'), app.name);
+  assert.equal(installedWindowsApp([app, speech, profiler], 'windows-aarch64'), app.name);
+  assert.throws(() => installedWindowsApp([app, speech, profiler], 'windows-x86_64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app, speech, file('PandaCode-Profiler.EXE')], 'windows-x86_64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app, speech, profiler, ...extras], 'windows-aarch64'), /Too many/);
+  assert.throws(() => installedWindowsApp([app, speech], 'windows-aarch64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app], 'windows-x86_64'), /pandacode-speech/);
+  assert.throws(() => installedWindowsApp([app, { ...speech, isFile: () => false }], 'windows-x86_64'), /pandacode-speech/);
+  assert.throws(() => installedWindowsApp([app, file('pandacode.exe'), speech], 'windows-x86_64'), /pandacode.exe/);
+  assert.throws(() => installedWindowsApp([app, speech, speech], 'windows-x86_64'), /pandacode-speech/);
+});
+
+test('engine smoke checks the packaged siblings with bounded output, EOF and a timeout', () => {
+  const directory = join(tmpdir(), 'app with spaces');
+  const calls = [];
+  const env = { PATH: 'test-path' };
+  smokeSidecars(directory, 'windows-aarch64', env, (command, args, options) => {
+    calls.push(command);
+    assert.deepEqual(args, []);
+    assert.equal(options.cwd, directory);
+    assert.equal(options.env, env);
+    assert.equal(options.input, '');
+    assert.equal(options.timeout, 15_000);
+    assert.equal(options.maxBuffer, 64 * 1024);
+    return command.endsWith('speech.exe') ? 'PCSPEECH' : 'PCPROF1';
+  });
+  assert.deepEqual(calls, ['pandacode-speech.exe', 'pandacode-profiler.exe'].map(name => join(directory, name)));
+  assert.throws(() => smokeSidecars(directory, 'darwin-x86_64', env, () => 'wrong'), /pandacode-speech/);
+  assert.throws(() => smokeSidecars(directory, 'linux-aarch64', env, () => 'PCSPEECH'), /pandacode-profiler/);
 });
 
 test('only the exact target/version package is launched', () => {

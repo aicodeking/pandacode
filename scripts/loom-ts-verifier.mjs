@@ -173,6 +173,9 @@ function compile(root, roots, options, registry, world, documents) {
     for (const target of targets) recordTarget(ts.getNormalizedAbsolutePath(target, pathsBase));
   }
   for (const dir of [...(options.rootDirs ?? []), ...(options.typeRoots ?? [])]) checkPath(dir);
+  for (const type of options.types ?? []) {
+    if (ts.isExternalModuleNameRelative(type)) checkPath(type);
+  }
   // Check explicit candidates even when resolution stopped at a sealed
   // ancestor. Use TS's matching rules, including exact keys before wildcards.
   const specifiers = new Set(), probes = [];
@@ -187,8 +190,36 @@ function compile(root, roots, options, registry, world, documents) {
       checkPath(star === undefined ? target : ts.replaceFirstStar(target, star), pathsBase);
     }
   }
-  program.forEachResolvedModule(({ resolvedModule }) => {
-    if (resolvedModule) checkPath(resolvedModule.resolvedFileName);
+  // TS records candidates under missing directories without ever calling
+  // fileExists. Normalize *before* allowing the sealed-empty ancestor searches.
+  const sealedPackages = [...ancestors].map(dir => ts.combinePaths(dir, 'node_modules/'));
+  const traversal = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+  function checkResolution(result, specifier, rejectAncestorSearch = false) {
+    const resolved = result.resolvedModule ?? result.resolvedTypeReferenceDirective;
+    if (resolved) checkPath(resolved.resolvedFileName);
+    // Only bare package discovery can search the sealed-empty ancestors.
+    // TS can normalize away traversal before recording a failed lookup.
+    const packageSearch = !rejectAncestorSearch && !ts.isExternalModuleNameRelative(specifier) && !traversal.test(specifier);
+    for (const name of result.failedLookupLocations ?? []) {
+      const path = absolute(name);
+      if (path.startsWith(prefix)) continue;
+      if (packageSearch && !traversal.test(name)) {
+        if (sealedPackages.some(base => path.startsWith(base))) continue;
+        if (ts.getBaseFileName(path) === 'package.json' && ancestors.has(ts.getDirectoryPath(path))) continue;
+      }
+      open.add(path);
+    }
+  }
+  program.forEachResolvedModule((result, name) => checkResolution(result, name));
+  // A source-level /// <reference types="…"/> explicitly requests a package.
+  // An ancestor @types declaration would outrank a local node_modules fallback.
+  program.forEachResolvedTypeReferenceDirective((result, name) => checkResolution(result, name, true));
+  program.getAutomaticTypeDirectiveResolutions()?.forEach((result, name) => {
+    // A later root (or secondary node_modules lookup) can resolve an explicit
+    // type after an external miss. Only ordinary missing bare names with
+    // default roots retain the sealed @types search and TS2688 diagnostic.
+    const explicit = !!options.typeRoots || (!!options.types && !!result.resolvedTypeReferenceDirective);
+    checkResolution(result, name, explicit);
   });
   for (const source of program.getSourceFiles()) {
     checkPath(source.fileName);
@@ -258,22 +289,30 @@ function compile(root, roots, options, registry, world, documents) {
   // substitute wildcards and follow conditions through every package hop.
   // Unseal only directories implied by targets, never the host filesystem.
   const probeOptions = { ...options, traceResolution: true };
-  const probeHost = {
-    // A wildcard can supply the directory itself. TS traces these candidates
-    // before directoryExists can suppress the corresponding file probes.
-    trace(message) {
+  function replay(specifier, source, mode) {
+    let traversed = false;
+    // A nested #imports target is still unnormalized here. Its failed
+    // lookups are later folded into the result for the outer specifier.
+    function trace(message) {
+      const search = /^Loading module '(.*)' from 'node_modules' folder, target file types:/s.exec(message);
+      if (search && traversal.test(search[1])) traversed = true;
+      // A wildcard can supply the directory itself. TS traces these candidates
+      // before directoryExists can suppress the corresponding file probes.
       const candidate = /^Loading module as file \/ folder, candidate module location '(.*)', target file types:/s.exec(message)
         ?? /^Trying substitution '.*', candidate module location: '(.*)'\.$/s.exec(message)
         ?? /^Resolving module name '.*' relative to base url '.*' - '(.*)'\.$/s.exec(message);
       if (candidate) checkPath(candidate[1], pathsBase);
-    },
-    ...host,
-    directoryExists: path => externalDirs.has(absolute(path)) || host.directoryExists(path),
-  };
+    }
+    const result = ts.resolveModuleName(specifier, source, probeOptions, {
+      ...host, trace,
+      directoryExists: path => externalDirs.has(absolute(path)) || host.directoryExists(path),
+    }, undefined, undefined, mode);
+    checkResolution(result, specifier, traversed);
+  }
   for (const [specifier, source, mode] of probes) {
-    ts.resolveModuleName(specifier, source, probeOptions, probeHost);
+    replay(specifier, source);
     // NodeNext may select a different condition for this particular usage.
-    if (mode !== undefined) ts.resolveModuleName(specifier, source, probeOptions, probeHost, undefined, undefined, mode);
+    if (mode !== undefined) replay(specifier, source, mode);
   }
   return {
     diagnostics, openReads: [...open],

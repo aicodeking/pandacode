@@ -145,7 +145,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   const stopPageState = ownsPaint ? watchPageState() : null;
   // The reader-input hold (`hold`): no frame is painted before this time, and `resumeIn` marks the frame that ends it
   // (armed by `armResume`, cleared by the frame it fires).
-  let holdUntil = 0, resumeIn = false;
+  let holdUntil = 0, resumeIn = false, retried = false;
   // A growing transcript (`churning`): the content height last sampled from its scroller, and when it last moved (a long
   // time ago, so a page that has not grown yet never reads as growing).
   let seenHeight = -1, grewAt = -1e9;
@@ -482,6 +482,8 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
       armResume();
       return;
     }
+    // A wheel can interrupt a queued retry without a pointer wake. The resumed draw gets its own retry.
+    if (resumeIn) retried = false;
     // The growth signal, sampled once here and nowhere else (`sampleGrowth`): it decides this frame's interval, and the
     // release needs no timer of its own, since every paint compares the height again.
     sampleGrowth(now);
@@ -506,7 +508,10 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     // Two or more agents streaming: park on the still at once and stay there until they thin out (`stayParked`).
     if ((!busy && !churn && rested(now)) || crowdedNow(now)) { settle('parked'); return; }
     const quiet = !busy && !churn;
-    const drawn = draw(now, onFrame, quiet);
+    // A deferred draw retries once on the next frame, so tiles share the display budget; one deferred again waits for
+    // this state's own timer, so a governor that keeps shedding never turns the idle or 8 fps loop into a vsync loop.
+    const retry = !draw(now, onFrame, quiet) && !retried;
+    retried = retry;
     setData('skyState', busy ? 'moving' : 'idle');
     // Full frame rate only while the pointer stirs the clouds and the transcript is not churning under it; the wind alone
     // moves slowly enough for 30, and a streaming thread, relaying out every frame, gets the idle 8 — the wind keeps
@@ -524,7 +529,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
     // the same and keeps its pace, it just paints less often; `wake` cuts that wait short on any activity. A scene whose
     // idle rate is IDLE_FPS (fast motion) never goes slow. Where frames are costly (`restRate`) the rest and idle rates
     // halve, and such a wait is slow too: its frame integrates the real gap at REST_PACE, and activity cuts it short.
-    if (!drawn || busy && stirring && !churn) requestFrame();
+    if (retry || busy && stirring && !churn) requestFrame();
     else {
       const rate = quiet ? gov.restRate(now - activityAt >= idleAfterMs, idleRate()) : busy && !churn ? WIND_FPS : IDLE_FPS;
       slow = quiet && rate < IDLE_FPS;
@@ -548,6 +553,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   }
   function stop(): void {
     previousFrame = undefined;
+    retried = false;
     clearTimer();
     window.clearTimeout(resizeTimer); resizeTimer = 0;
     window.clearTimeout(deferTimer); deferTimer = 0;
@@ -565,7 +571,7 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   function settle(state: 'parked' | 'static', themeChanged = false): void {
     parked = true;
     stop(); cancelFade();
-    last = 0; slow = false; resumeIn = false; holdUntil = 0; stirring = false;
+    last = 0; slow = false; resumeIn = false; holdUntil = 0; stirring = false; retried = false;
     setData('skyState', state);
     if (state === 'static') setData('wind', '0');
     if (!stillShown || stillKey !== currentStillKey()) captureStill(themeChanged);
@@ -636,6 +642,8 @@ export function mountSky(pane: HTMLElement, workspace: HTMLElement, options: Sky
   function wake(reason: WakeReason = 'passive'): void {
     activityAt = performance.now();
     if (frame || disposed || !active() || still || !ready()) return;
+    // Activity starts a fresh retry budget; a queued retry frame returned above, so this never chains retries.
+    retried = false;
     if (!booted) {
       if (crowded()) { deferCrowdRefresh(); if (!parked) settle('parked'); return; }
       if (reason !== 'pointer') return;

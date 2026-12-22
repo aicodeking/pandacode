@@ -1,5 +1,5 @@
 //! On-device dictation: a downloadable model catalog and a speech engine (transcribe-cpp) that
-//! runs in a killable `__speech-worker` child. No network traffic until the user downloads.
+//! runs in the killable `pandacode-speech` helper. No network traffic until the user downloads.
 //!
 //! IPC contract (all commands are main-window only, like the other `voice_*` commands):
 //! - `voice_local_catalog()` -> `{ models: [CatalogModel], vad: VadView, platformSupported: bool,
@@ -71,7 +71,6 @@
 //! - Event `voice://local-model` `{ modelId, state, downloaded, size, error? }`, at most 10/s.
 mod audio;
 mod catalog;
-mod engine;
 pub(crate) mod test_recordings;
 mod platform;
 mod store;
@@ -86,7 +85,7 @@ use test_recordings::TestSlot;
 use serde::Serialize;
 use std::{
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, Mutex, OnceLock, Weak},
+    sync::{atomic::Ordering, Arc, LazyLock, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use store::{Item, Store};
@@ -102,34 +101,8 @@ const IN_USE: &str = "A dictation is using this model. Delete it after the dicta
 const VAD_SLOT: &str = "silence-filter";
 const UNAVAILABLE: &str = "Voice input is unavailable.";
 
-fn bundled() -> Arc<Catalog> {
-    static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
-    CATALOG.get_or_init(|| Arc::new(Catalog::bundled())).clone()
-}
-
-/// Entry for `main.rs`: true when this process is a speech worker (it has already run).
-pub fn handle_speech_worker() -> bool {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some(worker::SUBCOMMAND) {
-        return false;
-    }
-    // The protocol-only echo worker exists in test and debug builds only.
-    #[cfg(any(test, debug_assertions))]
-    if args.any(|a| a == "--echo") {
-        return finish_worker(worker::run_child(&mut worker::Echo));
-    }
-    // ggml/Metal diagnostics would flood the app's stderr on every load.
-    transcribe_cpp::disable_logging();
-    finish_worker(worker::run_child(&mut engine::Engine::default()))
-}
-
-fn finish_worker(result: std::io::Result<()>) -> bool {
-    if let Err(error) = result {
-        eprintln!("Speech worker stopped: {error}");
-        std::process::exit(1);
-    }
-    true
-}
+/// Parsed on first use: the bundled catalog is 155 KB of JSON that a launch never reads.
+type LazyCatalog = LazyLock<Catalog, Box<dyn FnOnce() -> Catalog + Send>>;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,7 +125,7 @@ pub(super) struct Route {
 }
 
 pub(crate) struct Local {
-    catalog: Arc<Catalog>,
+    catalog: LazyCatalog,
     store: Arc<Store>,
     worker: Arc<Worker>,
     idle_after: Mutex<Option<Duration>>,
@@ -189,14 +162,10 @@ pub struct CatalogView {
 }
 impl Local {
     pub(super) fn new(app_data: &std::path::Path) -> Self {
-        Self::with(bundled(), Store::new(app_data), WorkerCommand::current().unwrap_or(WorkerCommand {
-            program: PathBuf::new(),
-            args: Vec::new(),
-            env: Vec::new(),
-        }))
+        Self::with(LazyLock::new(Box::new(Catalog::bundled)), Store::new(app_data), WorkerCommand::current())
     }
 
-    pub(super) fn with(catalog: Arc<Catalog>, store: Store, command: WorkerCommand) -> Self {
+    pub(super) fn with(catalog: LazyCatalog, store: Store, command: WorkerCommand) -> Self {
         Self {
             catalog,
             store: Arc::new(store),
@@ -447,6 +416,11 @@ impl Local {
         if let Some(active) = self.store.active() {
             active.cancel.store(true, Ordering::Release);
         }
+        self.stop_engine();
+    }
+
+    /// Cancels its requests and waits until the helper process is gone.
+    pub(super) fn stop_engine(&self) {
         self.worker.unload();
     }
 }

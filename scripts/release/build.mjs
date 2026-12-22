@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { root, version, json, run, digest, targetConfig, hostTarget, appImageBundleOptions, releaseDirectory, isMain } from './common.mjs';
 import { repackAppImage } from './appimage.mjs';
+import { buildSidecars, externalBin, sidecars } from './sidecars.mjs';
 
 // Never forwarded to the build: leftovers of the old license check in a developer
 // shell must not change the output.
@@ -73,7 +74,11 @@ export function buildPlan(releaseTarget, inherited, platform = process.platform,
   if (platform !== config.platform || arch !== config.arch) throw new Error(`Build ${releaseTarget} on its native ${config.platform}/${config.arch} host.`);
   const base = Object.fromEntries(Object.entries(inherited).filter(([name]) => !STRIPPED.test(name)));
   // Update files need the signing key; local builds without it skip them.
-  const shared = { createUpdaterArtifacts: Boolean(base.TAURI_SIGNING_PRIVATE_KEY?.trim()), ...appImageBundleOptions(releaseTarget) };
+  const shared = {
+    createUpdaterArtifacts: Boolean(base.TAURI_SIGNING_PRIVATE_KEY?.trim()),
+    externalBin: externalBin(releaseTarget),
+    ...appImageBundleOptions(releaseTarget),
+  };
   const cargoTarget = { CARGO_TARGET_DIR: resolve(root, 'src-tauri/target') };
   if (releaseTarget.startsWith('darwin-')) {
     const signing = macosSigning(base);
@@ -120,7 +125,7 @@ function verifyAdhocSignature(app) {
   if (result.status !== 0 || !/^Signature=adhoc\r?$/m.test(details) || /^Authority=/m.test(details)) throw new Error('Expected an ad-hoc macOS signature.');
 }
 
-async function verifyPackagedMacApp(installed, { app, releaseVersion, mode }, label, commands) {
+async function verifyPackagedMacApp(installed, { app, releaseVersion, releaseTarget, mode }, label, commands) {
   if (!(await lstat(installed)).isDirectory()) throw new Error(`The ${label} is missing its app bundle.`);
   await commands.run('/usr/bin/codesign', ['--verify', '--deep', '--strict', installed]);
   const plist = resolve(installed, 'Contents/Info.plist');
@@ -129,6 +134,21 @@ async function verifyPackagedMacApp(installed, { app, releaseVersion, mode }, la
   if (readPlist('CFBundleShortVersionString') !== releaseVersion || readPlist('CFBundleExecutable') !== 'pandacode' ||
       await digest(resolve(installed, binary)) !== await digest(resolve(app, binary))) {
     throw new Error(`The ${label} contains a different app build.`);
+  }
+  // Tauri signs externalBin before the containing app. Compare the signed
+  // copies, since signing changes the bytes of the staged executables.
+  const arch = targetConfig(releaseTarget).arch === 'arm64' ? 'arm64' : 'x86_64';
+  for (const { filename } of sidecars(releaseTarget)) {
+    const path = resolve(installed, 'Contents/MacOS', filename);
+    const file = await lstat(path);
+    if (!file.isFile() || !(file.mode & 0o111) ||
+        await digest(path) !== await digest(resolve(app, 'Contents/MacOS', filename))) {
+      throw new Error(`The ${label} contains an invalid or different ${filename} executable.`);
+    }
+    if (commands.execFileSync('/usr/bin/lipo', ['-archs', path], { encoding: 'utf8' }).trim() !== arch) {
+      throw new Error(`Expected ${arch} for ${filename} in the ${label}.`);
+    }
+    await commands.run('/usr/bin/codesign', ['--verify', '--strict', path]);
   }
   if (mode === 'developer-id') {
     // Gatekeeper can accept an unstapled app online, so require the attached ticket too.
@@ -167,7 +187,7 @@ export async function verifyMacArtifacts(artifacts, commands = { run, execFileSy
     verifyAdhocSignature(app);
   }
   await verifyDmg(artifacts, commands);
-  if (mode !== 'developer-id' || !updater) return;
+  if (!updater) return;
   const scratch = await mkdtemp(resolve(tmpdir(), 'pandacode-updater-verify-'));
   try {
     await commands.run('/usr/bin/tar', ['-xzf', updater, '-C', scratch]);
@@ -191,6 +211,7 @@ async function main() {
   const releaseVersion = version((await json(resolve(root, 'src-tauri/tauri.conf.json'))).version);
   await checkVersions(releaseVersion);
   const build = buildPlan(releaseTarget, process.env);
+  await buildSidecars(releaseTarget, { profile: 'release', stage: true, env: build.env });
   // Execute Node directly: npm.cmd is not an executable for spawn() on Windows.
   const tauriCli = resolve(root, 'node_modules/@tauri-apps/cli/tauri.js');
   await run(process.execPath, [tauriCli, ...build.args], { env: build.env });
@@ -201,13 +222,13 @@ async function main() {
   if (releaseTarget.startsWith('darwin-')) {
     const app = resolve(bundleRoot, 'macos/PandaCode.app');
     if (build.signing.mode === 'developer-id') await notarizeDmg(source, build.env);
-    await verifyMacArtifacts({ dmg: source, app, releaseVersion, mode: build.signing.mode, updater });
+    await verifyMacArtifacts({ dmg: source, app, releaseVersion, releaseTarget, mode: build.signing.mode, updater });
   }
   if (releaseTarget.startsWith('linux-')) {
     // Drop the build host's Wayland libraries, let GDK_BACKEND be overridden (see
     // appimage.mjs), and sign the final bytes again, since Tauri signed the image
     // before this rebuild.
-    await repackAppImage(source, { log: message => console.log(message) });
+    await repackAppImage(source, { releaseTarget, log: message => console.log(message) });
     if (build.updater) await resignAppImage(source, releaseVersion, build.env, { run, tauriCli });
   }
   const output = releaseDirectory(releaseVersion);

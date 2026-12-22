@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use super::witness::WitnessStore;
+use crate::memory_release::governor::{MemoryClass, MemoryGovernor, MemoryLease, GOVERNOR};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
@@ -10,24 +11,80 @@ use std::sync::Mutex;
 const POLICY_VERSION: u32 = 1;
 type SegmentKey = ([u8; 32], u32);
 
-#[derive(Default)]
-pub struct SegmentCache(Mutex<WitnessStore<SegmentKey, Vec<u8>>>);
+struct CachedSegment {
+    bytes: Vec<u8>,
+    // Fields drop in declaration order, returning admission after freeing the bytes.
+    _lease: MemoryLease<'static>,
+}
+
+pub struct SegmentCache {
+    entries: Mutex<WitnessStore<SegmentKey, CachedSegment>>,
+    governor: &'static MemoryGovernor,
+}
+
+impl Default for SegmentCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            governor: &GOVERNOR,
+        }
+    }
+}
 
 impl SegmentCache {
     pub fn compile(&self, markdown: &str) -> Result<(Vec<u8>, bool)> {
         if markdown.len() > MAX_INPUT_BYTES {
             return Err("markdown input too large");
         }
-        let key = (Sha256::digest(markdown.as_bytes()).into(), POLICY_VERSION);
-        let lock = || self.0.lock().map_err(|_| "render cache unavailable");
-        if let Some(bytes) = lock()?.get(&key) {
-            return Ok((bytes.clone(), false));
+        let key = segment_key(markdown);
+        if let Some(cached) = self.lock()?.get(&key) {
+            let _response = self
+                .governor
+                .try_acquire(
+                    MemoryClass::RenderCache,
+                    markdown.len() + cached.bytes.len(),
+                )
+                .ok_or(ERR_RENDER_BUDGET)?;
+            return Ok((cached.bytes.clone(), false));
         }
         // Compile outside both cache and live-stream locks. Cache successes only.
-        let bytes = compile(markdown)?;
-        lock()?.insert(key, bytes.clone(), bytes.len());
+        let (bytes, _response) = compile_with_budget(markdown, self.governor)?;
+        self.remember(key, &bytes);
         Ok((bytes, true))
     }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, WitnessStore<SegmentKey, CachedSegment>>> {
+        self.entries.lock().map_err(|_| "render cache unavailable")
+    }
+
+    /// Caches already-admitted output when `RenderCache` can hold a copy. Cached
+    /// entries stay leased under `RenderCache` while they remain in the cache.
+    /// Scratch and uncached compilation hold a `RenderCache` lease for the
+    /// duration of compilation. Under pressure the cache is cleared and nothing
+    /// is stored (`false`), as with an unavailable cache: the caller still
+    /// returns the compiled bytes.
+    fn remember(&self, key: SegmentKey, bytes: &[u8]) -> bool {
+        let Ok(mut entries) = self.lock() else {
+            return false;
+        };
+        let Some(lease) = self
+            .governor
+            .try_acquire(MemoryClass::RenderCache, bytes.len())
+        else {
+            *entries = WitnessStore::default();
+            return false;
+        };
+        let cached = CachedSegment {
+            bytes: bytes.to_vec(),
+            _lease: lease,
+        };
+        entries.insert(key, cached, bytes.len());
+        true
+    }
+}
+
+fn segment_key(markdown: &str) -> SegmentKey {
+    (Sha256::digest(markdown.as_bytes()).into(), POLICY_VERSION)
 }
 
 #[test]
@@ -41,12 +98,76 @@ fn cache_reuses_only_identical_successful_segments() {
     assert!(cache.compile("[x](javascript:bad)").is_err());
 }
 
+#[test]
+fn pressure_refuses_both_cache_hits_and_compilation_before_parsing() {
+    static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+    let cache = SegmentCache {
+        entries: Mutex::default(),
+        governor: &BUDGET,
+    };
+    let (first, _) = cache.compile("first").unwrap();
+    assert_eq!(BUDGET.snapshot().used, first.len());
+    let full = BUDGET
+        .try_acquire(MemoryClass::RenderCache, 64 * 1024 * 1024 - first.len())
+        .unwrap();
+    assert_eq!(cache.compile("first"), Err(ERR_RENDER_BUDGET));
+    assert_eq!(cache.compile("second"), Err(ERR_RENDER_BUDGET));
+    // A parser running before admission would report "unsafe file path".
+    assert_eq!(cache.compile("[x](javascript:bad)"), Err(ERR_RENDER_BUDGET));
+    assert_eq!(BUDGET.snapshot().denied, 3);
+    drop(full);
+    assert_eq!(BUDGET.snapshot().used, first.len());
+    assert_eq!(cache.compile("first").unwrap(), (first, false));
+    assert!(cache.compile("second").unwrap().1);
+    drop(cache);
+    assert_eq!(BUDGET.snapshot().used, 0);
+}
+
+#[test]
+fn cache_insert_pressure_returns_admitted_bytes_without_caching() {
+    static BUDGET: MemoryGovernor = MemoryGovernor::standard();
+    let cache = SegmentCache {
+        entries: Mutex::default(),
+        governor: &BUDGET,
+    };
+    let (old, _) = cache.compile("old").unwrap();
+    // Compilation admission succeeds; then the cache copy finds no room.
+    let (bytes, response) = compile_with_budget("fresh", &BUDGET).unwrap();
+    let admitted = BUDGET.snapshot().used;
+    assert_eq!(admitted, old.len() + "fresh".len() + bytes.capacity());
+    let room = 64 * 1024 * 1024 - admitted;
+    let full = BUDGET
+        .try_acquire(MemoryClass::RenderCache, room - bytes.len() + 1)
+        .unwrap();
+    assert!(!cache.remember(segment_key("fresh"), &bytes));
+    // The cache was cleared, so only the response and the pressure remain.
+    assert_eq!(BUDGET.snapshot().used, admitted - old.len() + room - bytes.len() + 1);
+    drop(response);
+    drop(full);
+    assert_eq!(BUDGET.snapshot().used, 0);
+    // Neither segment stayed cached: both compile again.
+    assert!(cache.compile("fresh").unwrap().1);
+    assert!(cache.compile("old").unwrap().1);
+    drop(cache);
+    assert_eq!(BUDGET.snapshot().used, 0);
+}
+
 const HEADER: &[u8; 8] = b"LMRS\x01\0\0\0";
+const MAX_STRINGS: usize = 65_536;
 const MAX_STRING: usize = 1 << 20;
 const MAX_INPUT_BYTES: usize = 1_048_576;
+const MAX_STRING_TABLE_BYTES: usize = MAX_INPUT_BYTES;
+const ERR_RENDER_BUDGET: &str = "LMRS memory budget";
 const MAX_OPS: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 type Result<T> = std::result::Result<T, &'static str>;
+
+fn add_string_bytes(total: usize, len: usize) -> Result<usize> {
+    total
+        .checked_add(len)
+        .filter(|&n| n <= MAX_STRING_TABLE_BYTES)
+        .ok_or("LMRS string table too large")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -143,11 +264,15 @@ fn link_kind(href: &str) -> Result<u8> {
 
 impl RenderSegment {
     fn validate(&self) -> Result<()> {
-        if self.strings.len() > u32::MAX as usize
-            || self.ops.len() > MAX_OPS
-            || self.strings.iter().any(|s| s.len() > MAX_STRING)
-        {
+        if self.strings.len() > MAX_STRINGS || self.ops.len() > MAX_OPS {
             return Err("LMRS size limit");
+        }
+        let mut total = 0;
+        for s in &self.strings {
+            if s.len() > MAX_STRING {
+                return Err("LMRS size limit");
+            }
+            total = add_string_bytes(total, s.len())?;
         }
         let get = |i: u32| self.strings.get(i as usize).ok_or("invalid string index");
         let mut depth = 0;
@@ -268,6 +393,44 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
 }
 
 #[test]
+fn aggregate_string_limit_precedes_interning_and_wire_copies() {
+    let mut compiler = Compiler::default();
+    let half = "π".repeat(MAX_STRING_TABLE_BYTES / 4);
+    assert_eq!(compiler.intern(&half), Ok(0));
+    assert_eq!(
+        compiler.intern(&"x".repeat(MAX_STRING_TABLE_BYTES / 2)),
+        Ok(1)
+    );
+    assert_eq!(compiler.intern(&half), Ok(0));
+    let err = "LMRS string table too large";
+    assert_eq!(compiler.intern("y"), Err(err));
+    let mut segment = compiler.finish().unwrap();
+    let mut bytes = segment.encode().unwrap();
+    assert_eq!(decode(&bytes).unwrap(), segment);
+    segment.strings.push("y".into());
+    assert_eq!(segment.encode(), Err(err));
+    bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+    bytes.extend(1u32.to_le_bytes());
+    bytes.push(b'y');
+    assert_eq!(decode(&bytes).unwrap_err(), err);
+}
+
+#[test]
+fn string_count_limit_applies_even_to_empty_strings() {
+    let mut segment = RenderSegment {
+        strings: vec![String::new(); MAX_STRINGS],
+        ops: vec![],
+    };
+    let mut bytes = segment.encode().unwrap();
+    assert_eq!(decode(&bytes).unwrap().strings.len(), MAX_STRINGS);
+    segment.strings.push(String::new());
+    assert_eq!(segment.encode().unwrap_err(), "LMRS size limit");
+    bytes[8..12].copy_from_slice(&((MAX_STRINGS + 1) as u32).to_le_bytes());
+    bytes.extend(0u32.to_le_bytes());
+    assert_eq!(decode(&bytes).unwrap_err(), "too many strings");
+}
+
+#[test]
 fn decoder_rejects_excess_operations() {
     let mut bytes = HEADER.to_vec();
     bytes.extend(1_u32.to_le_bytes());
@@ -284,15 +447,20 @@ pub fn decode(mut bytes: &[u8]) -> Result<RenderSegment> {
     }
     let string_count = u32::from_le_bytes(take(&mut bytes)?);
     let op_count = u32::from_le_bytes(take(&mut bytes)?);
+    if string_count as usize > MAX_STRINGS {
+        return Err("too many strings");
+    }
     if op_count as usize > MAX_OPS {
         return Err("too many operations");
     }
     let mut segment = RenderSegment::default();
+    let mut total = 0;
     for _ in 0..string_count {
         let len = u32::from_le_bytes(take(&mut bytes)?) as usize;
         if len > MAX_STRING || len > bytes.len() {
             return Err("invalid string length");
         }
+        total = add_string_bytes(total, len)?;
         segment.strings.push(
             std::str::from_utf8(&bytes[..len])
                 .map_err(|_| "invalid UTF-8")?
@@ -347,6 +515,7 @@ pub fn decode(mut bytes: &[u8]) -> Result<RenderSegment> {
 pub struct Compiler {
     segment: RenderSegment,
     indices: HashMap<String, u32>,
+    string_bytes: usize,
 }
 
 impl Compiler {
@@ -357,7 +526,11 @@ impl Compiler {
         if let Some(&id) = self.indices.get(s) {
             return Ok(id);
         }
-        let id = u32::try_from(self.segment.strings.len()).map_err(|_| "too many strings")?;
+        if self.segment.strings.len() >= MAX_STRINGS {
+            return Err("too many strings");
+        }
+        self.string_bytes = add_string_bytes(self.string_bytes, s.len())?;
+        let id = self.segment.strings.len() as u32;
         self.segment.strings.push(s.into());
         self.indices.insert(s.into(), id);
         Ok(id)
@@ -617,11 +790,33 @@ fn list_item(line: &str) -> Option<(u8, &str)> {
     (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some((6, body))
 }
 
-pub fn compile(markdown: &str) -> Result<Vec<u8>> {
+fn compile_with_budget<'a>(
+    markdown: &str,
+    governor: &'a MemoryGovernor,
+) -> Result<(Vec<u8>, MemoryLease<'a>)> {
     if markdown.len() > MAX_INPUT_BYTES {
         return Err("markdown input too large");
     }
+    // Bound structural storage separately from text. Allow one new string per
+    // byte plus the empty string, and up to eight ops per byte (including
+    // table wrappers). Cover Vec growth, hash buckets during rehash, and wire
+    // fields. Text includes the input, both interned copies, parsing scratch
+    // and the growing output buffer. Fixed slack covers tiny allocations.
+    let n = markdown.len();
+    let strings = (n + 1).min(MAX_STRINGS);
+    let ops = (8 * n).min(MAX_OPS);
+    let workspace = 4096 + 12 * n + 256 * strings + (3 * size_of::<Op>() + 32) * ops;
+    let mut lease = governor
+        .try_acquire(MemoryClass::RenderCache, workspace)
+        .ok_or(ERR_RENDER_BUDGET)?;
     let mut compiler = Compiler::default();
     compiler.markdown(markdown)?;
-    compiler.finish()?.encode()
+    let bytes = compiler.finish()?.encode()?;
+    lease.shrink(n + bytes.capacity());
+    Ok((bytes, lease))
+}
+
+#[cfg(test)]
+pub fn compile(markdown: &str) -> Result<Vec<u8>> {
+    compile_with_budget(markdown, &MemoryGovernor::standard()).map(|(bytes, _)| bytes)
 }

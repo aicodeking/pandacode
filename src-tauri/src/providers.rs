@@ -1,5 +1,6 @@
 //! Direct, bounded stdio adapters. CLI credentials stay with each harness;
 //! the optional GLM Coding Plan credential is supplied by native secure storage.
+use crate::loom::stream_pages::{scan_ndjson_lines_simd, utf16_len_simd};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -387,6 +388,11 @@ impl Write for Preview {
         Ok(())
     }
 }
+/// JavaScript string length for provider text and serialized tool previews.
+pub(crate) fn text_utf16_len(text: &str) -> usize {
+    utf16_len_simd(text.as_bytes())
+}
+
 fn limited(text: &str, limit: usize) -> String {
     let mut preview = Preview::new(limit);
     preview.text(text);
@@ -2486,9 +2492,12 @@ async fn codex_models(path: &Path) -> Result<Vec<ModelInfo>, String> {
             if count == 0 { return Err("Codex exited before returning its model catalog".into()); }
             total += count;
             if total > 1024 * 1024 { return Err("Codex model discovery exceeded its output limit".into()); }
+            // Only the new bytes can hold a newline: rescanning the held partial
+            // frame on every read would be quadratic in a large frame.
+            let scan = bytes.len();
             bytes.extend_from_slice(&buffer[..count]);
             let mut consumed = 0;
-            for end in bytes.iter().enumerate().filter_map(|(i, byte)| (*byte == b'\n').then_some(i)) {
+            for end in bytes[scan..].iter().enumerate().filter_map(|(i, byte)| (*byte == b'\n').then_some(scan + i)) {
                 let line = &bytes[consumed..end];
                 consumed = end + 1;
                 if line.len() > 256 * 1024 { return Err("Codex model catalog frame is too large".into()); }
@@ -4524,6 +4533,37 @@ fn claude_initialize() -> Value {
 const CODEX_LIMIT_READ_ID: &str = "pandacode-usage-limit-read";
 const CODEX_LIMIT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+// Keep at most one stdout read's delimiter positions, even when a nested
+// account lookup leaves many interleaved frames in the main buffer.
+struct FrameEnds {
+    scan: usize,
+    ends: std::vec::IntoIter<usize>,
+}
+
+impl FrameEnds {
+    fn from(scan: usize) -> Self {
+        Self { scan, ends: Default::default() }
+    }
+
+    fn next(&mut self, bytes: &[u8]) -> Option<usize> {
+        loop {
+            if let Some(end) = self.ends.next() {
+                return Some(end);
+            }
+            if self.scan >= bytes.len() {
+                return None;
+            }
+            let start = self.scan;
+            self.scan = (start + 8192).min(bytes.len());
+            let mut ends = scan_ndjson_lines_simd(&bytes[start..self.scan]);
+            for end in &mut ends {
+                *end += start;
+            }
+            self.ends = ends.into_iter();
+        }
+    }
+}
+
 /// Read on the same account's running app-server. Leave interleaved frames in the
 /// main buffer so goal updates and replies still pass through the usual protocol.
 async fn read_codex_limit_reset(
@@ -4536,11 +4576,10 @@ async fn read_codex_limit_reset(
     tokio::time::timeout(CODEX_LIMIT_READ_TIMEOUT, async {
         write_json(stdin, &json!({"id":CODEX_LIMIT_READ_ID,"method":"account/rateLimits/read","params":{}})).await.ok()?;
         let mut start = offset;
-        let mut scan = start;
+        let mut ends = FrameEnds::from(start);
         let mut chunk = [0u8; 8192];
         loop {
-            while let Some(length) = bytes[scan..].iter().position(|byte| *byte == b'\n') {
-                let end = scan + length;
+            while let Some(end) = ends.next(bytes) {
                 if end - start > MAX_FRAME {
                     return None;
                 }
@@ -4555,10 +4594,8 @@ async fn read_codex_limit_reset(
                     }
                 }
                 start = end + 1;
-                scan = start;
             }
-            scan = bytes.len();
-            if scan - offset >= MAX_FRAME {
+            if bytes.len() - offset >= MAX_FRAME {
                 return None;
             }
             let count = stdout.read(&mut chunk).await.ok()?;
@@ -6242,9 +6279,8 @@ async fn run_launched_process(
                     let previous_len=bytes.len();
                     bytes.extend_from_slice(&buf[..count]);
                     let mut consumed=0;
-                    let mut scan=previous_len;
-                    while let Some(offset)=bytes[scan..].iter().position(|b|*b==b'\n') {
-                        let end=scan+offset;scan=end+1;
+                    let mut ends = FrameEnds::from(previous_len);
+                    while let Some(end) = ends.next(&bytes) {
                         let line=&bytes[consumed..end];consumed=end+1;
                         if line.len()>MAX_FRAME{return Err("Provider sent an oversized JSON message".into());}
                         if line.iter().all(u8::is_ascii_whitespace){continue;}
@@ -6327,6 +6363,8 @@ async fn run_launched_process(
                                             }
                                         };
                                         data["resetsAt"] = json!(reset);
+                                        // The nested read can append frames and remove its reply.
+                                        ends = FrameEnds::from(consumed);
                                     }
                                 }
                             }
@@ -6768,6 +6806,23 @@ echo --include-hook-events
                 String::from_utf8_lossy(&output.stderr)
             );
         });
+    }
+
+    #[test]
+    fn ndjson_preserves_partials_and_restarts_after_a_nested_read() {
+        let mut bytes = vec![b'x'; 9000];
+        let mut ends = FrameEnds::from(0);
+        assert_eq!(ends.next(&bytes), None);
+        bytes.extend_from_slice(b"\r\nreply\nnext\nopen");
+        assert_eq!(ends.next(&bytes), Some(9001));
+        bytes.drain(9002..9008);
+        ends = FrameEnds::from(9002);
+        assert_eq!(ends.next(&bytes), Some(9006));
+        assert_eq!(ends.next(&bytes), None);
+        bytes.extend_from_slice(b"\n\n");
+        assert_eq!(ends.next(&bytes), Some(9011));
+        assert_eq!(ends.next(&bytes), Some(9012));
+        assert_eq!(ends.next(&bytes), None);
     }
 
     #[test]

@@ -1,17 +1,10 @@
-//! The speech engine runs in a killable child: PandaCode's own binary with the hidden
-//! `__speech-worker` subcommand (dispatched by main.rs before Tauri starts). A hung or crashed
-//! model never takes the app down; timeouts and cancels kill the child, and the next request
-//! starts a fresh one.
-//!
-//! Wire format, both directions, after the child's 8-byte `PCSPEECH` hello on stdout:
-//! `u32 LE length | u8 kind | compact JSON header | '\n' | f32 LE PCM (rest, may be empty)`.
-//! Requests: 1 load `{path, backend: "auto"|"cpu"}`, 2 transcribe `{language?, task?, vadPath?,
-//! filterSilence, chunkSamples?}` + 16 kHz mono PCM, 3 reset `{}`.
-//! Replies: 0x81 ok `{backend, languages, supportsStreaming, supportsLongForm,
-//! supportsTranslation}` (load), 0x82 text `{text}` (transcribe, reset → ""), 0x83 err `{message}`.
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+//! The speech engine runs in a killable child: the `pandacode-speech` helper beside PandaCode's
+//! own executable. A hung or crashed model never takes the app down; timeouts and cancels kill
+//! the child, and the next request starts a fresh one. The wire format is
+//! `pandacode_engine_protocol::speech`.
+pub use pandacode_engine_protocol::speech::*;
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -21,239 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const KIND_LOAD: u8 = 1;
-pub const KIND_TRANSCRIBE: u8 = 2;
-pub const KIND_RESET: u8 = 3;
-pub const KIND_OK: u8 = 0x81;
-pub const KIND_TEXT: u8 = 0x82;
-pub const KIND_ERR: u8 = 0x83;
-pub const HELLO: &[u8; 8] = b"PCSPEECH";
-/// 120 s of 16 kHz f32 is 7.7 MB; anything far beyond is a corrupt stream.
-const MAX_FRAME: usize = 64 * 1024 * 1024;
-/// Stray bytes the parent skips while waiting for the hello (e.g. a test harness banner).
-const MAX_PREAMBLE: usize = 64 * 1024;
+const PROGRAM: &str = "pandacode-speech";
 /// Base model-load limit; `LOAD_PER_GB` is added per GB of model file.
 pub const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const LOAD_PER_GB: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-pub const SUBCOMMAND: &str = "__speech-worker";
-/// Read by ggml at backend init: the CPU-only retry after a GPU load failure.
-const CPU_ONLY_ENV: (&str, &str) = ("TRANSCRIBE_BACKENDS", "cpu");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Backend {
-    Auto,
-    Cpu,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadRequest {
-    pub path: String,
-    pub backend: Backend,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscribeRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    /// `"transcribe"` (default) or `"translate"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vad_path: Option<String>,
-    #[serde(default)]
-    pub filter_silence: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chunk_samples: Option<usize>,
-    /// Parent only (never sent): the model's benchmark pace, which sets the timeout.
-    #[serde(skip)]
-    pub seconds_per30s: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Loaded {
-    pub backend: String,
-    pub languages: Vec<String>,
-    pub supports_streaming: bool,
-    pub supports_long_form: bool,
-    pub supports_translation: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Text {
-    pub text: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ErrorReply {
-    pub message: String,
-}
-
-#[derive(Debug)]
-pub struct Frame {
-    pub kind: u8,
-    pub header: Vec<u8>,
-    pub pcm: Vec<f32>,
-}
-
-impl Frame {
-    pub fn parse<T: DeserializeOwned>(&self) -> io::Result<T> {
-        serde_json::from_slice(&self.header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-}
-
-pub fn encode(kind: u8, header: &impl Serialize, pcm: &[f32]) -> io::Result<Vec<u8>> {
-    let json = serde_json::to_vec(header).map_err(io::Error::other)?;
-    let len = 1 + json.len() + 1 + pcm.len() * 4;
-    if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
-    }
-    let mut out = Vec::with_capacity(4 + len);
-    out.extend_from_slice(&(len as u32).to_le_bytes());
-    out.push(kind);
-    out.extend_from_slice(&json);
-    out.push(b'\n');
-    for s in pcm {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    Ok(out)
-}
-
-/// `Ok(None)` on a clean end of stream between frames.
-pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
-    let mut len = [0u8; 4];
-    match input.read_exact(&mut len) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u32::from_le_bytes(len) as usize;
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
-    if !(2..=MAX_FRAME).contains(&len) {
-        return Err(bad("bad frame length"));
-    }
-    let mut body = vec![0u8; len];
-    input.read_exact(&mut body)?;
-    let newline = body[1..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or_else(|| bad("frame header unterminated"))?
-        + 1;
-    let raw = &body[newline + 1..];
-    if !raw.len().is_multiple_of(4) {
-        return Err(bad("frame audio misaligned"));
-    }
-    Ok(Some(Frame {
-        kind: body[0],
-        header: body[1..newline].to_vec(),
-        pcm: raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect(),
-    }))
-}
-
-/// What the child does with each request; the real one wraps transcribe-cpp (engine.rs).
-pub trait Handler {
-    fn load(&mut self, request: LoadRequest) -> Result<Loaded, String>;
-    fn transcribe(&mut self, request: TranscribeRequest, pcm: Vec<f32>) -> Result<String, String>;
-    fn reset(&mut self);
-}
-
-/// Child side: one request at a time until stdin closes.
-pub fn serve(mut input: impl Read, mut output: impl Write, handler: &mut dyn Handler) -> io::Result<()> {
-    output.write_all(HELLO)?;
-    output.flush()?;
-    while let Some(frame) = read_frame(&mut input)? {
-        let reply = match frame.kind {
-            KIND_LOAD => frame
-                .parse::<LoadRequest>()
-                .map_err(|e| e.to_string())
-                .and_then(|r| handler.load(r))
-                .map(|ok| encode(KIND_OK, &ok, &[])),
-            KIND_TRANSCRIBE => frame
-                .parse::<TranscribeRequest>()
-                .map_err(|e| e.to_string())
-                .and_then(|r| handler.transcribe(r, frame.pcm))
-                .map(|text| encode(KIND_TEXT, &Text { text }, &[])),
-            KIND_RESET => {
-                handler.reset();
-                Ok(encode(KIND_TEXT, &Text { text: String::new() }, &[]))
-            }
-            _ => Err("Unknown speech worker request.".to_owned()),
-        };
-        let bytes = match reply {
-            Ok(bytes) => bytes?,
-            Err(message) => encode(KIND_ERR, &ErrorReply { message }, &[])?,
-        };
-        output.write_all(&bytes)?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
-/// Protocol-only stand-in for tests (`__speech-worker --echo`): no model, deterministic replies.
-/// Language `__hang` never answers; `__exit` dies mid-request; `__fail_auto` fails `auto` loads;
-/// `__hang_auto` never answers an `auto` load. Test and debug builds only.
-#[cfg(any(test, debug_assertions))]
-pub struct Echo;
-#[cfg(any(test, debug_assertions))]
-impl Handler for Echo {
-    fn load(&mut self, request: LoadRequest) -> Result<Loaded, String> {
-        if request.path.ends_with("__fail_auto") && request.backend == Backend::Auto {
-            return Err("GPU init failed".into());
-        }
-        if request.path.ends_with("__hang_auto") && request.backend == Backend::Auto {
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            }
-        }
-        let cpu_env = std::env::var(CPU_ONLY_ENV.0).is_ok_and(|v| v == CPU_ONLY_ENV.1);
-        Ok(Loaded {
-            backend: format!("echo-{:?}{}", request.backend, if cpu_env { "-env" } else { "" }).to_lowercase(),
-            languages: vec!["en".into()],
-            ..Loaded::default()
-        })
-    }
-    fn transcribe(&mut self, request: TranscribeRequest, pcm: Vec<f32>) -> Result<String, String> {
-        match request.language.as_deref() {
-            Some("__hang") => loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            },
-            Some("__exit") => std::process::exit(3),
-            Some(l) if l.starts_with("__sleep_ms=") => {
-                std::thread::sleep(Duration::from_millis(l["__sleep_ms=".len()..].parse().unwrap_or(0)));
-                Ok(format!("{} samples", pcm.len()))
-            }
-            _ => Ok(format!("{} samples", pcm.len())),
-        }
-    }
-    fn reset(&mut self) {}
-}
-
-/// Child entry: keeps the protocol on a private copy of stdout and points fd 1 at stderr, so
-/// native libraries that print can never corrupt a frame.
-pub fn run_child(handler: &mut dyn Handler) -> io::Result<()> {
-    #[cfg(unix)]
-    let output = {
-        use std::os::fd::FromRawFd;
-        // SAFETY: plain descriptor duplication on this process's own standard streams.
-        let fd = unsafe { libc::dup(1) };
-        if fd < 0 || unsafe { libc::dup2(2, 1) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe { std::fs::File::from_raw_fd(fd) }
-    };
-    #[cfg(not(unix))]
-    let output = io::stdout();
-    serve(io::stdin().lock(), io::BufWriter::new(output), handler)
-}
 
 #[derive(Clone, Debug)]
 pub struct WorkerCommand {
@@ -263,34 +28,12 @@ pub struct WorkerCommand {
 }
 
 impl WorkerCommand {
-    pub fn current() -> Result<Self, String> {
-        Ok(Self {
-            program: std::env::current_exe()
-                .map_err(|_| "Could not locate PandaCode to start the speech engine.".to_owned())?,
-            args: vec![SUBCOMMAND.into()],
-            env: Vec::new(),
-        })
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    TimedOut,
-    Cancelled,
-    /// The child exited or broke the protocol.
-    Died,
-    /// The engine answered with an error.
-    Engine(String),
-}
-
-impl Failure {
-    pub fn message(&self) -> String {
-        match self {
-            Self::TimedOut => "The local speech model took too long and was stopped. Retry, or choose a smaller model.".into(),
-            Self::Cancelled => super::super::CANCELLED.into(),
-            Self::Died => "The local speech engine stopped unexpectedly. Retry, or use a speech service if it keeps happening.".into(),
-            Self::Engine(message) => format!("The local speech model failed: {message}"),
-        }
+    /// An unresolved helper leaves `program` empty, which `Child::spawn` refuses.
+    pub fn current() -> Self {
+        let program = crate::engine_helper(PROGRAM)
+            .inspect_err(|error| eprintln!("Could not find {PROGRAM}: {error}"))
+            .unwrap_or_default();
+        Self { program, args: Vec::new(), env: Vec::new() }
     }
 }
 
@@ -306,7 +49,19 @@ struct Child {
 
 impl Child {
     fn spawn(command: &WorkerCommand, cpu_only: bool) -> Result<Self, Failure> {
-        let mut process = command_for(command, cpu_only).spawn().map_err(|_| Failure::Died)?;
+        // The caller holds the engine lock, so `Worker::unload` stops a child that just got past this.
+        if crate::app_updates::engines_held() {
+            return Err(Failure::Died);
+        }
+        // A relative program would be looked up on `PATH`.
+        if !command.program.is_absolute() {
+            eprintln!("Could not start {PROGRAM}: no absolute path ({:?})", command.program);
+            return Err(Failure::Died);
+        }
+        let mut process = command_for(command, cpu_only)
+            .spawn()
+            .inspect_err(|error| eprintln!("Could not start {}: {error}", command.program.display()))
+            .map_err(|_| Failure::Died)?;
         let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
             let _ = process.kill();
             let _ = process.wait();
@@ -362,7 +117,7 @@ impl Child {
     }
 }
 
-fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
+pub(super) fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
     let mut cmd = Command::new(&command.program);
     cmd.args(&command.args)
         .stdin(Stdio::piped())
@@ -371,6 +126,8 @@ fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
     for (k, v) in &command.env {
         cmd.env(k, v);
     }
+    // A ggml abort must not run whatever `gdb` or `lldb` is on `PATH` for a backtrace.
+    cmd.env("GGML_NO_BACKTRACE", "1");
     if cpu_only {
         cmd.env(CPU_ONLY_ENV.0, CPU_ONLY_ENV.1);
     }
@@ -425,22 +182,6 @@ fn spawn_reader(mut stdout: std::process::ChildStdout) -> Result<mpsc::Receiver<
         })
         .map_err(|_| Failure::Died)?;
     Ok(frames)
-}
-
-fn skip_to_hello(input: &mut impl Read) -> io::Result<()> {
-    let mut window = [0u8; 8];
-    let mut seen = 0usize;
-    let mut byte = [0u8; 1];
-    while seen < MAX_PREAMBLE + HELLO.len() {
-        input.read_exact(&mut byte)?;
-        window.rotate_left(1);
-        window[7] = byte[0];
-        seen += 1;
-        if seen >= 8 && &window == HELLO {
-            return Ok(());
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "speech worker never said hello"))
 }
 
 /// Headroom over a model's benchmark pace (`secondsPer30s`, measured on a GPU).

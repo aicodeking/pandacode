@@ -14,6 +14,26 @@ const ASSISTANT_PREVIEW_READ: usize = 128 * 1024 + 4;
 // Keep in sync with MAX_DETAIL and MAX_SCAN in the transcript.
 const TOOL_OUTPUT_PREVIEW_UTF16: usize = 20_000;
 const MAX_TOOL_OUTPUT_RECORD_BYTES: i64 = 8 * 1024 * 1024;
+/// The largest serialized tool snapshot `tool_message` stores. A larger record
+/// (or an empty or over-long ID) is permanently invalid: retrying never helps.
+pub(crate) const MAX_TOOL_CONTENT_BYTES: usize = 96 * 1024;
+const MAX_TOOL_ID_BYTES: usize = 512;
+const TOOL_RECORD_TOO_LARGE: &str = "Tool activity exceeded its storage limit.";
+
+fn tool_record_fits(tool_id: &str, content: &str) -> bool {
+    !tool_id.is_empty() && tool_id.len() <= MAX_TOOL_ID_BYTES && content.len() <= MAX_TOOL_CONTENT_BYTES
+}
+
+// The module is private; callers reach the limit through `Store`.
+impl Store {
+    pub(crate) const TOOL_RECORD_TOO_LARGE: &'static str = TOOL_RECORD_TOO_LARGE;
+
+    /// Whether `tool_message` could ever accept this record. Check before
+    /// queueing a retry so a permanent size error cannot wedge the queue.
+    pub(crate) fn tool_record_fits(tool_id: &str, content: &str) -> bool {
+        tool_record_fits(tool_id, content)
+    }
+}
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +57,7 @@ fn stored_text(value: ValueRef<'_>) -> Option<&str> {
 }
 
 fn truncate_utf16(text: &mut String, max_units: usize) -> bool {
-    if text.len() <= max_units || text.encode_utf16().count() <= max_units {
+    if text.len() <= max_units || crate::providers::text_utf16_len(text) <= max_units {
         return false;
     }
     let mut units = 0;
@@ -52,8 +72,9 @@ fn truncate_utf16(text: &mut String, max_units: usize) -> bool {
 /// Match JavaScript's detail and serialized content limits without splitting surrogate pairs.
 fn compact_tool(content: &str, limit_utf16: usize) -> Option<String> {
     const MAX_ENVELOPE: usize = 128 * 1024;
-    let fits = |s: &str| s.len() <= MAX_ENVELOPE && s.encode_utf16().count() <= 100_000;
-    if content.len() <= limit_utf16 && content.len() <= MAX_ENVELOPE {
+    let fits = |s: &str| s.len() <= MAX_ENVELOPE
+        && (s.len() <= 100_000 || crate::providers::text_utf16_len(s) <= 100_000);
+    if content.len() <= limit_utf16 && fits(content) {
         return None;
     }
     let mut tool: serde_json::Value = serde_json::from_str(content).ok()?;
@@ -74,7 +95,7 @@ fn compact_tool(content: &str, limit_utf16: usize) -> Option<String> {
     };
     let deferred = trim(&mut tool, "output", limit_utf16);
     let truncated = trim(&mut tool, "input", limit_utf16);
-    if !deferred && !truncated && content.len() <= MAX_ENVELOPE {
+    if !deferred && !truncated && fits(content) {
         return None;
     }
     let preview = tool.to_string();
@@ -543,8 +564,8 @@ impl Store {
 
     /// Keep tool start/progress/result snapshots in one ordered transcript row.
     pub fn tool_message(&self, sid: &str, tool_id: &str, content: &str) -> Result<()> {
-        if tool_id.is_empty() || tool_id.len() > 512 || content.len() > 96 * 1024 {
-            return Err("Tool activity exceeded its storage limit.".into());
+        if !tool_record_fits(tool_id, content) {
+            return Err(TOOL_RECORD_TOO_LARGE.into());
         }
         self.db
             .prepare_cached(
@@ -972,6 +993,24 @@ mod deferred_output_tests {
         let project = store.add_project(&std::env::temp_dir()).unwrap();
         let session = store.create_session(&project.id, "codex", "default", "ask").unwrap();
         (store, session.id)
+    }
+
+    #[test]
+    fn escaped_tool_json_obeys_the_serialized_js_limit_below_the_byte_cap() {
+        let (store, sid) = fixture();
+        let output = "\0".repeat(18_000);
+        let raw = json!({"type":"tool_activity","version":1,"id":"t","name":"Read",
+            "status":"completed","input":"needle","output":output}).to_string();
+        assert!(raw.len() < 128 * 1024 && raw.encode_utf16().count() > 100_000);
+        let id = store.insert_message(&sid, "tool", &raw).unwrap();
+        let page = store.listed_message_page(&sid, None).unwrap();
+        let content = &page.messages[0].message.content;
+        assert!(content.encode_utf16().count() <= 100_000);
+        let preview: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(preview["input"], "needle");
+        assert_eq!(preview["outputDeferred"], true);
+        assert_eq!(preview["outputBytes"], output.len());
+        assert_eq!(store.tool_output(&sid, id).unwrap(), Some(output));
     }
 
     #[test]
