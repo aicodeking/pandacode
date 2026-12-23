@@ -9221,6 +9221,7 @@ fn forget_provider_details(force: bool) {
         providers::acp_catalog::invalidate("letta");
         providers::acp_catalog::invalidate("fx");
         providers::acp_catalog::invalidate("vibe");
+        providers::acp_catalog::invalidate("a0lite");
         providers::forget_versions();
     }
 }

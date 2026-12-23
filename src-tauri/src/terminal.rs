@@ -1125,6 +1125,9 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
     if provider == "vibe" {
         return Err("Mistral Vibe is connected through its ACP server, which has no interactive console. Continue the task in PandaCode.".into());
     }
+    if provider == "a0lite" {
+        return Err("A0 Lite is connected through its ACP mode, which has no interactive console. Continue the task in PandaCode.".into());
+    }
     if !matches!(provider, "codex" | "claude" | "kimi" | "glm" | "opencode" | "antigravity" | "grok" | "mimo" | "alibaba" | "pi" | "omp" | "github-copilot" | "muse" | "cline" | "devin" | "hermes" | "cursor") {
         return Err("Choose a supported coding harness.".into());
     }

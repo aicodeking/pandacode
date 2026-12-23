@@ -25,5 +25,6 @@
   "hermes": {"consoleEnforcement":"asked","enforcement":"asked","installAs":"hermes-agent"},
   "cursor": {"consoleEnforcement":"none","enforcement":"asked","installAs":"cursor"},
   "vibe": {"consoleEnforcement":"none","enforcement":"asked","installAs":"mistral-vibe"},
+  "a0lite": {"consoleEnforcement":"none","enforcement":"asked"},
   "local": {"consoleEnforcement":"none","enforcement":"asked"}
 }

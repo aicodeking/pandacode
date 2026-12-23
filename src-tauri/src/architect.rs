@@ -128,7 +128,7 @@ const FAILED_BODY: &str = "\n\nRead the failed worker's error and result. Retry 
 /// Harnesses an architect can run workers on: every one bridges the host-tools
 /// MCP server into its harness protocol (ZCode rides `session/create`), and Local Models runs
 /// inference natively.
-pub(crate) const HARNESSES: [&str; 27] = [
+pub(crate) const HARNESSES: [&str; 28] = [
     "claude",
     "codex",
     "kimi",
@@ -154,6 +154,7 @@ pub(crate) const HARNESSES: [&str; 27] = [
     "hermes",
     "cursor",
     "vibe",
+    "a0lite",
     "zcode",
     "local",
 ];
