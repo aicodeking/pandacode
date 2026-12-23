@@ -187,7 +187,8 @@ cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 us
 the shipped profile. Each smoke builds the native helpers in release mode first.
 `release-smoke.yml` runs the same smoke on the unmodified
 release profile on macOS arm64 every week, with dependencies restored from the
-darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+darwin-aarch64 row's cache. The hosted run can take over three hours and has a
+350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
 release commit, run it on that exact commit before tagging. `main` can move while you
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
