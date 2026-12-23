@@ -9,7 +9,7 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
   // unknown option so its value can't be mistaken for the subcommand.
   const commandIndex = args.findIndex(arg => arg !== '--verbose' && !/^-v+$/.test(arg));
   const command = args[commandIndex];
-  if (!['build', 'dev'].includes(command)) return args;
+  if (!['build', 'dev', 'bundle'].includes(command)) return args;
   const flags = args.slice(commandIndex + 1);
   // Read build flags on either side of the first Cargo separator. Preserve
   // the second one so parseArgs ignores flags meant for the app itself.
@@ -24,7 +24,7 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
     },
   });
   if (values.help || values.version) return args;
-  if (command === 'build' && values.target === 'universal-apple-darwin') {
+  if (command !== 'dev' && values.target === 'universal-apple-darwin') {
     throw new Error('Universal builds are not supported. Build each architecture separately (aarch64-apple-darwin and x86_64-apple-darwin).');
   }
   const target = Object.keys(targets).find(key => values.target

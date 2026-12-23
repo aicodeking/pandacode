@@ -111,11 +111,13 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     [['build', '--debug'], 'debug', 'linux-x86_64'],
     [['build', '--', '--profile', 'fast-release'], 'fast-release', 'linux-x86_64'],
     [['build', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
+    [['bundle', '--bundles', 'app', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
+    [['-v', 'bundle', '--debug'], 'debug', 'linux-x86_64'],
   ]) {
     const calls = [];
     const result = await prepareTauri(args, async (...call) => calls.push(call), 'linux', 'x64');
     assert.deepEqual(calls, [[target, { profile, stage: true, offline, frozen }]]);
-    const insertAt = args.findIndex(arg => arg === 'build' || arg === 'dev') + 1;
+    const insertAt = args.findIndex(arg => ['build', 'dev', 'bundle'].includes(arg)) + 1;
     assert.deepEqual(result.slice(0, insertAt + 1), [...args.slice(0, insertAt), '--config']);
     assert.deepEqual(result.slice(insertAt + 2), args.slice(insertAt));
     const expected = [`target/sidecars/${profile}/pandacode-speech`];
@@ -124,6 +126,7 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
   }
   for (const args of [
     ['info'], ['build', '--help'], ['dev', '-V'], ['build', '--target', 'unsupported'],
+    ['bundle', '--help'], ['bundle', '--version'],
     ['-v', '--', 'dev'], ['--verbose', '--unknown', 'build'], ['-vv', 'help', 'build'],
     ['--help', 'dev'], ['-v', 'build', '--help'], ['--verbose'],
   ]) {
@@ -178,7 +181,9 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
 
 test('local universal builds fail before packaging without helpers', async () => {
   for (const flags of [['--target', 'universal-apple-darwin'], ['-t', 'universal-apple-darwin']]) {
-    await assert.rejects(prepareTauri(['build', ...flags], assert.fail),
-      /Universal builds are not supported\. Build each architecture separately/);
+    for (const command of ['build', 'bundle']) {
+      await assert.rejects(prepareTauri([command, ...flags], assert.fail),
+        /Universal builds are not supported\. Build each architecture separately/);
+    }
   }
 });
