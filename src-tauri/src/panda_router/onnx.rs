@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use pandacode_engine_protocol::profiler::{read_hello, Profile, Request, Response, ASSETS};
@@ -21,38 +21,35 @@ type Process = Arc<Mutex<Child>>;
 type Reply = Result<Response, ErrorReply>;
 
 /// Every running helper, so `stop_all` reaches one that is loading or answering.
-static RUNNING: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
+static RUNNING: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn stop(process: &Mutex<Child>) {
-    let mut child = lock(process);
-    reap_after_kill(child.kill(), || { let _ = child.wait(); });
+/// Keep strong registrations even when the client drops after a failed kill.
+pub(crate) fn stop_all() -> bool {
+    stop_registered(&RUNNING, || {}, Child::kill)
 }
 
-fn reap_after_kill(killed: std::io::Result<()>, wait: impl FnOnce()) {
-    match killed {
-        Ok(()) => wait(),
-        Err(error) => eprintln!("Could not stop {PROGRAM}: {error}"),
-    }
-}
-
-/// Kills every helper and waits for it: before exit, and before an update replaces its file.
-pub(crate) fn stop_all() {
-    stop_registered(&RUNNING, || {});
-}
-
-fn stop_registered(registry: &Mutex<Vec<Weak<Mutex<Child>>>>, taken: impl FnOnce()) {
-    // Keep registration and other stops behind this reap. Helper::drop takes only
-    // the child lock, and startup releases the registry before using the child.
-    let mut registered = lock(registry);
-    let running = std::mem::take(&mut *registered);
+fn stop_registered(
+    registry: &Mutex<Vec<Process>>,
+    taken: impl FnOnce(),
+    kill: fn(&mut Child) -> std::io::Result<()>,
+) -> bool {
+    // Serialize registration, drops and concurrent stops through reaping.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut registered = loop {
+        match registry.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(_) if std::time::Instant::now() >= deadline => return false,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
     taken();
-    for process in running.iter().filter_map(Weak::upgrade) {
-        stop(&process);
-    }
+    registered.retain(|process| !crate::app_updates::stop_child(&mut lock(process), kill));
+    registered.is_empty()
 }
 
 struct Helper {
@@ -81,8 +78,7 @@ impl Helper {
         let mut child = command.spawn().map_err(|e| ErrorReply::engine(format!("cannot start {PROGRAM}: {e}")))?;
         let pipes = child.stdin.take().zip(child.stdout.take());
         let process: Process = Arc::new(Mutex::new(child));
-        running.retain(|other| other.strong_count() > 0);
-        running.push(Arc::downgrade(&process));
+        running.push(process.clone());
         drop(running);
         let (requests, queue) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
         let helper = Self { process, requests };
@@ -117,7 +113,10 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        stop(&self.process);
+        let mut running = lock(&RUNNING);
+        if crate::app_updates::stop_child(&mut lock(&self.process), Child::kill) {
+            running.retain(|other| !Arc::ptr_eq(other, &self.process));
+        }
     }
 }
 
@@ -202,9 +201,17 @@ mod tests {
     use super::*;
     use crate::panda_router::ErrorKind;
 
+    #[cfg(unix)]
     #[test]
-    fn failed_kill_does_not_wait_for_a_live_helper() {
-        reap_after_kill(Err(std::io::ErrorKind::PermissionDenied.into()), || panic!("would block"));
+    fn failed_kill_keeps_profiler_registered_without_waiting() {
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(child))]);
+        let start = std::time::Instant::now();
+        assert!(!stop_registered(&registry, || {}, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(lock(&registry).len(), 1);
+        assert!(stop_registered(&registry, || {}, Child::kill));
+        assert!(lock(&registry).is_empty());
     }
 
     #[test]
@@ -240,7 +247,7 @@ mod tests {
         assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "still loading");
         assert!(lock(&process).try_wait().unwrap().is_none(), "still running");
         // Tests beside this one keep their helpers.
-        lock(&RUNNING).retain(|other| other.as_ptr() == Arc::as_ptr(&process));
+        lock(&RUNNING).retain(|other| Arc::ptr_eq(other, &process));
         stop_all();
         assert!(lock(&process).try_wait().unwrap().is_some(), "gone when stop_all returns");
         let error = result.recv_timeout(Duration::from_secs(10)).expect("the load ends with its helper").unwrap_err();
@@ -262,7 +269,7 @@ mod tests {
     fn concurrent_stops_wait_for_the_same_child() {
         let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
         let process = Arc::new(Mutex::new(child));
-        let registry = Mutex::new(vec![Arc::downgrade(&process)]);
+        let registry = Mutex::new(vec![process.clone()]);
         let (taken, paused) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let (started, ready) = mpsc::channel();
@@ -272,11 +279,11 @@ mod tests {
             scope.spawn(move || stop_registered(registry, || {
                 taken.send(()).unwrap();
                 wait.recv().unwrap();
-            }));
+            }, Child::kill));
             paused.recv().unwrap();
             scope.spawn(move || {
                 started.send(()).unwrap();
-                stop_registered(registry, || {});
+                stop_registered(registry, || {}, Child::kill);
                 done.send(()).unwrap();
             });
             ready.recv().unwrap();

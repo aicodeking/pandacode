@@ -94,10 +94,10 @@ async fn verified_download_survives_refusal_and_installs_only_in_a_fixture() {
     view.resources_table().close(rid).unwrap();
 
     let _test = EngineHold::new();
-    let held = || assert!(engines_held());
+    let held = || { assert!(engines_held()); Ok(()) };
     let (mut guard, file) = claim_download(&view, failed).unwrap().unwrap();
     // The target does not yet exist, so the real installer fails before swapping.
-    let error = guard.replace(&file.update, &file.bytes, held).unwrap_err();
+    let error = guard.replace(&file.update.version, held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap_err();
     assert_eq!(status_json("1")["error"], error);
     assert!(!engines_held());
     let phone = claim(Owner::Phone).unwrap();
@@ -109,7 +109,7 @@ async fn verified_download_survives_refusal_and_installs_only_in_a_fixture() {
     let (mut guard, file) = claim_download(&view, ready).unwrap().unwrap();
     assert!(!view.resources_table().has(ready));
     assert_eq!(file.bytes, package);
-    guard.replace(&file.update, &file.bytes, held).unwrap();
+    guard.replace(&file.update.version, held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap();
     assert!(!bundle.join("old").exists());
     assert_eq!(fs::read(bundle.join("Contents/version")).unwrap(), b"new");
     fs::remove_dir_all(root).unwrap();

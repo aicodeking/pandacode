@@ -52,7 +52,7 @@ struct Child {
 }
 
 impl Child {
-    fn spawn(command: &WorkerCommand, cpu_only: bool) -> Result<Self, Failure> {
+    fn spawn<'a>(slot: &'a mut Option<Self>, command: &WorkerCommand, cpu_only: bool) -> Result<&'a mut Self, Failure> {
         // The caller holds the engine lock, so `Worker::unload` stops a child that just got past this.
         if crate::app_updates::engines_held() {
             return Err(Failure::Died);
@@ -71,26 +71,40 @@ impl Child {
                 eprintln!("Could not start {}: {error}", command.program.display())
             })
             .map_err(|_| Failure::Died)?;
-        let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
-            let _ = process.kill();
-            let _ = process.wait();
-            return Err(Failure::Died);
-        };
-        let writer = spawn_writer(stdin)?;
-        let frames = spawn_reader(stdout)?;
-        Ok(Self {
+        // Register before setting up the pipes. Even a thread creation failure
+        // must leave an unkillable process reachable by the next unload.
+        let pipes = process.stdin.take().zip(process.stdout.take());
+        let (writer, outgoing) = mpsc::channel();
+        let (incoming, frames) = mpsc::channel();
+        *slot = Some(Self {
             process,
             writer,
             frames,
             loaded: None,
             cpu: cpu_only,
             last_used: Instant::now(),
-        })
+        });
+        let connected = pipes.ok_or(Failure::Died).and_then(|(stdin, stdout)| {
+            spawn_writer(stdin, outgoing)?;
+            spawn_reader(stdout, incoming)
+        });
+        if let Err(error) = connected {
+            Self::stop(slot, std::process::Child::kill);
+            return Err(error);
+        }
+        slot.as_mut().ok_or(Failure::Died)
     }
 
-    fn kill(mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+    fn stop(slot: &mut Option<Self>, kill: fn(&mut std::process::Child) -> io::Result<()>) -> bool {
+        if let Some(child) = slot {
+            // Never reuse a cancelled or partially loaded engine.
+            child.loaded = None;
+            if !crate::app_updates::stop_child(&mut child.process, kill) {
+                return false;
+            }
+            *slot = None;
+        }
+        true
     }
 
     fn request(
@@ -156,8 +170,7 @@ pub(super) fn command_for(command: &WorkerCommand, cpu_only: bool) -> Command {
 }
 
 /// Feeds queued frames to the child's stdin until either side closes.
-fn spawn_writer(mut stdin: std::process::ChildStdin) -> Result<mpsc::Sender<Vec<u8>>, Failure> {
-    let (writer, outgoing) = mpsc::channel::<Vec<u8>>();
+fn spawn_writer(mut stdin: std::process::ChildStdin, outgoing: mpsc::Receiver<Vec<u8>>) -> Result<(), Failure> {
     std::thread::Builder::new()
         .name("speech-worker-in".into())
         .spawn(move || {
@@ -172,14 +185,14 @@ fn spawn_writer(mut stdin: std::process::ChildStdin) -> Result<mpsc::Sender<Vec<
             }
         })
         .map_err(|_| Failure::Died)?;
-    Ok(writer)
+    Ok(())
 }
 
 /// Waits for the hello, then forwards each reply frame (or the first read error).
 fn spawn_reader(
     mut stdout: std::process::ChildStdout,
-) -> Result<mpsc::Receiver<io::Result<Frame>>, Failure> {
-    let (incoming, frames) = mpsc::channel();
+    incoming: mpsc::Sender<io::Result<Frame>>,
+) -> Result<(), Failure> {
     std::thread::Builder::new()
         .name("speech-worker-out".into())
         .spawn(move || {
@@ -203,7 +216,7 @@ fn spawn_reader(
             }
         })
         .map_err(|_| Failure::Died)?;
-    Ok(frames)
+    Ok(())
 }
 
 /// Headroom over a model's benchmark pace (`secondsPer30s`, measured on a GPU).
@@ -278,6 +291,7 @@ impl Worker {
         self.load_timeout + LOAD_PER_GB.mul_f64(bytes as f64 / 1e9)
     }
 
+    #[cfg(test)]
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
         self.child.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -320,14 +334,13 @@ impl Worker {
         if cancelled() {
             return Err(Failure::Cancelled);
         }
-        if let Some(old) = slot.take() {
-            old.kill();
+        if !Child::stop(slot, std::process::Child::kill) {
+            return Err(Failure::Died);
         }
         let path = model.to_string_lossy().into_owned();
         let timeout = self.load_timeout_for(model);
         let mut last = Failure::Died;
         for (backend, cpu_only) in [(Backend::Auto, false), (Backend::Cpu, true)] {
-            let mut child = Child::spawn(&self.command, cpu_only)?;
             let bytes = encode(
                 KIND_LOAD,
                 &LoadRequest {
@@ -337,6 +350,7 @@ impl Worker {
                 &[],
             )
             .map_err(|_| Failure::Died)?;
+            let child = Child::spawn(slot, &self.command, cpu_only)?;
             match child
                 .request(bytes, KIND_OK, timeout, cancelled)
                 .and_then(|f| f.parse::<Loaded>().map_err(|_| Failure::Died))
@@ -344,11 +358,12 @@ impl Worker {
                 Ok(loaded) => {
                     child.cpu |= loaded.backend.to_ascii_lowercase().contains("cpu");
                     child.loaded = Some((model.to_path_buf(), loaded.clone()));
-                    *slot = Some(child);
                     return Ok(loaded);
                 }
                 Err(failure) => {
-                    child.kill();
+                    if !Child::stop(slot, std::process::Child::kill) {
+                        return Err(failure);
+                    }
                     // A GPU load that failed, crashed or timed out still gets one CPU attempt.
                     if failure == Failure::Cancelled {
                         return Err(failure);
@@ -380,9 +395,7 @@ impl Worker {
                 .as_ref()
                 .is_err_and(|f| !matches!(f, Failure::Engine(_)))
             {
-                if let Some(child) = slot.take() {
-                    child.kill();
-                }
+                Child::stop(&mut slot, std::process::Child::kill);
             }
             result
         });
@@ -440,12 +453,16 @@ impl Worker {
     }
 
     /// Kills the child; requests issued before this call are cancelled first (later ones run).
-    pub fn unload(&self) {
+    pub fn unload(&self) -> bool {
+        self.unload_with(std::process::Child::kill)
+    }
+
+    fn unload_with(&self, kill: fn(&mut std::process::Child) -> io::Result<()>) -> bool {
         self.cancel_through
             .fetch_max(self.issued.load(Ordering::Acquire), Ordering::AcqRel);
-        if let Some(child) = self.lock().take() {
-            child.kill();
-        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        self.lock_unless(&|| Instant::now() >= deadline)
+            .is_ok_and(|mut slot| Child::stop(&mut slot, kill))
     }
 
     /// Delete: runs `then` holding the idle engine (`None`, without running it, while a request
@@ -464,9 +481,7 @@ impl Worker {
             .and_then(|c| c.loaded.as_ref())
             .is_some_and(|l| l.0 == model)
         {
-            if let Some(child) = slot.take() {
-                child.kill();
-            }
+            Child::stop(&mut slot, std::process::Child::kill);
         }
         Some(result)
     }
@@ -483,9 +498,7 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|c| c.last_used.elapsed() >= after)
             {
-                if let Some(child) = slot.take() {
-                    child.kill();
-                }
+                Child::stop(&mut slot, std::process::Child::kill);
             }
         }
     }
@@ -498,15 +511,30 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some(child) = self.child.get_mut().ok().and_then(Option::take) {
-            child.kill();
-        }
+        Child::stop(self.child.get_mut().unwrap_or_else(|e| e.into_inner()), std::process::Child::kill);
     }
 }
 
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn failed_kill_keeps_speech_registered_without_waiting() {
+        let worker = Worker::new(WorkerCommand {
+            args: vec!["--echo".into()],
+            ..WorkerCommand::current()
+        });
+        worker.load(Path::new("a.gguf"), &|| false).unwrap();
+        let pid = worker.child_pid().unwrap();
+        let start = Instant::now();
+        assert!(!worker.unload_with(|_| Err(io::ErrorKind::PermissionDenied.into())));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(worker.child_pid(), Some(pid));
+        assert!(worker.unload());
+        assert_eq!(worker.child_pid(), None);
+    }
 
     fn reject_and_recover(kind: u8, pcm: Vec<f32>) {
         let worker = Worker::new(WorkerCommand {

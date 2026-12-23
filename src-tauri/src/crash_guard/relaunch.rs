@@ -155,56 +155,10 @@ pub fn launch_target() -> std::io::Result<PathBuf> {
     Ok(exe)
 }
 
-/// `$APPIMAGE`, if this executable lives inside that AppImage's mount: under `<temp>/.mount_*`
-/// (where the AppImage runtime mounts, as tauri-utils checks), or under `$APPDIR` when that
-/// itself looks like a mount point (`<temp>/.mount_*` or `/run/user/<uid>/<dir>`, never a broad
-/// prefix such as `/` or `/usr`), and the image file exists. A PandaCode started from inside
-/// another AppImage inherits that app's variables; trusting them would make the foreign image
-/// our guard and relaunch target.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn trusted_appimage(
-    appimage: Option<&std::ffi::OsStr>,
-    appdir: Option<&std::ffi::OsStr>,
-    exe: &Path,
-    temp: &Path,
-    is_file: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let image = PathBuf::from(appimage.filter(|p| !p.is_empty())?);
-    let in_appdir = appdir.map(Path::new).is_some_and(|dir| mount_point(dir, temp) && exe.starts_with(dir));
-    let in_mount = exe.ancestors().any(|dir| temp_mount(dir, temp));
-    (image.is_absolute() && plain(exe) && (in_appdir || in_mount) && is_file(&image)).then_some(image)
-}
-
-/// Absolute with no `.`/`..` parts, so `starts_with` means what it says.
-fn plain(path: &Path) -> bool {
-    use std::path::Component;
-    path.is_absolute() && path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-}
-
-/// `<temp>/.mount_*` exactly.
-fn temp_mount(dir: &Path, temp: &Path) -> bool {
-    dir.parent() == Some(temp) && dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".mount_"))
-}
-
-/// Where an AppImage runtime mounts: `<temp>/.mount_*`, or a directory under `/run/user/<uid>/`.
-fn mount_point(dir: &Path, temp: &Path) -> bool {
-    let under_run_user = dir
-        .strip_prefix("/run/user")
-        .is_ok_and(|rest| rest.components().count() >= 2 && rest.components().next().is_some_and(|uid| uid.as_os_str().to_string_lossy().parse::<u32>().is_ok()));
-    plain(dir) && (temp_mount(dir, temp) || under_run_user)
-}
-
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-/// `Foo.app` for `Foo.app/Contents/MacOS/foo`: relaunching the bundle picks up an updated
-/// executable even if its name changed.
-pub fn bundle_root(target: &Path) -> Option<&Path> {
-    let macos = target.parent()?;
-    let contents = macos.parent()?;
-    let bundle = contents.parent()?;
-    let named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n == name);
-    let is_app = bundle.extension().is_some_and(|ext| ext == "app");
-    (named(macos, "MacOS") && named(contents, "Contents") && is_app).then_some(bundle)
-}
+#[cfg(any(target_os = "linux", test))]
+use crate::app_updates::targets::trusted_appimage;
+#[cfg(any(target_os = "macos", test))]
+use crate::app_updates::targets::bundle_root;
 
 /// `open` args for a bundle: a new instance, in the background (`-g`, not activated) when
 /// PandaCode was not in front when it died.

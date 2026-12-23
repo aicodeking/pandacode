@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
 
+pub(crate) mod targets;
+
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
 const MAX_VERSION: usize = 64;
 const MAX_ERROR: usize = 300;
@@ -72,17 +74,41 @@ pub(crate) fn engines_held() -> bool {
     held
 }
 
-/// On exit: stops the helpers for good. Blocks until they are gone.
+/// On exit: keep the hold even if a helper cannot be stopped.
 pub(crate) fn hold_engines_for_shutdown(app: &tauri::AppHandle) {
     ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-    stop_engines(app);
+    if let Err(error) = stop_engines(app) {
+        eprintln!("{error}");
+    }
 }
 
-fn stop_engines(app: &tauri::AppHandle) {
-    if let Some(voice) = app.try_state::<crate::voice::Voice>() {
-        voice.stop_engine();
+fn stop_engines(app: &tauri::AppHandle) -> Result<(), String> {
+    let speech = app.try_state::<crate::voice::Voice>().is_none_or(|voice| voice.stop_engine());
+    let profiler = crate::panda_router::stop_profilers();
+    match (speech, profiler) {
+        (true, true) => Ok(()),
+        (false, _) => Err("Could not stop the speech helper. Try again.".into()),
+        (_, false) => Err("Could not stop the task profiler. Try again.".into()),
     }
-    crate::panda_router::stop_profilers();
+}
+
+/// A failed kill may race a normal exit. Only a confirmed exit frees the registration.
+pub(crate) fn stop_child(
+    child: &mut std::process::Child,
+    kill: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let killed = kill(child);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if killed.is_ok() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Lifts an install's hold, never the one for shutdown.
@@ -218,7 +244,7 @@ impl InstallClaim {
     /// requesting webview cannot lift the hold while files are being replaced.
     pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         let _ = crate::local_signing::sign_running_app();
-        self.replace(update, bytes, || stop_engines(&app))?;
+        self.replace(&update.version, || stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
         let _ = crate::local_signing::sign_running_app();
         match self.owner {
             Owner::Desktop => crate::app_restart::restart_app(app),
@@ -228,11 +254,14 @@ impl InstallClaim {
         Ok(())
     }
 
-    fn replace(&mut self, update: &tauri_plugin_updater::Update, bytes: &[u8], stop: impl FnOnce()) -> Result<(), String> {
-        self.hold(&update.version);
-        stop();
-        if let Err(error) = update.install(bytes) {
-            let message = error.to_string();
+    fn replace(
+        &mut self,
+        version: &str,
+        stop: impl FnOnce() -> Result<(), String>,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.hold(version);
+        if let Err(message) = stop().and_then(|()| install()) {
             self.finish(|state| state.error = Some(bounded(&message, MAX_ERROR)));
             return Err(message);
         }
@@ -285,7 +314,7 @@ fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> R
 #[tauri::command]
 pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
     if !install_supported_now() {
-        return Err("This copy of PandaCode cannot update itself. Use your package manager or install the latest AppImage.".into());
+        return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
     let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
     let app = webview.app_handle().clone();
@@ -314,11 +343,13 @@ pub fn app_update_install_supported() -> bool {
 }
 
 fn install_supported_now() -> bool {
-    install_supported(cfg!(target_os = "linux"), std::env::var_os("APPIMAGE").is_some_and(|path| !path.is_empty()))
-}
-
-fn install_supported(linux: bool, appimage: bool) -> bool {
-    !linux || appimage
+    targets::install_supported(
+        std::env::consts::OS,
+        tauri::utils::platform::current_exe().ok().as_deref(),
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+        &std::env::temp_dir(),
+    )
 }
 
 /// What the webview's updater knows, from `src/app-updates.ts`: called after every state change so
@@ -478,10 +509,25 @@ mod tests {
     }
 
     #[test]
-    fn linux_installs_only_over_an_appimage() {
-        assert!(install_supported(false, false));
-        assert!(install_supported(true, true));
-        assert!(!install_supported(true, false));
+    fn failed_helper_stop_aborts_install_and_releases_claim() {
+        let _test = EngineHold::new();
+        let mut guard = claim(Owner::Desktop).unwrap();
+        let error = guard.replace("2", || {
+            assert!(engines_held());
+            Err("Could not stop the speech helper.".into())
+        }, || panic!("install must not run")).unwrap_err();
+        assert_eq!(status_json("1")["error"], error);
+        assert!(!engines_held());
+        assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[test]
+    fn capabilities_allow_only_updater_check() {
+        let config: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let updater: Vec<_> = config["permissions"].as_array().unwrap().iter()
+            .filter_map(|p| p.as_str().or_else(|| p["identifier"].as_str()))
+            .filter(|name| name.starts_with("updater:")).collect();
+        assert_eq!(updater, ["updater:allow-check"]);
     }
 
     #[test]

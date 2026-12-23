@@ -39,7 +39,13 @@ use profile::{TaskProfile, CATEGORIES, N_DIFFICULTY};
 /// Model files downloaded into the router directory: (file name, sha256 hex), as the helper checks them.
 pub use pandacode_engine_protocol::profiler::ASSETS;
 pub use pandacode_engine_protocol::profiler::{ErrorKind, ErrorReply};
+#[cfg(panda_onnx)]
 pub(crate) use onnx::stop_all as stop_profilers;
+#[cfg(not(panda_onnx))]
+pub(crate) fn stop_profilers() -> bool {
+    onnx::stop_all();
+    true
+}
 pub const ASSET_BASE_URL: &str = "https://raw.githubusercontent.com/aicodeking/PandaOrchestrator/83e408c794ef1d09b6d13b6ad8734e984f552402/artifacts/panda-router-v4/";
 /// Directory (under app data) for the files in `ASSETS`; versioned so v2 files are never reused.
 pub const ASSET_DIR: &str = "panda-router/v4";

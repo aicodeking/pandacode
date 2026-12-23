@@ -37,7 +37,7 @@ pub(crate) const RESTARTING_EVENT: &str = "host-restarting";
 /// reply never waits on the restart itself.
 const RESTART_DELAY_MS: u64 = 750;
 
-const NOT_INSTALLABLE: &str = "This copy of PandaCode cannot install updates itself. Update it with its package or a new AppImage.";
+const NOT_INSTALLABLE: &str = "This copy of PandaCode cannot install updates itself. Install the latest version manually.";
 const NOTHING: &str = "PandaCode is up to date.";
 const DESKTOP_BUSY: &str = "PandaCode is already updating on this computer. It restarts on its own when the update is installed.";
 
