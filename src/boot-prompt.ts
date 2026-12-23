@@ -42,6 +42,8 @@ export interface BootPrompt {
   /** An explicit creation press owns the launch field until its draft can take it. */
   reserve(): void;
   bind(sessionId: string): void;
+  /** A pending receipt follows the adopted text when its task id changes. */
+  moveDraft(from: string, to: string): void;
   /** Keep the launch field in place until its destination can adopt it. */
   keepFor(sessionId: string | undefined): boolean;
   /** The boot field's caret and focus, read before a redraw detaches it (a detached field has lost focus). */
@@ -174,12 +176,15 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
         document.addEventListener('visibilitychange', finishLaunch, { once: true });
       });
   }
+  let launchDraftId: string;
   function saveLaunch(sessionId: string, text: string): void {
     const drafts = host.saveDraft(sessionId, text);
     if (!token) return;
+    launchDraftId = sessionId;
     // set() normally coalesces typing. A window close can quit before its timer fires.
     drafts.flush();
     const check = (): void => {
+      const sessionId = launchDraftId;
       const current = drafts.has(sessionId) ? drafts.get(sessionId) : undefined;
       // A send, discard or draft excluded by storage policy has no pending write.
       if (drafts.keepsDrafts && current?.trim() && current.length <= MAX_DRAFT_CHARS) {
@@ -303,6 +308,7 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
       field.focus({ preventScroll: true });
     },
     bind: id => { if (reserved) destination = id; },
+    moveDraft: (from, to) => { if (launchDraftId === from) launchDraftId = to; },
     keepFor, readCaret, park, adopt, settle, drop,
   };
   if (field) activeBootPrompt = api;

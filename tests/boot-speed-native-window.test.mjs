@@ -128,14 +128,25 @@ test('a marked draft stays native, then newer edits and Escape win over a queued
   assert.deepEqual([field.queued, field.focused, context.newTaskQueued], [false, true, true]);
 });
 
-test('native launch waits for adoption and the exact persisted draft before acknowledging', async () => {
-  const restore = await import('../src/launch-restore.ts');
-  const code = ts.transpile(source('src/boot-prompt.ts'), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-  for (const mode of ['direct', 'dropped', 'cleared', 'write failed']) {
+const restore = await import('../src/launch-restore.ts');
+const code = ts.transpile(source('src/boot-prompt.ts'), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
+const main = source('src/main.ts');
+const bind = ts.transpile(main.slice(main.indexOf('function releasePlaceholder('), main.indexOf('function abandonPendingDraft(')), {
+  target: ts.ScriptTarget.ES2022,
+});
+
+for (const mode of ['direct', 'dropped', 'cleared', 'write failed', 'silent migration failure', 'thrown migration failure']) {
+  test(`native launch waits for adoption and the exact persisted draft before acknowledging (${mode})`, async () => {
+    const migrating = mode.endsWith('migration failure');
+    let failing = migrating || mode === 'write failed';
     const data = new Map(), receipts = [];
     const localStorage = {
       length: 0, getItem: key => data.get(key) ?? null,
-      setItem: (key, value) => { if (mode !== 'write failed') data.set(key, value); }, removeItem: key => data.delete(key),
+      setItem(key, value) {
+        if (!failing) data.set(key, value);
+        else if (mode === 'thrown migration failure') throw new Error('storage unavailable');
+      },
+      removeItem: key => data.delete(key),
     };
     const drafts = new restore.PersistedDrafts(localStorage, Date.now, { wait: () => 1, cancel() {} });
     drafts.newTaskKey = () => 'new:project';
@@ -158,8 +169,34 @@ test('native launch waits for adoption and the exact persisted draft before ackn
     await Promise.resolve();
     assert.deepEqual(receipts, []);
     assert.equal(data.size, 0);
-    prompt.adopt(prompt.readCaret(), 'task', 'previous');
+    const pending = { id: migrating ? 'pending-draft:1' : 'task' };
+    prompt.adopt(prompt.readCaret(), pending.id, 'previous');
     await new Promise(resolve => setImmediate(resolve)); // drain the bridge import
+    if (migrating) {
+      const state = { drafts, sessions: [pending] };
+      const bindPendingDraft = runInNewContext(bind + '\nbindPendingDraft', {
+        state, bootPrompt: prompt, promptField: () => null, deletedSessions: new Set(), btwDrafts: new Map(),
+        threadPages: new Map(), teams: new Map(), draftWaitingSends: new Map(), moveDraftAttachments() {},
+        btwPanel: { moveUnlinkedDraft() {} }, voiceDictation: { migrateThread() {} },
+      });
+      assert.equal(bindPendingDraft(pending, { id: 'created' }), true);
+      assert.equal(drafts.has(pending.id), false);
+      assert.equal(drafts.get('created'), field.value);
+      const hide = async () => {
+        drafts.flush();
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      await hide();
+      assert.equal(data.size, 0);
+      assert.deepEqual(receipts, [], 'moving a draft is not a send or discard');
+      failing = false;
+      drafts.set('created', field.value + 'edited');
+      await hide();
+      await hide();
+      assert.deepEqual(receipts, [['native_boot_saved', 'current', field.value + 'edited']]);
+      return;
+    }
     if (mode === 'write failed') {
       assert.deepEqual(receipts, [], 'a failed flush is not a save');
       drafts.delete('task'); // Sent or discarded before the next visibility change.
@@ -168,5 +205,5 @@ test('native launch waits for adoption and the exact persisted draft before ackn
     }
     const stored = mode === 'direct' || mode === 'dropped' ? 'previous\n🦋\nexact ' : undefined;
     assert.deepEqual(receipts, [['native_boot_saved', 'current', stored]], mode);
-  }
-});
+  });
+}

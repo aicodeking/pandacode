@@ -409,7 +409,7 @@ let architectSetupCleanup: (() => void) | undefined;
 let jevTestCleanup: (() => void) | undefined;
 let jevTestRequest = 0;
 let architectSetupRequest = 0;
-/** One order for every open asked from outside the window (menu bar, launcher, Agents dock): the newest wins. */
+/** Explicit choices supersede pending picks. Automatic thread changes only advance state.generation. */
 let overlayOpenRequest = 0;
 let jevDecisionsEnabled = false;
 function setJevAvailability(enabled: boolean): void {
@@ -6724,11 +6724,12 @@ function reportVisibleSessions(force = false): Promise<unknown> | undefined {
     console.warn('PandaCode: could not report the visible threads', error);
   });
 }
-function selectSession(id: string, focusComposer = false, initialScroll?: InitialScroll, draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
+type OpenReason = 'choice' | 'pick' | 'restore';
+function selectSession(id: string, focusComposer = false, initialScroll?: InitialScroll, reason: OpenReason = 'choice', draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
   state.drafts.flush();
   const unparkNav = !(known?.task ?? taskOf(id))?.draft;
   wakeIdleShed({ unparkNav, immediate: unparkNav });
-  return id === state.sessionId ? openThread(id, focusComposer, initialScroll, draftPaint, known) : snapDockDuring(() => openThread(id, focusComposer, initialScroll, draftPaint, known));
+  return id === state.sessionId ? openThread(id, focusComposer, initialScroll, reason, draftPaint, known) : snapDockDuring(() => openThread(id, focusComposer, initialScroll, reason, draftPaint, known));
 }
 /** The placeholder always opens a local welcome first. Draft text is already in memory. */
 function selectPendingDraft(id: string, focusComposer: boolean): Promise<void> {
@@ -6744,10 +6745,13 @@ function finishPendingDraftOpen(): void {
   pendingDraftOpen = undefined;
   finish?.();
 }
-async function openThread(id: string, focusComposer: boolean, initialScroll?: InitialScroll, draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
+async function openThread(id: string, focusComposer: boolean, initialScroll?: InitialScroll, reason: OpenReason = 'choice', draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
-  queuedOverlayTask = undefined; // A later thread choice wins even before startup replays launcher picks.
+  if (reason === 'choice') {
+    ++overlayOpenRequest;
+    queuedOverlayTask = undefined;
+  }
   finishPendingDraftOpen();
   // Startup opening the first thread preserves workspace menus like Filter projects (just as redraws do).
   if (!state.sessionId) closeContentMenus(); else closeMenus();
@@ -7039,7 +7043,7 @@ function clearOpenSession(): void {
 }
 async function selectProject(id: string): Promise<void> {
   queuedOverlayTask = undefined;
-  ++overlayOpenRequest; // An empty project leaves no thread open, so the generation alone would not stop a waiting menu bar pick.
+  ++overlayOpenRequest; // An empty project opens no thread.
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id); return; }
   // The departing thread saves its docked panel, never Full View's forced Design tab.
@@ -9557,7 +9561,7 @@ async function changeTaskProject(projectId: string): Promise<void> {
       refreshBoardEmbeds(undefined, previousProjectId);
       if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
       void design.syncThreadTab();
-      await selectSession(selected.id, true);
+      await selectSession(selected.id, true, undefined, 'restore');
       return;
     }
     const currentGeneration = ++state.generation;
@@ -9927,6 +9931,7 @@ async function startTask(projectId: string): Promise<boolean> {
     // The empty draft draws and takes the keyboard on this frame; the created one takes its place when it answers.
     state.query = ''; if (dialogEl().open) closeModal();
     pending = pendingDrafts.openPendingDraft(active.id, harness.id, model, effort, retry);
+    if (retry) bootPrompt?.moveDraft(NEW_TASK_DRAFT + retry.projectId, pending.id);
     let createdReady = false;
     const draft = pending;
     // Given one frame on screen even when create_session answers immediately; chrome only if creation is still pending.
@@ -9956,7 +9961,7 @@ async function startTask(projectId: string): Promise<boolean> {
   // A brand-new draft has no history and its team state is known: it opens at once with no redundant open_thread read.
   seedEmptyThread(created.id);
   teams.set(created.id, initialTeam);
-  await selectSession(created.id, document.activeElement === promptField(), undefined, painted, {
+  await selectSession(created.id, document.activeElement === promptField(), undefined, 'restore', painted, {
     page: { messages: [], hasOlder: false },
     task: taskOf(created.id) ?? created,
     architect: initialTeam,
@@ -10055,6 +10060,7 @@ function bindPendingDraft(pending: PendingDraft, created: Session): boolean {
   const typed = releasePlaceholder(pending.id);
   if (discarded) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
+  bootPrompt?.moveDraft(pending.id, created.id);
   const waiting = draftWaitingSends.get(pending.id);
   if (waiting) {
     draftWaitingSends.delete(pending.id);
@@ -10088,6 +10094,7 @@ function abandonPendingDraft(pending: PendingDraft): void {
   if (keep) {
     pendingDrafts.retryDrafts.set(draft.id, { id: draft.id, projectId: draft.projectId, provider: draft.provider, typed });
     if (typed) {
+      bootPrompt?.moveDraft(pending.id, NEW_TASK_DRAFT + draft.projectId);
       state.drafts.set(NEW_TASK_DRAFT + draft.projectId, typed);
       state.drafts.flush();
     }
@@ -10097,7 +10104,7 @@ function abandonPendingDraft(pending: PendingDraft): void {
   const keepPromptFocus = document.activeElement === prompt;
   if (prompt?.dataset.sessionId === pending.id) delete prompt.dataset.sessionId;
   const back = state.sessions.find(task => task.id === pending.previousId && !task.archived && !deletedSessions.has(task.id));
-  if (back) { run(selectSession(back.id, keepPromptFocus)); return; }
+  if (back) { run(selectSession(back.id, keepPromptFocus, undefined, 'restore')); return; }
   ++state.generation; clearOpenSession(); state.messages = []; state.attachments = []; state.messagesLoading = false; render();
 }
 /** A projectless chat: its own folder, the usual harness and model. `from` is a New task moved to No project:
@@ -10146,6 +10153,7 @@ async function createChat(from?: Session): Promise<void> {
     const prompt = promptField(), open = prompt?.dataset.sessionId === from.id;
     const typed = open ? prompt!.value : state.drafts.get(from.id) ?? '';
     if (typed) state.drafts.set(created.id, typed);
+    bootPrompt?.moveDraft(from.id, created.id);
     state.drafts.delete(from.id);
     if (open) prompt!.value = '';
     attachments.restore(created.id, attachments.list(from.id)); attachments.clear(from.id);
@@ -12524,23 +12532,9 @@ function listenAfterBoot(): void {
   // Main holds a menu bar selection until this listener is on (`tray_listener_ready`). While the task list loads,
   // a newer menu bar, launcher or dock pick or a manual thread or project switch supersedes the pending selection. The open thread
   // closing by itself (deleted, vanished) does not.
-  if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', sessionId => run((async () => {
-    if (typeof sessionId !== 'string') return;
-    const request = ++overlayOpenRequest, initialGeneration = state.generation;
-    queuedOverlayTask = undefined;
-    if (!taskOf(sessionId)) {
-      let listing = reloadSessions();
-      for (;;) {
-        await listing;
-        if (request !== overlayOpenRequest || deletedSessions.has(sessionId) || (state.sessionId && state.generation !== initialGeneration)) return;
-        if (taskOf(sessionId)) break;
-        if (!sessionsListDiscarded) return;
-        // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
-        listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
-      }
-    }
-    await selectSession(sessionId, true);
-  })())).then(() => call('tray_listener_ready').catch(error => console.warn('Could not report tray listener readiness', error))));
+  if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', sessionId => {
+    if (typeof sessionId === 'string') run(openPickedSession(sessionId, ++overlayOpenRequest, 'tray'));
+  }).then(() => call('tray_listener_ready').catch(error => console.warn('Could not report tray listener readiness', error))));
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
   run((subscribe as (name: string, callback: typeof onColabRuntime) => Promise<() => void>)('colab-runtime', onColabRuntime).then(() => undefined));
   run(subscribe('simulator-changed', event => { if (!webMode && event?.show) openInspectorTab('simulator', false); void simulatorPanel?.refresh(); }).then(() => undefined));
@@ -12578,13 +12572,25 @@ function listenAfterBoot(): void {
 }
 type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
 let overlayReady = false, queuedOverlayTask: OverlayTask | undefined, pendingDeepLink: Promise<string | null> | undefined;
-async function openOverlayTask(event: OverlayTask): Promise<void> {
-  const request = ++overlayOpenRequest, initialGeneration = state.generation;
+async function openPickedSession(id: string, request: number, source: 'tray' | 'overlay'): Promise<void> {
   queuedOverlayTask = undefined;
-  await reloadSessions();
-  if (request !== overlayOpenRequest || initialGeneration !== state.generation) return;
-  if (state.view !== 'conversation') state.boardPanel = true;
-  await selectSession(event.sessionId, true);
+  if (source === 'overlay' || !taskOf(id)) {
+    let listing = reloadSessions();
+    for (;;) {
+      await listing;
+      if (request !== overlayOpenRequest || deletedSessions.has(id)) return;
+      if (taskOf(id)) break;
+      if (!sessionsListDiscarded) return;
+      // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
+      listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
+    }
+  }
+  if (source === 'overlay' && state.view !== 'conversation') state.boardPanel = true;
+  await selectSession(id, true, undefined, 'pick');
+}
+async function openOverlayTask(event: OverlayTask): Promise<void> {
+  const request = ++overlayOpenRequest;
+  await openPickedSession(event.sessionId, request, 'overlay');
   if (request !== overlayOpenRequest || state.sessionId !== event.sessionId) return;
   const generation = state.generation;
   subagents.close(false); architectView?.close();
@@ -12975,7 +12981,7 @@ async function openStartupWorkspace(threadId: string | undefined, newTaskProject
   queuedOverlayTask = undefined;
   if (!startupTarget && newTaskProject && !pressInFlight) run(createTask(newTaskProject));
   // selectSession bumps the generation before its first await. A later bump means the user picked a task meanwhile.
-  const selecting = startupTarget ? openOverlayTask(startupTarget) : threadId ? selectSession(threadId) : undefined, bootGeneration = state.generation;
+  const selecting = startupTarget ? openOverlayTask(startupTarget) : threadId ? selectSession(threadId, false, undefined, 'restore') : undefined, bootGeneration = state.generation;
   finishBootDeferrals();
   if (!selecting) render();
   focusPromptOnBoot();

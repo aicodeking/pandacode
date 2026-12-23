@@ -10,14 +10,14 @@ function shippedSource() {
   const found = [];
   const visit = node => {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['overlayOpenRequest', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
-    if (ts.isFunctionDeclaration(node) && ['openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace'].includes(node.name?.text)) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace'].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(source) === 'mountAgentsDock') found.push(node);
     if (ts.isVariableDeclaration(node) && node.initializer?.getText(source).startsWith("subscribe('overlay-open-task'")) found.push(node.initializer);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 19, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
+  assert.equal(found.length, 20, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join(';\n'));
 }
 const code = shippedSource();
@@ -231,14 +231,39 @@ for (const manual of ['selectProject', 'manual']) {
   }
 }
 
-test('deleting the open thread still cancels a waiting launcher pick', async () => {
-  const tray = mount({ known: ['C'], sessionId: 'C' });
-  tray.launcher('B');
-  tray.remove(['C']);
-  tray.list(0, 'A', 'B', 'D');
+test('deleting a manually opened thread does not revive an older menu bar pick', async () => {
+  const tray = mount({ known: ['D'] });
+  tray.open('A');
+  await tray.manual('D');
+  tray.remove(['D']);
+  tray.list(0, 'A', 'D');
+  tray.list(1, 'A');
   await tray.settled();
-  assert.deepEqual(tray.selected, []);
+  assert.deepEqual(tray.selected, ['D']);
+  assert.equal(tray.reloads.length, 1);
 });
+
+for (const pick of ['dock', 'launcher']) {
+  test(`deleting the open thread preserves a waiting ${pick} pick`, async () => {
+    const tray = mount({ known: pick === 'dock' ? ['C', 'B'] : ['C'], sessionId: 'C' });
+    tray[pick]('B');
+    tray.remove(['C']);
+    tray.list(0, 'A', 'B', 'D');
+    tray.list(1, 'A', 'B', 'D');
+    await tray.settled();
+    assert.deepEqual(tray.selected, ['B']);
+  });
+
+  test(`deleting the ${pick} target cancels its selection and leaves the board alone`, async () => {
+    const tray = mount({ known: ['C', 'B'], sessionId: 'C' });
+    tray[pick]('B');
+    tray.remove(['B']);
+    tray.list(0, 'B', 'C');
+    await tray.settled();
+    assert.deepEqual(tray.selected, []);
+    assert.equal(tray.state.boardPanel, false);
+  });
+}
 
 test('a missing task with nothing picked after it opens once the task list arrives', async () => {
   const tray = mount();
