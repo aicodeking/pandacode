@@ -41,7 +41,10 @@ struct TrayTasks {
 #[serde(rename_all = "camelCase")]
 struct TrayPick {
     session_id: String,
-    at: i64,
+    /// Click time, sent only for a pick held for the listener. The page orders a live pick by arrival,
+    /// like its own actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<i64>,
 }
 
 static TASKS: LazyLock<Mutex<TrayTasks>> = LazyLock::new(Default::default);
@@ -475,18 +478,21 @@ pub(crate) fn take_launch_new_task() -> Option<i64> {
 }
 
 fn open_session(tasks: &Mutex<TrayTasks>, session_id: String, has_webview: bool, show: impl FnOnce()) -> Option<TrayPick> {
-    {
+    let live = {
         let mut tasks = lock(tasks);
         if !has_webview {
             tasks.listener_ready = false;
         }
         tasks.launch_new_task = None;
-        tasks.pending_open = Some(TrayPick { session_id, at: crate::storage::now() });
-    }
+        // Keep the time even when live: a reload during show() turns this into a held pick.
+        tasks.pending_open = Some(TrayPick { session_id, at: Some(crate::storage::now()) });
+        tasks.listener_ready
+    };
     // Showing may retry attachment or rebuild the window. Never hold the
     // lock across window calls, and let a reentrant ready take the click.
     show();
-    lock(tasks).take_ready()
+    let pick = lock(tasks).take_ready()?;
+    Some(TrayPick { at: pick.at.filter(|_| !live), ..pick })
 }
 
 fn deliver_session(app: &AppHandle, session_id: TrayPick) {
@@ -916,6 +922,25 @@ mod tests {
             assert_eq!(lock(&tasks).listener_ready().as_ref().map(|pick| pick.session_id.as_str()), Some("rebuilt"));
         }), None);
         assert_eq!(lock(&tasks).listener_ready(), None);
+    }
+
+    #[test]
+    fn only_a_pick_held_for_the_listener_carries_its_click_time() {
+        let has_time = |pick: Option<TrayPick>| {
+            let payload = serde_json::to_value(pick.expect("delivered")).unwrap();
+            assert_eq!(payload["sessionId"], "a");
+            payload.get("at").map(|at| at.as_i64().unwrap() > 0)
+        };
+        let tasks = Mutex::new(TrayTasks::default());
+        assert_eq!(open_session(&tasks, "a".into(), true, || {}), None);
+        assert_eq!(has_time(lock(&tasks).listener_ready()), Some(true), "held");
+        assert_eq!(has_time(open_session(&tasks, "a".into(), true, || {})), None, "live");
+        // Not ready at the click, ready by the time show() returns.
+        lock(&tasks).listener_ready = false;
+        assert_eq!(has_time(open_session(&tasks, "a".into(), true, || lock(&tasks).listener_ready = true)), Some(true));
+        // Ready at the click, but the page reloads during show().
+        assert_eq!(open_session(&tasks, "a".into(), true, || lock(&tasks).listener_ready = false), None);
+        assert_eq!(has_time(lock(&tasks).listener_ready()), Some(true), "reloaded");
     }
 
     #[test]

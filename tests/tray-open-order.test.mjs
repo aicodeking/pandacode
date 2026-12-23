@@ -87,7 +87,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
       scope.refreshInspector = async () => {};
     },
     replay: resume.resolve,
-    state, scope, reloads, selected, calls, warnings, workers, event: open, tick: at => { now = at; }, open: id => open({ sessionId: id, at: now }), settled: () => Promise.all(runs),
+    state, scope, reloads, selected, calls, warnings, workers, event: open, tick: at => { now = at; }, open: id => open({ sessionId: id }), settled: () => Promise.all(runs),
     launcher: id => runs.push(shipped.openOverlayTask({ sessionId: id })), overlay: shipped.openOverlayTask, remove: ids => shipped.removeDeletedSessions(ids),
     dock: id => dock.openTask(id),
   };
@@ -180,7 +180,7 @@ test('a menu bar pick stops an older launcher pick from opening its worker', asy
 test('a menu bar pick drops an older launcher pick queued during startup', async () => {
   const tray = mount({ known: ['A'] });
   tray.queue({ sessionId: 'B' });
-  for (const event of [null, 'A', {}, { sessionId: 'A' }, { sessionId: ' ', at: 100 }, { sessionId: 'A', at: NaN }]) tray.event(event);
+  for (const event of [null, 'A', {}, { sessionId: ' ' }, { sessionId: 'A', at: null }, { sessionId: 'A', at: NaN }]) tray.event(event);
   assert.deepEqual(tray.scope.queuedOverlayTask, { sessionId: 'B' }, 'a malformed event drops nothing');
   tray.open('A');
   await tray.settled();
@@ -477,6 +477,27 @@ test('refused project and creation actions leave a pending tray pick alone', asy
   await tray.newChat();
   await tray.createTask('P');
   tray.list(0, 'A', 'C');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['A']);
+});
+
+test('a live tray pick wins over an earlier dock click that a stalled page handled late', async () => {
+  const tray = mount({ known: ['A', 'B'] });
+  // A was clicked in the dock, then B in the menu bar at 105. The page handles both only at 110.
+  tray.tick(110);
+  tray.dock('A');
+  tray.open('B');
+  tray.list(0, 'A', 'B');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['B']);
+});
+
+test('a held tray pick loses to a dock click made after it', async () => {
+  const tray = mount({ known: ['A', 'B'] });
+  tray.tick(110);
+  tray.dock('A');
+  tray.event({ sessionId: 'B', at: 105 });
+  tray.list(0, 'A', 'B');
   await tray.settled();
   assert.deepEqual(tray.selected, ['A']);
 });

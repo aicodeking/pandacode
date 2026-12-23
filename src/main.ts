@@ -12619,7 +12619,8 @@ function listenAfterBoot(): void {
   // closing by itself (deleted, vanished) does not.
   if (!webMode) run((subscribe as (name: string, callback: (event: unknown) => void) => Promise<() => void>)('tray-open-session', event => {
     if (!event || typeof event !== 'object') return;
-    const { sessionId, at } = event as { sessionId?: unknown; at?: unknown };
+    // Only a held pick carries its click time. A live one counts from its arrival, like every page action.
+    const { sessionId, at = Date.now() } = event as { sessionId?: unknown; at?: unknown };
     if (typeof sessionId !== 'string' || !sessionId.trim() || typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return;
     run(openTrayPick(sessionId, at));
   }).then(() => call('tray_listener_ready').catch(error => console.warn('Could not report tray listener readiness', error))));
