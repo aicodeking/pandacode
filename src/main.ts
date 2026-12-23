@@ -6263,7 +6263,7 @@ async function retrySettledRemoval(id: string): Promise<void> {
     notify(removalFailure(error), { label: 'Retry', run: () => run(retrySettledRemoval(id)) }, { tone: 'warn' });
   }
 }
-let sessionsReload = 0;
+let sessionsReload = 0, sessionsListDiscarded = false;
 let sessionsLoading: Promise<void> | null = null, sessionsTrailing: Promise<void> | null = null;
 let reconcileNextSessionsLoad = false;
 const startingBoardTasks = new Set<string>();
@@ -6747,6 +6747,7 @@ function finishPendingDraftOpen(): void {
 async function openThread(id: string, focusComposer: boolean, initialScroll?: InitialScroll, draftPaint?: Promise<void>, known?: OpenThreadPayload): Promise<void> {
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
+  queuedOverlayTask = undefined; // A later thread choice wins even before startup replays launcher picks.
   finishPendingDraftOpen();
   // Startup opening the first thread preserves workspace menus like Filter projects (just as redraws do).
   if (!state.sessionId) closeContentMenus(); else closeMenus();
@@ -7037,6 +7038,7 @@ function clearOpenSession(): void {
   design.resetThread();
 }
 async function selectProject(id: string): Promise<void> {
+  queuedOverlayTask = undefined;
   ++overlayOpenRequest; // An empty project leaves no thread open, so the generation alone would not stop a waiting menu bar pick.
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id); return; }
@@ -7075,7 +7077,8 @@ async function loadSessions({ reconcileStreams = false }: { reconcileStreams?: b
       const readSelectedDetails = Boolean(selectedId && !isPendingDraft(selectedId) && (reconcileStreams || session()?.draft));
       const [sessions, detailResult] = await Promise.all([call<Session[]>('list_sessions'),
         Promise.allSettled([readSelectedDetails ? call<Session>('get_task', { sessionId: selectedId }) : Promise.resolve(null)]).then(results => results[0])]);
-      if (request !== sessionsReload) {
+      sessionsListDiscarded = request !== sessionsReload;
+      if (sessionsListDiscarded) {
         if (reconcileStreams) continue;
         return;
       }
@@ -7262,6 +7265,7 @@ async function addProject(path: string): Promise<void> {
   }
   design.leaveFullView(); leaveDraft(''); saveThreadPanel();
   ++overlayOpenRequest; // As in selectProject.
+  queuedOverlayTask = undefined;
   const generation = ++state.generation; activateProject(added.id, false); setProjectFilter(added.id); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = []; state.hasOlder = false;
   closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
   notify(`Opened ${projectTitle(added)}`);
@@ -12524,9 +12528,17 @@ function listenAfterBoot(): void {
     if (typeof sessionId !== 'string') return;
     const request = ++overlayOpenRequest, initialGeneration = state.generation;
     queuedOverlayTask = undefined;
-    if (!state.sessions.some(s => s.id === sessionId)) await reloadSessions();
-    if (request !== overlayOpenRequest || (state.sessionId && state.generation !== initialGeneration)) return;
-    if (state.view !== 'conversation') state.boardPanel = true;
+    if (!taskOf(sessionId)) {
+      let listing = reloadSessions();
+      for (;;) {
+        await listing;
+        if (request !== overlayOpenRequest || deletedSessions.has(sessionId) || (state.sessionId && state.generation !== initialGeneration)) return;
+        if (taskOf(sessionId)) break;
+        if (!sessionsListDiscarded) return;
+        // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
+        listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
+      }
+    }
     await selectSession(sessionId, true);
   })())).then(() => call('tray_listener_ready').catch(error => console.warn('Could not report tray listener readiness', error))));
   run((subscribe as (name: string, callback: (event: { sessionId?: string } | null) => void) => Promise<() => void>)('progress-changed', event => progressPip?.refresh(event?.sessionId)).then(() => undefined));
@@ -12659,7 +12671,7 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
   if (!webMode) {
     const subscribed = subscribe('overlay-open-task', event => {
       if (overlayReady) run(openOverlayTask(event));
-      else queuedOverlayTask = event;
+      else { ++overlayOpenRequest; queuedOverlayTask = event; }
     });
     listening.push(subscribed);
     if (nativeDesktop) pendingDeepLink = subscribed.then(() => call<string | null>('take_pending_deep_link')).catch(() => null);
