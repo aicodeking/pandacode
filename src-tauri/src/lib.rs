@@ -13870,14 +13870,8 @@ mod open_file_limit_tests {
 /// Re-signs the app bundle with the local identity (after an update installs, and before,
 /// to wait out the startup pass); a no-op outside a macOS app bundle.
 #[tauri::command]
-async fn local_sign_app(app: tauri::AppHandle) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // The page calls this right before it installs an update (src/app-updates.ts).
-        app_updates::hold_engines(&app);
-        local_signing::sign_running_app()
-    })
-        .await
-        .map_err(|e| e.to_string())?
+async fn local_sign_app() -> Result<()> {
+    blocking(local_signing::sign_running_app).await
 }
 
 /// Start disk-only settings work beside the early store and window. Join
@@ -14463,6 +14457,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         app_updates::app_update_install_supported,
         app_restart::restart_app,
         app_updates::app_update_publish,
+        app_updates::app_update_download,
+        app_updates::app_update_install,
         agent_updates::check_agent_updates,
         agent_updates::update_agent,
         moodboards::list_moodboards,

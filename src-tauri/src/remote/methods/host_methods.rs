@@ -64,22 +64,15 @@ async fn real_check(app: &tauri::AppHandle) -> std::result::Result<Option<String
     Ok(update.map(|update| update.version))
 }
 
-/// The real install: the update's own download (and its signature check) with no extra timeout, so a
+/// The phone download: the update's own download (and its signature check) with no extra timeout, so a
 /// big file on a slow link still finishes.
-async fn real_install(app: &tauri::AppHandle) -> std::result::Result<(), String> {
+async fn download(app: &tauri::AppHandle) -> std::result::Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|error| error.to_string())?;
     let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Err(NOTHING.into()) };
     // Progress is ignored: the phone watched `host.updateStatus` already.
     let bytes = update.download(|_, _| {}, || {}).await.map_err(|error| error.to_string())?;
-    // Only now, so dictation and routing keep working through a long download.
-    let handle = app.clone();
-    crate::blocking(move || {
-        app_updates::hold_engines(&handle);
-        Ok(())
-    })
-    .await?;
-    update.install(bytes).map_err(|error| error.to_string())
+    Ok((update, bytes))
 }
 
 /// Runs one check through the shared gate, records the outcome, and answers the status. `check` is
@@ -166,41 +159,23 @@ fn tell_viewers(app: &tauri::AppHandle, version: &str) {
     }
 }
 
-/// Installs the pending update, re-checking for the file the way the page does. Waits out the local
-/// signing pass so it never touches the bundle mid-install.
-async fn install(app: &tauri::AppHandle) -> std::result::Result<(), String> {
-    let _ = crate::blocking(crate::local_signing::sign_running_app).await;
-    real_install(app).await?;
-    let _ = crate::blocking(crate::local_signing::sign_running_app).await;
-    Ok(())
-}
-
 /// Starts the install-and-restart if one is not already under way: claims the restart atomically, so
 /// two phones (or a retried call, or the desktop's own updater) cannot both start one; tells the page
 /// and the viewers; then installs and restarts in the background so the caller's reply is never held
 /// behind the download. `false` when the claim was refused.
 fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
-    if !app_updates::claim_restart() {
-        return false;
-    }
+    let Some(guard) = app_updates::claim(app_updates::Owner::Phone) else { return false };
     let _ = app.emit(RESTARTING_EVENT, json!({"version": version}));
     tell_viewers(app, version);
     let handle = app.clone();
     tauri::async_runtime::spawn(crate::disclaim::carried(async move {
         tokio::time::sleep(std::time::Duration::from_millis(RESTART_DELAY_MS)).await;
-        let installed = install(&handle).await;
-        if installed.is_err() {
-            app_updates::release_engines();
-        }
-        match installed {
-            // ExitRequested with the restart code, so the clean shutdown (agents stopped, the page
-            // told) runs and crash recovery does not treat this as a crash.
-            Ok(()) => handle.restart(),
-            // The release was withdrawn between the check and the download: not a failure, just no
-            // update after all, so the phone's next status does not show a bogus error.
-            Err(error) if error == NOTHING => app_updates::update(app_updates::apply_up_to_date),
-            // No restart then: the phone sees the reason on its next `host.updateStatus`.
-            Err(error) => app_updates::update(|state| app_updates::apply_failure(state, &error)),
+        match download(&handle).await {
+            Ok((update, bytes)) => {
+                let _ = crate::blocking(move || guard.install(handle, &update, &bytes)).await;
+            }
+            Err(error) if error == NOTHING => guard.withdrawn(),
+            Err(error) => guard.fail(&error),
         }
     }));
     true
@@ -215,7 +190,7 @@ impl Run for UpdateAndRestart {
             allow_write(ctx.full_access)?;
             let version = ctx.app.package_info().version.to_string();
             let decide = || {
-                let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting, state.desktop_busy, state.pending.clone()));
+                let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting(), state.desktop_busy, state.pending.clone()));
                 restart_plan(restarting, desktop_busy, app_updates::installable_now(), pending)
             };
             let mut decided = decide();
@@ -231,7 +206,7 @@ impl Run for UpdateAndRestart {
                 Plan::Install(found) => {
                     // A refused claim lost to another phone (a restart is coming) or to the desktop's
                     // own updater, which started between the plan and the claim.
-                    if !begin_restart(ctx.app, &found) && app_updates::read(|state| state.desktop_busy && !state.restarting) {
+                    if !begin_restart(ctx.app, &found) && app_updates::read(|state| !state.restarting()) {
                         return Err(DESKTOP_BUSY.into());
                     }
                     Ok(json!({"restarting": true}))

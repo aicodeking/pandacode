@@ -2131,6 +2131,8 @@ fn web_blocked_command(command: &str) -> bool {
         // The desktop updater's report of what it knows, which a paired phone reads: only this
         // Mac's window may write it (a tab could otherwise fake a pending update or its phase).
         "app_update_publish",
+        "app_update_download",
+        "app_update_install",
         "tray_resize",
         "voice_start",
         "voice_stop",
@@ -5054,7 +5056,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_only_commands_are_refused_even_with_the_token() {
         let h = harness().await;
-        for command in ["browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
+        for command in ["browser_open", "browser_capture", "read_clipboard_image", "read_clipboard_text", "dragged_file_paths", "configure_window_appearance", "agents_dock_pin", "local_sign_app", "app_update_download", "app_update_install", "open_third_party_notices", "overlay_show", "tray_quit", "tray_snapshot", "voice_start", "voice_mic_devices", "reveal_path", "open_workspace_file", "open_external_url", "crash_report_reveal", "plugin:dialog|open", "plugin:event|listen"] {
             let body = serde_json::json!({ "command": command }).to_string();
             let reply = request(h.addr, "POST", "/api/invoke", &[host(h.addr), bearer(&h.token)], &body).await;
             assert_eq!(reply.status, 403, "{command}");
