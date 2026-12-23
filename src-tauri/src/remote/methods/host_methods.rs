@@ -16,8 +16,8 @@
 //! - `host.updateStatus` is a read of the shared state only: no network, no store.
 //! - `host.checkUpdate` coalesces: a second caller while a check runs waits for it and shares the
 //!   answer, so two phones never make two requests at once.
-//! - `host.updateAndRestart` refuses a copy that cannot install over itself (a Linux run outside an
-//!   AppImage) instead of downloading something it could never apply.
+//! - `host.updateAndRestart` refuses a copy that cannot install over itself (Linux outside its own
+//!   AppImage, macOS outside an app bundle) instead of downloading something it could never apply.
 use super::{full_access_off, Access, Ctx, Method, Reply, Run};
 use crate::app_updates;
 use crate::Result;
@@ -133,7 +133,8 @@ enum Plan {
     DesktopBusy,
     /// Nothing to install: up to date (or the last check failed; its error says which).
     Nothing,
-    /// This copy cannot install over itself (a Linux run outside an AppImage).
+    /// This copy cannot install over itself (Linux outside its own AppImage, macOS outside an app
+    /// bundle).
     NotInstallable,
     /// Download, install and restart into this version.
     Install(String),

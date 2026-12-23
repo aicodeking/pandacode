@@ -54,6 +54,9 @@ fn stop_registered(
 
 struct Helper {
     process: Process,
+    /// Ends the helper if PandaCode dies: a hung one would keep its executable locked.
+    #[cfg(windows)]
+    _job: Option<crate::providers::windows_job::Job>,
     requests: mpsc::Sender<(Request, mpsc::Sender<Reply>)>,
 }
 
@@ -76,12 +79,23 @@ impl Helper {
             return Err(ErrorReply::engine("PandaCode is installing an update."));
         }
         let mut child = command.spawn().map_err(|e| ErrorReply::engine(format!("cannot start {PROGRAM}: {e}")))?;
+        #[cfg(windows)]
+        let job = crate::providers::windows_job::Job::attach(child.id());
+        #[cfg(windows)]
+        if job.is_none() {
+            eprintln!("Could not place {PROGRAM} in a Windows job object");
+        }
         let pipes = child.stdin.take().zip(child.stdout.take());
         let process: Process = Arc::new(Mutex::new(child));
         running.push(process.clone());
         drop(running);
         let (requests, queue) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
-        let helper = Self { process, requests };
+        let helper = Self {
+            process,
+            #[cfg(windows)]
+            _job: job,
+            requests,
+        };
         let (mut input, mut output) = pipes.ok_or_else(|| ErrorReply::engine("the profiler has no pipes"))?;
         // Pipe reads cannot time out: this thread blocks on them, and killing the child ends it.
         std::thread::Builder::new().name(PROGRAM.into()).spawn(move || {

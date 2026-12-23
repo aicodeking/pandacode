@@ -9,7 +9,9 @@ use pandacode_engine_protocol::speech;
 use std::io::{self, BufWriter};
 
 fn main() -> io::Result<()> {
-    // Keep the original pipe private so native library chatter cannot enter a frame.
+    // Send later stdout writes to stderr so native library chatter cannot enter a frame. On Windows
+    // this only changes the process's standard handle (Rust's stdout): a C runtime that already
+    // opened its own stdout still writes to the pipe, so native logging must stay off there.
     let pipe = FileDescriptor::redirect_stdio(&io::stderr(), StdioDescriptor::Stdout)
         .map_err(io::Error::other)?;
     let input = io::stdin().lock();

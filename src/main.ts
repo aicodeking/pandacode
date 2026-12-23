@@ -410,18 +410,41 @@ let jevTestCleanup: (() => void) | undefined;
 let jevTestRequest = 0;
 let architectSetupRequest = 0;
 /** Explicit choices supersede pending picks. Automatic thread changes only advance state.generation. */
-let overlayOpenRequest = 0, lastOpenAt = 0;
+let overlayOpenRequest = 0, lastOpenAt = 0, openCount = 0;
+/** Recent turns, oldest first. A refused action gives its turn back to the one before it, whose `open` runs what it
+ *  had to put off meanwhile. The first turn stands for launch, before any choice. */
+type OpenTurn = { request: number; at: number; open?: () => Promise<unknown>; refused?: number[] };
+let openTurns: OpenTurn[] = [{ request: 0, at: 0 }];
 function superseded(at: number): boolean {
   // Prefer a delivered click on a millisecond tie or a backwards wall-clock step.
   return at < lastOpenAt && Date.now() >= lastOpenAt;
 }
 // Claim navigation at the action, before any listing, creation or other await.
 function beginOpen(expected = overlayOpenRequest, at = Date.now()): number {
-  // A send can wait for validation before it is allowed to claim navigation.
-  if (expected !== overlayOpenRequest) return expected;
+  // A send can wait for validation before it is allowed to claim navigation. One made during a refused action still may.
+  if (expected !== overlayOpenRequest && !openTurns.at(-1)?.refused?.includes(expected)) return expected;
+  const queued = queuedOverlayTask, turn = overlayOpenRequest;
+  if (queued) holdOpen(turn, async () => { if (overlayReady) await openOverlayTask(queued, turn); else queuedOverlayTask = queued; });
   queuedOverlayTask = undefined;
   lastOpenAt = at;
-  return ++overlayOpenRequest;
+  overlayOpenRequest = ++openCount;
+  // Only waiting actions need their turn, so a short history is enough.
+  openTurns = [openTurns[0], ...openTurns.slice(1).slice(-20), { request: overlayOpenRequest, at }];
+  return overlayOpenRequest;
+}
+/** What `request` opens if every later action turns out to be refused. */
+function holdOpen(request: number, open: () => Promise<unknown>): void {
+  openTurns = openTurns.map(turn => turn.request === request ? { ...turn, open } : turn);
+}
+/** `request` opened nothing (no agent, a bad path, a failed creation): the choice before it counts again. */
+function refuseOpen(request: number): void {
+  const latest = request === overlayOpenRequest;
+  if (request) openTurns = openTurns.filter(turn => turn.request !== request);
+  if (!latest) return;
+  const { open, ...last } = openTurns[openTurns.length - 1];
+  openTurns = [...openTurns.slice(0, -1), { ...last, refused: [...last.refused ?? [], request] }];
+  overlayOpenRequest = last.request; lastOpenAt = last.at;
+  if (open) run(open());
 }
 let jevDecisionsEnabled = false;
 function setJevAvailability(enabled: boolean): void {
@@ -6142,16 +6165,6 @@ function showBoardTaskForm(task?: Session): void {
     search: query => call<FileEntry[]>('search_files', { projectId: p.id, ...(task && !isPendingDraft(task.id) ? { sessionId: task.id } : {}), query, limit: 40 }),
   });
 }
-// Reserve navigation before provider validation. Older picks wait for the verdict
-// so a refused action can release them without rewinding the request counter.
-const boardClaims = new Set<{ request: number; at: number; ready: Promise<void> }>();
-function reserveBoardOpen() {
-  let release!: () => void;
-  const claim = { request: overlayOpenRequest, at: Date.now(), ready: new Promise<void>(resolve => { release = resolve; }) };
-  boardClaims.add(claim);
-  const finish = () => { if (boardClaims.delete(claim)) release(); };
-  return { finish, accept() { finish(); return beginOpen(claim.request, claim.at); } };
-}
 async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise<void> {
   const title = String(data.get('title') ?? '').trim(), description = String(data.get('description') ?? '').trim();
   if (!title) return;
@@ -6159,17 +6172,15 @@ async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise
   let request: number | undefined, saved: Session;
   if (id) saved = await call<Session>('update_task_details', { sessionId: id, title, description });
   else {
-    const claim = reserveBoardOpen();
-    let harness;
+    request = beginOpen();
     try {
-      harness = pickHarness(await providersForChoice());
+      const harness = pickHarness(await providersForChoice());
       if (!harness) throw new Error('Open Settings to check your installed agents.');
-      request = claim.accept();
-    } finally { claim.finish(); }
-    // Read before the await: the real list may land while the task is being created.
-    const provisional = !providersKnown;
-    saved = await call<Session>('create_board_task', { projectId: form.dataset.projectId, provider: harness.id, model: rememberedModel(harness.id), mode: 'full', title, description });
-    noteProvisional(saved, provisional);
+      // Read before the await: the real list may land while the task is being created.
+      const provisional = !providersKnown;
+      saved = await call<Session>('create_board_task', { projectId: form.dataset.projectId, provider: harness.id, model: rememberedModel(harness.id), mode: 'full', title, description });
+      noteProvisional(saved, provisional);
+    } catch (error) { refuseOpen(request); throw error; }
   }
   const index = state.sessions.findIndex(s => s.id === saved.id);
   if (index < 0) state.sessions.unshift(saved); else state.sessions[index] = saved;
@@ -6181,7 +6192,10 @@ async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise
   const current = form.isConnected && dialogEl().open && generation === state.generation;
   if (current) closeModal();
   if (request === overlayOpenRequest && current) { state.query = ''; await selectSession(saved.id, false, undefined, 'pick'); }
-  else { renderBoardView(); if (!id) notify('Task added to Pending.'); }
+  else {
+    if (request !== undefined && current) holdOpen(request, () => selectSession(saved.id, false, undefined, 'pick'));
+    renderBoardView(); if (!id) notify('Task added to Pending.');
+  }
   renderNavigation();
 }
 async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
@@ -6316,7 +6330,7 @@ const startingBoardTasks = new Set<string>();
 async function startBoardTask(id: string): Promise<void> {
   const s = taskOf(id);
   if (!s || s.archived || taskStage(s) === 'completed' || isRunning(id) || finishingStreams.has(id) || startingBoardTasks.has(id) || taskBusyConfiguring(id)) return;
-  const claim = reserveBoardOpen();
+  const request = beginOpen();
   startingBoardTasks.add(id);
   let locked = false, started = false;
   try {
@@ -6348,9 +6362,9 @@ async function startBoardTask(id: string): Promise<void> {
     }
     const eligible = taskOf(id);
     if (!eligible || deletedSessions.has(id) || eligible.archived || taskStage(eligible) === 'completed' || isRunning(id) || finishingStreams.has(id) || taskBusyConfiguring(id)) return;
-    const request = claim.accept();
     configuringSessions.add(id); locked = true;
-    if (request === overlayOpenRequest && (state.sessionId !== id || !state.boardPanel)) await selectSession(id, false, undefined, 'pick');
+    if (request !== overlayOpenRequest) holdOpen(request, () => selectSession(id, false, undefined, 'pick'));
+    else if (state.sessionId !== id || !state.boardPanel) await selectSession(id, false, undefined, 'pick');
     const summary = taskOf(id) ?? eligible;
     let description = fullTaskDescription?.id === id ? fullTaskDescription.value : summary.taskDescription;
     if (fullTaskDescription?.id !== id && (description?.length ?? 0) >= TASK_DESCRIPTION_PREVIEW_LENGTH) {
@@ -6381,9 +6395,8 @@ async function startBoardTask(id: string): Promise<void> {
     }
     throw error;
   } finally {
-    claim.finish();
     startingBoardTasks.delete(id);
-    if (locked) configuringSessions.delete(id);
+    if (locked) configuringSessions.delete(id); else refuseOpen(request);
   }
 }
 
@@ -7303,15 +7316,18 @@ async function removeProject(id: string): Promise<void> {
 async function addProject(path: string, form: HTMLFormElement): Promise<void> {
   const request = beginOpen();
   const target = openingProjectForTask;
-  const added = await call<Project>('add_project', { path });
-  state.projects = await call<Project[]>('list_projects');
+  let added: Project;
+  try {
+    added = await call<Project>('add_project', { path });
+    state.projects = await call<Project[]>('list_projects');
+  } catch (error) { refuseOpen(request); throw error; }
   if (request !== overlayOpenRequest) {
     if (form.isConnected) closeModal();
     renderNavigation();
     return;
   }
   if (target) {
-    if (target !== openingProjectForTask) { renderNavigation(); return; }
+    if (target !== openingProjectForTask) { refuseOpen(request); renderNavigation(); return; }
     if (target.id === state.sessionId && target.generation === state.generation && newTaskView()) {
       await changeTaskProject(added.id, request);
       if (target === openingProjectForTask) { closeModal(); promptField()?.focus(); }
@@ -7456,7 +7472,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'cd': {
       if (!argumentsText) { showOpenProject(); break; }
       const request = beginOpen(opening);
-      const added = await call<Project>('add_project', { path: argumentsText });
+      const added = await call<Project>('add_project', { path: argumentsText }).catch((error: unknown) => { if (request !== opening) refuseOpen(request); throw error; });
       if (!state.projects.some(p => p.id === added.id)) state.projects.push(added);
       if (request === overlayOpenRequest) await createTask(added.id, request); else renderNavigation();
       break;
@@ -9870,7 +9886,9 @@ async function showDeploy(anchor: HTMLElement): Promise<void> {
       const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight : undefined;
       // Keep creation and submission in one press: the next platform opens its own draft afterwards.
       await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async press => {
-        const draft = (opening ? await opening.settled : await startTask(projectId, press)) ? openedDraft(projectId) : undefined;
+        const ready = await (opening ? opening.settled : startTask(projectId, press));
+        if (opening) press.opened = opening.press.opened;
+        const draft = ready ? openedDraft(projectId) : undefined;
         const prompt = promptField();
         if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
         prompt.value = deployBrief(id as import('./deploy').DeployTarget);
@@ -9911,27 +9929,31 @@ async function awaitHydratedDraft(expectedId = state.sessionId): Promise<boolean
  * another project's New task) is kept, only the latest, and runs once the first ends. Each press settles true when its
  * work opened what it was for, false when it was dropped for a later press or opened nothing, so a caller that acts on
  * the new thread afterwards (Deploy, a GitHub task) never acts on whatever thread happens to be open. */
-type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; work: (press: CreationPress) => Promise<boolean> };
+type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; work: (press: CreationPress) => Promise<boolean> };
 let pressInFlight: { press: CreationPress; settled: Promise<boolean> } | undefined;
 let pressQueued: { press: CreationPress; settled: Promise<boolean>; done: (opened: boolean) => void; failed: (error: unknown) => void } | undefined;
 function pressCreation(input: Omit<CreationPress, 'request'> & { request?: number }, reuse?: CreationPress): Promise<boolean> {
   const repeated = [pressInFlight, pressQueued].find(item => item?.press.key === input.key);
   if (repeated) {
     // Pressed again after choosing something else: this is the latest choice once more.
-    if (repeated.press.request !== overlayOpenRequest) repeated.press.request = beginOpen();
-    else if (input.request === undefined) lastOpenAt = Date.now();
+    if (repeated.press.request !== overlayOpenRequest) renewTurn(repeated.press, input.request ?? beginOpen());
+    else if (input.request === undefined) {
+      lastOpenAt = Date.now();
+      openTurns = openTurns.map(turn => turn.request === overlayOpenRequest ? { ...turn, at: lastOpenAt } : turn);
+    }
     repeated.press.generation = state.generation;
     return repeated.settled;
   }
-  if (creatingTask && !pressInFlight) return Promise.resolve(false);
-  if (input.action === 'new-task' && !bootPending && !state.projects.some(p => !isChatProject(p))) {
-    notify('Open a project to start a task.');
+  const creating = creatingTask && !pressInFlight;
+  if (creating || (input.action === 'new-task' && !bootPending && !state.projects.some(p => !isChatProject(p)))) {
+    if (!creating) notify('Open a project to start a task.');
+    if (input.request !== undefined) refuseOpen(input.request);
     return Promise.resolve(false);
   }
   const press: CreationPress = { ...input, request: input.request ?? beginOpen() };
-  if (reuse) reuse.request = press.request;
+  if (reuse) renewTurn(reuse, press.request);
   if (pressInFlight) {
-    pressQueued?.done(false);
+    if (pressQueued) { refuseOpen(pressQueued.press.request); pressQueued.done(false); }
     let done: (opened: boolean) => void = () => {}, failed: (error: unknown) => void = () => {};
     const settled = new Promise<boolean>((resolve, reject) => { done = resolve; failed = reject; });
     pressQueued = { press, settled, done, failed }; showCreationBusy();
@@ -9943,11 +9965,19 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
   pressInFlight = { press, settled }; showCreationBusy();
   if (bootPending) bootPrompt?.reserve();
   press.work(press).then(markDone, markFailed).finally(() => {
+    if (!press.opened) refuseOpen(press.request);
     pressInFlight = undefined;
     const queued = pressQueued; pressQueued = undefined;
-    if (queued) pressCreation(queued.press).then(queued.done, queued.failed); else showCreationBusy();
+    if (queued) pressCreation(queued.press).then(queued.done, queued.failed);
+    showCreationBusy();
   });
   return settled;
+}
+/** Moves a press to a newer turn and drops the one it held. */
+function renewTurn(press: CreationPress, request: number): void {
+  const held = press.request;
+  press.request = request;
+  refuseOpen(held);
 }
 /** The draft a New task for `projectId` has just opened, if that is what is open now: unsent, idle, in that project. */
 function openedDraft(projectId: string): Session | undefined {
@@ -10001,7 +10031,7 @@ async function startTask(projectId: string, press: CreationPress): Promise<boole
     const retry = pendingDrafts.retryDraftForProject(active.id);
     // A settled draft (its worktree removed) is never reopened.
     const existing = !retry && state.sessions.find(task => task.draft && task.id !== current && task.projectId === active.id && !deletedSessions.has(task.id) && taskStage(task) !== 'completed');
-    if (existing) { bootPrompt?.bind(existing.id); state.query = ''; closeModal(); await selectSession(existing.id, true, undefined, 'pick'); return true; }
+    if (existing) { press.opened = true; bootPrompt?.bind(existing.id); state.query = ''; closeModal(); await selectSession(existing.id, true, undefined, 'pick'); return true; }
     const provisional = !providersKnown;
     const model = rememberedModel(harness.id), effort = rememberedEffort(harness.id);
     // The empty draft draws and takes the keyboard on this frame; the created one takes its place when it answers.
@@ -10023,6 +10053,7 @@ async function startTask(projectId: string, press: CreationPress): Promise<boole
     }
     catch (error) { abandonPendingDraft(pending); throw error; }
     noteProvisional(created, provisional);
+    press.opened = true;
   } finally { creatingTask = false; }
   const initialTeam: TeamSnapshot | null = defaultTeamConfig
     ? { sessionId: created.id, config: structuredClone(defaultTeamConfig), status: 'ready', round: 0, revision: 0, workers: [], updatedAt: created.updatedAt }
@@ -10182,9 +10213,12 @@ function abandonPendingDraft(pending: PendingDraft): void {
 }
 /** A projectless chat: its own folder, the usual harness and model. `from` is a New task moved to No project:
  *  the chat takes over its choices, typed text and attachments, so the draft is left empty and discarded on the way out. */
-async function createChat(from: Session | undefined, press?: { request: number; generation?: number }): Promise<void> {
+async function createChat(from: Session | undefined, press?: Pick<CreationPress, 'request' | 'generation' | 'opened'>): Promise<void> {
   if (creatingTask || (from && (from.id !== state.sessionId || deletedSessions.has(from.id)))) return;
-  press ??= { request: beginOpen() };
+  if (!press) {
+    const own: Pick<CreationPress, 'request' | 'generation' | 'opened'> = { request: beginOpen() };
+    return createChat(from, own).finally(() => { if (!own.opened) refuseOpen(own.request); });
+  }
   if (bootPending) await bootPending.catch(() => undefined);
   if (creatingTask || press.request !== overlayOpenRequest) return;
   closeModelPicker(); closeProjectPicker();
@@ -10193,7 +10227,7 @@ async function createChat(from: Session | undefined, press?: { request: number; 
   const unused = from ? undefined : state.sessions.find(task => chatTask(task) && task.lastPromptAt == null && !task.resumeId && !task.archived && !deletedSessions.has(task.id) && taskStage(task) !== 'completed');
   if (unused) {
     if (state.projectFilter) setProjectFilter('');
-    bootPrompt?.bind(unused.id); state.query = ''; closeModal(); await selectSession(unused.id, true, undefined, 'pick'); return;
+    press.opened = true; bootPrompt?.bind(unused.id); state.query = ''; closeModal(); await selectSession(unused.id, true, undefined, 'pick'); return;
   }
   // Held from before the harness list is awaited until the chat exists: a second click meanwhile makes no second chat.
   creatingTask = true;
@@ -10239,6 +10273,7 @@ async function createChat(from: Session | undefined, press?: { request: number; 
     state.moodboardAttachments.delete(from.id);
   }
   if (press.request !== overlayOpenRequest || press.generation !== state.generation) { renderNavigation(); return; }
+  press.opened = true;
   if (state.projectFilter) setProjectFilter('');
   if (!from) bootPrompt?.bind(created.id);
   state.query = ''; closeModal(); await selectSession(created.id, true, undefined, 'pick');
@@ -12662,43 +12697,43 @@ function listenAfterBoot(): void {
 type OverlayTask = { sessionId: string; workerId?: string; subagentId?: string };
 let overlayReady = false, queuedOverlayTask: OverlayTask | undefined, pendingDeepLink: Promise<string | null> | undefined;
 async function openTrayPick(id: string, at: number): Promise<void> {
-  for (const claim of boardClaims) {
-    if (claim.request === overlayOpenRequest && at < claim.at && Date.now() >= claim.at) await claim.ready;
-  }
-  if (!superseded(at)) await openPickedSession(id, beginOpen(undefined, at), 'tray');
+  if (!superseded(at)) return openPickedSession(id, beginOpen(undefined, at), 'tray');
+  // Too late to win now, but it still comes back if everything pressed after it is refused.
+  const request = ++openCount, later = openTurns.findIndex(turn => turn.at > at);
+  openTurns = [...openTurns.slice(0, later), { request, at, open: () => openPickedSession(id, request, 'tray') }, ...openTurns.slice(later)];
 }
-async function openPickedSession(id: string, request: number, source: 'tray' | 'overlay'): Promise<void> {
+async function openPickedSession(id: string, request: number, source: 'tray' | 'overlay', opened?: () => Promise<void>, listed = false): Promise<void> {
   queuedOverlayTask = undefined;
-  if (source === 'overlay' || !taskOf(id)) {
+  if ((source === 'overlay' && !listed) || !taskOf(id)) {
     let listing = reloadSessions();
     for (;;) {
       await listing;
-      if (request !== overlayOpenRequest || deletedSessions.has(id)) return;
+      if (deletedSessions.has(id)) return;
+      if (request !== overlayOpenRequest) { holdOpen(request, () => openPickedSession(id, request, source, opened, true)); return; }
       if (taskOf(id)) break;
       if (!sessionsListDiscarded) return;
       // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
       listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
     }
   }
-  for (const claim of boardClaims) {
-    if (claim.request === request) await claim.ready;
-  }
-  if (request !== overlayOpenRequest || deletedSessions.has(id)) return;
+  if (deletedSessions.has(id)) return;
   if (source === 'overlay' && state.view !== 'conversation') state.boardPanel = true;
   await selectSession(id, true, undefined, 'pick');
+  await opened?.();
 }
 async function openOverlayTask(event: OverlayTask, request = beginOpen()): Promise<void> {
-  await openPickedSession(event.sessionId, request, 'overlay');
-  if (request !== overlayOpenRequest || state.sessionId !== event.sessionId) return;
-  const generation = state.generation;
-  subagents.close(false); architectView?.close();
-  if (event.workerId) {
-    const view = await ensureArchitectView();
-    if (request !== overlayOpenRequest || generation !== state.generation) return;
-    await view.openWorker(event.workerId, event.subagentId);
-  } else if (event.subagentId) {
-    await subagents.showAgent(event.subagentId);
-  }
+  await openPickedSession(event.sessionId, request, 'overlay', async () => {
+    if (request !== overlayOpenRequest || state.sessionId !== event.sessionId) return;
+    const generation = state.generation;
+    subagents.close(false); architectView?.close();
+    if (event.workerId) {
+      const view = await ensureArchitectView();
+      if (request !== overlayOpenRequest || generation !== state.generation) return;
+      await view.openWorker(event.workerId, event.subagentId);
+    } else if (event.subagentId) {
+      await subagents.showAgent(event.subagentId);
+    }
+  });
 }
 /** Feature wiring for the startup window and the jobs deferred until the first paint. */
 function wireStartupFeatures(listening: Promise<unknown>[]): void {
@@ -13086,6 +13121,8 @@ async function openStartupWorkspace(threadId: string | undefined, newTaskProject
   const selecting = startupTarget
     ? openOverlayTask(startupTarget, queuedOverlayTask ? overlayOpenRequest : beginOpen(undefined, 0))
     : restore && threadId ? selectSession(threadId, false, undefined, 'restore') : undefined;
+  // A New task pressed during launch has the turn. If it opens nothing, launch ends as it would have without it.
+  if (!restore && (coldTask || threadId)) holdOpen(0, () => coldTask ? openOverlayTask({ sessionId: coldTask }, 0) : selectSession(threadId!, false, undefined, 'restore'));
   const bootGeneration = state.generation;
   finishBootDeferrals();
   if (!selecting) render();

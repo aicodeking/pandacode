@@ -364,7 +364,9 @@ beside the app executable inside the installers and updates.
 
 On macOS Tauri signs the helpers before signing the app. The script checks each
 helper's architecture, signature and bytes against the signed app in both the
-disk image and any updater archive. It copies the installer to
+disk image and any updater archive. The helpers are built for
+`bundle.macOS.minimumSystemVersion`; the script fails if one needs a newer macOS
+or binds a known newer symbol strongly. It copies the installer to
 `release/X.Y.Z/<asset>` with its `.sha256`. It uploads nothing. On macOS, set
 `CI=true` to skip the DMG Finder styling step, which needs Automation access.
 For local development, `npm run desktop` and `npm run tauri dev` build the debug

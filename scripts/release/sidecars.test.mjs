@@ -75,6 +75,32 @@ test('native test helpers use the matching host profile without a target subdire
   await assert.rejects(buildSidecars('darwin-x86_64', { stage: true, runCommand: async () => { throw new Error('compile failed'); } }), /compile failed/);
 });
 
+test('native helpers target the oldest supported macOS in every build mode', async () => {
+  const { bundle } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const tauriDir = await mkdtemp(join(tmpdir(), 'pandacode-sidecars-'));
+  try {
+    for (const [target, triple, platform] of matrix) {
+      for (const options of [{}, { profile: 'release' }, { stage: true }, { profile: 'release', stage: true }, { profile: 'fast-release', stage: true }]) {
+        for (const inherited of [{ KEEP: 'yes' }, { KEEP: 'yes', MACOSX_DEPLOYMENT_TARGET: '27.0' }]) {
+          let seen;
+          await buildSidecars(target, { ...options, env: inherited, tauriDir, runCommand: async (command, args, { env }) => {
+            seen = env;
+            if (!options.stage) return;
+            const output = join(tauriDir, 'target', triple, options.profile ?? 'debug');
+            await mkdir(output, { recursive: true });
+            for (const { filename } of sidecars(target)) await writeFile(join(output, filename), '');
+          } });
+          const expected = platform === 'darwin' ? { ...inherited, MACOSX_DEPLOYMENT_TARGET: bundle.macOS.minimumSystemVersion } : inherited;
+          const { CARGO_TARGET_DIR: _, ...env } = seen;
+          assert.deepEqual(env, expected, `${target} ${JSON.stringify(options)}`);
+        }
+      }
+    }
+  } finally {
+    await rm(tauriDir, { recursive: true, force: true });
+  }
+});
+
 test('the checked-in config never depends on staged engines or signing credentials', async () => {
   const { bundle } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   assert.equal(bundle.externalBin, undefined);

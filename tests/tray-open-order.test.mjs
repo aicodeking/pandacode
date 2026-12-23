@@ -9,15 +9,15 @@ const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.
 function shippedSource() {
   const found = [];
   const visit = node => {
-    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['boardClaims', 'startingBoardTasks', 'fileExplorer', 'overlayOpenRequest', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
-    if (ts.isFunctionDeclaration(node) && ['saveBoardTaskForm', 'startBoardTask', 'reserveBoardOpen', 'openTrayPick', 'superseded', 'openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace', 'beginOpen', 'botsOptions', 'changeTaskProject', 'createTask', 'startTask', 'pressCreation', 'selectPendingDraft', 'forkAtMessage', 'editAtMessage', 'newChat', 'createChat', 'performAgentUiAction'].includes(node.name?.text)) found.push(node);
+    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['startingBoardTasks', 'fileExplorer', 'overlayOpenRequest', 'openTurns', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['saveBoardTaskForm', 'startBoardTask', 'refuseOpen', 'holdOpen', 'renewTurn', 'openTrayPick', 'superseded', 'openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace', 'beginOpen', 'botsOptions', 'changeTaskProject', 'createTask', 'startTask', 'pressCreation', 'showCreationBusy', 'selectPendingDraft', 'forkAtMessage', 'editAtMessage', 'newChat', 'createChat', 'performAgentUiAction'].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(source) === 'mountAgentsDock') found.push(node);
     if (ts.isVariableDeclaration(node) && node.initializer?.getText(source).startsWith("subscribe('overlay-open-task'")) found.push(node.initializer);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 40, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
+  assert.equal(found.length, 43, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join(';\n'));
 }
 const code = shippedSource();
@@ -568,3 +568,143 @@ for (const action of ['save', 'start']) {
     });
   }
 }
+
+function readyBoard(tray, providers, call = tray.scope.call) {
+  const started = [];
+  Object.assign(tray.scope, {
+    knownProviders: () => providers.promise, provisionalTasks: new Set(['B', 'C']), explicitHarnessSaves: new Map(),
+    isRunning: () => false, finishingStreams: new Map(), taskStage: () => 'pending', transientId: -1, loadTeam: async () => false,
+    call: async (name, args) => { if (name === 'start_task') started.push(args.sessionId); return call(name, args); },
+  });
+  return started;
+}
+
+for (const refused of [false, true]) {
+  test(`the later of two waiting board Starts decides the open thread (later refused: ${refused})`, async () => {
+    const tray = mount({ known: ['B', 'C'] }), providers = Promise.withResolvers();
+    const started = readyBoard(tray, providers);
+    const first = tray.startBoardTask('B'), second = tray.startBoardTask('C');
+    if (refused) tray.state.sessions.find(task => task.id === 'C').archived = true;
+    providers.resolve([]);
+    await Promise.all([first, second]);
+    await tray.settled();
+    assert.equal(tray.state.sessionId, refused ? 'B' : 'C');
+    assert.deepEqual(started.sort(), refused ? ['B'] : ['B', 'C']);
+  });
+}
+
+for (const failure of ['no harness', 'create fails']) {
+  for (const newer of [false, true]) {
+    test(`a launch New task that opens nothing restores the remembered thread (${failure}, newer pick: ${newer})`, async () => {
+      const tray = mount({ known: ['A', 'B'] }), boot = Promise.withResolvers(), call = tray.scope.call;
+      tray.scope.bootPending = boot.promise;
+      if (failure === 'no harness') tray.scope.pickHarness = () => undefined;
+      else {
+        tray.scope.call = async name => { if (name === 'create_session') throw new Error('create failed'); return call(name); };
+        tray.scope.abandonPendingDraft = () => { if (tray.state.sessionId === 'draft') tray.state.sessionId = ''; };
+      }
+      const creating = tray.createTask('P');
+      const outcome = failure === 'no harness' || newer ? creating : assert.rejects(creating, /create failed/);
+      await tray.openStartupWorkspace('B');
+      assert.deepEqual(tray.selected, [], 'the remembered thread never flashes behind a New task still on its way');
+      if (newer) tray.open('A');
+      boot.resolve();
+      if (newer) assert.equal(await creating, false); else await outcome;
+      await tray.settled();
+      assert.equal(tray.state.sessionId, newer ? 'A' : 'B');
+      if (newer) assert.ok(!tray.selected.includes('B'));
+    });
+  }
+}
+
+for (const action of ['New task', 'New chat', 'Open project']) {
+  for (const outcome of ['refused', 'succeeds', 'refused after a newer pick', 'refused before the listing']) {
+    test(`${action} that is waiting keeps an earlier pick until it is known to work (${outcome})`, async () => {
+      const tray = mount({ known: ['D', 'chat'] }), wait = Promise.withResolvers(), call = tray.scope.call;
+      const refused = outcome !== 'succeeds';
+      Object.assign(tray.scope, {
+        providersForChoiceNow: () => undefined, lastLaunchHasDefault: () => false, providersForChoice: () => wait.promise, chatTask: () => false,
+        pickHarness: () => refused ? undefined : { id: 'agent' },
+        call: async name => {
+          if (name === 'add_project') { await wait.promise; if (refused) throw new Error('not a folder'); }
+          return name === 'chat_create' ? { id: 'chat' } : call(name);
+        },
+      });
+      tray.open('A');
+      const acting = action === 'New task' ? tray.createTask('P') : action === 'New chat' ? tray.newChat() : tray.addProject('/x', { isConnected: true });
+      const done = refused && action === 'Open project' ? assert.rejects(acting, /not a folder/) : acting;
+      if (outcome !== 'refused before the listing') { tray.list(0, 'A', 'D', 'chat'); await tray.loading(); await tray.settled(); }
+      assert.deepEqual(tray.selected, [], 'the pick waits for the verdict');
+      if (outcome === 'refused after a newer pick') tray.open('D');
+      wait.resolve([]);
+      await done;
+      if (outcome === 'refused before the listing') tray.list(0, 'A', 'D', 'chat');
+      await tray.settled();
+      const opened = { 'New task': ['draft'], 'New chat': ['chat'], 'Open project': [] }[action];
+      assert.deepEqual(tray.selected, outcome === 'succeeds' ? opened : outcome === 'refused after a newer pick' ? ['D'] : ['A']);
+    });
+  }
+}
+
+test('a tray pick held from before a refused New task opens, and refusals made out of order still find it', async () => {
+  const tray = mount({ known: ['A'] }), providers = Promise.withResolvers(), folder = Promise.withResolvers(), call = tray.scope.call;
+  Object.assign(tray.scope, {
+    providersForChoiceNow: () => undefined, lastLaunchHasDefault: () => false, providersForChoice: () => providers.promise, pickHarness: () => undefined,
+    call: name => name === 'add_project' ? folder.promise : call(name),
+  });
+  tray.tick(110);
+  const creating = tray.createTask('P');
+  tray.tick(120);
+  const adding = assert.rejects(tray.addProject('/x', { isConnected: true }), /cancelled/);
+  tray.event({ sessionId: 'A', at: 105 });
+  folder.reject(new Error('cancelled'));
+  await adding;
+  assert.deepEqual(tray.selected, [], 'New task still has its turn');
+  providers.resolve([]);
+  await creating;
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['A']);
+});
+
+test('a launcher pick queued during startup survives a refused Open project', async () => {
+  const tray = mount({ known: ['A', 'B'] }), call = tray.scope.call;
+  tray.scope.call = async name => { if (name === 'add_project') throw new Error('not a folder'); return call(name); };
+  tray.queue({ sessionId: 'A' });
+  await assert.rejects(tray.addProject('/x', { isConnected: true }), /not a folder/);
+  tray.list(0, 'A', 'B');
+  await tray.openStartupWorkspace('B');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['A']);
+});
+
+test('an action captured during a refused New task can still open its result', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' }), providers = Promise.withResolvers(), fork = Promise.withResolvers(), call = tray.scope.call;
+  Object.assign(tray.scope, {
+    providersForChoiceNow: () => undefined, lastLaunchHasDefault: () => false, providersForChoice: () => providers.promise, pickHarness: () => undefined,
+    call: name => name === 'fork_session_at_message' ? fork.promise : call(name),
+  });
+  const creating = tray.createTask('P');
+  const forking = tray.forkAtMessage('C', 1);
+  providers.resolve([]);
+  await creating;
+  fork.resolve({ id: 'F' });
+  await forking;
+  assert.deepEqual(tray.selected, ['F']);
+});
+
+test('New task and New chat stop showing busy when the queued press is turned away', async () => {
+  const tray = mount(), boot = Promise.withResolvers();
+  const buttons = Object.fromEntries(['new-task', 'new-chat'].map(action => {
+    const attributes = new Map();
+    return [action, { style: { removeProperty() {} }, setAttribute: (name, value) => attributes.set(name, value), hasAttribute: name => attributes.has(name), removeAttribute: name => attributes.delete(name) }];
+  }));
+  tray.scope.document = { querySelectorAll: selector => [buttons[/data-action="([^"]+)"/.exec(selector)[1]]] };
+  tray.scope.bootPending = boot.promise;
+  const first = tray.createTask('P'), queued = tray.newChat();
+  assert.ok(buttons['new-task'].hasAttribute('aria-busy') && buttons['new-chat'].hasAttribute('aria-busy'));
+  tray.scope.creatingTask = true; // A New task moved to No project holds creation meanwhile.
+  boot.resolve();
+  assert.deepEqual(await Promise.all([first, queued]), [false, false]);
+  assert.equal(buttons['new-task'].hasAttribute('aria-busy'), false);
+  assert.equal(buttons['new-chat'].hasAttribute('aria-busy'), false);
+});

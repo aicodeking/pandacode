@@ -43,6 +43,9 @@ impl WorkerCommand {
 
 struct Child {
     process: std::process::Child,
+    /// Ends the helper if PandaCode dies: a hung one would keep its executable locked.
+    #[cfg(windows)]
+    _job: Option<crate::providers::windows_job::Job>,
     writer: mpsc::Sender<Vec<u8>>,
     frames: mpsc::Receiver<io::Result<Frame>>,
     loaded: Option<(PathBuf, Loaded)>,
@@ -71,6 +74,12 @@ impl Child {
                 eprintln!("Could not start {}: {error}", command.program.display())
             })
             .map_err(|_| Failure::Died)?;
+        #[cfg(windows)]
+        let job = crate::providers::windows_job::Job::attach(process.id());
+        #[cfg(windows)]
+        if job.is_none() {
+            eprintln!("Could not place {PROGRAM} in a Windows job object");
+        }
         // Register before setting up the pipes. Even a thread creation failure
         // must leave an unkillable process reachable by the next unload.
         let pipes = process.stdin.take().zip(process.stdout.take());
@@ -78,6 +87,8 @@ impl Child {
         let (incoming, frames) = mpsc::channel();
         *slot = Some(Self {
             process,
+            #[cfg(windows)]
+            _job: job,
             writer,
             frames,
             loaded: None,
@@ -262,6 +273,8 @@ pub struct Worker {
     /// base load limit (120 s).
     floor: Duration,
     load_timeout: Duration,
+    /// Whether an update or exit is stopping the helpers (`engines_held`; tests replace it).
+    held: fn() -> bool,
 }
 
 impl Worker {
@@ -282,6 +295,7 @@ impl Worker {
             cancel_through: AtomicU64::new(0),
             floor,
             load_timeout,
+            held: crate::app_updates::engines_held,
         })
     }
 
@@ -323,6 +337,10 @@ impl Worker {
         model: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Loaded, Failure> {
+        // A loaded helper is about to be stopped too: refuse new work as `Child::spawn` does.
+        if (self.held)() {
+            return Err(Failure::Died);
+        }
         if let Some(loaded) = slot
             .as_ref()
             .and_then(|c| c.loaded.as_ref())
@@ -534,6 +552,69 @@ mod reply_tests {
         assert_eq!(worker.child_pid(), Some(pid));
         assert!(worker.unload());
         assert_eq!(worker.child_pid(), None);
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn an_engine_hold_refuses_a_loaded_helper_until_released() {
+        static HELD: AtomicBool = AtomicBool::new(false);
+        let mut worker = Worker::new(WorkerCommand {
+            args: vec!["--echo".into()],
+            ..WorkerCommand::current()
+        });
+        Arc::get_mut(&mut worker).unwrap().held = || HELD.load(Ordering::SeqCst);
+        let model = Path::new("a.gguf");
+        let transcribe =
+            || worker.transcribe(model, &TranscribeRequest::default(), &[0.0], &|| false);
+        assert_eq!(transcribe().unwrap(), "1 samples");
+        let pid = worker.child_pid();
+
+        HELD.store(true, Ordering::SeqCst);
+        assert_eq!(transcribe(), Err(Failure::Died));
+        assert_eq!(worker.child_pid(), pid, "left for unload to stop");
+        HELD.store(false, Ordering::SeqCst);
+        assert_eq!(transcribe().unwrap(), "1 samples");
+        assert_eq!(worker.child_pid(), pid);
+
+        // A request already running when the hold is taken ends only when unload cancels it.
+        let (started, running) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                worker.with_child(model, &|| false, |_, stop| -> Result<(), Failure> {
+                    started.send(()).unwrap();
+                    while !stop() {
+                        std::thread::yield_now();
+                    }
+                    Err(Failure::Cancelled)
+                })
+            });
+            running.recv().unwrap();
+            HELD.store(true, Ordering::SeqCst);
+            assert!(worker.is_busy());
+            assert!(worker.unload());
+            assert_eq!(request.join().unwrap(), Err(Failure::Cancelled));
+        });
+        assert_eq!(worker.child_pid(), None);
+        assert_eq!(transcribe(), Err(Failure::Died));
+        assert_eq!(worker.child_pid(), None);
+        HELD.store(false, Ordering::SeqCst);
+        assert_eq!(transcribe().unwrap(), "1 samples");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn closing_the_job_ends_the_speech_helper() {
+        let worker = Worker::new(WorkerCommand {
+            args: vec!["--echo".into()],
+            ..WorkerCommand::current()
+        });
+        worker.load(Path::new("a.gguf"), &|| false).unwrap();
+        let mut slot = worker.lock();
+        let child = slot.as_mut().unwrap();
+        drop(child._job.take().expect("the helper is in a job"));
+        // stdin stays open in `writer`, so only the job can end it.
+        child.process.wait().unwrap();
     }
 
     fn reject_and_recover(kind: u8, pcm: Vec<f32>) {
