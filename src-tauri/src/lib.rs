@@ -79,6 +79,7 @@ mod goal_workflow_tests;
 mod integrations;
 mod jev;
 mod pandaos;
+mod portable_handoff;
 mod jev_decisions;
 mod local_models;
 mod local_servers;
@@ -14685,6 +14686,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         task_controls::get_message_content,
         archive_codex_task_command,
         task_controls::export_task,
+        portable_handoff::export_task_bundle,
+        portable_handoff::import_task_bundle,
         task_controls::save_task_export,
         task_controls::export_debug_bundle,
         task_controls::save_debug_bundle,
