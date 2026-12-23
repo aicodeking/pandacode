@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
-const source = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+const source = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const startup = source('src-tauri/src/early_startup.rs');
 const composer = source('src-tauri/src/boot_composer.rs');
 const desktop = source('src-tauri/src/lib.rs');
@@ -130,118 +130,53 @@ test('a marked draft stays native, then newer edits and Escape win over a queued
 
 const restore = await import('../src/launch-restore.ts');
 const code = ts.transpile(source('src/boot-prompt.ts'), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
-const main = source('src/main.ts');
-const bind = ts.transpile(main.slice(main.indexOf('function releasePlaceholder('), main.indexOf('function abandonPendingDraft(')), {
-  target: ts.ScriptTarget.ES2022,
-});
 
-for (const mode of ['direct', 'dropped', 'cleared', 'write failed', 'silent migration failure', 'thrown migration failure']) {
-  test(`native launch waits for adoption and the exact persisted draft before acknowledging (${mode})`, async () => {
-    const migrating = mode.endsWith('migration failure');
-    let failing = migrating || mode === 'write failed';
+for (const mode of ['direct', 'dropped', 'retry', 'queued send']) {
+  test(`native receipt follows draft adoption and flush (${mode})`, async () => {
     const data = new Map(), receipts = [];
-    const localStorage = {
+    const drafts = new restore.PersistedDrafts({
       length: 0, getItem: key => data.get(key) ?? null,
-      setItem(key, value) {
-        if (!failing) data.set(key, value);
-        else if (mode === 'thrown migration failure') throw new Error('storage unavailable');
-      },
-      removeItem: key => data.delete(key),
-    };
-    const drafts = new restore.PersistedDrafts(localStorage, Date.now, { wait: () => 1, cancel() {} });
-    drafts.newTaskKey = () => 'new:project';
+      setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+    }, Date.now, { wait: () => 1, cancel() {} });
     const field = {
-      value: '🦋\nexact ', hasAttribute: () => false, getAttributeNames: () => [],
+      value: '🦋\nexact ', ownerDocument: new EventTarget(), isConnected: true, dataset: { sessionId: 'task' },
+      hasAttribute: () => true, getAttributeNames: () => [], setAttribute() {}, removeAttribute() {},
       addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
     };
     const document = Object.assign(new EventTarget(), { querySelector: () => field, getElementById: () => null });
-    const call = async (command, { token }) => receipts.push([command, token,
-      restore.decodeDraft(localStorage.getItem('pandacode.draft:new:project'))?.text]);
+    const call = async (command, { token }) => {
+      receipts.push([command, token, drafts.get('task'), restore.decodeDraft(data.get('pandacode.draft:task'))?.text]);
+      if (mode === 'retry' && receipts.length === 1) throw new Error('IPC failed');
+    };
     const exports = {};
     runInNewContext(code, {
-      exports, document, localStorage, window: { __pandacodeBootToken: 'current' },
-      require: () => ({ ...restore, call, ensureBootQueuedStatus() {}, releaseLaunchComposition() {},
+      exports, document, queueMicrotask, window: { __pandacodeBootToken: 'current' },
+      require: () => ({ call, ensureBootQueuedStatus() {}, releaseLaunchComposition() {},
         removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
     });
-    const prompt = exports.createBootPrompt({ prompt: () => ({ ...field }), saveDraft: (id, text) => drafts.set(id, text) });
+    let adopted = false, sends = 0;
+    const prompt = exports.createBootPrompt({
+      prompt: () => adopted ? field : { ...field }, fresh: () => true, booted: () => undefined,
+      submit: () => sends++, saveDraft: (id, text) => drafts.set(id, text),
+    });
+    const drain = () => new Promise(resolve => setImmediate(resolve));
     if (mode === 'dropped') prompt.drop();
-    if (mode === 'cleared') field.value = '';
-    await Promise.resolve();
+    await drain();
     assert.deepEqual(receipts, []);
     assert.equal(data.size, 0);
-    const pending = { id: migrating ? 'pending-draft:1' : 'task' };
-    prompt.adopt(prompt.readCaret(), pending.id, 'previous');
-    await new Promise(resolve => setImmediate(resolve)); // drain the bridge import
-    if (migrating) {
-      const state = { drafts, sessions: [pending] };
-      const bindPendingDraft = runInNewContext(bind + '\nbindPendingDraft', {
-        state, bootPrompt: prompt, promptField: () => null, deletedSessions: new Set(), btwDrafts: new Map(),
-        threadPages: new Map(), teams: new Map(), draftWaitingSends: new Map(), moveDraftAttachments() {},
-        btwPanel: { moveUnlinkedDraft() {} }, voiceDictation: { migrateThread() {} },
-      });
-      assert.equal(bindPendingDraft(pending, { id: 'created' }), true);
-      assert.equal(drafts.has(pending.id), false);
-      assert.equal(drafts.get('created'), field.value);
-      const hide = async () => {
-        drafts.flush();
-        document.dispatchEvent(new Event('visibilitychange'));
-        await new Promise(resolve => setImmediate(resolve));
-      };
-      await hide();
-      assert.equal(data.size, 0);
-      assert.deepEqual(receipts, [], 'moving a draft is not a send or discard');
-      failing = false;
-      drafts.set('created', field.value + 'edited');
-      await hide();
-      await hide();
-      assert.deepEqual(receipts, [['native_boot_saved', 'current', field.value + 'edited']]);
-      return;
-    }
-    if (mode === 'write failed') {
-      assert.deepEqual(receipts, [], 'a failed flush is not a save');
-      drafts.delete('task'); // Sent or discarded before the next visibility change.
+    const saved = mode === 'queued send' ? '' : 'previous\n';
+    const expected = saved + field.value;
+    assert.equal(prompt.adopt(prompt.readCaret(), 'task', saved.trim()), expected);
+    adopted = true;
+    assert.equal(prompt.adopt(undefined, 'task', expected), undefined);
+    await drain();
+    const receipt = ['native_boot_saved', 'current', expected, expected];
+    assert.deepEqual(receipts, [receipt]);
+    for (let i = 0; i < 2; i++) {
       document.dispatchEvent(new Event('visibilitychange'));
-      await new Promise(resolve => setImmediate(resolve));
+      await drain();
     }
-    const stored = mode === 'direct' || mode === 'dropped' ? 'previous\n🦋\nexact ' : undefined;
-    assert.deepEqual(receipts, [['native_boot_saved', 'current', stored]], mode);
-  });
-}
-
-for (const [draft, expected] of [
-  ['untyped variable', 'untyped variable\ntyped'],
-  ['untyped', 'untyped\ntyped'],
-  ['typed', 'typed'],
-  ['previous\ntyped', 'previous\ntyped'],
-  ['previous\ntyped plus edits', 'previous\ntyped plus edits\ntyped'],
-  ['', 'typed'],
-]) {
-  test(`recovered launch text stays unsent with saved draft ${JSON.stringify(draft)}`, async () => {
-    for (const dropped of [false, true]) {
-      const field = {
-        value: 'typed', setAttribute() {}, ownerDocument: new EventTarget(), isConnected: true, dataset: { sessionId: 'task' }, hasAttribute: () => true, getAttributeNames: () => [], removeAttribute() {},
-        addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
-      };
-      const document = { querySelector: () => field, getElementById: () => null };
-      const exports = {}, receipts = [], saved = [];
-      let sends = 0, adopted = false;
-      runInNewContext(code, {
-        exports, document, queueMicrotask, window: { __pandacodeBootToken: 'recovered:second' },
-        require: () => ({ ...restore, call: async (_, { token }) => receipts.push(token),
-          ensureBootQueuedStatus() {}, releaseLaunchComposition() {}, removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
-      });
-      const prompt = exports.createBootPrompt({
-        prompt: () => adopted ? field : { ...field }, fresh: () => true, booted: () => undefined, submit: () => sends++,
-        saveDraft(_, text) { saved.push(text); return { flush() {}, has: () => false }; },
-      });
-      if (dropped) prompt.drop();
-      assert.equal(prompt.adopt(prompt.readCaret(), 'task', draft), expected);
-      adopted = true;
-      assert.equal(prompt.adopt(undefined, 'task', expected), undefined);
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(sends, 0);
-      assert.deepEqual(saved, [expected]);
-      assert.deepEqual(receipts, ['recovered:second']);
-    }
+    assert.deepEqual(receipts, mode === 'retry' ? [receipt, receipt] : [receipt]);
+    assert.equal(sends, mode === 'queued send' ? 1 : 0);
   });
 }

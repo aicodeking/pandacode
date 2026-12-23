@@ -9,15 +9,15 @@ const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.
 function shippedSource() {
   const found = [];
   const visit = node => {
-    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['overlayOpenRequest', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
-    if (ts.isFunctionDeclaration(node) && ['openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace'].includes(node.name?.text)) found.push(node);
+    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['fileExplorer', 'overlayOpenRequest', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace', 'beginOpen', 'botsOptions', 'changeTaskProject', 'createTask', 'startTask', 'pressCreation', 'selectPendingDraft', 'forkAtMessage', 'performAgentUiAction'].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(source) === 'mountAgentsDock') found.push(node);
     if (ts.isVariableDeclaration(node) && node.initializer?.getText(source).startsWith("subscribe('overlay-open-task'")) found.push(node.initializer);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 20, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
+  assert.equal(found.length, 30, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join(';\n'));
 }
 const code = shippedSource();
@@ -28,7 +28,7 @@ const inert = new Proxy(() => undefined, { get: (_, key) => key === 'then' ? und
 function mount({ webMode = false, known = [], sessionId = '', subscribed = Promise.resolve(() => undefined), readyError } = {}) {
   const runs = [], reloads = [], selected = [], calls = [], warnings = [], workers = [];
   const state = {
-    view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
+    projects: [{ id: 'P' }], view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
     streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
   };
   Object.assign(state.drafts, { flush() {}, reclaimAll() {} });
@@ -36,6 +36,15 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
   let open, dock, queue;
   const started = Promise.withResolvers(), resume = Promise.withResolvers();
   const scope = {
+    pressInFlight: undefined, pressQueued: undefined, bootPending: undefined, creatingTask: false, taskCreation: undefined,
+    pendingMessageForks: new Set(), provisionalCorrections: new Map(), newTaskView: () => true, taskBusyConfiguring: () => false,
+    pickHarness: () => ({ id: 'agent' }), providersForChoiceNow: () => [], isChatProject: () => false, launchComposition: () => undefined,
+    defaultTeamConfig: null, pendingDrafts: { parkedDraftFiles: new Map(), retryDrafts: new Map(), handoff: () => undefined, retryDraftForProject: () => undefined, paintDraftFirst() {}, openPendingDraft() {
+      state.sessions.push({ id: 'draft' });
+      runs.push(shipped.selectPendingDraft('draft', true));
+      return { id: 'draft' };
+    } },
+    createFileExplorer: options => options, transcriptVisible: () => true,
     webMode, state, deletedSessions: new Set(), configuringSessions: new Set(), pendingPromptActivity: new Map(),
     CSS: { escape: id => id }, snapDockDuring: work => work(), isPendingDraft: () => false, takeBootThread: () => undefined,
     threadPages: new Map(), withMirrorPrompt: (_, messages) => messages, queueOf: () => [], providersKnown: false, TASK_DESCRIPTION_PREVIEW_LENGTH: 100,
@@ -65,10 +74,10 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     has: (_, key) => typeof key === 'string' && (key in scope || !(key in globalThis)),
     get: (_, key) => key === Symbol.unscopables ? undefined : key in scope ? scope[key] : inert,
   });
-  const shipped = new Function('names', `with (names) { ${code}\nreturn { reloadSessions, selectSession, openStartupWorkspace, openOverlayTask, removeDeletedSessions, selectProject, addProject }; }`)(names);
+  const shipped = new Function('names', `with (names) { ${code}\nreturn { fileExplorer, performAgentUiAction, botsOptions, changeTaskProject, createTask, selectPendingDraft, forkAtMessage, reloadSessions, selectSession, openStartupWorkspace, openOverlayTask, removeDeletedSessions, selectProject, addProject }; }`)(names);
   return {
     list: (index, ...ids) => lists[index].resolve(ids.map(id => ({ id }))),
-    changed: shipped.reloadSessions, manual: shipped.selectSession, queue,
+    ...shipped, changed: shipped.reloadSessions, manual: shipped.selectSession, queue,
     start: async () => {
       scope.refreshInspector = () => { started.resolve(); return resume.promise; };
       runs.push(shipped.openStartupWorkspace());
@@ -78,7 +87,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     replay: resume.resolve,
     state, scope, reloads, selected, calls, warnings, workers, open: id => open(id), settled: () => Promise.all(runs),
     launcher: id => runs.push(shipped.openOverlayTask({ sessionId: id })), overlay: shipped.openOverlayTask, remove: ids => shipped.removeDeletedSessions(ids),
-    dock: id => dock.openTask(id), selectProject: shipped.selectProject, addProject: shipped.addProject,
+    dock: id => dock.openTask(id),
   };
 }
 
@@ -296,4 +305,120 @@ test('a rejected tray_listener_ready warns once and leaves the listener setup re
   assert.equal(tray.warnings.length, 1);
   assert.match(tray.warnings[0][0], /tray/i);
   assert.equal(tray.warnings[0][1], readyError);
+});
+
+test('a project pick cancels a pending launcher listing before project configuration', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' });
+  tray.state.sessions[0].projectId = 'P';
+  const correction = Promise.withResolvers();
+  tray.scope.provisionalCorrections.set('C', correction.promise);
+  tray.launcher('A');
+  const changing = tray.changeTaskProject('P');
+  tray.list(0, 'A', 'C');
+  await tray.settled();
+  tray.state.sessions.find(task => task.id === 'C').projectId = 'P';
+  tray.scope.provisionalCorrections.clear();
+  correction.resolve();
+  await changing;
+  assert.equal(tray.state.sessionId, 'C');
+});
+
+test('a newer dock pick supersedes a Bots click before either listing returns', async () => {
+  const tray = mount();
+  tray.botsOptions([]).openTask('A');
+  tray.dock('B');
+  tray.list(0, 'A');
+  tray.list(1, 'A', 'B');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['B']);
+});
+
+for (const automatic of [true, false]) {
+  for (const known of [false, true]) {
+    test(`a later tray pick wins over ${automatic ? 'restored' : 'explicit'} New task (known: ${known})`, async () => {
+      const tray = mount({ known: known ? ['A'] : [] });
+      const boot = Promise.withResolvers();
+      tray.scope.bootPending = boot.promise;
+      if (automatic) await tray.openStartupWorkspace(undefined, 'P');
+      else tray.createTask('P');
+      const creation = tray.scope.taskCreation;
+      tray.open('A');
+      boot.resolve();
+      await creation;
+      tray.list(0, 'A');
+      await tray.settled();
+      assert.equal(tray.state.sessionId, 'A');
+    });
+  }
+}
+
+test('New task press cancels an older tray listing immediately', async () => {
+  const tray = mount();
+  const boot = Promise.withResolvers();
+  tray.scope.bootPending = boot.promise;
+  tray.open('A');
+  const creation = tray.createTask('P');
+  tray.list(0, 'A');
+  await tray.settled();
+  boot.resolve();
+  await creation;
+  assert.deepEqual(tray.selected, ['draft']);
+});
+
+test('a fork finishing after a dock click stays listed without opening', async () => {
+  const tray = mount();
+  const fork = Promise.withResolvers(), call = tray.scope.call;
+  tray.scope.call = name => name === 'fork_session_at_message' ? fork.promise : call(name);
+  const creating = tray.forkAtMessage('C', 1);
+  tray.dock('A');
+  fork.resolve({ id: 'F' });
+  await creating;
+  assert.ok(tray.state.sessions.some(s => s.id === 'F'));
+  tray.list(0, 'A', 'F');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['A']);
+});
+
+test('a tray pick during the deep link read wins over the remembered startup thread', async () => {
+  const tray = mount({ known: ['A', 'B'] });
+  const link = Promise.withResolvers();
+  tray.scope.pendingDeepLink = link.promise;
+  const starting = tray.openStartupWorkspace('B');
+  tray.open('A');
+  link.resolve(null);
+  await starting;
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['A']);
+});
+
+test('adding a project finishes without clearing a later tray pick', async () => {
+  const tray = mount({ known: ['A'] });
+  const adding = tray.addProject('empty');
+  tray.open('A');
+  await adding;
+  await tray.settled();
+  assert.equal(tray.state.sessionId, 'A');
+});
+
+test('a pending agent action check never supersedes a later launcher pick', async () => {
+  const tray = mount({ known: ['A', 'C'], sessionId: 'C' });
+  const checking = Promise.withResolvers(), call = tray.scope.call;
+  tray.scope.call = name => name === 'agent_ui_request_active' ? checking.promise : call(name);
+  const opening = tray.performAgentUiAction({ action: 'open_task', sessionId: 'C', args: { taskId: 'A' } });
+  tray.launcher('B');
+  checking.resolve(true);
+  await opening;
+  tray.list(0, 'A', 'B', 'C');
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['B']);
+});
+
+test('the file explorer cannot reopen its old context after a project switch and a newer pick', async () => {
+  const tray = mount({ known: ['A', 'B'] });
+  tray.scope.openFile = (_path, _kind, _staged, context) => tray.manual(context.sessionId);
+  const opening = tray.fileExplorer.open('file.txt', { projectId: 'P', sessionId: 'A' });
+  tray.open('B');
+  await opening;
+  await tray.settled();
+  assert.deepEqual(tray.selected, ['B']);
 });

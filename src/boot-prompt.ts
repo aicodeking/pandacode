@@ -14,7 +14,7 @@
  *
  * A boot that draws no composer drops the field (drop) but keeps what was typed: the next composer drawn takes it as
  * its draft, after any saved one, and a queued Enter is not sent into a thread the reader never saw. */
-import { DRAFT_PREFIX, decodeDraft, MAX_DRAFT_CHARS, type PersistedDrafts } from './launch-restore.ts';
+import type { PersistedDrafts } from './launch-restore.ts';
 import { isImeKey } from './ime-key.ts';
 import { BOOT_SEND_QUEUED, ensureBootQueuedStatus, launchComposition, releaseLaunchComposition, removeBootQueuedStatus, setBootSendQueuedStatus } from './startup/launch-input.ts';
 
@@ -42,8 +42,6 @@ export interface BootPrompt {
   /** An explicit creation press owns the launch field until its draft can take it. */
   reserve(): void;
   bind(sessionId: string): void;
-  /** A pending receipt follows the adopted text when its task id changes. */
-  moveDraft(from: string, to: string): void;
   /** Keep the launch field in place until its destination can adopt it. */
   keepFor(sessionId: string | undefined): boolean;
   /** The boot field's caret and focus, read before a redraw detaches it (a detached field has lost focus). */
@@ -103,10 +101,6 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   let destination: string | undefined;
   let redrawAfterComposition = false;
   const token = (window as Window & { __pandacodeBootToken?: string }).__pandacodeBootToken;
-  const recovered = token?.startsWith('recovered:');
-  // The previous page may have flushed its draft just before losing the receipt.
-  const merge = (draft: string, typed: string): string =>
-    recovered && (draft === typed || draft.endsWith('\n' + typed)) ? draft : joined(draft, typed);
   /** Both the AppKit handoff and entry.ts can stage an Enter before the workspace owns the field. */
   let sendQueued = field?.hasAttribute(BOOT_SEND_QUEUED) ?? false;
   (window as BootEnterWindow).__bootEnter?.detach();
@@ -180,35 +174,16 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
         document.addEventListener('visibilitychange', finishLaunch, { once: true });
       });
   }
-  let launchDraftId: string;
   function saveLaunch(sessionId: string, text: string): void {
     const drafts = host.saveDraft(sessionId, text);
     if (!token) return;
-    launchDraftId = sessionId;
     // set() normally coalesces typing. A window close can quit before its timer fires.
     drafts.flush();
-    const check = (): void => {
-      const sessionId = launchDraftId;
-      const current = drafts.has(sessionId) ? drafts.get(sessionId) : undefined;
-      // A send, discard or draft excluded by storage policy has no pending write.
-      if (drafts.keepsDrafts && current?.trim() && current.length <= MAX_DRAFT_CHARS) {
-        const key = DRAFT_PREFIX + (drafts.newTaskKey(sessionId) ?? sessionId);
-        let saved = false;
-        try { saved = decodeDraft(localStorage.getItem(key))?.text === current; } catch { /* unavailable */ }
-        if (!saved) {
-          // Even the eviction retry failed. Recheck after the normal hide flush,
-          // including when a send or discard has since removed the draft.
-          document.addEventListener('visibilitychange', check, { once: true });
-          return;
-        }
-      }
-      finishLaunch();
-    };
-    check();
+    finishLaunch();
   }
   /** A dropped field's text becomes the fresh prompt's draft; the caret goes to its end, focus untouched. */
   function handOver(fresh: HTMLTextAreaElement, sessionId: string, draft: string): string {
-    const text = merge(draft, carried!);
+    const text = joined(draft, carried!);
     carried = undefined;
     fresh.value = text;
     saveLaunch(sessionId, text);
@@ -227,14 +202,14 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     for (const name of boot.getAttributeNames()) boot.removeAttribute(name);
     for (const name of fresh.getAttributeNames()) boot.setAttribute(name, fresh.getAttribute(name)!);
     fresh.replaceWith(boot);
-    const typed = boot.value, text = merge(draft, typed);
+    const typed = boot.value, text = joined(draft, typed);
     if (boot.value !== text) boot.value = text;
     if (typed) saveLaunch(sessionId, text);
     else finishLaunch();
     restoreCaret(boot, caret, text.length - typed.length);
     // Queued for a thread that is not a fresh, empty new task: the text stays as its draft, the field editable again
     // (the read-only and aria-busy attributes went with the boot field's own above).
-    if (sendQueued && (recovered || draft.trim() || !host.fresh(sessionId))) sendQueued = false;
+    if (sendQueued && (draft.trim() || !host.fresh(sessionId))) sendQueued = false;
     if (sendQueued) {
       sendQueued = false;
       boot.readOnly = true;
@@ -312,7 +287,6 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
       field.focus({ preventScroll: true });
     },
     bind: id => { if (reserved) destination = id; },
-    moveDraft: (from, to) => { if (launchDraftId === from) launchDraftId = to; },
     keepFor, readCaret, park, adopt, settle, drop,
   };
   if (field) activeBootPrompt = api;
