@@ -45,9 +45,12 @@ so a root installed there is trusted.
 
 Settings → About → Updates is Automatic (install when idle and no agent works), Notify
 me (check, then ask with Install and restart / Later in the header) or Off; the old
-`on`/`off` preference maps to Automatic/Off. On Linux a run without `APPIMAGE` (an
-unpacked AppImage or a package) is never installed over: `app_update_install_supported`
-returns false and the app only reports new versions.
+`on`/`off` preference maps to Automatic/Off. On Linux only a run from its own
+AppImage (mounted, or `--appimage-extract-and-run`) is installed over, not an unpacked
+AppImage, a package or an `APPIMAGE` inherited from another app; on macOS only a run
+from an app bundle. Otherwise `app_update_install_supported` returns false and the app
+only reports new versions. An install is also refused while a speech or profiler helper
+cannot be stopped.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
