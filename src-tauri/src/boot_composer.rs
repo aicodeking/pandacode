@@ -13,7 +13,7 @@ enum DraftOwner {
     #[default]
     None,
     Editor(usize),
-    Page(usize, String, String),
+    Page(usize, String),
 }
 
 #[cfg(target_os = "macos")]
@@ -28,40 +28,35 @@ impl LaunchDraft {
         !matches!(*self.0.lock().unwrap(), DraftOwner::None)
     }
 
-    pub(crate) fn commit(&self, key: usize, token: &str, text: impl Into<String>) {
+    pub(crate) fn commit(&self, key: usize, token: &str, text: &str) {
         let mut owner = self.0.lock().unwrap();
         if matches!(*owner, DraftOwner::Editor(k) if k == key) {
-            let text = text.into();
-            *owner = if text.is_empty() { DraftOwner::None } else { DraftOwner::Page(key, token.into(), text) };
+            *owner = if text.trim().is_empty() { DraftOwner::None } else { DraftOwner::Page(key, token.into()) };
         }
     }
 
     pub(crate) fn acknowledge(&self, key: usize, token: &str) {
         let mut owner = self.0.lock().unwrap();
-        if matches!(&*owner, DraftOwner::Page(k, t, _) if *k == key && t == token) {
+        if matches!(&*owner, DraftOwner::Page(k, t) if *k == key && t == token) {
             *owner = DraftOwner::None;
         }
     }
 
-    pub(crate) fn page_gone(&self) -> Option<(usize, Snapshot)> {
+    pub(crate) fn page_gone(&self) {
         let mut owner = self.0.lock().unwrap();
-        let DraftOwner::Page(key, _, text) = &mut *owner else { return None };
-        let (key, text) = (*key, std::mem::take(text));
-        *owner = DraftOwner::None;
-        drop(owner);
-        // A receipt in flight belongs to the previous page. Never replay its Return or Cmd+N.
-        let end = text.encode_utf16().count();
-        Some((key, Snapshot {
-            token: format!("recovered:{}", uuid::Uuid::new_v4()),
-            revision: 0,
-            text,
-            selection: Selection { start: end, end, direction: Direction::None },
-            focused: true,
-            send_queued: false,
-            new_task_queued: false,
-            composing: false,
-            detached: true,
-        }))
+        if matches!(*owner, DraftOwner::Page(..)) {
+            *owner = DraftOwner::None;
+        }
+    }
+
+    pub(crate) fn unsent(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> bool {
+        let key = match *self.0.lock().unwrap() {
+            DraftOwner::None => return false,
+            DraftOwner::Page(..) => return true,
+            DraftOwner::Editor(key) => key,
+        };
+        // Do not hold the ownership lock while calling AppKit.
+        kept_text(key).is_some_and(|text| !text.trim().is_empty())
     }
 
     pub(crate) fn release(&self, key: usize) {
@@ -271,11 +266,6 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    #[cfg(target_os = "macos")]
-    pub(crate) fn recovery_token(&self) -> Option<&str> {
-        self.token.starts_with("recovered:").then_some(&self.token)
-    }
-
     fn normalize_line_endings(&mut self) {
         if !self.text.contains('\r') {
             return;
@@ -332,7 +322,7 @@ fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) ->
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read, recover_page};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -1169,18 +1159,38 @@ mod macos {
         BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Detached(snapshot))));
     }
 
-    pub(crate) fn recover_page() {
-        if let Some((key, snapshot)) = LAUNCH_DRAFT.page_gone() {
-            LAUNCH_DRAFT.install(key);
-            BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Detached(snapshot))));
-        }
+    #[test]
+    fn detached_draft_warns_without_consulting_the_overlay() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        let snapshot = Snapshot {
+            token: "launch".into(),
+            revision: 1,
+            text: "typed".into(),
+            selection: Selection::default(),
+            focused: true,
+            send_queued: false,
+            new_task_queued: false,
+            composing: false,
+            detached: true,
+        };
+        BOOT.with_borrow_mut(|boot| *boot = Some((7, Boot::Detached(snapshot))));
+        assert!(draft.unsent(|key| kept_text(key, || panic!("overlay already removed"))));
+        assert!(matches!(get(7), Some(Boot::Detached(_))));
+        forget(7);
     }
 
-    // Before attachment only the content view owns the overlay. Read it at Quit
-    // on the main thread, without retaining a second copy while the user types.
-    pub(crate) fn kept_text(window: Window) -> Option<String> {
+    pub(crate) fn kept_text(key: usize, window: impl FnOnce() -> Option<Window>) -> Option<String> {
+        if let Some(Boot::Detached(snapshot)) = get(key) {
+            return Some(snapshot.text);
+        }
         let _mtm = MainThreadMarker::new()?;
+        let window = window()?;
         let native = window.ns_window().ok()?;
+        if native as usize != key {
+            return None;
+        }
+        // The overlay is in the content view both before and after attachment.
         // SAFETY: The main window is live for this main-thread exit request.
         let root = unsafe { native.cast::<NSWindow>().as_ref() }?.contentView()?;
         let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())?;
@@ -1247,7 +1257,7 @@ mod macos {
         };
         // Expiry only parks a snapshot. Both the live and detached paths
         // reach this point only after the page accepted the latest revision.
-        LAUNCH_DRAFT.commit(key, token, text);
+        LAUNCH_DRAFT.commit(key, token, &text);
         crate::boot_mark("handoff_done");
         Commit {
             committed: true,
@@ -1261,28 +1271,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unacknowledged_page_reoffers_an_unsent_draft_after_each_crash() {
+    fn quit_protects_the_editor_until_handoff_and_the_page_until_receipt_or_loss() {
         let draft = LaunchDraft::default();
+        let no_editor = |_| panic!("only the editor reads AppKit");
+        assert!(!draft.unsent(no_editor));
         draft.install(7);
-        let mut token = String::from("first");
-        draft.commit(7, &token, "typed🦋");
-        for _ in 0..2 {
-            let (key, snapshot) = draft.page_gone().expect("recover the committed text");
+        draft.page_gone();
+        assert!(draft.unsent(|key| {
             assert_eq!(key, 7);
-            assert_eq!(snapshot.text, "typed🦋");
-            assert!(snapshot.detached && !snapshot.send_queued && !snapshot.new_task_queued);
-            assert_eq!(snapshot.selection.end, 7);
-            assert!(!can_commit(&snapshot.token, snapshot.revision, &token, snapshot.revision, false));
-            draft.install(key);
-            assert!(draft.page_gone().is_none(), "reload before adoption leaves the offer alone");
-            draft.commit(key, &snapshot.token, &snapshot.text);
-            draft.acknowledge(key, &token);
-            assert!(draft.pending());
-            token = snapshot.token;
-        }
-        draft.acknowledge(7, &token);
-        assert!(!draft.pending());
-        assert!(draft.page_gone().is_none());
+            Some("typed".into())
+        }));
+        assert!(!draft.unsent(|_| Some(" \t\n".into())));
+        draft.commit(7, "first", "typed");
+        draft.acknowledge(7, "stale");
+        assert!(draft.unsent(no_editor));
+        draft.acknowledge(7, "first");
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "second", "another");
+        draft.page_gone();
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "third", " \t\n");
+        assert!(!draft.unsent(no_editor));
     }
 
     #[test]

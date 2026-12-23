@@ -14070,7 +14070,7 @@ fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
 fn workspace_page_gone(app: &tauri::AppHandle) {
     tray::workspace_unavailable();
     #[cfg(target_os = "macos")]
-    boot_composer::recover_page();
+    boot_composer::LAUNCH_DRAFT.page_gone();
     #[cfg(target_os = "macos")]
     if let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() {
         state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_unavailable();
@@ -14151,19 +14151,16 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         let cloud: HashSet<String> = state.store.lock().ok().and_then(|store| cloud_agents::active_runs(&store).ok()).unwrap_or_default().into_iter().collect();
         let local = lock_agents(&state.agents).map(|a| a.keys().filter(|id| !cloud.contains(*id)).count()).unwrap_or(0);
         let shutting_down = state.shutdown.load(Ordering::SeqCst) != 0;
-        #[cfg(target_os = "macos")]
-        let kept = if app.get_webview("main").is_none()
-            && app.state::<StartupMain>().protects_native_editor(false, &boot_composer::LAUNCH_DRAFT)
-        {
-            app.get_window("main").and_then(boot_composer::kept_text).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let kept = String::new();
-        if quit_guard::should_confirm_quit(local, headless::active(), quit_guard::confirmed(), shutting_down, code == Some(tauri::RESTART_EXIT_CODE) || app_restart::restart_requested(), &kept) {
+        let restart = code == Some(tauri::RESTART_EXIT_CODE) || app_restart::restart_requested();
+        let warning = quit_guard::warning(local, headless::active(), quit_guard::confirmed(), shutting_down, restart, || {
+            #[cfg(target_os = "macos")]
+            { boot_composer::LAUNCH_DRAFT.unsent(|key| boot_composer::kept_text(key, || app.get_window("main"))) }
+            #[cfg(not(target_os = "macos"))]
+            false
+        });
+        if let Some(message) = warning {
             api.prevent_exit();
-            quit_guard::ask(app, local, !kept.trim().is_empty());
+            quit_guard::ask(app, message);
             return;
         }
         api.prevent_exit();

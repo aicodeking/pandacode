@@ -29,8 +29,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn stop(process: &Mutex<Child>) {
     let mut child = lock(process);
-    let _ = child.kill();
-    let _ = child.wait();
+    reap_after_kill(child.kill(), || { let _ = child.wait(); });
+}
+
+fn reap_after_kill(killed: std::io::Result<()>, wait: impl FnOnce()) {
+    match killed {
+        Ok(()) => wait(),
+        Err(error) => eprintln!("Could not stop {PROGRAM}: {error}"),
+    }
 }
 
 /// Kills every helper and waits for it: before exit, and before an update replaces its file.
@@ -195,6 +201,11 @@ impl From<Profile> for TaskProfile {
 mod tests {
     use super::*;
     use crate::panda_router::ErrorKind;
+
+    #[test]
+    fn failed_kill_does_not_wait_for_a_live_helper() {
+        reap_after_kill(Err(std::io::ErrorKind::PermissionDenied.into()), || panic!("would block"));
+    }
 
     #[test]
     fn a_missing_or_crashing_helper_never_reads_as_corrupt_files() {

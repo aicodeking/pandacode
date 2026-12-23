@@ -170,13 +170,7 @@ pub(crate) async fn native_boot_read(
     window.with_webview(move |platform| {
         let _ = send.send(boot_composer::read(platform, preferences));
     }).map_err(|error| error.to_string())?;
-    let snapshot = receive.await.map_err(|error| error.to_string())?;
-    if let Some(token) = snapshot.as_ref().and_then(boot_composer::Snapshot::recovery_token) {
-        // The window initialization script repeats the original token on every load.
-        // Queue the native-generated replacement before replying to this page's read.
-        window.eval(format!("window.__pandacodeBootToken = '{token}';")).map_err(|error| error.to_string())?;
-    }
-    Ok(snapshot)
+    receive.await.map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -284,6 +284,9 @@ fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> R
 
 #[tauri::command]
 pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
+    if !install_supported_now() {
+        return Err("This copy of PandaCode cannot update itself. Use your package manager or install the latest AppImage.".into());
+    }
     let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
     let app = webview.app_handle().clone();
     crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
