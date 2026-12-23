@@ -102,6 +102,11 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   let reserved = false;
   let destination: string | undefined;
   let redrawAfterComposition = false;
+  const token = (window as Window & { __pandacodeBootToken?: string }).__pandacodeBootToken;
+  const recovered = token?.startsWith('recovered:');
+  // The previous page may have flushed its draft just before losing the receipt.
+  const merge = (draft: string, typed: string): string =>
+    recovered && draft.includes(typed) ? draft : joined(draft, typed);
   /** Both the AppKit handoff and entry.ts can stage an Enter before the workspace owns the field. */
   let sendQueued = field?.hasAttribute(BOOT_SEND_QUEUED) ?? false;
   (window as BootEnterWindow).__bootEnter?.detach();
@@ -168,7 +173,6 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     }
     return true;
   }
-  const token = (window as Window & { __pandacodeBootToken?: string }).__pandacodeBootToken;
   function finishLaunch(): void {
     if (token) void import('./bridge').then(({ call }) => call('native_boot_saved', { token }))
       .catch(error => {
@@ -204,7 +208,7 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   }
   /** A dropped field's text becomes the fresh prompt's draft; the caret goes to its end, focus untouched. */
   function handOver(fresh: HTMLTextAreaElement, sessionId: string, draft: string): string {
-    const text = joined(draft, carried!);
+    const text = merge(draft, carried!);
     carried = undefined;
     fresh.value = text;
     saveLaunch(sessionId, text);
@@ -223,14 +227,14 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     for (const name of boot.getAttributeNames()) boot.removeAttribute(name);
     for (const name of fresh.getAttributeNames()) boot.setAttribute(name, fresh.getAttribute(name)!);
     fresh.replaceWith(boot);
-    const typed = boot.value, text = joined(draft, typed);
+    const typed = boot.value, text = merge(draft, typed);
     if (boot.value !== text) boot.value = text;
     if (typed) saveLaunch(sessionId, text);
     else finishLaunch();
     restoreCaret(boot, caret, text.length - typed.length);
     // Queued for a thread that is not a fresh, empty new task: the text stays as its draft, the field editable again
     // (the read-only and aria-busy attributes went with the boot field's own above).
-    if (sendQueued && (draft.trim() || !host.fresh(sessionId))) sendQueued = false;
+    if (sendQueued && (recovered || draft.trim() || !host.fresh(sessionId))) sendQueued = false;
     if (sendQueued) {
       sendQueued = false;
       boot.readOnly = true;
