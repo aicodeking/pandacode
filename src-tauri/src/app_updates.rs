@@ -200,19 +200,24 @@ impl InstallClaim {
     /// requesting webview cannot lift the hold while files are being replaced.
     pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         let _ = crate::local_signing::sign_running_app();
-        self.hold(&update.version);
-        stop_engines(&app);
-        if let Err(error) = update.install(bytes) {
-            let message = error.to_string();
-            self.fail(&message);
-            return Err(message);
-        }
+        self.replace(update, bytes, || stop_engines(&app))?;
         let _ = crate::local_signing::sign_running_app();
         match self.owner {
             Owner::Desktop => crate::app_restart::restart_app(app),
             Owner::Phone => app.restart(),
         }
         self.id = None;
+        Ok(())
+    }
+
+    fn replace(&mut self, update: &tauri_plugin_updater::Update, bytes: &[u8], stop: impl FnOnce()) -> Result<(), String> {
+        self.hold(&update.version);
+        stop();
+        if let Err(error) = update.install(bytes) {
+            let message = error.to_string();
+            self.finish(|state| state.error = Some(bounded(&message, MAX_ERROR)));
+            return Err(message);
+        }
         Ok(())
     }
 }
@@ -233,6 +238,10 @@ impl tauri::Resource for Download {}
 
 #[tauri::command]
 pub async fn app_update_download(webview: tauri::Webview, rid: u32, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
+    download(&webview, rid, |percent| { let _ = progress.send(percent); }).await
+}
+
+async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut progress: impl FnMut(u8)) -> Result<u32, String> {
     let update = webview.resources_table().get::<tauri_plugin_updater::Update>(rid).map_err(|e| e.to_string())?;
     let mut received = 0u64;
     let mut last = None;
@@ -242,17 +251,22 @@ pub async fn app_update_download(webview: tauri::Webview, rid: u32, progress: ta
             let percent = ((received * 100 + total / 2) / total).min(100) as u8;
             if last != Some(percent) {
                 last = Some(percent);
-                let _ = progress.send(percent);
+                progress(percent);
             }
         }
     }, || {}).await.map_err(|e| e.to_string())?;
     Ok(webview.resources_table().add(Download { update, bytes }))
 }
 
+fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
+    let Some(guard) = claim(Owner::Desktop) else { return Ok(None) };
+    let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
+    Ok(Some((guard, download)))
+}
+
 #[tauri::command]
 pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
-    let Some(guard) = claim(Owner::Desktop) else { return Ok(false) };
-    let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
+    let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
     let app = webview.app_handle().clone();
     crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
     Ok(true)
@@ -353,7 +367,11 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+#[allow(unexpected_cfgs)] // updater_loopback requires Tauri's optional mock runtime.
 mod tests {
+    #[cfg(all(target_os = "macos", updater_loopback))]
+    mod loopback;
+
     use super::*;
     use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};
     use pandacode_engine_protocol::speech::Failure;
