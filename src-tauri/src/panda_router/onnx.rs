@@ -1,172 +1,240 @@
-//! ONNX profiler: tokenizer + int8 Ettin model + decode (upstream `model/onnx_profiler.py`, `model/decode.py`).
+//! Client for the `pandacode-profiler` helper beside PandaCode's own executable: tokenizer and int8
+//! Ettin model run there (engines/profiler), so the app never links ONNX Runtime. The helper stays
+//! loaded for as long as this client lives (`model_routing` drops it when idle).
 
-use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
-use ort::session::Session;
-use ort::value::Tensor;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
+use pandacode_engine_protocol::profiler::{read_hello, Profile, Request, Response, ASSETS};
 
-use super::profile::{TaskProfile, N_CHECKLIST, N_DIFFICULTY, N_SKILL_LEVELS};
+use super::{profile::TaskProfile, ErrorReply};
 
-const INTRA_THREADS: usize = 2;
-const PAD_TOKEN: &str = "[PAD]";
+const PROGRAM: &str = "pandacode-profiler";
+/// Hashing the files and building the session take a second or two; a slow disk gets far longer.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Deserialize)]
-pub(super) struct Heads {
-    taxonomy_version: String,
-    pub(super) max_len: usize,
-    temperatures: Temperatures,
+type Process = Arc<Mutex<Child>>;
+type Reply = Result<Response, ErrorReply>;
+
+/// Every running helper, so `stop_all` reaches one that is loading or answering.
+static RUNNING: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[derive(Deserialize)]
-struct Temperatures {
-    category: f64,
-    difficulty: f64,
-    skills: [f64; 10],
-    flags: f64,
-    checklist: f64,
+fn stop(process: &Mutex<Child>) {
+    let mut child = lock(process);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
-pub(super) static HEADS: LazyLock<Heads> = LazyLock::new(|| {
-    let heads: Heads = serde_json::from_str(include_str!("data/heads.json")).expect("embedded heads.json");
-    assert_eq!(heads.taxonomy_version, "1.0.0", "heads.json taxonomy version");
-    heads
-});
+/// Kills every helper and waits for it: before exit, and before an update replaces its file.
+pub(crate) fn stop_all() {
+    let running = std::mem::take(&mut *lock(&RUNNING));
+    for process in running.iter().filter_map(Weak::upgrade) {
+        stop(&process);
+    }
+}
 
-/// ONNX Runtime allows one environment per process, and a dropped one cannot be rebuilt: keep it.
-static ENVIRONMENT: LazyLock<Result<ort::environment::Environment, String>> =
-    LazyLock::new(|| ort::init().with_name("panda-router").build().map_err(|e| e.to_string()));
+struct Helper {
+    process: Process,
+    requests: mpsc::Sender<(Request, mpsc::Sender<Reply>)>,
+}
+
+impl Helper {
+    fn start(program: &Path) -> Result<Self, ErrorReply> {
+        // A relative program would be looked up on `PATH`.
+        if !program.is_absolute() {
+            return Err(ErrorReply::engine(format!("{PROGRAM} has no absolute path: {}", program.display())));
+        }
+        let mut command = Command::new(program);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        // Held from the check to the registration, so `stop_all` never misses a helper.
+        let mut running = lock(&RUNNING);
+        if crate::app_updates::engines_held() {
+            return Err(ErrorReply::engine("PandaCode is installing an update."));
+        }
+        let mut child = command.spawn().map_err(|e| ErrorReply::engine(format!("cannot start {PROGRAM}: {e}")))?;
+        let pipes = child.stdin.take().zip(child.stdout.take());
+        let process: Process = Arc::new(Mutex::new(child));
+        running.retain(|other| other.strong_count() > 0);
+        running.push(Arc::downgrade(&process));
+        drop(running);
+        let (requests, queue) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
+        let helper = Self { process, requests };
+        let (mut input, mut output) = pipes.ok_or_else(|| ErrorReply::engine("the profiler has no pipes"))?;
+        // Pipe reads cannot time out: this thread blocks on them, and killing the child ends it.
+        std::thread::Builder::new().name(PROGRAM.into()).spawn(move || {
+            let mut hello = read_hello(&mut output);
+            for (request, answer) in queue {
+                let reply = std::mem::replace(&mut hello, Ok(()))
+                    .and_then(|()| input.write_all(&request.encode()?))
+                    .and_then(|()| input.flush())
+                    .map_err(ErrorReply::from)
+                    .and_then(|()| request.read_response(&mut output));
+                if answer.send(reply).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(helper)
+    }
+
+    fn request(&self, request: Request, timeout: Duration) -> Reply {
+        let stopped = || ErrorReply::engine("the profiler stopped");
+        let (answer, reply) = mpsc::channel();
+        self.requests.send((request, answer)).map_err(|_| stopped())?;
+        reply.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => ErrorReply::engine("the profiler took too long"),
+            mpsc::RecvTimeoutError::Disconnected => stopped(),
+        })?
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        stop(&self.process);
+    }
+}
 
 pub(super) struct OnnxProfiler {
-    tokenizer: Tokenizer,
-    pad_id: u32,
-    session: Mutex<Session>,
-}
-
-fn read_verified(dir: &Path, name: &str, sha256: &str) -> Result<Vec<u8>, String> {
-    let path = dir.join(name);
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if digest != sha256 {
-        return Err(format!("{name} has sha256 {digest}, expected {sha256}"));
-    }
-    Ok(bytes)
-}
-
-fn asset_hash(name: &str) -> &'static str {
-    super::ASSETS.iter().find(|(n, _)| *n == name).map(|(_, h)| *h).expect("known asset")
+    program: PathBuf,
+    dir: PathBuf,
+    helper: Mutex<Option<Helper>>,
 }
 
 impl OnnxProfiler {
-    pub(super) fn load(dir: &Path) -> Result<Self, String> {
-        let model = read_verified(dir, "model.int8.onnx", asset_hash("model.int8.onnx"))?;
-        let tok = read_verified(dir, "tokenizer.json", asset_hash("tokenizer.json"))?;
-        let mut tokenizer = Tokenizer::from_bytes(&tok).map_err(|e| format!("tokenizer.json: {e}"))?;
-        tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: HEADS.max_len,
-                strategy: TruncationStrategy::LongestFirst,
-                direction: TruncationDirection::Right,
-                stride: 0,
-            }))
-            .map_err(|e| format!("tokenizer truncation: {e}"))?;
-        tokenizer.with_padding(None);
-        let pad_id = tokenizer.token_to_id(PAD_TOKEN).ok_or("tokenizer.json has no [PAD] token")?;
-        let env = ENVIRONMENT.as_ref().map_err(|e| format!("onnx runtime: {e}"))?;
-        let session = Session::builder(env)
-            .and_then(|b| Ok(b.with_intra_threads(INTRA_THREADS)?))
-            // No arena and no memory pattern: freed tensors go back to the system instead of
-            // staying reserved for the process.
-            .and_then(|b| Ok(b.with_memory_pattern(false)?))
-            .and_then(|b| Ok(b.with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])?))
-            .and_then(|mut b| b.commit_from_memory(&model))
-            .map_err(|e| format!("cannot load model.int8.onnx: {e}"))?;
-        Ok(Self { tokenizer, pad_id, session: Mutex::new(session) })
+    pub(super) fn load(dir: &Path) -> Result<Self, ErrorReply> {
+        Self::load_with(crate::engine_helper(PROGRAM)?, dir)
     }
 
+    fn load_with(program: PathBuf, dir: &Path) -> Result<Self, ErrorReply> {
+        let profiler = Self { program, dir: dir.to_path_buf(), helper: Mutex::new(None) };
+        let helper = profiler.connect()?;
+        *lock(&profiler.helper) = Some(helper);
+        Ok(profiler)
+    }
+
+    fn connect(&self) -> Result<Helper, ErrorReply> {
+        let [model, tokenizer] = [0, 1].map(|i| self.dir.join(ASSETS[i].0));
+        let helper = Helper::start(&self.program)?;
+        helper.request(Request::Load { model_path: model, tokenizer_path: tokenizer }, LOAD_TIMEOUT)?;
+        Ok(helper)
+    }
+
+    /// Asks the running helper; one that died or failed is replaced once. A helper that fails is
+    /// dropped (killed), so the next request starts clean.
+    fn request(&self, request: impl Fn() -> Request) -> Result<Response, String> {
+        let mut slot = lock(&self.helper);
+        if let Some(helper) = slot.take() {
+            match helper.request(request(), REQUEST_TIMEOUT) {
+                Ok(response) => {
+                    *slot = Some(helper);
+                    return Ok(response);
+                }
+                Err(error) => eprintln!("Restarting the task profiler: {error}"),
+            }
+        }
+        let helper = self.connect().map_err(|e| e.message)?;
+        let response = helper.request(request(), REQUEST_TIMEOUT).map_err(|e| e.message)?;
+        *slot = Some(helper);
+        Ok(response)
+    }
+
+    #[cfg(test)]
     pub(super) fn token_ids(&self, text: &str) -> Result<Vec<u32>, String> {
-        let enc = self.tokenizer.encode(text, true).map_err(|e| format!("tokenize: {e}"))?;
-        Ok(enc.get_ids().to_vec())
+        match self.request(|| Request::TokenIds { text: text.to_owned() })? {
+            Response::TokenIds(ids) => Ok(ids),
+            other => Err(format!("unexpected profiler reply {other:?}")),
+        }
     }
 
-    /// One padded run over every input (right padding with [PAD], like `padding=True`).
     pub(super) fn profile_batch(&self, texts: &[String]) -> Result<Vec<TaskProfile>, String> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = texts.iter().map(|t| self.token_ids(t)).collect::<Result<Vec<_>, _>>()?;
-        let (batch, seq) = (ids.len(), ids.iter().map(Vec::len).max().unwrap_or(0));
-        let mut input = vec![i64::from(self.pad_id); batch * seq];
-        let mut mask = vec![0i64; batch * seq];
-        for (row, row_ids) in ids.iter().enumerate() {
-            for (col, id) in row_ids.iter().enumerate() {
-                input[row * seq + col] = i64::from(*id);
-                mask[row * seq + col] = 1;
-            }
+        match self.request(|| Request::Profile { texts: texts.to_vec() })? {
+            Response::Profiles(rows) => Ok(rows.into_iter().map(TaskProfile::from).collect()),
+            _ => Err("unexpected profiler reply".into()),
         }
-        let shape = [batch as i64, seq as i64];
-        let input = Tensor::from_array((shape, input)).map_err(|e| e.to_string())?;
-        let mask = Tensor::from_array((shape, mask)).map_err(|e| e.to_string())?;
-        let mut session = self.session.lock().map_err(|_| "profiler session poisoned".to_string())?;
-        let out = session
-            .run(ort::inputs!["input_ids" => input, "attention_mask" => mask])
-            .map_err(|e| format!("onnx run: {e}"))?;
-        let head = |name: &str, width: usize| -> Result<Vec<f64>, String> {
-            let value = out.get(name).ok_or_else(|| format!("model has no output {name}"))?;
-            let (_, data) = value.try_extract_tensor::<f32>().map_err(|e| format!("{name}: {e}"))?;
-            if data.len() != batch * width {
-                return Err(format!("{name}: expected {} values, got {}", batch * width, data.len()));
-            }
-            Ok(data.iter().map(|v| f64::from(*v)).collect())
-        };
-        let (category, difficulty) = (head("category", 13)?, head("difficulty", N_DIFFICULTY - 1)?);
-        let (skills, flags, out_tokens) = (head("skills", 100)?, head("flags", 7)?, head("out_tokens", 3)?);
-        let checklist = head("checklist", N_CHECKLIST)?;
-        Ok((0..batch)
-            .map(|i| decode(
-                &category[i * 13..][..13],
-                &difficulty[i * 9..][..9],
-                &skills[i * 100..][..100],
-                &flags[i * 7..][..7],
-                &checklist[i * N_CHECKLIST..][..N_CHECKLIST],
-                out_tokens[i * 3 + 1],
-            ))
-            .collect())
     }
 }
 
-fn sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-/// CORN conditional logits (K-1) -> level distribution (K).
-fn corn<const K: usize>(logits: &[f64], temp: f64) -> [f64; K] {
-    let mut probs = [0.0; K];
-    let (mut upper, mut total) = (1.0, 0.0);
-    for (k, p) in probs.iter_mut().enumerate() {
-        let lower = if k + 1 < K { upper * sigmoid(logits[k] / temp) } else { 0.0 };
-        *p = (upper - lower).max(0.0);
-        total += *p;
-        upper = lower;
+impl From<Profile> for TaskProfile {
+    fn from(p: Profile) -> Self {
+        Self {
+            category: p.category,
+            difficulty: p.difficulty,
+            skills: p.skills,
+            flags: p.flags,
+            checklist: p.checklist,
+            out_p50: p.out_p50,
+        }
     }
-    probs.map(|p| p / total)
 }
 
-fn decode(category: &[f64], difficulty: &[f64], skills: &[f64], flags: &[f64], checklist: &[f64], out_p50: f64) -> TaskProfile {
-    let t = &HEADS.temperatures;
-    let scaled: Vec<f64> = category.iter().map(|x| x / t.category).collect();
-    let max = scaled.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let exps: Vec<f64> = scaled.iter().map(|x| (x - max).exp()).collect();
-    let z: f64 = exps.iter().sum();
-    TaskProfile {
-        category: std::array::from_fn(|i| exps[i] / z),
-        difficulty: corn::<N_DIFFICULTY>(difficulty, t.difficulty),
-        skills: std::array::from_fn(|k| corn::<N_SKILL_LEVELS>(&skills[k * 10..][..10], t.skills[k])),
-        flags: std::array::from_fn(|i| sigmoid(flags[i] / t.flags)),
-        checklist: std::array::from_fn(|i| sigmoid(checklist[i] / t.checklist)),
-        out_p50,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panda_router::ErrorKind;
+
+    #[test]
+    fn a_missing_or_crashing_helper_never_reads_as_corrupt_files() {
+        let _tests = crate::app_updates::test_lock();
+        let dir = std::env::temp_dir().join(format!("panda-router-helper-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `true` exits at once without a hello.
+        let exits = ["/usr/bin/true", "/bin/true"].map(PathBuf::from).into_iter().find(|p| cfg!(unix) && p.is_file());
+        assert_eq!(exits.is_some(), cfg!(unix));
+        for program in std::iter::once(dir.join("missing-helper")).chain(exits) {
+            let error = OnnxProfiler::load_with(program.clone(), &dir).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::EngineFailure, "{}: {error}", program.display());
+        }
+        // The real helper, asked for files that are not there, is the one that may say so.
+        let error = OnnxProfiler::load(&dir).err().unwrap();
+        assert_eq!(error.kind, ErrorKind::CorruptAsset, "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_ends_a_helper_that_is_still_loading() {
+        let _tests = crate::app_updates::test_lock();
+        // `cat` says nothing until it is written to, so the load waits for its hello.
+        let helper = Helper::start(Path::new("/bin/cat")).unwrap();
+        let process = helper.process.clone();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let load = Request::Load { model_path: "/model".into(), tokenizer_path: "/tokenizer".into() };
+            let _ = done.send(helper.request(load, LOAD_TIMEOUT));
+        });
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "still loading");
+        assert!(lock(&process).try_wait().unwrap().is_none(), "still running");
+        // Tests beside this one keep their helpers.
+        lock(&RUNNING).retain(|other| other.as_ptr() == Arc::as_ptr(&process));
+        stop_all();
+        assert!(lock(&process).try_wait().unwrap().is_some(), "gone when stop_all returns");
+        let error = result.recv_timeout(Duration::from_secs(10)).expect("the load ends with its helper").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::EngineFailure, "{error}");
+    }
+
+    #[test]
+    fn a_relative_helper_path_is_never_started() {
+        // `cargo` is on `PATH` here, so only the check can refuse it.
+        for program in ["", PROGRAM, "cargo", "./cargo"] {
+            let error = OnnxProfiler::load_with(program.into(), Path::new("/")).err().unwrap();
+            assert_eq!(error.kind, ErrorKind::EngineFailure);
+            assert!(error.message.contains("no absolute path"), "{program:?}: {error}");
+        }
     }
 }

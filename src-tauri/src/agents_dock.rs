@@ -645,11 +645,15 @@ pub async fn agents_dock_open_task(
         store.session(&session_id)?;
     }
     on_main_thread(app, move |app| {
+        // browser-guest can be a second child, so main may not be a WebviewWindow.
         let main = app
-            .get_webview_window("main")
+            .get_webview("main")
             .ok_or("Workspace window is unavailable.")?;
-        main.show().map_err(|error| error.to_string())?;
-        main.set_focus().map_err(|error| error.to_string())?;
+        let window = main.window();
+        window.unminimize().map_err(|error| error.to_string())?;
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        crate::tray::clear_pending_open();
         main.emit(
             "overlay-open-task",
             serde_json::json!({ "sessionId": session_id }),

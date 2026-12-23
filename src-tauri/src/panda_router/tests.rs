@@ -369,7 +369,7 @@ fn load_rejects_wrong_checksum() {
     std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
     let err = Router::load(&dir).err().unwrap();
     // Builds without ONNX Runtime refuse every load before reading files.
-    assert!(err.contains("sha256") || !crate::panda_router::ONNX_AVAILABLE, "{err}");
+    assert!(err.message.contains("sha256") && err.kind == crate::panda_router::ErrorKind::CorruptAsset || !crate::panda_router::ONNX_AVAILABLE, "{err}");
     std::fs::remove_dir_all(&dir).ok();
     assert!(Router::load(&dir).is_err());
 }
@@ -397,6 +397,9 @@ fn onnx_matches_python() {
     }
     if strict() {
         check_routes(&router, &fx, |r| &r.onnx, 1e-4);
+        // A helper that dies between requests is replaced without the caller noticing.
+        crate::panda_router::stop_profilers();
+        assert_eq!(onnx.token_ids(&format_input(&fx.tasks[0].text, &ctx(&fx.tasks[0].context))).unwrap(), fx.tasks[0].ids);
         return;
     }
     let pool: Vec<PoolModel> = fx.pool.iter().map(|id| card_model(id)).collect();

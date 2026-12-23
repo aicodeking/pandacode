@@ -1,12 +1,12 @@
 import type { VoiceConfiguration, VoiceProfileInput, VoiceEvent, VoiceFailure, VoiceLocalCatalog, VoiceLocalModel, VoiceMicDevice, VoicePreferences } from './voice-types';
 import { VOICE_CANCELLED } from './voice-types';
 import { encodeRenderSegment, type RenderOp } from './render-segment';
-import type { LoomTelemetry } from './bridge';
+import type { LoomMemoryGovernorStats, LoomTelemetry } from './bridge';
 import realVoiceCatalog from '../src-tauri/src/voice/local/catalog.json';
 import { previewHub, previewRepos } from './preview-github-hub';
 import { createPreviewFileExplorer } from './preview-file-explorer';
 import { invokeLocalModels, previewLocalProviderModels } from './preview-local-models';
-import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
+import type { AgentEvent, BrowserStatus, FileEntry, GitStatus, JournalWatermark, Message, MessagePage, Project, Provider, ProviderId, ProviderModel, Session, TaskStage, ToolActivity } from './types';
 import { TASK_DESCRIPTION_PREVIEW_LENGTH } from './types';
 import { fallbackModel } from './model-catalog';
 import { historicalProvider } from './provider-handoff';
@@ -237,6 +237,29 @@ const cardMessages: Message[] = [
   { id: 9007, sessionId: 'session-cards', role: 'assistant', content: 'Search now responds as you type.\n\n- **The index is built once.** `createSearchIndex()` moved out of the input handler, so a keystroke only queries it.\n- **Rendering is limited to the visible rows.** `renderResults()` draws the first 50 matches and the list virtualizes the rest.\n- **Keyboard navigation is unchanged.** ↑/↓ still move the selection and Enter opens the result; the existing tests cover both.\n\nI also added a test that types ten characters in a row and checks the index is built only once. Every search test passes.\n\nOne follow-up worth considering: the index is rebuilt when the data set changes, which happens on every sync. If syncs get frequent, an incremental update would avoid the rebuild entirely.', createdAt: now - 1000 },
 ];
 const showTrace = typeof location !== 'undefined' && new URLSearchParams(location.search).has('trace');
+const previewJournals = new Map<string, JournalWatermark>();
+const previewRecovered = new Set<string>(['session-1', 'session-4']);
+function previewJournalWatermark(sessionId: string, beforeId?: unknown): JournalWatermark | undefined {
+  if (beforeId != null) return undefined;
+  const task = sessions.find(item => item.id === sessionId);
+  if (!task) return undefined;
+  const live = task.status === 'running' || task.status === 'waiting' || task.status === 'waiting_approval' || timers.has(sessionId);
+  if (!live && !previewRecovered.has(sessionId)) return undefined;
+  const list = messages[sessionId] ?? [];
+  let transcript = 0, tools = 0;
+  for (const message of list) {
+    if (message.id > transcript) transcript = message.id;
+    if (message.role === 'tool') tools++;
+  }
+  const prior = previewJournals.get(sessionId);
+  const advanced = !prior || transcript > prior.transcript || tools > prior.tools;
+  const mark: JournalWatermark = {
+    sequence: advanced ? (prior?.sequence ?? 0) + 1 : prior!.sequence,
+    transcript, tools, terminal: prior?.terminal ?? 0, approvals: prior?.approvals ?? 0,
+  };
+  previewJournals.set(sessionId, mark);
+  return mark;
+}
 const messages: Record<string, Message[]> = { ...(showCards ? { 'session-cards': cardMessages } : {}), ...(showTrace ? { 'session-5': traceMessages, [BRIEF_ID]: briefMessages, [GALLERY_ID]: galleryMessages } : {}), 'session-1': [
   { id: 1, sessionId: 'session-1', role: 'user', content: 'Search feels a little slow. Can you make it respond instantly as I type, and keep the keyboard navigation working?', createdAt: now - 420000 },
   { id: 2, sessionId: 'session-1', role: 'assistant', content: 'I’ll trace how the search input updates the results, then check the keyboard interactions.', createdAt: now - 410000 },
@@ -1330,6 +1353,7 @@ function installMachineChildren(): void {
 /** Menu bar popover data; `window.__trayCalls` records what it asked for. */
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
+  // `tray_listener_ready` (and any other tray_ command) is a no-op here: the preview queues no tray selections.
   if (command !== 'tray_snapshot') return undefined;
   const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();
@@ -1838,9 +1862,60 @@ const botProjectIds = new Set<string>();
 const OPEN_PAGE_LIMIT = 50, PAGE_LIMIT = 100, OPEN_PAGE_MAX_BYTES = 512 * 1024, PAGE_MAX_BYTES = 2 * 1024 * 1024, MIN_PAGE_MAX_BYTES = 160 * 1024;
 const previewEncoder = new TextEncoder();
 const loomStats: LoomTelemetry = { observedSessions: 0, foldedText: 0, foldedTools: 0, writePaths: 0, compiledSegments: 0 };
+const mib = 1024 * 1024;
+const governorStats: LoomMemoryGovernorStats = {
+  used: 0, cap: 384 * mib, peak: 0, denied: 0,
+  classes: [
+    ['McpIngress', 0, 64 * mib], ['StreamTails', 0, 64 * mib], ['ToolImages', 0, 256 * mib],
+    ['TurnSnapshots', 0, 128 * mib], ['RenderCache', 0, 64 * mib], ['StrataBuffers', 0, 64 * mib],
+  ],
+};
+// One inert run per line, with the native palette for diff prefixes. Wire
+// offsets are UTF-16 even though the source following the header is UTF-8.
+function previewHighlights(language: string, source: string): Uint8Array {
+  if (!/^(rust|rs|typescript|ts|tsx|javascript|js|jsx|python|py|json|css|html|diff|patch|shell|sh|bash|zsh)$/i.test(language)) {
+    throw new Error('Unsupported highlight language');
+  }
+  const text = previewEncoder.encode(source), diff = /^(diff|patch)$/i.test(language);
+  if (text.length > mib) throw new Error('Highlight input too large');
+  let count = source && !source.endsWith('\n') ? 1 : 0;
+  for (const byte of text) if (byte === 10) count++;
+  if (count > 65_536) throw new Error('LGP1 run limit');
+  const bytes = new Uint8Array(20 + text.length + 9 * count), view = new DataView(bytes.buffer);
+  bytes.set([76, 71, 80, 49, 1]);
+  view.setUint32(8, text.length, true);
+  view.setUint32(12, count, true);
+  bytes.set(text, 16);
+  for (let start = 0, at = 16 + text.length; start < source.length; at += 9) {
+    const end = source.indexOf('\n', start) + 1 || source.length;
+    view.setUint32(at, start, true);
+    view.setUint32(at + 4, end - start, true);
+    if (diff) {
+      const header = source.startsWith('@@', start) || source.startsWith('diff ', start) ||
+        source.startsWith('+++ ', start) || source.startsWith('--- ', start);
+      bytes[at + 8] = header ? 11 : source[start] === '+' ? 9 : source[start] === '-' ? 10 : 0;
+    }
+    start = end;
+  }
+  let crc = -1;
+  for (const byte of bytes.subarray(0, -4)) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0x82f63b78 : 0);
+  }
+  view.setUint32(bytes.length - 4, ~crc, true);
+  return bytes;
+}
 const coldSummaries = new Map<string, string>();
 // Literal phrase with a last-token prefix, without a SQLite dependency.
 const coldTokens = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.join(' ') ?? '';
+// Seal (or reseal, replacing) a settled task's cold summary, as native archive and seal do.
+function sealPreviewCold(id: string) {
+  const task = sessions.find(s => s.id === id);
+  if (!task || task.draft || task.status === 'running' || task.status === 'waiting') return false;
+  const rows = (messages[id] ?? []).filter(m => ['user', 'assistant', 'worker', 'coordination'].includes(m.role));
+  coldSummaries.set(id, coldTokens(rows.map(m => m.content).join('\n')));
+  return true;
+}
 // Exercise the binary transport with a small Markdown subset. Unrecognized
 // syntax (including HTML) stays inert text, just as on the native wire.
 function previewLoomSegment(markdown: string): Uint8Array {
@@ -2046,13 +2121,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       loomStats.compiledSegments++;
       return segment as T;
     }
+    case 'loom_compile_highlights': result = previewHighlights(args.language, args.source); break;
+    case 'loom_memory_governor_stats': result = governorStats; break;
     case 'loom_interference_report': result = []; break; // Sample workspaces have no overlapping writes.
     case 'loom_seal_session_cold': {
-      const { id, draft, status } = session(args.sessionId);
-      if (draft || status === 'running' || status === 'waiting') throw new Error('Only a settled task can be sealed.');
-      if (coldSummaries.has(id)) throw new Error('Task already sealed.');
-      const rows = (messages[id] ?? []).filter(m => ['user', 'assistant', 'worker', 'coordination'].includes(m.role));
-      coldSummaries.set(id, coldTokens(rows.map(m => m.content).join('\n')));
+      if (!sealPreviewCold(session(args.sessionId).id)) throw new Error('Only a settled task can be sealed.');
       break;
     }
     case 'loom_search_cold': {
@@ -2377,7 +2450,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const created: Session = { ...source, id: crypto.randomUUID(), pinned: false, sidebarOrder: null, title: args.remoteId ? 'Review project architecture' : source.title + ' (fork)', resumeId: args.remoteId ?? crypto.randomUUID(), status: 'idle', archived: false, goalState: null, taskStage: 'in_progress', createdAt: Date.now(), updatedAt: Date.now() };
       sessions.unshift(created); messages[created.id] = args.remoteId ? [{ id: ++id, sessionId: created.id, role: 'assistant', content: 'This is a sample imported conversation. No remote data was read.', createdAt: Date.now() }] : (messages[source.id] ?? []).map(message => ({ ...message, id: ++id, sessionId: created.id })); result = created; break;
     }
-    case 'archive_codex_task': { const task = codexTask(args.sessionId); assertIdle(task); task.archived = true; task.updatedAt = Date.now(); break; }
+    case 'archive_codex_task': { const task = codexTask(args.sessionId); assertIdle(task); task.archived = true; task.updatedAt = Date.now(); sealPreviewCold(task.id); break; }
     case 'export_task': { const task = session(args.sessionId); result = `# ${task.title}\n\n` + (messages[task.id] ?? []).map(message => `## ${message.role}\n\n${message.content}\n\n`).join(''); break; }
     case 'export_debug_bundle': {
       const task = session(args.sessionId), note = String(args.note ?? '').trim();
@@ -2717,7 +2790,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const undoing = s.taskStage === 'completed' && ['error', 'interrupted'].includes(s.status);
       if (!['pending', 'review', 'completed'].includes(stage) && !(stage === 'in_progress' && undoing)) throw new Error('Start the task to move it to work in progress.');
       s.completedAt = stage === 'completed' ? s.completedAt ?? Date.now() : null;
-      s.taskStage = stage; s.updatedAt = Date.now(); result = s; break;
+      s.taskStage = stage; s.updatedAt = Date.now();
+      // Like native: completing seals the cold summary, any other stage retires it.
+      if (stage === 'completed') sealPreviewCold(s.id); else coldSummaries.delete(s.id);
+      result = s; break;
     }
     case 'start_task': {
       const s = session(args.sessionId);
@@ -2730,7 +2806,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (args.archived === false && s.archived && s.taskStage === 'completed') s.completedAt = Date.now();
       const fields = Object.entries(args).filter(([key]) => key !== 'sessionId'
         && (!locked || (args[key] != null && ['title', 'archived', 'model', 'mode'].includes(key))));
-      Object.assign(s, Object.fromEntries(fields), { updatedAt: Date.now() }); break;
+      Object.assign(s, Object.fromEntries(fields), { updatedAt: Date.now() });
+      if (args.archived === true) sealPreviewCold(s.id);
+      else if (args.archived === false) coldSummaries.delete(s.id);
+      break;
     }
     case 'set_reasoning_effort': {
       const s = session(args.sessionId);
@@ -2793,8 +2872,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         start--;
       }
       paged.reverse();
-      const { liveText, liveMsgSeq, liveOffset } = page;
-      result = { page: { messages: paged, hasOlder: page.hasOlder || start > 0 }, task: taskSummary(task), architect: team ?? null, liveText, liveMsgSeq, liveOffset };
+      const { liveText, liveMsgSeq, liveOffset, journalWatermark } = page;
+      result = { page: { messages: paged, hasOlder: page.hasOlder || start > 0 }, task: taskSummary(task), architect: team ?? null, liveText, liveMsgSeq, liveOffset, ...(journalWatermark ? { journalWatermark } : {}) };
       break;
     }
     case 'native_boot_read': result = null; break;
@@ -2827,7 +2906,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         ? { ...message, authorProvider: historicalProvider(message, history, current) }
         : message
       );
-      result = { messages: paged, hasOlder: eligible.length > PAGE_LIMIT } satisfies MessagePage;
+      const journalWatermark = previewJournalWatermark(args.sessionId, args.beforeId);
+      result = { messages: paged, hasOlder: eligible.length > PAGE_LIMIT, ...(journalWatermark ? { journalWatermark } : {}) } satisfies MessagePage;
       break;
     }
     case 'send_message': {

@@ -640,16 +640,16 @@ fn cost_cases(fx: &Fixture, table: &mut Table) {
         fx.make_live(store);
         let mut team = crate::architect::load(store, &fx.active_teams[0]).unwrap().unwrap();
         assert!(team.config.council.is_none() && team.lead_failure.is_none());
-        let kib = serde_json::to_string(&team).unwrap().len() as f64 / 1024.0;
-        let note = format!("the real architect::save of a working team ({kib:.1} KiB snapshot, no Council or lead failure): stamp, refresh_council (no query without Council), serde_json::to_string, then one SAVEPOINT that sets its architect_team_meta row with skip_sync=1 and upserts the snapshot, so the update triggers parse no JSON for an existing team");
+        let kib = crate::architect::serialize_team_stable_layout(&team).unwrap().len() as f64 / 1024.0;
+        let note = format!("the real architect::save of a working team ({kib:.1} KiB snapshot, no Council or lead failure): stamp, refresh_council (no query without Council), serialize_team_stable_layout, then one SAVEPOINT that sets its architect_team_meta row with skip_sync=1 and upserts the snapshot, so the update triggers parse no JSON for an existing team");
         bench(table, "architect_team_save", (3, 30), &note, || crate::architect::save(store, &mut team).unwrap());
         let mut big = crate::architect::load(store, &fx.active_teams[1]).unwrap().unwrap();
-        let base = serde_json::to_string(&big).unwrap().len();
+        let base = crate::architect::serialize_team_stable_layout(&big).unwrap().len();
         let pad = TEAM_1MB_BYTES.saturating_sub(base) + big.objective.len();
         big.objective = fx.corpus.0.chars().cycle().take(pad).collect();
         crate::architect::save(store, &mut big).unwrap();
         store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
-        let kib = serde_json::to_string(&big).unwrap().len() as f64 / 1024.0;
+        let kib = crate::architect::serialize_team_stable_layout(&big).unwrap().len() as f64 / 1024.0;
         let note = format!("architect::save of the second working team with its objective padded with corpus text to a {kib:.1} KiB snapshot (saved once untimed first): the same SAVEPOINT + skip_sync path, so the cost is serializing and writing the large row");
         bench(table, "architect_team_save_1mb", (3, 30), &note, || crate::architect::save(store, &mut big).unwrap());
     }
@@ -800,6 +800,63 @@ fn loom_median_ms<T>(n: usize, mut run: impl FnMut() -> T) -> f64 {
         elapsed.as_secs_f64() * 1000.0
     }).collect();
     stats(&samples).1
+}
+
+/// One queued -> running update at the front of a large snapshot. Replay the exact same
+/// before/after states through the old compact serializer and the same tracked savepoint.
+pub(super) fn team_wal_frames() -> (i64, i64) {
+    use crate::architect::{self, TeamSnapshot};
+    let root = TempRoot::new("team-wal");
+    let store = Store::open(&root.0.join("team.db")).unwrap();
+    let project = store.add_project(&root.0).unwrap();
+    let lead = store.create_session(&project.id, "codex", "default", "full").unwrap();
+    let mut rng = Rng(SEED);
+    let corpus = fixture::Corpus::new(&mut rng);
+    let workers: Vec<_> = (0..1320).map(|i| (format!("w{i}"), rng.uuid())).collect();
+    let mut before: TeamSnapshot = serde_json::from_str(&fixture::team_json(
+        &corpus, &mut rng, &lead.id, &workers, "waiting", 1_770_000_000_000,
+    )).unwrap();
+    for worker in &mut before.workers {
+        worker.summary = corpus.take(&mut rng, 4608);
+    }
+    before.workers[0].status = "queued".into();
+    before.workers[0].wrote_at = 0;
+    before.workers[0].summary.clear();
+    before.revision = 98; // The measured save crosses 99 -> 100.
+    assert!(store.team_meta_usable());
+    store.db.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+    let reset = || store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let frames = || {
+        let (busy, log, done): (i64, i64, i64) = store.db.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!((busy, done), (0, log));
+        log
+    };
+
+    architect::save(&store, &mut before).unwrap();
+    let mut after = before.clone();
+    let worker = &mut after.workers[0];
+    worker.status = "running".into();
+    worker.updated_at = 1_770_000_000_001;
+    worker.started_at = Some(worker.updated_at);
+    worker.wrote_at = worker.updated_at;
+    reset();
+    architect::save(&store, &mut after).unwrap();
+    let stable = frames();
+    let content = architect::snapshot_json(&store, &lead.id).unwrap().unwrap();
+    assert_eq!(content.len(), architect::serialize_team_stable_layout(&before).unwrap().len());
+    let decoded: TeamSnapshot = serde_json::from_str(&content).unwrap();
+    let compact_json = serde_json::to_string(&after).unwrap();
+    assert!(compact_json.len() >= 8 * 1024 * 1024);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), compact_json);
+    architect::bench_write_compact(&store, &before);
+    reset();
+    architect::bench_write_compact(&store, &after);
+    let compact = frames();
+    println!("| Worker start, {} workers | {compact} compact frames ({} B JSON) | {stable} stable frames ({} B JSON) |",
+        workers.len(), compact_json.len(), content.len());
+    (compact, stable)
 }
 
 fn loom_scheduler(store: &Store) -> serde_json::Value {
@@ -1027,6 +1084,7 @@ fn loom_world_scale_bench() {
     println!("\n### Worldline Loom — synthetic workload, median timings\n");
     println!("| Case | Reference / input | Result |\n|---|---:|---:|");
     let scheduler = loom_scheduler(&store);
+    let (compact, stable) = team_wal_frames();
     let ledger = loom_ledger(&root);
     let observation = loom_streams(&streams);
     let render = loom_render(&markdown);
@@ -1037,6 +1095,7 @@ fn loom_world_scale_bench() {
     assert!(!path.exists());
     println!("\n{}", json!({
         "suite":"loom_world_scale_bench", "scheduler":scheduler,
+        "worker_start_wal_frames":{"compact":compact, "stable":stable},
         "ledger_save_model":ledger, "observation":observation, "lmrs_v1":render,
         "cold_strata":cold, "witness":witnesses
     }));

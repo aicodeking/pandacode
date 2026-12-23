@@ -75,7 +75,7 @@ pub(super) const WEB_SYNC_COMMANDS: &[&str] = &[
 /// with the origin recorded for it, not on this task. Review a command's whole call path before
 /// adding it.
 pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
-    "get_tool_output", "loom_compile_segment",
+    "get_tool_output", "loom_compile_segment", "loom_compile_highlights",
     // Threads, projects, files and the composer (DB rows, the app's own files, in-process reads
     // of the checkout; no Git, no `rg`).
     "add_project", "remove_project", "rename_project", "list_projects", "reorder_sessions", "list_sessions",

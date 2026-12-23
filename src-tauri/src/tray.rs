@@ -4,12 +4,12 @@
 use crate::{
     agent_usage::Usage,
     storage::{ListedProject, Session},
-    AppState,
+    AppState, StartupMain,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     image::Image,
@@ -26,8 +26,17 @@ const MAX_HEIGHT: f64 = 560.0;
 const GAP: f64 = 6.0;
 const SECTION_LIMIT: usize = 10;
 const FULLSCREEN_EXIT: Duration = Duration::from_millis(1000);
-/// Finished since last viewed, with whether the turn failed; in memory, so a restart starts clean.
-static UNSEEN: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+/// Keep the listener handshake, latest selection and unseen badges under one
+/// lock. A selection racing the handshake must never miss the drain.
+#[derive(Default)]
+struct TrayTasks {
+    /// Finished since last viewed, with whether the turn failed.
+    unseen: BTreeMap<String, bool>,
+    listener_ready: bool,
+    pending_open: Option<String>,
+}
+
+static TASKS: LazyLock<Mutex<TrayTasks>> = LazyLock::new(Default::default);
 static USAGE: Mutex<BTreeMap<String, Usage>> = Mutex::new(BTreeMap::new());
 static CHECKING: AtomicUsize = AtomicUsize::new(0);
 /// The icon the popover hangs from and its current logical height.
@@ -60,7 +69,7 @@ pub(crate) fn sync_computer(app: &AppHandle) {
     }
 }
 
-/// Registers the tray icon before the main window's close handler is installed.
+/// Registers the tray icon. The close handler checks for it at close time.
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     let menu = menu(app, crate::computer::settings().enabled)?;
     TrayIconBuilder::with_id(ID)
@@ -89,14 +98,14 @@ pub(crate) fn refresh(app: &AppHandle) {
 
 pub(crate) fn finished(app: &AppHandle, session_id: &str, stopped: bool, successful: bool) {
     if !stopped {
-        lock(&UNSEEN).insert(session_id.into(), !successful);
+        lock(&TASKS).unseen.insert(session_id.into(), !successful);
     }
     refresh(app);
 }
 
 #[tauri::command]
 pub(crate) fn tray_seen(app: AppHandle, session_id: String) {
-    if lock(&UNSEEN).remove(&session_id).is_some() {
+    if lock(&TASKS).unseen.remove(&session_id).is_some() {
         refresh(&app);
     }
 }
@@ -124,11 +133,46 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
     }
 }
 
+pub(crate) fn main_window_ready(app: &AppHandle) {
+    if app.state::<StartupMain>().registered() {
+        show(app);
+    }
+}
+
+fn show_workspace<W>(
+    startup: &StartupMain,
+    lookup: impl FnOnce() -> Option<W>,
+    reopen: impl FnOnce() -> Option<W>,
+    #[cfg(any(target_os = "macos", test))] schedule: impl FnOnce(crate::Attach),
+    present: impl FnOnce(W),
+) {
+    if !startup.request_show() {
+        return;
+    }
+    let Some(window) = lookup().or_else(reopen) else { return };
+    #[cfg(any(target_os = "macos", test))]
+    startup.retry_workspace_on_show(schedule);
+    present(window);
+}
+
 pub fn show(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main").or_else(|| reopen_main_window(app)) else { return };
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    let Some(startup) = app.try_state::<StartupMain>() else { return };
+    // The launch editor has no child yet, and browser-guest adds a second
+    // child. Neither case qualifies as a single-webview window in Tauri.
+    show_workspace(
+        &startup,
+        || app.get_window("main"),
+        || reopen_main_window(app).map(|main| main.as_ref().window()),
+        #[cfg(target_os = "macos")]
+        |attempt| crate::schedule_workspace(app, attempt),
+        #[cfg(all(test, not(target_os = "macos")))]
+        |_| unreachable!("only macOS has a launch editor"),
+        |window| {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        },
+    );
 }
 
 /// The configured window the menu bar item opens: the workspace window, labelled `main`.
@@ -156,18 +200,27 @@ fn reopen_main_window(app: &AppHandle) -> Option<WebviewWindow> {
 
 /// True when closing the main window quits the app rather than hiding it (see `hide_on_close`).
 pub(crate) fn main_close_quits(app: &AppHandle) -> bool {
-    close_quits(cfg!(target_os = "linux"), app.tray_by_id(ID).is_some())
+    let has_tray = app.tray_by_id(ID).is_some();
+    #[cfg(target_os = "macos")]
+    let kept_editor = !has_tray && app.state::<StartupMain>().protects_native_editor(
+        app.get_webview("main").is_some(),
+        &crate::boot_composer::LAUNCH_DRAFT,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let kept_editor = false;
+    close_quits(cfg!(target_os = "linux"), has_tray, kept_editor)
 }
 
-fn close_quits(linux: bool, has_tray: bool) -> bool {
-    linux || !has_tray
+fn close_quits(linux: bool, has_tray: bool, kept_editor: bool) -> bool {
+    linux || !(has_tray || kept_editor)
 }
 
 /// Closing the main window hides it, so `show` and every other path that brings it back still
-/// find it and its page keeps working. Without a menu bar item nothing could reopen it: quit.
+/// find it and its page keeps working. Without a menu bar item quit, except for the native
+/// editor that Keep Editing leaves accessible from the Dock.
 /// Linux always quits: a tray icon can exist yet be invisible (GNOME without an appindicator
 /// extension, many Wayland compositors), which would leave agents running with no way back.
-pub(crate) fn hide_on_close(window: &WebviewWindow) {
+pub(crate) fn hide_on_close(window: &tauri::Window) {
     let main = window.clone();
     window.on_window_event(move |event| {
         let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
@@ -183,7 +236,7 @@ pub(crate) fn hide_on_close(window: &WebviewWindow) {
 pub(crate) fn close_main(app: &AppHandle) {
     if main_close_quits(app) {
         app.exit(0);
-    } else if let Some(window) = app.get_webview_window("main") {
+    } else if let Some(window) = app.get_window("main") {
         if cfg!(target_os = "macos") && window.is_fullscreen().unwrap_or(false) {
             // Hiding a window in native fullscreen leaves its black Space behind.
             // ponytail: a fixed wait for the exit animation; a reopen inside it is hidden again.
@@ -314,7 +367,7 @@ pub(crate) struct TraySnapshot {
 
 /// Async with the reads on the blocking pool: a sync command would lock the store on the main
 /// thread. Locks in turn, never nested: agents then store (`listed_sessions`), store
-/// (projects), `UNSEEN`, `USAGE`; each guard is dropped before the next and before `snapshot`.
+/// (projects), `TASKS`, `USAGE`; each guard is dropped before the next and before `snapshot`.
 #[tauri::command]
 pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String> {
     crate::blocking(move || {
@@ -325,7 +378,7 @@ pub(crate) async fn tray_snapshot(app: AppHandle) -> Result<TraySnapshot, String
             .lock()
             .map_err(|e| e.to_string())?
             .listed_projects()?;
-        let unseen = lock(&UNSEEN).clone();
+        let unseen = lock(&TASKS).unseen.clone();
         let usage: Vec<Usage> = lock(&USAGE).values().cloned().collect();
         Ok(snapshot(&sessions, &projects, &unseen, usage))
     })
@@ -368,13 +421,73 @@ fn snapshot(sessions: &[Session], projects: &[ListedProject], unseen: &BTreeMap<
     }
 }
 
+impl TrayTasks {
+    fn take_ready(&mut self) -> Option<String> {
+        if !self.listener_ready {
+            return None;
+        }
+        let id = self.pending_open.take()?;
+        self.unseen.remove(&id);
+        Some(id)
+    }
+
+    fn listener_ready(&mut self) -> Option<String> {
+        self.listener_ready = true;
+        self.take_ready()
+    }
+}
+
+/// A reload loses the listener, but a queued click belongs to the next page.
+pub(crate) fn workspace_unavailable() {
+    lock(&TASKS).listener_ready = false;
+}
+
+/// A newer pick elsewhere (launcher, agents dock, link) replaces a tray click still waiting for
+/// the page, which would otherwise open over it.
+pub(crate) fn clear_pending_open() {
+    lock(&TASKS).pending_open = None;
+}
+
+fn open_session(tasks: &Mutex<TrayTasks>, session_id: String, has_webview: bool, show: impl FnOnce()) -> Option<String> {
+    {
+        let mut tasks = lock(tasks);
+        if !has_webview {
+            tasks.listener_ready = false;
+        }
+        tasks.pending_open = Some(session_id);
+    }
+    // Showing may retry attachment or rebuild the window. Never hold the
+    // lock across window calls, and let a reentrant ready take the click.
+    show();
+    lock(tasks).take_ready()
+}
+
+fn deliver_session(app: &AppHandle, session_id: String) {
+    let _ = app.emit_to("main", "tray-open-session", session_id);
+    refresh(app);
+}
+
 #[tauri::command]
 pub(crate) fn tray_open(app: AppHandle, session_id: String) {
-    lock(&UNSEEN).remove(&session_id);
-    hide(&app);
-    show(&app);
-    let _ = app.emit_to("main", "tray-open-session", session_id);
-    refresh(&app);
+    let selected = open_session(&TASKS, session_id, app.get_webview("main").is_some(), || {
+        hide(&app);
+        show(&app);
+    });
+    if let Some(id) = selected {
+        deliver_session(&app, id);
+    }
+}
+
+/// Only main calls this, once its tray-open-session subscription has resolved.
+#[tauri::command]
+pub(crate) fn tray_listener_ready(app: AppHandle) {
+    if !app.state::<StartupMain>().can_attach() || app.get_webview("main").is_none() {
+        return;
+    }
+    let selected = lock(&TASKS).listener_ready();
+    if let Some(id) = selected {
+        deliver_session(&app, id);
+    }
 }
 
 #[tauri::command]
@@ -580,10 +693,163 @@ mod tests {
 
     #[test]
     fn closing_the_main_window_quits_on_linux_or_without_a_menu_bar_item() {
-        assert!(close_quits(true, true), "Linux quits even with a tray icon");
-        assert!(close_quits(true, false));
-        assert!(close_quits(false, false), "nothing could reopen the window");
-        assert!(!close_quits(false, true), "macOS and Windows with a menu bar item only hide");
+        assert!(close_quits(true, true, false), "Linux quits even with a tray icon");
+        assert!(close_quits(true, false, false));
+        assert!(close_quits(false, false, false), "nothing could reopen the window");
+        assert!(!close_quits(false, true, false), "macOS and Windows with a menu bar item only hide");
+    }
+
+    #[test]
+    fn keep_editing_installs_both_menus_and_close_hides_before_the_fallback() {
+        use std::cell::Cell;
+        let main = StartupMain::launching();
+        main.registered();
+        let menus = Cell::new(0);
+        let trays = Cell::new(0);
+        let install = || main.install_menus_once(|| menus.set(menus.get() + 1), || trays.set(trays.get() + 1));
+        let draft = crate::boot_composer::LaunchDraft::default();
+        let quits = |has_tray| close_quits(false, has_tray, main.protects_native_editor(false, &draft));
+        assert!(quits(false), "normal cold launch still defers the menus");
+        main.keep_editing(install);
+        assert_eq!((menus.get(), trays.get()), (1, 1));
+        assert!(!quits(trays.get() != 0));
+        assert!(!quits(false), "the Dock can still reopen the editor if tray setup fails");
+        main.retry_workspace_on_show(|_| {});
+        assert!(!quits(false), "the draft is still native until the retry attaches");
+        assert!(!main.protects_native_editor(true, &draft), "no native draft was installed");
+        install(); // fallback
+        install(); // first frame after retry
+        assert_eq!((menus.get(), trays.get()), (1, 1));
+    }
+
+    #[test]
+    fn closing_before_first_frame_preserves_pending_native_draft() {
+        let main = StartupMain::launching();
+        main.registered();
+        let draft = crate::boot_composer::LaunchDraft::default();
+        // No menus and no tray yet: the first frame has not arrived.
+        let quits = |has_webview| close_quits(false, false, main.protects_native_editor(has_webview, &draft));
+        assert!(quits(false) && quits(true), "nothing to lose");
+        draft.install(1);
+        assert!(!quits(false), "the editor is visible before WebKit attaches");
+        assert!(!quits(true), "attaching WebKit does not commit the draft");
+        draft.release(2);
+        assert!(!quits(false) && !quits(true), "another window cannot release this draft");
+        draft.release(1);
+        assert!(quits(false) && quits(true), "the handoff finished");
+    }
+
+    #[test]
+    fn failed_tray_setup_keeps_close_safe_until_the_retry_hands_off_the_draft() {
+        let main = StartupMain::launching();
+        let draft = crate::boot_composer::LaunchDraft::default();
+        draft.install(1);
+        main.registered();
+        let mut tray = Ok(());
+        main.keep_editing(|| main.install_menus_once(|| {}, || tray = Err("tray unavailable")));
+        let quits = |has_webview| close_quits(false, tray.is_ok(), main.protects_native_editor(has_webview, &draft));
+        assert!(!quits(false), "Keep Editing can hide and reopen from the Dock");
+        let mut attached = false;
+        show_workspace(
+            &main,
+            || Some("editor"),
+            || panic!("rebuilt the kept editor"),
+            |attempt| {
+                assert_eq!(attempt, crate::Attach::Default);
+                attached = true;
+            },
+            |_| {},
+        );
+        assert!(attached);
+        draft.release(2);
+        assert!(draft.pending(), "another window's teardown cannot release this draft");
+        assert!(!quits(attached), "WebKit is attached but the draft is still native");
+        draft.release(1);
+        assert!(quits(attached), "after commit the missing tray means close quits again");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deep_links_reopen_the_hidden_kept_editor_and_retry_only_once() {
+        let source = include_str!("deep_link.rs");
+        let open = source.split_once("fn open(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(open.contains("crate::tray::show(app)"), "links must use the Dock's Show path");
+        let main = StartupMain::launching();
+        main.registered();
+        main.keep_editing(|| main.install_menus_once(|| {}, || {}));
+        let draft = crate::boot_composer::LaunchDraft::default();
+        draft.install(1);
+        let mut hidden = !close_quits(false, false, main.protects_native_editor(false, &draft));
+        assert!(hidden);
+        let mut scheduled = Vec::new();
+        for _ in 0..2 {
+            show_workspace(
+                &main,
+                || Some(&mut hidden),
+                || panic!("rebuilt the kept editor"),
+                |attempt| scheduled.push(attempt),
+                |window| *window = false,
+            );
+            assert!(!hidden);
+            assert!(draft.pending(), "show preserves the launch draft");
+            assert_eq!(scheduled, [crate::Attach::Default]);
+        }
+    }
+
+    #[test]
+    fn keep_editing_queues_the_latest_tray_task_until_the_listener_is_ready() {
+        let main = StartupMain::launching();
+        main.registered();
+        main.keep_editing(|| {});
+        let unseen = BTreeMap::from([("a".into(), false), ("b".into(), true)]);
+        let tasks = Mutex::new(TrayTasks { unseen: unseen.clone(), ..Default::default() });
+        let mut shown = Vec::new();
+        let mut scheduled = Vec::new();
+        for id in ["a", "b"] {
+            let selected = open_session(&tasks, id.into(), false, || {
+                assert_eq!(lock(&tasks).pending_open.as_deref(), Some(id));
+                show_workspace(
+                    &main,
+                    || Some("editor"),
+                    || panic!("rebuilt the editor"),
+                    |attempt| scheduled.push(attempt),
+                    |window| shown.push(window),
+                );
+            });
+            assert_eq!(selected, None);
+            assert_eq!(lock(&tasks).unseen, unseen);
+        }
+        assert_eq!(shown, ["editor", "editor"]);
+        assert_eq!(scheduled, [crate::Attach::Default]);
+        let mut attached = lock(&tasks);
+        assert_eq!(attached.listener_ready().as_deref(), Some("b"));
+        assert_eq!(attached.unseen, BTreeMap::from([("a".into(), false)]));
+        assert_eq!(attached.listener_ready(), None, "a repeated handshake cannot replay the click");
+    }
+
+    /// The only test that uses the shared `TASKS`.
+    #[test]
+    fn a_newer_pick_elsewhere_drops_the_waiting_tray_task() {
+        assert_eq!(open_session(&TASKS, "older".into(), false, || {}), None);
+        clear_pending_open();
+        assert_eq!(lock(&TASKS).listener_ready(), None, "the older tray pick must not replay");
+        // Later tray clicks still open.
+        assert_eq!(open_session(&TASKS, "later".into(), true, || {}).as_deref(), Some("later"));
+        workspace_unavailable();
+    }
+
+    #[test]
+    fn tray_open_needs_both_a_live_webview_and_its_own_subscription() {
+        let tasks = Mutex::new(TrayTasks::default());
+        assert_eq!(open_session(&tasks, "loading".into(), true, || {}), None);
+        assert_eq!(lock(&tasks).listener_ready().as_deref(), Some("loading"));
+        assert_eq!(open_session(&tasks, "ready".into(), true, || {}).as_deref(), Some("ready"));
+        assert_eq!(open_session(&tasks, "gone".into(), false, || {}), None);
+        assert_eq!(open_session(&tasks, "rebuilt".into(), true, || {
+            // A ready notification during Show takes the selection exactly once.
+            assert_eq!(lock(&tasks).listener_ready().as_deref(), Some("rebuilt"));
+        }), None);
+        assert_eq!(lock(&tasks).listener_ready(), None);
     }
 
     #[test]
@@ -591,22 +857,80 @@ mod tests {
         // Native tray creation requires the GUI event loop on the main thread, and it waits for the
         // window's first usable frame (`boot_painted`), with a fallback for a window that never reports.
         let lib = include_str!("lib.rs");
+        let install = lib.split_once("fn install_desktop_menus(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(install.contains("app_menu::install(&handle)") && install.contains("start_tray(&handle)"));
+        assert!(install.find("install();").unwrap() < install.find("run_on_main_thread(install)").unwrap());
         let start = lib.split_once("fn start_tray(").expect("one place builds the menu bar item").1;
         let start = start.split_once("\n}\n").unwrap().0;
-        assert!(start.contains("run_on_main_thread"));
-        let setup = start.find("tray::setup(&handle)").expect("start_tray builds the tray");
-        let refresh = start.find("defer_startup(&handle, \"menu-bar-item\", |app| tray::refresh(&app))").expect("the first task-list refresh is deferred");
+        let setup = start.find("tray::setup(app)").expect("start_tray builds the tray");
+        let refresh = start.find("defer_startup(app, \"menu-bar-item\", |app| tray::refresh(&app))").expect("the first task-list refresh is deferred");
         assert!(setup < refresh);
-        let painted = include_str!("early_startup.rs").split_once("fn boot_painted(").unwrap().1.split_once("\n}\n").unwrap().0;
-        assert!(painted.contains("start_tray(&app)"), "the first frame builds the tray");
+        let early = include_str!("early_startup.rs");
+        assert!(early.contains("keep_editing(|| install_desktop_menus(app))"));
+        let painted = early.split_once("fn boot_painted(").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(painted.contains("install_desktop_menus(&app)"), "the first frame builds the tray");
         let startup = lib.split_once(".setup(|app| {").unwrap().1;
-        assert!(startup.contains("start_tray(&fallback)"), "a window that never reports still gets the tray");
+        assert!(startup.find("sleep(TRAY_FALLBACK)").unwrap() < startup.find("install_desktop_menus(&fallback)").unwrap());
+        assert_eq!(startup.matches("install_desktop_menus(").count(), 1);
         assert!(!startup.contains("tray::setup(app.handle())"), "setup no longer builds the tray before the first frame");
 
         let tray_setup = include_str!("tray.rs").split_once("pub(crate) fn setup(").unwrap().1;
         let tray_setup = tray_setup.split_once("pub(crate) fn refresh(").unwrap().0;
         assert!(tray_setup.contains(".build(app)?"));
         assert!(!tray_setup.contains("refresh(app)"));
+    }
+
+    #[test]
+    fn second_launch_waits_for_the_original_window_and_focuses_it_once() {
+        let startup = StartupMain::launching();
+        let mut replacements = 0;
+        let mut focused = Vec::new();
+        let mut show = |existing| {
+            show_workspace(
+                &startup,
+                || existing,
+                || {
+                    replacements += 1;
+                    Some("replacement")
+                },
+                |_| panic!("unexpected retry"),
+                |window| focused.push(window),
+            );
+        };
+        show(None);
+        show(None);
+        for _ in 0..2 {
+            if startup.registered() {
+                show(Some("native editor"));
+            }
+        }
+        assert_eq!(replacements, 0);
+        assert_eq!(focused, ["native editor"]);
+    }
+
+    #[test]
+    fn show_reuses_a_hidden_main_with_a_browser_guest_and_rebuilds_only_if_gone() {
+        let startup = StartupMain::launching();
+        assert!(!startup.registered());
+        let hidden = HashMap::from([("main", ["main", "browser-guest"])]);
+        let mut shown = None;
+        show_workspace(
+            &startup,
+            || hidden.get("main"),
+            || panic!("main still exists"),
+            |_| panic!("unexpected retry"),
+            |window| shown = Some(window),
+        );
+        assert_eq!(shown, Some(&["main", "browser-guest"]));
+        let mut rebuilt = None;
+        show_workspace(
+            &startup,
+            || None,
+            || Some("rebuilt"),
+            |_| panic!("unexpected retry"),
+            |window| rebuilt = Some(window),
+        );
+        assert_eq!(rebuilt, Some("rebuilt"));
     }
 
     #[test]

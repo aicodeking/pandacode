@@ -29,18 +29,14 @@ pub(crate) fn side_thread_mode(store: &Store, main: Option<&str>, requested: Opt
 /// The last check before a worker starts, from cached catalogs only (no I/O on the scheduler):
 /// its effort must be one its model accepts (a failover, a roster default or a catalog learned
 /// since dispatch may disagree), else the nearest one or none. The lead sees the note.
-/// Only a catalog known to lack the level lowers it, so missing data never does. Never fails
-/// the scheduler pass: a failed write is logged and the worker launches as it is.
-pub(super) fn fit_before_launch(store: &Store, worker: &mut Worker) {
+/// Only a catalog known to lack the level lowers it, so missing data never does.
+/// Stage the fit in the wave. True means its save must also update the session.
+pub(super) fn fit_before_launch(store: &Store, worker: &mut Worker) -> bool {
     // A missing session fails at launch with its own error; the effort is not the place.
-    let Ok(session) = store.session(&worker.session_id) else { return };
+    let Ok(session) = store.session(&worker.session_id) else { return false };
     let (fitted, note) = model_efforts::fit(&session.provider, &session.model, session.reasoning_effort.as_ref());
     if fitted == session.reasoning_effort {
-        return;
-    }
-    if let Err(error) = store.db.execute("UPDATE sessions SET reasoning_effort=?2 WHERE id=?1", params![worker.session_id, fitted]) {
-        eprintln!("Architect: could not fit worker {}'s reasoning effort: {error}", worker.id);
-        return;
+        return false;
     }
     worker.reasoning_effort = fitted;
     // Keep an earlier dispatch or failover note: both explain the effort the worker runs at.
@@ -50,6 +46,7 @@ pub(super) fn fit_before_launch(store: &Store, worker: &mut Worker) {
             _ => note,
         });
     }
+    true
 }
 
 /// Queues a worker whose harness refused its reasoning effort again, on the model's default,
@@ -58,7 +55,13 @@ pub(super) fn fit_before_launch(store: &Store, worker: &mut Worker) {
 /// no reply or tool), so the relaunch saves the prompt once, not twice.
 /// Returns whether the worker was relaunched; when not (a failed write), nothing changed and the
 /// run stands as an ordinary failure.
-pub(super) fn relaunch_without_effort(store: &Store, worker: &mut Worker) -> bool {
+pub(super) fn relaunch_without_effort(store: &Store, worker: &mut Worker, ctx: WorkerContext) -> bool {
+    // Check the run generation before changing its session or deleting any messages.
+    // Keep the failed snapshot intact until the relaunch writes succeed.
+    let mut requeued = worker.clone();
+    if !requeued.transition(WorkerEvent::Requeue, ctx) {
+        return false;
+    }
     // The launch's prompt row (`launch_anchor`, the same row the startup check used): its text is
     // sent again (a parked worker's sub-worker results, a nudge, since `resume_prompt` was cleared
     // when the run started), and only that row and the turn's error rows after it are dropped.
@@ -102,6 +105,7 @@ pub(super) fn relaunch_without_effort(store: &Store, worker: &mut Worker) -> boo
         eprintln!("Architect: could not relaunch worker {} without its reasoning effort: {error}", worker.id);
         return false;
     }
+    *worker = requeued;
     launch_prompt(&worker.session_id, true);
     let refused = worker.reasoning_effort.take().unwrap_or_default();
     worker.note = Some(format!("{EFFORT_NOTE} {} refused reasoningEffort {refused} for {} at startup; relaunched with the model's default.", worker.provider, worker.model));
@@ -109,7 +113,6 @@ pub(super) fn relaunch_without_effort(store: &Store, worker: &mut Worker) -> boo
     if let Some(sent) = sent.filter(|sent| *sent != worker.assignment) {
         worker.resume_prompt = Some(sent);
     }
-    worker.status = "queued".into();
     worker.started_at = None;
     worker.error = worker.error.take().and_then(|e| e.find(FAILOVER).map(|i| e[i..].to_string()));
     true

@@ -301,3 +301,70 @@ test('a chained imports wildcard can supply the sealed ancestor directory itself
   neverCertified({ 'main.ts': 'import "#x";', 'package.json': JSON.stringify({ imports }) },
     { baseUrl: '.', paths: { 'ext/*': ['../*/pkg'] } }, '/node_modules/pkg');
 });
+
+test('failed lookups outside sealed package search roots prevent certification through chained bare imports', () => {
+  const imports = { '#x': '#inner/xt', '#inner/*': 'e*/../../../outside/pkg' };
+  neverCertified({ 'main.ts': 'import "#x";', 'package.json': JSON.stringify({ imports }) }, {}, '/outside/pkg.ts');
+});
+
+test('chained imports cannot normalize traversal into a sealed ancestor node_modules search', () => {
+  const imports = { '#x': '#inner/xt', '#inner/*': 'e*/../../../node_modules/pkg' };
+  neverCertified({ 'main.ts': 'import "#x";', 'package.json': JSON.stringify({ imports }) }, {}, '/node_modules/pkg.ts');
+});
+
+test('chained imports allow local packages and ordinary missing bare package lookups', () => {
+  const imports = { '#x': '#inner/xt', '#inner/*': 'e*' };
+  const verifier = createClosedVfsVerifier({ files: {
+    'main.ts': 'export { n } from "#x";',
+    'package.json': JSON.stringify({ imports }),
+    'node_modules/ext/index.d.ts': 'export declare const n: number;',
+  } });
+  clean(verifier.verify({ worldId: 'A' }));
+  clean(verifier.verify({ worldId: 'B' }), true);
+  fails(verifier.verify({ overlay: { 'node_modules/ext/index.d.ts': null } }), 2307);
+});
+
+test('explicit_type_root_escape_before_local_fallback_never_certifies', () => {
+  neverCertified({
+    'main.ts': 'export {};',
+    'deep/more/types/abc/marker': '',
+    'deep/node_modules/pkg/index.d.ts': 'export {};',
+  }, {
+    typeRoots: ['types', 'deep/more/types'], types: ['abc/../../../node_modules/pkg'],
+  }, '/node_modules/pkg/index.d.ts');
+});
+
+test('explicit types cannot fall back to a local package after an ancestor @types miss', () => {
+  neverCertified({
+    'main.ts': 'export {};',
+    'node_modules/pkg/index.d.ts': 'export {};',
+  }, { types: ['pkg'] }, '/node_modules/@types/pkg/index.d.ts');
+});
+
+test('source type directives cannot fall back to a local package after an ancestor @types miss', () => {
+  neverCertified({
+    'main.ts': '/// <reference types="pkg" />\nexport const n: number = supplied;',
+    'node_modules/pkg/index.d.ts': 'declare const supplied: number;',
+  }, {}, '/node_modules/@types/pkg/index.d.ts');
+});
+
+test('source type directives and bare imports cannot traverse back into sealed package roots', () => {
+  const name = 'abc/../../../../node_modules/pkg';
+  neverCertified({ 'main.ts': '/// <reference types="' + name + '" />' }, {}, '/node_modules/pkg/index.d.ts');
+  neverCertified({ 'main.ts': 'import "' + name + '";' }, {}, '/node_modules/pkg.ts');
+});
+
+test('explicit types and typeRoots cannot escape via sealed ancestor package directories', () => {
+  const source = { 'main.ts': 'export {};' };
+  neverCertified(source, { types: ['../node_modules/abc'] }, '/node_modules/abc');
+  neverCertified(source, { typeRoots: ['../node_modules/@types'] }, '/node_modules/@types');
+  neverCertified(source, { types: ['abc/../../../../outside/pkg'] }, '/outside/pkg/index.d.ts');
+  const local = createClosedVfsVerifier({
+    files: { ...source, 'types/abc/index.d.ts': 'declare const n: number;' },
+    compilerOptions: { typeRoots: ['./types'], types: ['abc'] },
+  });
+  clean(local.verify());
+  clean(local.verify(), true);
+  const missing = createClosedVfsVerifier({ files: source, compilerOptions: { types: ['missing'] } });
+  fails(missing.verify(), 2688);
+});

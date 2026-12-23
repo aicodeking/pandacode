@@ -17,6 +17,7 @@
 //! whose frames (GIF, animated WebP, APNG) are counted from the container so an
 //! animation with too many canvas pixels in all is refused as well.
 
+use crate::memory_release::governor::{MemoryClass, MemoryGovernor, MemoryLease, GOVERNOR, TOOL_IMAGES_LIMIT};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -31,8 +32,10 @@ pub const ERR_EXTENSION: &str = "Only PNG, JPEG, GIF and WebP images can be show
 pub const ERR_NOT_VIEWED: &str = "This image was not viewed in this task";
 pub const ERR_MISSING: &str = "The image is missing or not a regular file";
 pub const ERR_TOO_LARGE: &str = "The image is larger than 25 MB";
+pub const ERR_HARD_LINKED: &str = "The image is hard-linked elsewhere, so it is not shown";
 pub const ERR_NOT_IMAGE: &str = "The file is not a PNG, JPEG, GIF or WebP image";
 pub const ERR_UNDECODABLE: &str = "The image could not be read";
+const ERR_IMAGE_BUDGET: &str = "There isn't enough memory to show this image. Try again later.";
 pub const ERR_ELSEWHERE: &str = "This image is on another machine";
 pub const ERR_DIMENSIONS: &str = "The image is too large to show (over 16384 pixels on a side or 64 megapixels)";
 pub const ERR_ANIMATION: &str = "The animation is too large to show (over 256 megapixels across its frames)";
@@ -43,7 +46,7 @@ pub const MAX_EDGE: u32 = 2048;
 /// Decompression-bomb guard: images wider or taller than this, or needing more
 /// memory than `MAX_DECODE_ALLOC` to decode, are never decoded.
 const MAX_DECODE_SIDE: u32 = 16_384;
-const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+const MAX_DECODE_ALLOC: u64 = TOOL_IMAGES_LIMIT as u64;
 /// The most pixels an image the viewer shows whole may have (4 bytes each fills
 /// `MAX_DECODE_ALLOC`), so the webview never decodes a bomb either.
 const MAX_DECODE_PIXELS: u64 = MAX_DECODE_ALLOC / 4;
@@ -213,10 +216,17 @@ pub fn encode(path: &Path, limit: u64) -> Result<String, String> {
 /// With `max_edge`, the image comes back no larger than that on its longest side.
 fn encode_within(path: &Path, within: Option<&Path>, limit: u64, max_edge: Option<u32>) -> Result<String, String> {
     let file = open_checked(path, within, limit)?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| ERR_MISSING.to_string())?;
-    if bytes.len() as u64 > limit {
+    let size = file.metadata().map_err(|_| ERR_MISSING)?.len();
+    if size > limit {
         return Err(ERR_TOO_LARGE.into());
+    }
+    // Keep a growth sentinel inside the reservation even if the file changes.
+    let capacity = usize::try_from(size).ok().and_then(|n| n.checked_add(1)).ok_or(ERR_TOO_LARGE)?;
+    let _source = GOVERNOR.try_acquire(MemoryClass::ToolImages, capacity).ok_or(ERR_IMAGE_BUDGET)?;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(capacity as u64).read_to_end(&mut bytes).map_err(|_| ERR_MISSING.to_string())?;
+    if bytes.len() as u64 != size {
+        return Err(ERR_MISSING.into());
     }
     let mime = sniff_image(&bytes).ok_or_else(|| ERR_NOT_IMAGE.to_string())?;
     match max_edge {
@@ -225,8 +235,9 @@ fn encode_within(path: &Path, within: Option<&Path>, limit: u64, max_edge: Optio
             // The viewer decodes the whole image, so its size is checked from the header first.
             let (width, height) = header_dimensions(&bytes, mime)?;
             checked_dimensions(width, height)?;
+            checked_gif_frame(&bytes, mime)?;
             checked_animation(width, height, animation_frames(&bytes, mime))?;
-            Ok(data_url(mime, &bytes))
+            admitted_data_url(&GOVERNOR, mime, &bytes)
         }
     }
 }
@@ -259,6 +270,11 @@ fn open_checked(path: &Path, within: Option<&Path>, limit: u64) -> Result<File, 
     if !metadata.is_file() {
         return Err(ERR_MISSING.into());
     }
+    // Another name may be a file outside every authorized place: refused on the
+    // open handle, before any byte is read.
+    if !single_link(&file, &metadata) {
+        return Err(ERR_HARD_LINKED.into());
+    }
     if metadata.len() > limit {
         return Err(ERR_TOO_LARGE.into());
     }
@@ -266,9 +282,36 @@ fn open_checked(path: &Path, within: Option<&Path>, limit: u64) -> Result<File, 
     Ok(file)
 }
 
+/// Whether the open regular file has exactly one name, read from the handle
+/// (`st_nlink`; on Windows `nNumberOfLinks`). Unknown elsewhere: refused.
+#[cfg(unix)]
+fn single_link(_file: &File, metadata: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(metadata) == 1
+}
+
+#[cfg(windows)]
+fn single_link(file: &File, _metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the call and `info` is a valid out pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_ok()
+        && info.nNumberOfLinks == 1
+}
+
+#[cfg(not(any(unix, windows)))]
+fn single_link(_file: &File, _metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Opens for reading without following a final symlink (`O_NOFOLLOW`) or
 /// waiting on a FIFO or device swapped in after the metadata check
-/// (`O_NONBLOCK`; harmless for a regular file).
+/// (`O_NONBLOCK`; harmless for a regular file). On Windows the open uses
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so a final-component reparse swap is
+/// opened as the link itself and then refused by the handle checks.
 fn open_no_follow(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -276,6 +319,11 @@ fn open_no_follow(path: &Path) -> std::io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     options.open(path)
 }
@@ -700,9 +748,18 @@ fn push_components(path: &Path, pending: &mut Vec<std::ffi::OsString>) {
     pending.extend(parts.into_iter().rev());
 }
 
+fn admitted_data_url(governor: &MemoryGovernor, mime: &str, bytes: &[u8]) -> Result<String, String> {
+    let _encoded = governor.try_acquire(MemoryClass::ToolImages, bytes.len().div_ceil(3) * 4 + 32)
+        .ok_or(ERR_IMAGE_BUDGET)?;
+    Ok(data_url(mime, bytes))
+}
+
 fn data_url(mime: &str, bytes: &[u8]) -> String {
     use base64::Engine;
-    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    let mut url = format!("data:{mime};base64,");
+    url.reserve_exact(bytes.len().div_ceil(3) * 4);
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut url);
+    url
 }
 
 fn image_format(mime: &str) -> Result<image::ImageFormat, String> {
@@ -730,15 +787,28 @@ pub(crate) fn validate_raster_bytes(
     }
     let (width, height) = header_dimensions(bytes, mime)?;
     checked_dimensions(width, height)?;
+    checked_gif_frame(bytes, mime)?;
     checked_animation(width, height, animation_frames(bytes, mime))?;
     Ok(mime)
 }
 
 /// The image's size from its header alone (nothing is decoded).
 fn header_dimensions(bytes: &[u8], mime: &str) -> Result<(u32, u32), String> {
-    image::ImageReader::with_format(std::io::Cursor::new(bytes), image_format(mime)?)
-        .into_dimensions()
-        .map_err(|_| ERR_UNDECODABLE.to_string())
+    probe_dimensions(&GOVERNOR, bytes, image_format(mime)?, image::Limits::default())
+}
+
+fn probe_dimensions(
+    governor: &MemoryGovernor,
+    bytes: &[u8],
+    format: image::ImageFormat,
+    limits: image::Limits,
+) -> Result<(u32, u32), String> {
+    // into_dimensions constructs a decoder too. JPEG copies the entire
+    // input, even though this decoder is discarded before pixel decode.
+    let _input = governor.try_acquire(MemoryClass::ToolImages, bytes.len()).ok_or(ERR_IMAGE_BUDGET)?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader.into_dimensions().map_err(|_| ERR_UNDECODABLE.to_string())
 }
 
 /// Refuses images wider or taller than `MAX_DECODE_SIDE` or with more than `MAX_DECODE_PIXELS`.
@@ -815,6 +885,83 @@ fn gif_sub_blocks(bytes: &[u8], mut at: usize) -> Option<usize> {
         }
         at = at.checked_add(len)?;
     }
+}
+
+/// The first GIF image descriptor's frame size, found by the same bounded block
+/// walk as `gif_frames`; `None` where the data ends before one.
+fn gif_first_frame(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut at = 13 + gif_color_table(*bytes.get(10)?);
+    loop {
+        match *bytes.get(at)? {
+            // Left, top, width, height: little-endian u16s after the separator.
+            0x2C => {
+                let size = bytes.get(at + 5..at + 9)?;
+                return Some((u16::from_le_bytes([size[0], size[1]]).into(), u16::from_le_bytes([size[2], size[3]]).into()));
+            }
+            0x21 => at = gif_sub_blocks(bytes, at + 2)?,
+            _ => return None,
+        }
+    }
+}
+
+/// A GIF's first frame may claim more than its logical screen: image 0.25.10
+/// decodes such a frame into its own RGBA buffer and browsers grow the canvas to
+/// it, so its size is held to the same limits. `None` for other formats or when
+/// no descriptor is present.
+fn checked_gif_frame(bytes: &[u8], mime: &str) -> Result<Option<(u32, u32)>, String> {
+    let frame = if mime == "image/gif" { gif_first_frame(bytes) } else { None };
+    if let Some((width, height)) = frame {
+        checked_dimensions(width, height)?;
+    }
+    Ok(frame)
+}
+
+/// Buffers pinned image-webp 0.2.4 keeps beside the decoded output: an
+/// animation's first frame plus its full canvas (`decoder.rs:816,870`); an
+/// opaque lossless still decodes to RGBA before dropping alpha (`decoder.rs:681-691`);
+/// a lossy still holds macroblock-aligned YUV planes plus any alpha plane. Only a
+/// lossless still with alpha decodes straight into the output. Unreadable
+/// headers count as the worst still or animated case.
+fn webp_scratch(bytes: &[u8], width: u32, height: u32) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    let canvas = w * h * 4;
+    let lossy = |alpha: bool| w.div_ceil(16) * 16 * h.div_ceil(16) * 16 * 3 / 2 + if alpha { w * h } else { 0 };
+    match bytes.get(12..16) {
+        Some(b"VP8 ") => lossy(false),
+        // The VP8L header's `alpha_is_used` bit (bit 28 of the u32 after the 0x2f signature).
+        Some(b"VP8L") => match bytes.get(24) {
+            Some(byte) if byte & 0x10 != 0 => 0,
+            _ => canvas,
+        },
+        Some(b"VP8X") => {
+            let Some(&flags) = bytes.get(20) else { return 2 * canvas };
+            let alpha = flags & 0x10 != 0;
+            if flags & 0x02 != 0 {
+                2 * canvas
+            } else {
+                match webp_image_chunk(bytes) {
+                    Some(b"VP8L") if alpha => 0,
+                    Some(b"VP8L") => canvas,
+                    Some(b"VP8 ") => lossy(alpha),
+                    _ => canvas.max(lossy(true)),
+                }
+            }
+        }
+        _ => 2 * canvas,
+    }
+}
+
+/// The first `VP8 ` or `VP8L` chunk after an extended header, walked like `webp_frames`.
+fn webp_image_chunk(bytes: &[u8]) -> Option<&[u8]> {
+    let mut at = 12usize;
+    while let Some(header) = bytes.get(at..at.saturating_add(8)) {
+        if matches!(&header[..4], b"VP8 " | b"VP8L") {
+            return Some(&header[..4]);
+        }
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        at = at.saturating_add(8).saturating_add(size).saturating_add(size & 1);
+    }
+    None
 }
 
 /// The `ANMF` chunks of a WebP RIFF.
@@ -908,6 +1055,27 @@ fn decode_limits() -> image::Limits {
     limits
 }
 
+/// Dimensions have passed checked_dimensions. Match image's nearest rounding
+/// and one-pixel minimum. The vertical pass in image 0.25.10 materializes a
+/// source-width × output-height Rgba32F image. Cover either pass order, since
+/// rounding can make the two intermediate sizes differ.
+fn thumbnail_bytes(width: u32, height: u32, edge: u32, pixel_bytes: usize) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    if width.max(height) <= edge {
+        return 2 * w * h * pixel_bytes;
+    }
+    let ratio = f64::from(edge) / f64::from(width.max(height));
+    let fit = |side: u32| ((f64::from(side) * ratio).round() as usize).max(1);
+    let (dst_w, dst_h) = (fit(width), fit(height));
+    let scratch = (w * dst_h).max(dst_w * h) * size_of::<[f32; 4]>();
+    (w * h + dst_w * dst_h) * pixel_bytes + scratch
+}
+
+fn reserve_thumbnail(governor: &MemoryGovernor, width: u32, height: u32, edge: u32, decoder_bytes: usize) -> Result<MemoryLease<'_>, String> {
+    let total = decoder_bytes.saturating_add(thumbnail_bytes(width, height, edge, 4));
+    governor.try_acquire(MemoryClass::ToolImages, total).ok_or_else(|| ERR_IMAGE_BUDGET.into())
+}
+
 /// The image (already sniffed as `mime`) at most `edge` pixels on its longest
 /// side: unchanged when it already fits and its file is at most `REENCODE_ABOVE`
 /// bytes and is not an animation over `MAX_ANIMATION_PIXELS`, else decoded under
@@ -915,35 +1083,63 @@ fn decode_limits() -> image::Limits {
 /// has transparency, JPEG otherwise; an animation's first frame). A heavy image
 /// that fits keeps its size and is re-encoded only.
 pub fn downscaled(bytes: &[u8], mime: &str, edge: u32) -> Result<String, String> {
+    downscaled_with_budget(bytes, mime, edge, &GOVERNOR)
+}
+
+fn downscaled_with_budget(bytes: &[u8], mime: &str, edge: u32, governor: &MemoryGovernor) -> Result<String, String> {
     use image::{
         codecs::jpeg::JpegEncoder, imageops::FilterType, metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat, ImageReader,
     };
     let edge = edge.clamp(MIN_EDGE, MAX_EDGE);
     let format = image_format(mime)?;
-    let reader = || {
-        let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
-        reader.limits(decode_limits());
-        reader
-    };
-    let (width, height) = reader().into_dimensions().map_err(|_| ERR_UNDECODABLE.to_string())?;
+    let (width, height) = probe_dimensions(governor, bytes, format, decode_limits())?;
+    let gif_frame = checked_gif_frame(bytes, mime)?;
     let fits = width <= edge && height <= edge;
     // The original bytes go back only when the webview may decode them whole:
-    // an animation over the frame budget is re-encoded as its first frame.
-    let whole_ok = checked_animation(width, height, animation_frames(bytes, mime)).is_ok();
+    // an animation over the frame budget, or a GIF whose first frame outgrows
+    // the edge, is re-encoded as its first frame.
+    let whole_ok = checked_animation(width, height, animation_frames(bytes, mime)).is_ok()
+        && gif_frame.is_none_or(|(frame_w, frame_h)| frame_w <= edge && frame_h <= edge);
     if fits && whole_ok && bytes.len() <= REENCODE_ABOVE {
-        return Ok(data_url(mime, bytes));
+        return admitted_data_url(governor, mime, bytes);
     }
     checked_dimensions(width, height)?;
     let edge = decode_edge(width, height, edge);
     // Held through the decode and re-encode only; header reads above never wait.
     let _slot = DECODE_SLOTS.acquire();
-    let mut decoder = reader().into_decoder().map_err(|_| ERR_UNDECODABLE.to_string())?;
+    // JPEG retains a copy of the input. A GIF frame that doesn't span the
+    // canvas width is decoded into a separate RGBA buffer, then composited:
+    // its descriptor may claim more than the canvas. WebP keeps intermediates.
+    let canvas = width as usize * height as usize * 4;
+    let scratch = match format {
+        ImageFormat::Gif => canvas.max(gif_frame.map_or(0, |(frame_w, frame_h)| frame_w as usize * frame_h as usize * 4)),
+        ImageFormat::WebP => webp_scratch(bytes, width, height),
+        _ => 0,
+    };
+    let decoder_bytes = bytes.len().saturating_add(scratch);
+    let mut lease = reserve_thumbnail(governor, width, height, edge, decoder_bytes)?;
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().map_err(|_| ERR_UNDECODABLE.to_string())?;
     // A camera JPEG stores its pixels sideways plus an EXIF orientation; the
     // re-encoded thumbnail carries no EXIF, so the rotation is applied here.
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| ERR_UNDECODABLE.to_string())?;
-    image.apply_orientation(orientation);
-    let (small, quality) = if fits { (image, REENCODE_JPEG_QUALITY) } else { (image.resize(edge, edge, FilterType::Triangle), THUMB_JPEG_QUALITY) };
+    // Higher bit depths (e.g. RGBA16 PNG) need more than four bytes per pixel.
+    let pixel_bytes = usize::from(decoder.color_type().bytes_per_pixel());
+    if pixel_bytes > 4 && !lease.resize(decoder_bytes.saturating_add(thumbnail_bytes(width, height, edge, pixel_bytes))) {
+        return Err(ERR_IMAGE_BUDGET.into());
+    }
+    let image = DynamicImage::from_decoder(decoder).map_err(|_| ERR_UNDECODABLE.to_string())?;
+    let (mut small, quality) = if fits {
+        (image, REENCODE_JPEG_QUALITY)
+    } else {
+        let small = image.resize(edge, edge, FilterType::Triangle);
+        drop(image);
+        (small, THUMB_JPEG_QUALITY)
+    };
+    // The square bounding box is rotation invariant. Rotate only the thumbnail
+    // so a sideways photo never needs a second full-resolution raster.
+    small.apply_orientation(orientation);
     let mut out = Vec::new();
     let mime_out = if small.color().has_alpha() {
         small.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png).map_err(|_| ERR_UNDECODABLE.to_string())?;
@@ -952,11 +1148,237 @@ pub fn downscaled(bytes: &[u8], mime: &str, edge: u32) -> Result<String, String>
         JpegEncoder::new_with_quality(&mut out, quality).encode_image(&small.to_rgb8()).map_err(|_| ERR_UNDECODABLE.to_string())?;
         "image/jpeg"
     };
+    drop(small);
     // A re-encode that saved nothing (an already tight PNG) keeps the original.
     if fits && whole_ok && out.len() >= bytes.len() {
-        return Ok(data_url(mime, bytes));
+        drop(out);
+        drop(lease);
+        return admitted_data_url(governor, mime, bytes);
     }
-    Ok(data_url(mime_out, &out))
+    if !lease.resize(out.capacity()) {
+        return Err(ERR_IMAGE_BUDGET.into());
+    }
+    admitted_data_url(governor, mime_out, &out)
+}
+
+#[cfg(test)]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn large_thumbnails_charge_source_and_target_and_refund_under_pressure() {
+        let g = MemoryGovernor::standard();
+        assert_eq!(g.snapshot().cap, 384 * 1024 * 1024);
+        assert_eq!(MAX_DECODE_ALLOC, 256 * 1024 * 1024);
+        for (width, height, target_height) in [(4096, 4096, 160), (6000, 4000, 107)] {
+            let expected = (width * height + 160 * target_height) as usize * 4
+                + (width * target_height).max(160 * height) as usize * 16;
+            let reserve = || reserve_thumbnail(&g, width, height, 160, 0);
+            let lease = reserve().unwrap();
+            assert_eq!(g.snapshot().used, expected);
+            drop(lease);
+            assert_eq!(g.snapshot().used, 0);
+            let held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - expected + 1).unwrap();
+            assert_eq!(reserve().err().as_deref(), Some(ERR_IMAGE_BUDGET));
+            drop(held);
+            assert_eq!(g.snapshot().used, 0);
+        }
+        assert!(reserve_thumbnail(&g, 8192, 8192, 160, 0).is_err());
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn thumbnail_float_scratch_is_admitted_before_pixel_decode() {
+        let g = MemoryGovernor::standard();
+        // Valid dimensions but only one pixel of data. Decoding first would
+        // give ERR_UNDECODABLE instead of the budget error.
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut png = png.into_inner();
+        for (side, edge) in [(6000u32, 2048), (7680, 640)] {
+            png[16..20].copy_from_slice(&side.to_be_bytes());
+            png[20..24].copy_from_slice(&side.to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+            assert!(thumbnail_bytes(side, side, edge, 4) > TOOL_IMAGES_LIMIT);
+            assert_eq!(downscaled_with_budget(&png, "image/png", edge, &g).unwrap_err(), ERR_IMAGE_BUDGET);
+            assert_eq!(g.snapshot().used, 0);
+        }
+        let lease = reserve_thumbnail(&g, 4096, 4096, 640, 0).unwrap();
+        assert_eq!(g.snapshot().used, (4096 * 4096 + 640 * 640) * 4 + 4096 * 640 * 16);
+        drop(lease);
+        assert_eq!(thumbnail_bytes(480, 320, 640, 8), 2 * 480 * 320 * 8);
+        assert_eq!(thumbnail_bytes(320, 480, 160, 8), (320 * 480 + 107 * 160) * 8 + 107 * 480 * 16);
+    }
+
+    #[test]
+    fn gif_partial_frame_requires_an_extra_canvas_before_pixel_decode() {
+        let g = MemoryGovernor::standard();
+        // 3072² canvas, 3071 × 3072 first frame, deliberately no pixel data.
+        let gif = b"GIF89a\x00\x0c\x00\x0c\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\xff\x0b\x00\x0c\0";
+        let decode = || downscaled_with_budget(gif, "image/gif", 160, &g);
+        let required = thumbnail_bytes(3072, 3072, 160, 4) + 3072 * 3072 * 4 + gif.len();
+        assert!(required > 72 * 1024 * 1024);
+        let mut held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - 50 * 1024 * 1024).unwrap();
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        held.shrink(TOOL_IMAGES_LIMIT - required + 1);
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn opaque_lossless_webp_rgba_intermediate_is_admitted_before_pixel_decode() {
+        const MIB: usize = 1024 * 1024;
+        let g = MemoryGovernor::standard();
+        // 1,024² VP8L with `alpha_is_used` clear and the pixel data cut off.
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8L".to_vec();
+        webp.extend_from_slice(&64u32.to_le_bytes());
+        webp.push(0x2f);
+        webp.extend_from_slice(&(1023u32 | (1023 << 14)).to_le_bytes());
+        webp.extend_from_slice(&[0; 8]);
+        let riff = u32::try_from(webp.len() - 8).unwrap();
+        webp[4..8].copy_from_slice(&riff.to_le_bytes());
+        assert_eq!(webp_scratch(&webp, 1024, 1024), 1024 * 1024 * 4);
+        let without = thumbnail_bytes(1024, 1024, 16, 4) + webp.len();
+        assert!(without < 5 * MIB && without + 1024 * 1024 * 4 > 5 * MIB);
+        let held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - 5 * MIB).unwrap();
+        assert_eq!(downscaled_with_budget(&webp, "image/webp", 16, &g).unwrap_err(), ERR_IMAGE_BUDGET);
+        assert_eq!(g.snapshot().used, TOOL_IMAGES_LIMIT - 5 * MIB);
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+        // With room the same bytes reach the decoder, which finds no pixels.
+        assert_eq!(downscaled_with_budget(&webp, "image/webp", 16, &g).unwrap_err(), ERR_UNDECODABLE);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn webp_scratch_covers_each_pinned_decoder_path() {
+        let (w, h, canvas) = (100u32, 30u32, 100 * 30 * 4);
+        let riff = |chunk: &[u8; 4], data: &[u8]| {
+            let mut bytes = b"RIFF\0\0\0\0WEBP".to_vec();
+            bytes.extend_from_slice(chunk);
+            bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(data);
+            bytes
+        };
+        let lossy = 112 * 32 * 3 / 2;
+        assert_eq!(webp_scratch(&riff(b"VP8L", &[0x2f, 0, 0, 0, 0x10]), w, h), 0);
+        assert_eq!(webp_scratch(&riff(b"VP8L", &[0x2f, 0, 0, 0, 0]), w, h), canvas);
+        assert_eq!(webp_scratch(&riff(b"VP8 ", &[0; 10]), w, h), lossy);
+        let extended = |flags: u8, image: &[u8; 4]| {
+            let mut bytes = riff(b"VP8X", &[flags, 0, 0, 0, 99, 0, 0, 29, 0, 0]);
+            bytes.extend_from_slice(image);
+            bytes.extend_from_slice(&[0; 4]);
+            bytes
+        };
+        assert_eq!(webp_scratch(&extended(0x02, b"ANIM"), w, h), 2 * canvas);
+        assert_eq!(webp_scratch(&extended(0x12, b"ANIM"), w, h), 2 * canvas);
+        assert_eq!(webp_scratch(&extended(0x10, b"VP8L"), w, h), 0);
+        assert_eq!(webp_scratch(&extended(0x00, b"VP8L"), w, h), canvas);
+        assert_eq!(webp_scratch(&extended(0x10, b"VP8 "), w, h), lossy + 100 * 30);
+        assert_eq!(webp_scratch(&extended(0x00, b"VP8 "), w, h), lossy);
+        // A header cut short counts as the worst case.
+        assert_eq!(webp_scratch(&riff(b"VP8X", &[]), w, h), 2 * canvas);
+        assert_eq!(webp_scratch(&extended(0x00, b"ALPH")[..30], w, h), canvas.max(lossy + 100 * 30));
+    }
+
+    #[test]
+    fn gif_first_frame_larger_than_its_canvas_is_limited_and_admitted() {
+        let g = MemoryGovernor::standard();
+        // 16² logical screen, 4096² first frame descriptor, deliberately no pixel data.
+        let gif = b"GIF89a\x10\x00\x10\x00\x00\x00\x00\x2c\0\0\0\0\x00\x10\x00\x10\x00\x02\0";
+        assert_eq!(gif_first_frame(gif), Some((4096, 4096)));
+        let decode = || downscaled_with_budget(gif, "image/gif", 160, &g);
+        // Not handed back whole although the canvas fits: the frame is 64 MiB of RGBA.
+        let required = thumbnail_bytes(16, 16, 160, 4) + 4096 * 4096 * 4 + gif.len();
+        let mut held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - required + 1).unwrap();
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        assert_eq!(g.snapshot().used, TOOL_IMAGES_LIMIT - required + 1);
+        held.shrink(TOOL_IMAGES_LIMIT - required);
+        assert_eq!(decode().unwrap_err(), ERR_UNDECODABLE);
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+        // A frame over the side limit is refused outright, for thumbnails and the viewer.
+        let mut wide = gif.to_vec();
+        wide[18..20].copy_from_slice(&16_385u16.to_le_bytes());
+        wide[20..22].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(downscaled_with_budget(&wide, "image/gif", 160, &g).unwrap_err(), ERR_DIMENSIONS);
+        assert_eq!(validate_raster_bytes(&wide, None).unwrap_err(), ERR_DIMENSIONS);
+        // So is one over the pixel limit.
+        let mut tall = gif.to_vec();
+        tall[18..22].copy_from_slice(&[0x00, 0x40, 0x00, 0x40]);
+        assert_eq!(validate_raster_bytes(&tall, None).unwrap_err(), ERR_DIMENSIONS);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn hard_linked_images_are_refused_before_their_bytes_are_read() {
+        let base = std::env::temp_dir().join(format!("pandacode-image-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (shot, alias) = (base.join("shot.png"), base.join("alias.png"));
+        std::fs::write(&shot, png.get_ref()).unwrap();
+        assert_eq!(encode(&shot, TOOL_IMAGE_LIMIT).unwrap(), data_url("image/png", png.get_ref()));
+        std::fs::hard_link(&shot, &alias).unwrap();
+        for path in [&shot, &alias] {
+            assert_eq!(encode(path, TOOL_IMAGE_LIMIT).unwrap_err(), ERR_HARD_LINKED);
+            assert_eq!(open_checked(path, None, TOOL_IMAGE_LIMIT).unwrap_err(), ERR_HARD_LINKED);
+        }
+        std::fs::remove_file(&alias).unwrap();
+        assert!(encode(&shot, TOOL_IMAGE_LIMIT).is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn unchanged_image_requires_base64_space_after_header_probe() {
+        let g = MemoryGovernor::standard();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        let required = bytes.len().div_ceil(3) * 4 + 32;
+        let decode = || downscaled_with_budget(&bytes, "image/png", 160, &g);
+        let mut held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - required + 1).unwrap();
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        held.shrink(TOOL_IMAGES_LIMIT - required);
+        assert_eq!(decode().unwrap(), data_url("image/png", &bytes));
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn jpeg_input_copy_is_admitted_for_header_and_pixel_decode() {
+        let g = MemoryGovernor::standard();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::DynamicImage::new_rgb8(64, 64)).unwrap();
+        let mut held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - jpeg.len() + 1).unwrap();
+        // The invalid header would fail differently if the probe ran first.
+        assert_eq!(downscaled_with_budget(&vec![0; jpeg.len()], "image/jpeg", 16, &g).unwrap_err(), ERR_IMAGE_BUDGET);
+        let required = thumbnail_bytes(64, 64, 16, 4) + jpeg.len();
+        let decode = || downscaled_with_budget(&jpeg, "image/jpeg", 16, &g);
+        held.shrink(TOOL_IMAGES_LIMIT - required + 1);
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        held.shrink(TOOL_IMAGES_LIMIT - required);
+        assert!(decode().is_ok());
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+    }
+
+    #[test]
+    fn image_decode_refuses_pressure_and_refunds_the_reservation() {
+        let g = MemoryGovernor::standard();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(64, 64).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let held = g.try_acquire(MemoryClass::ToolImages, TOOL_IMAGES_LIMIT - 64 * 64 * 4).unwrap();
+        let decode = || downscaled_with_budget(bytes.get_ref(), "image/png", 16, &g);
+        assert_eq!(decode().unwrap_err(), ERR_IMAGE_BUDGET);
+        drop(held);
+        assert_eq!(g.snapshot().used, 0);
+        assert!(decode().is_ok());
+        assert_eq!(g.snapshot().used, 0);
+    }
 }
 
 /// Validates the request, asks `viewed` whether the session's tool records name

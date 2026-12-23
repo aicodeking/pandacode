@@ -27,7 +27,11 @@ pub(crate) mod commands;
 mod exit_watch;
 mod files;
 mod guard;
+// The core-daemon boundary is independent of the crash guard pipe. No
+// production daemon endpoint is opened by the desktop crash supervisor.
+pub(crate) mod journal;
 mod link;
+pub(crate) mod os_exec;
 mod panic_hook;
 mod policy;
 mod process;
@@ -39,7 +43,7 @@ mod spawn;
 mod startup;
 mod state;
 mod systemd;
-mod webview;
+pub(crate) mod webview;
 mod wrapper;
 mod writer;
 #[cfg(all(test, unix))]
@@ -114,7 +118,10 @@ pub fn start(mode: Mode) {
     let dir = app_data_dir();
     // Whether or not a guard runs: old reports and logs must not outlive their age limit.
     if let Some(dir) = &dir {
-        prune_if_due(dir);
+        // Initial pruning runs on the setup thread. Never change its QoS.
+        if prune_due(&LAST_PRUNE, guard::now_ms()) {
+            prune_old_files(dir);
+        }
         #[cfg(unix)]
         if mode == Mode::Serve {
             relaunch::keep_serve_log_capped(dir);
@@ -208,10 +215,11 @@ fn prune_due(last: &AtomicU64, now: u64) -> bool {
     due && last.compare_exchange(before, now, Ordering::SeqCst, Ordering::SeqCst).is_ok()
 }
 
-/// Prunes at startup (the first call) and then about once a day. Cheap when nothing is due
+/// Prunes on background threads about once a day after startup. Cheap when nothing is due
 /// (one atomic load), so the guard's 15 s check calls it every time.
 fn prune_if_due(dir: &std::path::Path) {
     if prune_due(&LAST_PRUNE, guard::now_ms()) {
+        let _scope = os_exec::ScopedBackgroundQoS::enter().ok();
         prune_old_files(dir);
     }
 }
@@ -219,9 +227,12 @@ fn prune_if_due(dir: &std::path::Path) {
 /// The daily prune for a run without the guard's periodic check (the guard is off, or did
 /// not start): a `serve` host under systemd stays up for months.
 fn keep_pruning(dir: PathBuf) {
-    let pruner = std::thread::Builder::new().name("crash-files-prune".into()).spawn(move || loop {
-        std::thread::sleep(PRUNE_CHECK);
-        prune_if_due(&dir);
+    let pruner = std::thread::Builder::new().name("crash-files-prune".into()).spawn(move || {
+        let _ = os_exec::set_background_qos();
+        loop {
+            std::thread::sleep(PRUNE_CHECK);
+            prune_if_due(&dir);
+        }
     });
     if let Err(error) = pruner {
         eprintln!("Old crash reports are only removed at startup: {error}");

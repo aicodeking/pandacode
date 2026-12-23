@@ -1,5 +1,6 @@
 use serde::Serialize;
 mod file_search;
+mod repo_engine;
 mod text_search;
 mod explorer;
 pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
@@ -16,7 +17,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -36,7 +37,7 @@ const ALL_FILE_COUNT_LIMIT: usize = 50_000;
 const ALL_STATUS_LIMIT: usize = 16 * 1024 * 1024;
 const TRUNCATED: &str = "\n\n[Preview truncated at 256 KiB]\n";
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitFile {
     pub path: String,
@@ -46,7 +47,7 @@ pub struct GitFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStatus {
     pub branch: String,
@@ -1050,6 +1051,13 @@ fn run_git_with(
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C");
     let result = run_process(command, "Git", limit, timeout);
+    // A failed mutation can still have changed files or the index.
+    if commit || args.iter().take_while(|arg| **arg != "--").any(|arg| matches!(*arg,
+        "add" | "rm" | "restore" | "reset" | "switch" | "checkout" | "commit" | "merge" |
+        "worktree" | "fetch" | "pull" | "push" | "branch" | "update-ref"
+    )) {
+        repo_engine::invalidate();
+    }
     WORKTREE_DESTINATIONS.with_borrow(|stack| {
         if let Some((parent, child)) = stack.last() {
             parent.verify_child(child)?;
@@ -1245,7 +1253,7 @@ fn run_bounded_keeping(
     let mut next_poll = Instant::now() + STOP_POLL;
     let status = loop {
         let canceled = running.and_then(|running| running().err());
-        match child.try_wait() {
+        match crate::crash_guard::os_exec::try_child_exit(&mut child) {
             Ok(Some(status)) => break status,
             Ok(None) if canceled.is_none() && Instant::now() < deadline && !asked_to_stop(graceful.as_ref(), &mut next_poll) => {
                 thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
@@ -1572,11 +1580,47 @@ fn repository_root(root: &Path) -> Result<bool, String> {
 }
 
 const REPOSITORY_TTL: Duration = Duration::from_secs(30);
+const MAX_VERIFIED_ROOTS: usize = 128;
 
-/// Roots that `rev-parse` recently confirmed, so repeated diffs skip a process.
-fn verified_repositories() -> &'static Mutex<HashMap<PathBuf, Instant>> {
-    static VERIFIED: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+/// The desktop inspector can reuse the same snapshot for both kinds of
+/// read. Only a real rev-parse seeds the TTL used by phones and mutations.
+struct RootVerification {
+    updated_at: Instant,
+    git: Option<Instant>,
+    snapshot: Option<Arc<repo_engine::Repository>>,
+}
+
+fn verified_repositories() -> &'static Mutex<HashMap<PathBuf, RootVerification>> {
+    static VERIFIED: OnceLock<Mutex<HashMap<PathBuf, RootVerification>>> = OnceLock::new();
     VERIFIED.get_or_init(Default::default)
+}
+
+// Both real Git proofs and inspector snapshots share the hard bound. Refreshing
+// a snapshot affects eviction order only, never the lifetime of a Git proof.
+fn verification_entry<'a>(
+    verified: &'a mut HashMap<PathBuf, RootVerification>,
+    root: &Path,
+    now: Instant,
+) -> &'a mut RootVerification {
+    if verified.len() >= MAX_VERIFIED_ROOTS && !verified.contains_key(root) {
+        if let Some((oldest, _)) = verified.iter().min_by_key(|(_, entry)| entry.updated_at) {
+            verified.remove(&oldest.clone());
+        }
+    }
+    let entry = verified.entry(root.to_owned()).or_insert(RootVerification {
+        updated_at: now,
+        git: None,
+        snapshot: None,
+    });
+    entry.updated_at = now;
+    entry
+}
+
+fn remember_git_root(root: &Path) {
+    if let Ok(mut verified) = verified_repositories().lock() {
+        let now = Instant::now();
+        verification_entry(&mut verified, root, now).git = Some(now);
+    }
 }
 
 fn forget_repository(root: &Path) {
@@ -1591,6 +1635,21 @@ fn forget_repository(root: &Path) {
 fn refused_repositories() -> &'static Mutex<HashMap<PathBuf, (Instant, String)>> {
     static REFUSED: OnceLock<Mutex<HashMap<PathBuf, (Instant, String)>>> = OnceLock::new();
     REFUSED.get_or_init(Default::default)
+}
+
+fn remember_refusal(
+    refused: &mut HashMap<PathBuf, (Instant, String)>,
+    root: &Path,
+    error: &str,
+    now: Instant,
+) {
+    refused.retain(|_, (at, _)| now.duration_since(*at) < REPOSITORY_TTL);
+    if refused.len() >= MAX_VERIFIED_ROOTS && !refused.contains_key(root) {
+        if let Some((oldest, _)) = refused.iter().min_by_key(|(_, (at, _))| *at) {
+            refused.remove(&oldest.clone());
+        }
+    }
+    refused.insert(root.to_owned(), (now, error.to_owned()));
 }
 
 /// A refusal of `root`'s isolated Git from the last `REPOSITORY_TTL`, while Git still runs
@@ -1628,7 +1687,7 @@ fn settle_read<T>(root: &Path, result: &Result<T, String>) {
         }
         Err(error) if isolation_refusal(root, error) => {
             if let Ok(mut refused) = refused_repositories().lock() {
-                refused.insert(root.to_path_buf(), (Instant::now(), error.clone()));
+                remember_refusal(&mut refused, root, error, Instant::now());
             }
         }
         Err(_) => forget_repository(root),
@@ -1649,7 +1708,7 @@ fn require_repository(root: &Path) -> Result<(), String> {
 fn is_repository(root: &Path) -> Result<bool, String> {
     let fresh = verified_repositories()
         .lock()
-        .is_ok_and(|verified| verified.get(root).is_some_and(|at| at.elapsed() < REPOSITORY_TTL));
+        .is_ok_and(|verified| verified.get(root).and_then(|entry| entry.git).is_some_and(|at| at.elapsed() < REPOSITORY_TTL));
     // The `.git` check catches a repository removed or moved since it was verified, which
     // would otherwise let Git fall back to an enclosing repository.
     let git = root.join(".git");
@@ -1659,11 +1718,24 @@ fn is_repository(root: &Path) -> Result<bool, String> {
     forget_repository(root);
     let repository = repository_root(root)?;
     if repository {
-        if let Ok(mut verified) = verified_repositories().lock() {
-            verified.insert(root.to_path_buf(), Instant::now());
-        }
+        remember_git_root(root);
     }
     Ok(repository)
+}
+
+// Revalidate metadata outside the lock on every read before sharing a snapshot.
+fn inspection_root(root: &Path, trust: Trust) -> Result<(bool, Option<Arc<repo_engine::Repository>>), String> {
+    if repo_engine::eligible(trust) {
+        if let Some(repo) = repo_engine::resolve(root) {
+            let mut verified = verified_repositories().lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = &mut verification_entry(&mut verified, root, Instant::now()).snapshot;
+            if snapshot.as_deref() != Some(&repo) {
+                *snapshot = Some(Arc::new(repo));
+            }
+            return Ok((true, snapshot.clone()));
+        }
+    }
+    is_repository(root).map(|found| (found, None))
 }
 
 /// `git status`; an untrusted phone's through [`Gate::read`] with `--ignore-submodules=all`
@@ -1673,11 +1745,11 @@ pub fn git_status(root: &Path, trust: Trust) -> Result<GitStatus, String> {
     if let Some(refusal) = refused_lately(root) {
         return Err(refusal);
     }
-    let status = is_repository(root).and_then(|repository| {
+    let status = inspection_root(root, trust).and_then(|(repository, snapshot)| {
         if !repository {
             return Ok(GitStatus { branch: String::new(), files: vec![], is_repo: false });
         }
-        Gate::read(root, trust).and_then(|gate| status_with(root, gate.prefix()))
+        Gate::read(root, trust).and_then(|gate| repo_engine::status(snapshot, || status_with(root, gate.prefix())))
     });
     // As in `git_diff`: a failure may mean the repository is gone, unless isolation refused it.
     settle_read(root, &status);
@@ -1905,9 +1977,14 @@ pub fn git_compare_diff(root: &Path, base: &str, commit: Option<&str>, path: &st
 }
 
 fn diff_repository(root: &Path, path: Option<String>, staged: bool, trust: Trust) -> Result<(String, usize), String> {
-    require_repository(root)?;
+    let (repository, snapshot) = inspection_root(root, trust)?;
+    if !repository {
+        return Err(NOT_REPOSITORY_ROOT.into());
+    }
     let gate = Gate::read(root, trust)?;
-    diff_with(root, path, staged, gate.prefix(), matches!(trust, Trust::Phone { .. }))
+    repo_engine::diff(snapshot, path.clone(), staged, || {
+        diff_with(root, path, staged, gate.prefix(), matches!(trust, Trust::Phone { .. }))
+    })
 }
 
 /// The refusal of a hard-linked file to a phone (`files.read`, `git.stage`…).
@@ -2680,7 +2757,17 @@ pub fn git_switch(root: &Path, branch: &str, trust: Trust) -> Result<BranchList,
 
 /// The checked-out branch, empty when HEAD is detached; an untrusted phone's through [`Gate::read`].
 pub(crate) fn current_branch(root: &Path, trust: Trust) -> Result<String, String> {
-    current_branch_in(&Gate::read(root, trust)?, root)
+    let gate = Gate::read(root, trust)?;
+    inspection_branch(&gate, root, trust)
+}
+
+fn inspection_branch(gate: &Gate, root: &Path, trust: Trust) -> Result<String, String> {
+    if repo_engine::eligible(trust) {
+        if let Some(repo) = repo_engine::resolve(root) {
+            return Ok(repo.branch_name);
+        }
+    }
+    current_branch_in(gate, root)
 }
 
 fn current_branch_in(gate: &Gate, root: &Path) -> Result<String, String> {
@@ -2711,7 +2798,7 @@ pub fn git_branches(root: &Path, trust: Trust) -> Result<BranchList, String> {
         .map(str::to_string)
         .collect();
     Ok(BranchList {
-        current: current_branch_in(&gate, root)?,
+        current: inspection_branch(&gate, root, trust)?,
         default_branch: default_branch(&gate, root, &branches),
         branches,
     })
@@ -3700,13 +3787,61 @@ pub fn read_document_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn verification_cache_evicts_oldest_even_when_all_200_roots_are_fresh() {
+        let mut verified = HashMap::new();
+        let start = Instant::now();
+        for i in 0..200 {
+            let now = start + Duration::from_millis(i);
+            let root = PathBuf::from(format!("root-{i}"));
+            verification_entry(&mut verified, &root, now).git = Some(now);
+            assert!(verified.len() <= 128);
+        }
+        assert_eq!(verified.len(), 128);
+        for i in 72..200 {
+            assert!(verified.contains_key(Path::new(&format!("root-{i}"))));
+        }
+        // Inspector reuse at capacity preserves the original proof timestamp.
+        let now = start + Duration::from_millis(200);
+        let entry = verification_entry(&mut verified, Path::new("root-72"), now);
+        assert_eq!(entry.git, Some(start + Duration::from_millis(72)));
+        assert_eq!(verified.len(), 128);
+        verification_entry(&mut verified, Path::new("snapshot"), now);
+        assert!(!verified.contains_key(Path::new("root-73")));
+        assert_eq!(verified.len(), 128);
+    }
+
+    #[test]
+    fn refusal_cache_prunes_expired_roots_and_evicts_oldest_at_capacity() {
+        let mut refused = HashMap::new();
+        let start = Instant::now();
+        for i in 0..200 {
+            let root = PathBuf::from(format!("root-{i}"));
+            remember_refusal(&mut refused, &root, "denied", start + Duration::from_millis(i));
+            assert!(refused.len() <= 128);
+        }
+        assert_eq!(refused.len(), 128);
+        for i in 72..200 {
+            assert!(refused.contains_key(Path::new(&format!("root-{i}"))));
+        }
+        let refresh = start + Duration::from_millis(200);
+        remember_refusal(&mut refused, Path::new("root-72"), "again", refresh);
+        assert_eq!(refused.len(), 128);
+        remember_refusal(&mut refused, Path::new("extra"), "denied", refresh);
+        assert!(!refused.contains_key(Path::new("root-73")));
+        assert_eq!(refused[Path::new("root-72")].1, "again");
+        remember_refusal(&mut refused, Path::new("fresh"), "denied", refresh + REPOSITORY_TTL);
+        assert_eq!(refused.len(), 1);
+        assert!(refused.contains_key(Path::new("fresh")));
+    }
+
     /// A refused isolated read is answered from memory while Git still runs isolated, without
     /// forgetting the repository; an attended call or any other failure asks Git again.
     #[test]
     fn a_refused_isolated_read_is_remembered_not_forgotten() {
         let root = std::env::temp_dir().join(format!("refused-{}", uuid::Uuid::new_v4()));
         let refusal = "pandacode: refused to start git isolated: denied".to_owned();
-        verified_repositories().lock().unwrap().insert(root.clone(), Instant::now());
+        remember_git_root(&root);
         crate::disclaim::set_computer_use(Some(true));
         let isolated = crate::disclaim::launching_as(true, || {
             settle_read::<()>(&root, &Err(refusal.clone()));
@@ -3918,6 +4053,10 @@ mod tests {
         assert!(err.contains("timed out"));
     }
 
+    const FIXTURE_GIT_CONFIG: [&str; 6] = [
+        "-c", "core.hooksPath=/dev/null", "-c", "tag.gpgSign=false", "-c", "commit.gpgSign=false",
+    ];
+
     struct Fixture {
         base: PathBuf,
         root: PathBuf,
@@ -3933,25 +4072,28 @@ mod tests {
                 root: fs::canonicalize(root).unwrap(),
             };
             if repo {
-                this.git(&["init", "-b", "main"]);
+                this.git(&["-c", "init.defaultObjectFormat=sha1", "init", "-b", "main"]);
                 this.git(&["config", "user.name", "Workspace Tests"]);
                 this.git(&["config", "user.email", "workspace@example.invalid"]);
                 this.git(&["config", "commit.gpgSign", "false"]);
-                this.git(&[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "commit",
-                    "--allow-empty",
-                    "-m",
-                    "Initial",
-                ]);
+                this.git(&["commit", "--allow-empty", "-m", "Initial"]);
             }
             this
         }
+        fn git_command(&self, mut command: Command) -> Command {
+            // Git's environment can redirect writes even with an explicit -C.
+            command.env_clear()
+                .envs(std::env::vars_os().filter(|(key, _)| {
+                    !key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")
+                }))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+                .args(FIXTURE_GIT_CONFIG)
+                .arg("-C").arg(git_path(&self.root));
+            command
+        }
         fn git(&self, args: &[&str]) {
-            let result = Command::new("git")
-                .arg("-C")
-                .arg(git_path(&self.root))
+            let result = self.git_command(Command::new("git"))
                 .args(args.iter().map(|arg| git_path(Path::new(arg))))
                 .output()
                 .unwrap();
@@ -3962,7 +4104,7 @@ mod tests {
             );
         }
         fn git_output(&self, args: &[&str]) -> String {
-            let result = Command::new("git").arg("-C").arg(git_path(&self.root)).args(args).output().unwrap();
+            let result = self.git_command(Command::new("git")).args(args).output().unwrap();
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
             String::from_utf8_lossy(&result.stdout).into_owned()
         }
@@ -3971,6 +4113,91 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[test]
+    fn fixture_git_ignores_redirected_git_dir() {
+        let f = Fixture::new(true);
+        let mut command = Command::new("git");
+        command.env("GIT_DIR", f.base.join("wrong.git"));
+        let output = f.git_command(command).args(["rev-parse", "--absolute-git-dir"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let dir = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(fs::canonicalize(dir.trim()).unwrap(), f.root.join(".git"));
+        assert_eq!(f.git_output(&["rev-parse", "HEAD"]).trim().len(), 40);
+    }
+
+    #[test]
+    fn repo_engine_matches_git_on_loose_packed_detached_and_linked_heads() {
+        let f = Fixture::new(true);
+        let compare = |root: &Path| {
+            let repo = repo_engine::resolve(root).unwrap();
+            let git = |args: &[&str]| {
+                let args = [FIXTURE_GIT_CONFIG.as_slice(), args].concat();
+                let out = run_git(root, &args, 8192, false).unwrap();
+                out.status.success().then(|| String::from_utf8(out.stdout.bytes).unwrap().trim().to_owned())
+            };
+            assert_eq!(repo.repo_root, fs::canonicalize(git(&["rev-parse", "--show-toplevel"]).unwrap()).unwrap());
+            assert_eq!(repo.common_dir_id, fs::canonicalize(git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap()).unwrap());
+            assert_eq!(repo.head_oid, git(&["rev-parse", "HEAD"]).unwrap());
+            assert_eq!(repo.head_ref, git(&["symbolic-ref", "--quiet", "HEAD"]));
+            assert_eq!(repo.branch_name, git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default());
+        };
+        compare(&f.root);
+        let start = Instant::now();
+        for _ in 0..100 { std::hint::black_box(repo_engine::resolve(&f.root).unwrap()); }
+        eprintln!("repo_engine mean lookup {:?}", start.elapsed() / 100);
+        f.git(&["commit", "--allow-empty", "-m", "Advance HEAD"]);
+        compare(&f.root);
+        let linked = f.base.join("linked");
+        f.git(&["worktree", "add", "-b", "topic/deep", linked.to_str().unwrap()]);
+        compare(&linked);
+        f.git(&["pack-refs", "--all", "--prune"]);
+        compare(&f.root);
+        compare(&linked);
+        f.git(&["checkout", "--detach"]);
+        compare(&f.root);
+    }
+
+    #[test]
+    fn repo_engine_read_snapshot_never_authorizes_a_mutation() {
+        let f = Fixture::new(true);
+        git_status(&f.root, Trust::Desktop).unwrap();
+        let proof = || verified_repositories().lock().unwrap().get(&f.root).unwrap().git;
+        assert!(proof().is_none());
+        require_repository(&f.root).unwrap();
+        assert!(proof().is_some());
+    }
+
+    #[test]
+    fn repo_engine_defers_to_git_for_ambiguous_or_exotic_metadata() {
+        let f = Fixture::new(true);
+        assert!(repo_engine::resolve(&f.root).is_some());
+        f.git(&["tag", "main"]);
+        assert!(repo_engine::resolve(&f.root).is_none());
+        assert_eq!(current_branch(&f.root, Trust::Desktop).unwrap(), "heads/main");
+        f.git(&["tag", "-d", "main"]);
+        f.git(&["config", "extensions.refStorage", "reftable"]);
+        assert!(repo_engine::resolve(&f.root).is_none());
+        assert!(!repo_engine::eligible(Trust::phone(false)));
+        with_verified_git(&f.root, || {
+            assert!(!repo_engine::eligible(Trust::Desktop));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_engine_refuses_escaping_refs_and_symlinked_ancestors() {
+        let f = Fixture::new(true);
+        assert!(repo_engine::resolve(&f.root).is_some());
+        let heads = f.root.join(".git/refs/heads");
+        let moved = f.base.join("moved");
+        fs::rename(&heads, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &heads).unwrap();
+        assert!(repo_engine::resolve(&f.root).is_none());
+        fs::write(f.root.join(".git/HEAD"), "ref: refs/heads/../../../moved/main\n").unwrap();
+        assert!(repo_engine::resolve(&f.root).is_none());
     }
 
     fn tiny_png() -> Vec<u8> {

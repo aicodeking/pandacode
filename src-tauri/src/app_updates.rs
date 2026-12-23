@@ -11,8 +11,9 @@
 //! check keeps working unchanged. Whichever side checked last wins; that is deliberate.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use tauri::Manager;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
 const MAX_VERSION: usize = 64;
@@ -36,6 +37,46 @@ pub(crate) struct HostUpdateState {
     /// Whether the webview (or a remote check) has published anything yet. Until it has, the status
     /// answers the running version and how this copy was installed instead of blank values.
     pub(crate) published: bool,
+}
+
+/// Set while an update replaces the app's files: no speech or profiler helper may start.
+/// Windows cannot overwrite a running executable.
+static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
+/// Set from quitting on and never cleared: a late update status or failed install, which lift
+/// `ENGINES_HELD`, must not let a helper start that would outlive the app.
+static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn engines_held() -> bool {
+    let held = ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) || ENGINES_HELD.load(Ordering::SeqCst);
+    // Tests share this process: a test's hold must not refuse the helpers of tests beside it.
+    #[cfg(test)]
+    let held = held && tests::HOLDS_ENGINES.get();
+    held
+}
+
+/// Before an install: stops the helpers and keeps them stopped until the install fails
+/// (`release_engines`) or the app restarts. Blocks until they are gone.
+pub(crate) fn hold_engines(app: &tauri::AppHandle) {
+    ENGINES_HELD.store(true, Ordering::SeqCst);
+    stop_engines(app);
+}
+
+/// On exit: stops the helpers for good. Blocks until they are gone.
+pub(crate) fn hold_engines_for_shutdown(app: &tauri::AppHandle) {
+    ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    stop_engines(app);
+}
+
+fn stop_engines(app: &tauri::AppHandle) {
+    if let Some(voice) = app.try_state::<crate::voice::Voice>() {
+        voice.stop_engine();
+    }
+    crate::panda_router::stop_profilers();
+}
+
+/// Lifts an install's hold, never the one for shutdown.
+pub(crate) fn release_engines() {
+    ENGINES_HELD.store(false, Ordering::SeqCst);
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -167,6 +208,10 @@ fn install_supported(linux: bool, appimage: bool) -> bool {
 #[tauri::command]
 pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
+        // The page's install failed or never began. A phone's install owns the hold itself.
+        if phase.as_deref() != Some("installing") && !state.restarting {
+            release_engines();
+        }
         state.published = true;
         if !current.trim().is_empty() {
             state.current = bounded(current.trim(), MAX_VERSION);
@@ -224,6 +269,84 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};
+    use pandacode_engine_protocol::speech::Failure;
+
+    thread_local! {
+        /// Whether this thread's test owns the hold (see `engines_held`).
+        pub(super) static HOLDS_ENGINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Holds the engines for one test. `test_lock` keeps publishing tests, which release the
+    /// hold, out until it drops.
+    struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl EngineHold {
+        fn new(flag: &AtomicBool) -> Self {
+            let hold = Self(test_lock());
+            HOLDS_ENGINES.set(true);
+            flag.store(true, Ordering::SeqCst);
+            hold
+        }
+    }
+
+    impl Drop for EngineHold {
+        fn drop(&mut self) {
+            release_engines();
+            ENGINES_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            HOLDS_ENGINES.set(false);
+        }
+    }
+
+    #[test]
+    fn update_hold_blocks_helpers_until_install_fails() {
+        // Without model files a helper that starts answers with its own error.
+        let dir = std::env::temp_dir().join(format!("pandacode-engine-hold-{}", uuid::Uuid::new_v4()));
+        let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
+        let profiler = || Router::load(&dir).err().unwrap();
+        let _hold = EngineHold::new(&ENGINES_HELD);
+        let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
+
+        publish("installing");
+        assert!(engines_held());
+        assert_eq!(speech(), Failure::Died);
+        if ONNX_AVAILABLE {
+            let error = profiler();
+            assert_eq!(error.kind, ErrorKind::EngineFailure);
+            assert!(error.message.contains("installing an update"), "{error}");
+        }
+
+        publish("error");
+        assert!(!engines_held());
+        assert!(matches!(speech(), Failure::Engine(_)), "the speech helper runs again");
+        if ONNX_AVAILABLE {
+            assert_eq!(profiler().kind, ErrorKind::CorruptAsset, "the profiler runs again and misses its files");
+        }
+    }
+
+    #[test]
+    fn late_update_publish_and_failed_install_cannot_release_shutdown_hold() {
+        let dir = std::env::temp_dir().join(format!("pandacode-shutdown-hold-{}", uuid::Uuid::new_v4()));
+        let refused = |after: &str| {
+            assert!(engines_held(), "{after}");
+            assert_eq!(crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err(), Failure::Died, "{after}");
+            if ONNX_AVAILABLE {
+                // A profiler that started would report its missing files as corrupt.
+                assert_eq!(Router::load(&dir).err().unwrap().kind, ErrorKind::EngineFailure, "{after}");
+            }
+        };
+        let _hold = EngineHold::new(&ENGINES_SHUTTING_DOWN);
+        for phase in ["downloading", "ready", "current", "error"] {
+            // Quitting during an install holds both; the publish lifts only the install's.
+            ENGINES_HELD.store(true, Ordering::SeqCst);
+            app_update_publish(String::new(), None, None, Some(phase.into()));
+            assert!(!ENGINES_HELD.load(Ordering::SeqCst), "{phase}");
+            refused(phase);
+        }
+        ENGINES_HELD.store(true, Ordering::SeqCst);
+        release_engines();
+        refused("failed install");
+    }
 
     #[test]
     fn linux_installs_only_over_an_appimage() {

@@ -1,6 +1,13 @@
+# The on-demand engines are separate executables shipped beside the app, so launching the app
+# never maps or initializes ggml, Metal or ONNX Runtime (src/lib.rs `engine_helper`).
+[workspace]
+members = [".", "engines/protocol", "engines/speech", "engines/profiler"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "pandacode"
-version = "0.3.197"
+version = "0.3.199"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
@@ -59,29 +66,14 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 tauri-plugin-updater = ">=2.14.1, <2.15"
 tauri-plugin-process = ">=2, <2.4"
 if-addrs = "=0.15.0"
-# Panda Router (src/panda_router): deterministic matcher; the ONNX profiler is target-gated below.
+# Framing and types shared with the pandacode-speech and pandacode-profiler helpers.
+pandacode-engine-protocol = { path = "engines/protocol" }
+# Panda Router (src/panda_router): deterministic matcher; its ONNX profiler is engines/profiler.
 libm = "0.2"
 cpal = "0.17"
 # On-device dictation (src/voice/local): 16 kHz resampling and the free-space check before downloads.
 rubato = "5"
 fs4 = "1.1"
-
-# Panda Router's ONNX profiler (static ONNX Runtime) only where a prebuilt runtime links and runs on
-# baseline hardware: none exists for Intel macOS, the x86_64 Linux one needs glibc 2.38 (releases build
-# on Ubuntu 22.04), and the x86_64 Windows one is built with /arch:AVX2 (its .CRT$XCU static initializers
-# execute BMI2 instructions before main(), crashing with 0xc000001d on pre-AVX2 CPUs). Keep this
-# predicate in step with `panda_onnx` in build.rs; other targets route with the keyword heuristic.
-[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "aarch64"), all(target_os = "windows", target_arch = "aarch64")))'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-
-# On-device speech engine, linked statically and run in the `__speech-worker` child process.
-# Metal on Apple silicon; everything else is CPU only. x86 builds stay at SSE4.2/AVX/F16C via
-# TRANSCRIBE_CMAKE_ARGS set per x86_64 row in .github/workflows/release.yml (no AVX2+, unlike the ort crash noted above).
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "=0.4.1", default-features = false, features = ["metal"] }
-[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-transcribe-cpp = { version = "=0.4.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

@@ -85,6 +85,7 @@ pub fn setup(app: &AppHandle) {
             .and_then(|store| crate::overlay::open_target(&store, &session_id, None, false).ok());
         match target {
             Some(target) => {
+                crate::tray::clear_pending_open();
                 let _ = handle.emit("overlay-open-task", target);
             }
             // The task is gone or unreadable: say so rather than leaving the click dead.

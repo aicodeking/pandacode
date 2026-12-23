@@ -1,6 +1,6 @@
 //! Returns memory the allocator holds after launch and agent work to the OS.
 
-use crate::{lock_agents, Agents, Store};
+use crate::{lock_agents, storage, Agents, Store};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -125,26 +125,41 @@ pub(crate) fn release_soon(agents: Agents, store: Arc<Mutex<Store>>) {
             tokio::time::sleep(delay).await;
         }
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            trim_if_idle(&agents, &SCHEDULE, || {
-                let log = log_enabled();
-                // Start and Stop also take the registry before the store.
-                if let Ok(store) = store.lock() {
-                    let before = log.then(|| store.memory_usage());
-                    let result = store.release_memory();
-                    if let Some((cache_before, statements_before)) = before {
-                        let (cache_after, statements_after) = store.memory_usage();
-                        eprintln!(
-                            "[memory-release] elapsed_ms={} native source=turn sqlite_pager_bytes={cache_before:?}->{cache_after:?} \
-                             sqlite_statement_bytes={statements_before:?}->{statements_after:?} result={result:?}",
-                            log_elapsed_ms()
-                        );
-                    }
-                }
-                release(log, "turn");
-            });
+            trim_idle_store(&agents, &store, &SCHEDULE, storage::scrub_strata_sidecar_at);
         })
         .await;
     }));
+}
+
+fn trim_idle_store(
+    agents: &Agents,
+    store: &Mutex<Store>,
+    schedule: &Mutex<TrimSchedule>,
+    scrub: impl FnOnce(&std::path::Path, &std::sync::atomic::AtomicUsize),
+) {
+    let mut strata_target = None;
+    trim_if_idle(agents, schedule, || {
+        let log = log_enabled();
+        // Start and Stop also take the registry before the store.
+        if let Ok(store) = store.lock() {
+            strata_target = store.strata_sidecar_target();
+            let before = log.then(|| store.memory_usage());
+            let result = store.release_memory();
+            if let Some((cache_before, statements_before)) = before {
+                let (cache_after, statements_after) = store.memory_usage();
+                eprintln!(
+                    "[memory-release] elapsed_ms={} native source=turn sqlite_pager_bytes={cache_before:?}->{cache_after:?} \
+                     sqlite_statement_bytes={statements_before:?}->{statements_after:?} result={result:?}",
+                    log_elapsed_ms()
+                );
+            }
+        }
+        release(log, "turn");
+    });
+    // The trim closure and the registry guard in trim_if_idle have both returned.
+    if let Some((dir, cursor)) = strata_target {
+        scrub(&dir, &cursor);
+    }
 }
 
 fn trim_if_idle(agents: &Agents, schedule: &Mutex<TrimSchedule>, trim: impl FnOnce()) {
@@ -298,6 +313,28 @@ mod tests {
             assert_eq!(state.request(started), None);
         });
         assert!(trimmed);
+    }
+
+    #[test]
+    fn idle_scrub_runs_outside_registry_and_store_locks() {
+        let agents = Agents::default();
+        let schedule = Mutex::new(TrimSchedule::default());
+        let root = std::env::temp_dir().join(format!("idle-strata-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("store.db");
+        let store = Mutex::new(Store::open(&path).unwrap());
+        let mut called = false;
+        trim_idle_store(&agents, &store, &schedule, |dir, cursor| {
+            assert!(agents.try_lock().is_ok());
+            assert!(store.try_lock().is_ok());
+            assert_eq!(dir, path.with_added_extension("strata"));
+            storage::scrub_strata_sidecar_at(dir, cursor);
+            assert!(!dir.exists());
+            called = true;
+        });
+        assert!(called);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

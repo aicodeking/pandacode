@@ -3,12 +3,18 @@
 pub mod cold_strata;
 pub mod interference;
 pub mod ir;
+pub mod native_render;
 pub mod observation;
+pub mod radix_scheduler;
 pub mod render_ir;
 #[cfg(test)]
 pub mod scheduler;
 #[cfg(test)]
+pub mod sim_runtime;
+#[cfg(test)]
 pub mod slots;
+pub mod state_machine;
+pub mod stream_pages;
 pub mod witness;
 
 // The speculative scheduler and execution slots are exercised together only
