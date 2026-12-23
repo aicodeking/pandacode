@@ -106,7 +106,7 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   const recovered = token?.startsWith('recovered:');
   // The previous page may have flushed its draft just before losing the receipt.
   const merge = (draft: string, typed: string): string =>
-    recovered && draft.includes(typed) ? draft : joined(draft, typed);
+    recovered && (draft === typed || draft.endsWith('\n' + typed)) ? draft : joined(draft, typed);
   /** Both the AppKit handoff and entry.ts can stage an Enter before the workspace owns the field. */
   let sendQueued = field?.hasAttribute(BOOT_SEND_QUEUED) ?? false;
   (window as BootEnterWindow).__bootEnter?.detach();

@@ -208,32 +208,40 @@ for (const mode of ['direct', 'dropped', 'cleared', 'write failed', 'silent migr
   });
 }
 
-test('recovered launch text stays unsent and appears once, including after a dropped field', async () => {
-  for (const dropped of [false, true]) for (const draft of ['typed', 'previous\ntyped', 'previous\ntyped plus edits', '']) {
-    const field = {
-      value: 'typed', setAttribute() {}, ownerDocument: new EventTarget(), isConnected: true, dataset: { sessionId: 'task' }, hasAttribute: () => true, getAttributeNames: () => [], removeAttribute() {},
-      addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
-    };
-    const document = { querySelector: () => field, getElementById: () => null };
-    const exports = {}, receipts = [], saved = [];
-    let sends = 0, adopted = false;
-    runInNewContext(code, {
-      exports, document, queueMicrotask, window: { __pandacodeBootToken: 'recovered:second' },
-      require: () => ({ ...restore, call: async (_, { token }) => receipts.push(token),
-        ensureBootQueuedStatus() {}, releaseLaunchComposition() {}, removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
-    });
-    const prompt = exports.createBootPrompt({
-      prompt: () => adopted ? field : { ...field }, fresh: () => true, booted: () => undefined, submit: () => sends++,
-      saveDraft(_, text) { saved.push(text); return { flush() {}, has: () => false }; },
-    });
-    if (dropped) prompt.drop();
-    const expected = draft || 'typed';
-    assert.equal(prompt.adopt(prompt.readCaret(), 'task', draft), expected);
-    adopted = true;
-    assert.equal(prompt.adopt(undefined, 'task', expected), undefined);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(sends, 0);
-    assert.deepEqual(saved, [expected]);
-    assert.deepEqual(receipts, ['recovered:second']);
-  }
-});
+for (const [draft, expected] of [
+  ['untyped variable', 'untyped variable\ntyped'],
+  ['untyped', 'untyped\ntyped'],
+  ['typed', 'typed'],
+  ['previous\ntyped', 'previous\ntyped'],
+  ['previous\ntyped plus edits', 'previous\ntyped plus edits\ntyped'],
+  ['', 'typed'],
+]) {
+  test(`recovered launch text stays unsent with saved draft ${JSON.stringify(draft)}`, async () => {
+    for (const dropped of [false, true]) {
+      const field = {
+        value: 'typed', setAttribute() {}, ownerDocument: new EventTarget(), isConnected: true, dataset: { sessionId: 'task' }, hasAttribute: () => true, getAttributeNames: () => [], removeAttribute() {},
+        addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
+      };
+      const document = { querySelector: () => field, getElementById: () => null };
+      const exports = {}, receipts = [], saved = [];
+      let sends = 0, adopted = false;
+      runInNewContext(code, {
+        exports, document, queueMicrotask, window: { __pandacodeBootToken: 'recovered:second' },
+        require: () => ({ ...restore, call: async (_, { token }) => receipts.push(token),
+          ensureBootQueuedStatus() {}, releaseLaunchComposition() {}, removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
+      });
+      const prompt = exports.createBootPrompt({
+        prompt: () => adopted ? field : { ...field }, fresh: () => true, booted: () => undefined, submit: () => sends++,
+        saveDraft(_, text) { saved.push(text); return { flush() {}, has: () => false }; },
+      });
+      if (dropped) prompt.drop();
+      assert.equal(prompt.adopt(prompt.readCaret(), 'task', draft), expected);
+      adopted = true;
+      assert.equal(prompt.adopt(undefined, 'task', expected), undefined);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(sends, 0);
+      assert.deepEqual(saved, [expected]);
+      assert.deepEqual(receipts, ['recovered:second']);
+    }
+  });
+}
