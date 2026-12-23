@@ -30,7 +30,7 @@ function fakeHost() {
 
 test('defaults notify about approvals and questions while unfocused, nothing else', () => {
   assert.deepEqual(DEFAULT_SETTINGS, {
-    enabled: true, approval: true, input: true, finished: false, failed: false,
+    enabled: true, onlyWhenUnfocused: true, approval: true, input: true, finished: false, failed: false,
     soundWhenFocused: false, sound: 'Glass', hideDetails: false,
   });
 });
@@ -52,6 +52,12 @@ test('the master switch off silences every banner, however the per-event switche
   assert.equal(gate('failed', off, false), null);
 });
 
+test('the master switch off silences focused chimes too, even when only-when-unfocused is off', () => {
+  const off = { ...DEFAULT_SETTINGS, enabled: false, onlyWhenUnfocused: false, soundWhenFocused: true };
+  assert.equal(gate('approval', off, true), null);
+  assert.equal(gate('approval', off, false), null);
+});
+
 test('a focused event never shows a banner; a chime needs the focused-sound switch and a sound', () => {
   assert.equal(gate('approval', DEFAULT_SETTINGS, true), null);
   assert.equal(gate('input', DEFAULT_SETTINGS, true), null);
@@ -64,6 +70,13 @@ test('a focused event never shows a banner; a chime needs the focused-sound swit
   assert.equal(soundOf(DEFAULT_SETTINGS), 'Glass');
 });
 
+test('only-when-unfocused off allows a focused banner and leaves its sound to the focused-sound switch', () => {
+  const anywhere = { ...DEFAULT_SETTINGS, onlyWhenUnfocused: false };
+  assert.equal(gate('approval', anywhere, true), 'banner');
+  assert.equal(gate('done', { ...anywhere, finished: true }, true), 'banner');
+  assert.equal(gate('approval', { ...anywhere, soundWhenFocused: true }, true), 'banner');
+});
+
 test('per-event switches can be turned off on their own', () => {
   assert.equal(gate('approval', { ...DEFAULT_SETTINGS, approval: false }, false), null);
   assert.equal(gate('input', { ...DEFAULT_SETTINGS, input: false }, false), null);
@@ -73,9 +86,10 @@ test('settings read and write through the pandacode.notifications. prefix', () =
   const backing = new Map();
   const storage = { getItem: key => backing.get(key) ?? null, setItem: (key, value) => backing.set(key, value) };
   assert.deepEqual(readSettings(storage), DEFAULT_SETTINGS);
+  saveSetting(storage, 'onlyWhenUnfocused', false);
   saveSetting(storage, 'finished', true);
   saveSetting(storage, 'sound', 'Frog');
-  assert.deepEqual(readSettings(storage), { ...DEFAULT_SETTINGS, finished: true, sound: 'Frog' });
+  assert.deepEqual(readSettings(storage), { ...DEFAULT_SETTINGS, onlyWhenUnfocused: false, finished: true, sound: 'Frog' });
   // A bad stored sound falls back to the default, never to an unknown name.
   saveSetting(storage, 'sound', 'Bogus');
   assert.equal(readSettings(storage).sound, 'Glass');
@@ -128,6 +142,9 @@ test('the batch is gated again when its window ends, not only when it was queued
   // or dropped when that switch is off.
   assert.equal(flushGate(batch, DEFAULT_SETTINGS, true), null);
   assert.deepEqual(flushGate(batch, { ...DEFAULT_SETTINGS, soundWhenFocused: true }, true), { action: 'sound', batch });
+  // Only-when-unfocused off keeps the banner while focused, with its sound left to the caller.
+  assert.deepEqual(flushGate(batch, { ...DEFAULT_SETTINGS, onlyWhenUnfocused: false }, true), { action: 'banner', batch });
+  assert.deepEqual(flushGate(batch, { ...DEFAULT_SETTINGS, onlyWhenUnfocused: false, soundWhenFocused: true }, true), { action: 'banner', batch });
   // Notifications were turned off while the requests waited: nothing shows.
   assert.equal(flushGate(batch, { ...DEFAULT_SETTINGS, enabled: false }, false), null);
   // A kind switched off mid-window does not keep the batch alive on the back of the others.

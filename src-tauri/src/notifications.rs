@@ -15,6 +15,7 @@ struct OpenTask {
 
 /// Shows one notification (unless suppressed) and plays the named macOS system sound.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn notifications_show(
     app: AppHandle,
     title: String,
@@ -23,11 +24,13 @@ pub fn notifications_show(
     sound: Option<String>,
     suppress_banner: bool,
     sound_when_focused: bool,
+    only_when_unfocused: bool,
 ) -> Result<(), String> {
     // The webview only knows its own document's focus (the Quick launcher or another PandaCode
-    // window can hold it): the app's windows decide here whether anything may show.
+    // window can hold it): the app's windows decide here whether anything may show. Turning off
+    // Only notify when PandaCode is not focused lets a banner show while the app is focused too.
     let focused = app_focused(&app);
-    if !suppress_banner && !focused {
+    if !suppress_banner && (!focused || !only_when_unfocused) {
         let mut builder = app.notification().builder().title(title).body(body);
         if let Some(session_id) = session_id {
             // Round-trips through the plugin's action report, so a click knows which task to open.
