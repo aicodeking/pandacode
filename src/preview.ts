@@ -2876,6 +2876,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'native_boot_read': result = null; break;
     case 'native_boot_commit': result = true; break;
+    case 'native_boot_saved': result = undefined; break;
     // Everything the first paint needs in one read (lib.rs bootstrap_state): the lists, every queue and, for the thread
     // asked for (or, when it is gone, the newest unarchived thread of a listed project), open_thread. Built from the reads
     // it replaces, so a spec that holds one of them holds this read too; each runs at once (up to a spec's own hold), so

@@ -2152,6 +2152,7 @@ fn web_blocked_command(command: &str) -> bool {
         "boot_painted",
         "native_boot_read",
         "native_boot_commit",
+        "native_boot_saved",
         "native_composer_sync",
         "native_composer_hide",
         "save_debug_bundle",

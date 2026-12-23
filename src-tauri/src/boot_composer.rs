@@ -1,28 +1,60 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-/// Only the early NSWindow can own the launch draft. Its editor precedes
-/// WebKit, and the detached snapshot may outlive the editor until commit.
+/// Only the early NSWindow owns a launch draft. Commit transfers the keyboard,
+/// but a nonempty draft still needs protection while the page loads its thread.
 #[derive(Default)]
-pub(crate) struct LaunchDraft(AtomicUsize);
+pub(crate) struct LaunchDraft(Mutex<DraftOwner>);
+
+#[derive(Default)]
+enum DraftOwner {
+    #[default]
+    None,
+    Editor(usize),
+    Page(usize, String),
+}
 
 #[cfg(target_os = "macos")]
-pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(AtomicUsize::new(0));
+pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(Mutex::new(DraftOwner::None));
 
 impl LaunchDraft {
     pub(crate) fn install(&self, key: usize) {
-        self.0.store(key, Ordering::Release);
+        *self.0.lock().unwrap() = DraftOwner::Editor(key);
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
+        !matches!(*self.0.lock().unwrap(), DraftOwner::None)
+    }
+
+    pub(crate) fn commit(&self, key: usize, token: &str, text: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) if k == key) {
+            *owner = if text.is_empty() { DraftOwner::None } else { DraftOwner::Page(key, token.into()) };
+        }
+    }
+
+    pub(crate) fn acknowledge(&self, key: usize, token: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(&*owner, DraftOwner::Page(k, t) if *k == key && t == token) {
+            *owner = DraftOwner::None;
+        }
+    }
+
+    pub(crate) fn page_gone(&self) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Page(..)) {
+            *owner = DraftOwner::None;
+        }
     }
 
     pub(crate) fn release(&self, key: usize) {
         // Appearance teardown runs for other windows too.
-        let _ = self.0.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) | DraftOwner::Page(k, _) if k == key) {
+            *owner = DraftOwner::None;
+        }
     }
 }
 
@@ -1027,7 +1059,7 @@ mod macos {
 
     /// Wry appends its child on top. Reorder only that new child, never the
     /// first responder, so the original text system and marked range stay live.
-    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle) {
+    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle, token: String) {
         let key = platform.ns_window() as usize;
         // SAFETY: Tauri supplies both live objects on the main thread.
         let (Some(window), Some(webview)) = (unsafe {
@@ -1054,7 +1086,6 @@ mod macos {
                 );
             }
         });
-        let token = uuid::Uuid::new_v4().to_string();
         let active = Active { token: token.clone(), overlay, window, webview };
         if !active.overlay.editor().hasMarkedText() {
             active.refresh(saved_preferences());
@@ -1146,7 +1177,7 @@ mod macos {
             committed: false,
             snapshot: Some(snapshot),
         };
-        match get(key) {
+        let text = match get(key) {
             Some(Boot::Active(active)) => {
                 if !active.overlay.editor().hasMarkedText() {
                     active.refresh(saved_preferences());
@@ -1165,18 +1196,20 @@ mod macos {
                     return rejected(active.snapshot());
                 }
                 finish_removal(key, active);
+                snapshot.text
             }
             Some(Boot::Detached(snapshot)) => {
                 if !can_commit(&snapshot.token, snapshot.revision, token, revision, false) {
                     return rejected(snapshot);
                 }
                 forget(key);
+                snapshot.text
             }
             None => return Commit { committed: true, snapshot: None },
-        }
+        };
         // Expiry only parks a snapshot. Both the live and detached paths
         // reach this point only after the page accepted the latest revision.
-        LAUNCH_DRAFT.release(key);
+        LAUNCH_DRAFT.commit(key, token, &text);
         crate::boot_mark("handoff_done");
         Commit {
             committed: true,

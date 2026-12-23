@@ -199,6 +199,21 @@ pub(crate) async fn native_boot_commit(
 #[tauri::command]
 pub(crate) fn native_boot_commit() -> bool { true }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn native_boot_saved(window: tauri::WebviewWindow, token: String) -> Result<()> {
+    if window.label() != "main" {
+        return Err("The launch composer belongs to the main window.".into());
+    }
+    let key = window.ns_window().map_err(|error| error.to_string())? as usize;
+    boot_composer::LAUNCH_DRAFT.acknowledge(key, &token);
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub(crate) fn native_boot_saved() {}
+
 #[cfg(test)]
 mod tests;
 

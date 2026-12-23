@@ -127,3 +127,46 @@ test('a marked draft stays native, then newer edits and Escape win over a queued
   assert.deepEqual([field.selectionStart, field.selectionEnd, field.direction], [1, 3, 'backward']);
   assert.deepEqual([field.queued, field.focused, context.newTaskQueued], [false, true, true]);
 });
+
+test('native launch waits for adoption and the exact persisted draft before acknowledging', async () => {
+  const restore = await import('../src/launch-restore.ts');
+  const code = ts.transpile(source('src/boot-prompt.ts'), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
+  for (const mode of ['direct', 'dropped', 'cleared', 'write failed']) {
+    const data = new Map(), receipts = [];
+    const localStorage = {
+      length: 0, getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => { if (mode !== 'write failed') data.set(key, value); }, removeItem: key => data.delete(key),
+    };
+    const drafts = new restore.PersistedDrafts(localStorage, Date.now, { wait: () => 1, cancel() {} });
+    drafts.newTaskKey = () => 'new:project';
+    const field = {
+      value: '🦋\nexact ', hasAttribute: () => false, getAttributeNames: () => [],
+      addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
+    };
+    const document = Object.assign(new EventTarget(), { querySelector: () => field, getElementById: () => null });
+    const call = async (command, { token }) => receipts.push([command, token,
+      restore.decodeDraft(localStorage.getItem('pandacode.draft:new:project'))?.text]);
+    const exports = {};
+    runInNewContext(code, {
+      exports, document, localStorage, window: { __pandacodeBootToken: 'current' },
+      require: () => ({ ...restore, call, ensureBootQueuedStatus() {}, releaseLaunchComposition() {},
+        removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
+    });
+    const prompt = exports.createBootPrompt({ prompt: () => ({ ...field }), saveDraft: (id, text) => drafts.set(id, text) });
+    if (mode === 'dropped') prompt.drop();
+    if (mode === 'cleared') field.value = '';
+    await Promise.resolve();
+    assert.deepEqual(receipts, []);
+    assert.equal(data.size, 0);
+    prompt.adopt(prompt.readCaret(), 'task', 'previous');
+    await new Promise(resolve => setImmediate(resolve)); // drain the bridge import
+    if (mode === 'write failed') {
+      assert.deepEqual(receipts, [], 'a failed flush is not a save');
+      drafts.delete('task'); // Sent or discarded before the next visibility change.
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const stored = mode === 'direct' || mode === 'dropped' ? 'previous\n🦋\nexact ' : undefined;
+    assert.deepEqual(receipts, [['native_boot_saved', 'current', stored]], mode);
+  }
+});

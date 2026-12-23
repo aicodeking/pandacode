@@ -14076,6 +14076,8 @@ fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
 fn workspace_page_gone(app: &tauri::AppHandle) {
     tray::workspace_unavailable();
     #[cfg(target_os = "macos")]
+    boot_composer::LAUNCH_DRAFT.page_gone();
+    #[cfg(target_os = "macos")]
     if let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() {
         state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_unavailable();
     }
@@ -14713,6 +14715,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         boot_commands::bootstrap_state,
         boot_commands::native_boot_read,
         boot_commands::native_boot_commit,
+        boot_commands::native_boot_saved,
         native_composer::native_composer_sync,
         native_composer::native_composer_hide,
         turn_changes::turn_change_diff,

@@ -735,8 +735,25 @@ mod tests {
         assert!(!quits(true), "attaching WebKit does not commit the draft");
         draft.release(2);
         assert!(!quits(false) && !quits(true), "another window cannot release this draft");
-        draft.release(1);
+        draft.commit(1, "first", "typed");
+        assert!(!quits(true), "the page has not saved the draft yet");
+        draft.acknowledge(2, "first");
+        draft.acknowledge(1, "stale");
+        assert!(!quits(true), "only this window and handoff can release it");
+        draft.acknowledge(1, "first");
         assert!(quits(false) && quits(true), "the handoff finished");
+
+        draft.install(1);
+        draft.page_gone();
+        assert!(!quits(true), "a reload cannot discard the native editor");
+        draft.commit(1, "second", "another");
+        draft.acknowledge(1, "first");
+        assert!(!quits(true));
+        draft.page_gone();
+        assert!(quits(true));
+        draft.install(1);
+        draft.commit(1, "third", "");
+        assert!(quits(true), "empty commits need no acknowledgement");
     }
 
     #[test]
@@ -764,8 +781,10 @@ mod tests {
         draft.release(2);
         assert!(draft.pending(), "another window's teardown cannot release this draft");
         assert!(!quits(attached), "WebKit is attached but the draft is still native");
-        draft.release(1);
-        assert!(quits(attached), "after commit the missing tray means close quits again");
+        draft.commit(1, "retry", "typed");
+        assert!(!quits(attached), "commit only transfers the keyboard");
+        draft.acknowledge(1, "retry");
+        assert!(quits(attached), "after saving, the missing tray means close quits again");
     }
 
     #[cfg(target_os = "macos")]

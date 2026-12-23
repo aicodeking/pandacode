@@ -180,7 +180,7 @@ impl StartupMain {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn protects_native_editor(&self, has_webview: bool, draft: &boot_composer::LaunchDraft) -> bool {
         // The editor accepts text from first paint, before the menus exist, and
-        // attaching WebKit only starts the handoff: protect it until the commit.
+        // attaching WebKit only starts the handoff: protect it until the page saves it.
         // The Dock can reopen a kept editor even when tray setup failed.
         draft.pending() || (!has_webview && self.menus_started.load(Ordering::Acquire))
     }
@@ -270,10 +270,11 @@ fn attach_workspace(app: &tauri::AppHandle, attempt: Attach) {
     let Some(window) = app.get_window("main") else { return };
     let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") else { return };
     boot_mark("wk_attach_start");
+    let token = uuid::Uuid::new_v4().to_string();
     let mut builder = tauri::webview::WebviewBuilder::from_config(config)
         .focused(false)
         .auto_resize()
-        .initialization_script("window.__pandacodeNativeBoot = true;");
+        .initialization_script(format!("window.__pandacodeNativeBoot = true; window.__pandacodeBootToken = '{token}';"));
     if attempt == Attach::Configured {
         if let Some(configuration) = local_webview_configuration() {
             builder = builder.with_webview_configuration(configuration);
@@ -288,7 +289,7 @@ fn attach_workspace(app: &tauri::AppHandle, attempt: Attach) {
     match result {
         Ok(webview) => {
             let handle = app.clone();
-            if let Err(error) = webview.with_webview(move |platform| boot_composer::attach(platform, handle)) {
+            if let Err(error) = webview.with_webview(move |platform| boot_composer::attach(platform, handle, token)) {
                 eprintln!("Could not connect the launch editor: {error}");
             }
             if let Some(main) = app.get_webview_window("main") {
