@@ -412,7 +412,9 @@ let architectSetupRequest = 0;
 /** Explicit choices supersede pending picks. Automatic thread changes only advance state.generation. */
 let overlayOpenRequest = 0;
 // Claim navigation at the action, before any listing, creation or other await.
-function beginOpen(): number {
+function beginOpen(expected = overlayOpenRequest): number {
+  // A send can wait for validation before it is allowed to claim navigation.
+  if (expected !== overlayOpenRequest) return expected;
   queuedOverlayTask = undefined;
   return ++overlayOpenRequest;
 }
@@ -3794,6 +3796,7 @@ function keepLeftRows(): void {
  *  hold that turn, so it opens from the tile's page instead (`tileOpenPage`); the newest page then joins under it
  *  (setMessagePage keeps the older messages), and the window and offset carry over as before. */
 async function openFromTile(id: string, scrollTop: number | undefined): Promise<void> {
+  if (deletedSessions.has(id) || !taskOf(id)) return;
   const tile = scrollTop === undefined ? undefined : tileWindows.ofThread(id);
   const anchor = tile?.ids[drawnFrom(tile)]?.[0];
   rowsSeed = tile ? { sessionId: id, first: tile.first } : undefined;
@@ -5997,7 +6000,7 @@ async function openHubTask(id: string): Promise<void> {
  * attach the item's content as GitHub context once the project's GitHub status is known. */
 async function startHubTask({ projectId, prompt, title, link, send: start }: { projectId: string; prompt: string; title?: string; link?: TaskLink; send: boolean }): Promise<void> {
   // Keep creation, linking and sending together so the next action cannot take over this draft.
-  await pressCreation({ key: JSON.stringify(['github', projectId, prompt, title, link, start]), action: 'new-task', request: beginOpen(), work: async press => {
+  await pressCreation({ key: JSON.stringify(['github', projectId, prompt, title, link, start]), action: 'new-task', work: async press => {
     await github.status(projectId);
     // The placeholder keeps its textarea when creation settles. Even an edit back to empty
     // or an IME composition without committed text cancels the prefill and automatic send.
@@ -6138,12 +6141,13 @@ async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise
   const title = String(data.get('title') ?? '').trim(), description = String(data.get('description') ?? '').trim();
   if (!title) return;
   const id = form.dataset.sessionId, generation = state.generation;
-  const request = id ? undefined : beginOpen();
-  let saved: Session;
+  const opening = overlayOpenRequest;
+  let request: number | undefined, saved: Session;
   if (id) saved = await call<Session>('update_task_details', { sessionId: id, title, description });
   else {
     const harness = pickHarness(await providersForChoice());
     if (!harness) throw new Error('Open Settings to check your installed agents.');
+    request = beginOpen(opening);
     // Read before the await: the real list may land while the task is being created.
     const provisional = !providersKnown;
     saved = await call<Session>('create_board_task', { projectId: form.dataset.projectId, provider: harness.id, model: rememberedModel(harness.id), mode: 'full', title, description });
@@ -6294,7 +6298,7 @@ const startingBoardTasks = new Set<string>();
 async function startBoardTask(id: string): Promise<void> {
   const s = taskOf(id);
   if (!s || s.archived || taskStage(s) === 'completed' || isRunning(id) || finishingStreams.has(id) || startingBoardTasks.has(id) || taskBusyConfiguring(id)) return;
-  const request = beginOpen();
+  const opening = overlayOpenRequest;
   startingBoardTasks.add(id);
   let locked = false, started = false;
   try {
@@ -6326,6 +6330,7 @@ async function startBoardTask(id: string): Promise<void> {
     }
     const eligible = taskOf(id);
     if (!eligible || deletedSessions.has(id) || eligible.archived || taskStage(eligible) === 'completed' || isRunning(id) || finishingStreams.has(id) || taskBusyConfiguring(id)) return;
+    const request = beginOpen(opening);
     configuringSessions.add(id); locked = true;
     if (request === overlayOpenRequest && (state.sessionId !== id || !state.boardPanel)) await selectSession(id, false, undefined, 'pick');
     const summary = taskOf(id) ?? eligible;
@@ -6524,14 +6529,16 @@ async function mirrorMessages(event: { sessionId: string; older?: boolean }): Pr
 }
 
 const pendingMessageForks = new Set<string>();
-/** `draft` makes an Edit: the fork stops before the message, which waits in the composer. */
-async function forkAtMessage(sessionId: string, messageId: number, draft?: string, request = beginOpen()): Promise<void> {
+/** Edit shares the fork guard, including while the original message is being read. */
+async function forkAtMessage(sessionId: string, messageId: number, edit = false): Promise<void> {
   const key = JSON.stringify([sessionId, messageId]);
   if (pendingMessageForks.has(key)) return;
   pendingMessageForks.add(key);
-  const generation = state.generation;
+  const generation = state.generation, request = beginOpen();
   try {
-    const fork = await call<Session>('fork_session_at_message', { sessionId, messageId, exclusive: draft !== undefined });
+    // Only the typed text returns, without attached context.
+    const draft = edit ? contextBlocks(await call<string>('get_message_content', { sessionId, messageId })).typed : undefined;
+    const fork = await call<Session>('fork_session_at_message', { sessionId, messageId, exclusive: edit });
     state.sessions = [fork, ...state.sessions.filter(task => task.id !== fork.id)];
     if (draft) state.drafts.set(fork.id, draft);
     if (request === overlayOpenRequest && generation === state.generation) {
@@ -6546,10 +6553,7 @@ async function forkAtMessage(sessionId: string, messageId: number, draft?: strin
 }
 async function editAtMessage(sessionId: string, messageId: number): Promise<void> {
   if (isRunning(sessionId)) throw new Error('Stop the agent before editing a message.');
-  const request = beginOpen();
-  const content = await call<string>('get_message_content', { sessionId, messageId });
-  // Attached context (files, images) is not re-attached; only what you typed returns.
-  await forkAtMessage(sessionId, messageId, contextBlocks(content).typed, request);
+  await forkAtMessage(sessionId, messageId, true);
 }
 
 /* Each thread's last page (src/thread-page-cache.ts): switching back draws it in the same frame as the click. */
@@ -7277,12 +7281,16 @@ async function removeProject(id: string): Promise<void> {
   renderNavigation(); renderHeader();
 }
 
-async function addProject(path: string): Promise<void> {
+async function addProject(path: string, form: HTMLFormElement): Promise<void> {
   const request = beginOpen();
   const target = openingProjectForTask;
   const added = await call<Project>('add_project', { path });
   state.projects = await call<Project[]>('list_projects');
-  if (request !== overlayOpenRequest) { renderNavigation(); return; }
+  if (request !== overlayOpenRequest) {
+    if (form.isConnected) closeModal();
+    renderNavigation();
+    return;
+  }
   if (target) {
     if (target !== openingProjectForTask) { renderNavigation(); return; }
     if (target.id === state.sessionId && target.generation === state.generation && newTaskView()) {
@@ -7407,7 +7415,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     case 'usage': case 'hooks': case 'preferences': case 'imports': case 'conversations': case 'plugins': case 'jobs': openCommandPanel(task, action, argumentsText); break;
     case 'fork': {
-      const request = opening ?? beginOpen();
+      const request = beginOpen(opening);
       const fork = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); upsertSession(fork);
       if (request === overlayOpenRequest) await selectSession(fork.id, true, undefined, 'pick'); else renderNavigation();
       if (argumentsText) await instruction(fork, argumentsText); break;
@@ -7428,7 +7436,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     case 'cd': {
       if (!argumentsText) { showOpenProject(); break; }
-      const request = opening ?? beginOpen();
+      const request = beginOpen(opening);
       const added = await call<Project>('add_project', { path: argumentsText });
       if (!state.projects.some(p => p.id === added.id)) state.projects.push(added);
       if (request === overlayOpenRequest) await createTask(added.id, request); else renderNavigation();
@@ -7445,7 +7453,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     }
     case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText)); break;
-    case 'new': await createTask(state.projectId, opening); break;
+    case 'new': if (opening === undefined || opening === overlayOpenRequest) await createTask(); break;
     case 'model': await showModel($('#model-picker-trigger')); break;
     case 'permissions': await showMode($('#mode-picker-trigger')); break;
     case 'settings': await showSettings(); break;
@@ -7924,9 +7932,7 @@ function isSlashDraft(text: string): boolean { return /^\/(?:[\p{L}\p{N}_:.-]+|\
 const composerItems = (id: string): unknown[] => [...state.attachments, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
 function sendIntent(id: string, captureImports = false): SendIntent {
   const draft = promptField()?.value ?? '';
-  // Resolve commands, attachments and harness saves without reordering a navigation.
-  const opening = /^\/(?:new|fork|cd)(?:\s|$)/i.test(draft.trim()) || (remoteChoice !== LOCAL && newTaskView()) ? beginOpen() : undefined;
-  return { sessionId: id, draft, opening, items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
+  return { sessionId: id, draft, opening: overlayOpenRequest, items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
 }
 function intentHolds(intent: SendIntent, allowExtraPromptItems = false): boolean {
   if (state.sessionId !== intent.sessionId || (promptField()?.value ?? '') !== intent.draft) return false;
@@ -9568,9 +9574,11 @@ function showOpenProject(forTask = false): void {
   modal('Open project', `<form id="open-project-form"><label class="field-label" for="project-folder">Project folder</label><input id="project-folder" name="path" placeholder="/Users/you/Projects/my-app" autocomplete="off" spellcheck="false" required><p class="field-help">Enter a full path or choose Browse.</p><div class="dialog-footer"><button type="button" class="secondary-button" data-action="browse-project">${icon('folder')}Browse…</button><button type="button" class="secondary-button" data-action="close-dialog">Cancel</button><button class="primary-button">Open project</button></div></form>`);
   if (forTask && newTaskView()) openingProjectForTask = { id: state.sessionId, generation: state.generation };
 }
-async function changeTaskProject(projectId: string, request = beginOpen()): Promise<void> {
+async function changeTaskProject(projectId: string, request?: number): Promise<void> {
   let selected = session();
   if (!selected || !newTaskView() || taskBusyConfiguring(selected.id)) throw new Error('A project can only be changed before starting the task.');
+  if (selected.worktreePath && selected.projectId !== projectId) throw new Error('A worktree task stays with its original project. Start a new task to use another project.');
+  request ??= beginOpen();
   const generation = state.generation;
   while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
   if (request !== overlayOpenRequest) return;
@@ -9841,17 +9849,15 @@ async function showDeploy(anchor: HTMLElement): Promise<void> {
       const projectId = state.projectId;
       // Reuse a same-project New task already opening, as another New task press would.
       const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight : undefined;
-      const request = beginOpen();
-      if (opening) opening.press.request = request;
       // Keep creation and submission in one press: the next platform opens its own draft afterwards.
-      await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', request, work: async press => {
+      await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async press => {
         const draft = (opening ? await opening.settled : await startTask(projectId, press)) ? openedDraft(projectId) : undefined;
         const prompt = promptField();
         if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
         prompt.value = deployBrief(id as import('./deploy').DeployTarget);
         await send();
         return true;
-      } });
+      } }, opening?.press);
     } };
   });
 }
@@ -9889,14 +9895,21 @@ async function awaitHydratedDraft(expectedId = state.sessionId): Promise<boolean
 type CreationPress = { key: string; action: 'new-task' | 'new-chat'; request: number; work: (press: CreationPress) => Promise<boolean> };
 let pressInFlight: { press: CreationPress; settled: Promise<boolean> } | undefined;
 let pressQueued: { press: CreationPress; settled: Promise<boolean>; done: (opened: boolean) => void; failed: (error: unknown) => void } | undefined;
-function pressCreation(press: CreationPress): Promise<boolean> {
+function pressCreation(input: Omit<CreationPress, 'request'> & { request?: number }, reuse?: CreationPress): Promise<boolean> {
+  const repeated = [pressInFlight, pressQueued].find(item => item?.press.key === input.key);
+  if (repeated) {
+    // Pressed again after choosing something else: this is the latest choice once more.
+    if (repeated.press.request !== overlayOpenRequest) repeated.press.request = beginOpen();
+    return repeated.settled;
+  }
+  if (creatingTask && !pressInFlight) return Promise.resolve(false);
+  if (input.action === 'new-task' && !bootPending && !state.projects.some(p => !isChatProject(p))) {
+    notify('Open a project to start a task.');
+    return Promise.resolve(false);
+  }
+  const press: CreationPress = { ...input, request: input.request ?? beginOpen() };
+  if (reuse) reuse.request = press.request;
   if (pressInFlight) {
-    if (press.key === pressInFlight.press.key) {
-      pressQueued?.done(false); pressQueued = undefined;
-      pressInFlight.press.request = press.request;
-      return pressInFlight.settled;
-    }
-    if (press.key === pressQueued?.press.key) { pressQueued.press.request = press.request; return pressQueued.settled; }
     pressQueued?.done(false);
     let done: (opened: boolean) => void = () => {}, failed: (error: unknown) => void = () => {};
     const settled = new Promise<boolean>((resolve, reject) => { done = resolve; failed = reject; });
@@ -9930,9 +9943,9 @@ function showCreationBusy(): void {
   }
 }
 // Nothing acts on the chat a New chat opens, so its press only reports that it ran.
-function newChat(): Promise<boolean> { return pressCreation({ key: 'chat', action: 'new-chat', request: beginOpen(), work: press => createChat(undefined, press).then(() => true) }); }
+function newChat(): Promise<boolean> { return pressCreation({ key: 'chat', action: 'new-chat', work: press => createChat(undefined, press).then(() => true) }); }
 /** Settles true once a draft for `projectId` is open from this press (see pressCreation), false when it opened none. */
-function createTask(projectId = state.projectId, request = beginOpen()): Promise<boolean> {
+function createTask(projectId = state.projectId, request?: number): Promise<boolean> {
   const run = pressCreation({ key: `task:${projectId}`, action: 'new-task', request, work: press => startTask(projectId, press) });
   const tracked: Promise<unknown> = Promise.allSettled([taskCreation, run]).finally(() => { if (taskCreation === tracked) taskCreation = undefined; });
   taskCreation = tracked;
@@ -10148,7 +10161,9 @@ function abandonPendingDraft(pending: PendingDraft): void {
 }
 /** A projectless chat: its own folder, the usual harness and model. `from` is a New task moved to No project:
  *  the chat takes over its choices, typed text and attachments, so the draft is left empty and discarded on the way out. */
-async function createChat(from: Session | undefined, press = { request: beginOpen() }): Promise<void> {
+async function createChat(from: Session | undefined, press?: { request: number }): Promise<void> {
+  if (creatingTask || (from && (from.id !== state.sessionId || deletedSessions.has(from.id)))) return;
+  press ??= { request: beginOpen() };
   if (bootPending) await bootPending.catch(() => undefined);
   if (creatingTask || press.request !== overlayOpenRequest) return;
   closeModelPicker(); closeProjectPicker();
@@ -11343,12 +11358,13 @@ function confirmDeleteMachine(s: Session): Promise<boolean> {
   });
 }
 /** A New task sent with a cloud provider chosen: the same message content as a Connect start, on a cloud machine. */
-async function sendCloud(s: Session, target: CloudTarget, draft: string, text: string, promptItems: PromptAttachment[], request = beginOpen()): Promise<void> {
+async function sendCloud(s: Session, target: CloudTarget, draft: string, text: string, promptItems: PromptAttachment[], opening?: number): Promise<void> {
   const filePaths = [...state.attachments];
   const refusal = harnessRefusal(s.provider, provider(s.provider)?.name ?? s.provider);
   if (refusal) throw new Error(refusal);
   if ((state.browserAttachments.get(s.id) ?? []).length || (state.moodboardAttachments.get(s.id) ?? []).length || attachments.imageIds(promptItems).length) throw new Error(`Images and browser captures can’t be sent to a cloud machine yet. Remove them, or run on this computer.`);
   const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const request = beginOpen(opening);
   // A cloud start opens a new task and nothing re-renders while it waits, so the emptied field shrinks now.
   clearComposerDraft(s); resizePrompt();
   let accepted = false;
@@ -11408,7 +11424,7 @@ function confirmBehind(name: string, check: RemoteRepoCheck): Promise<boolean> {
   });
 }
 /** A New task sent with another computer chosen: check GitHub, then start it there with the same settings. */
-async function sendRemote(s: Session, target: RemoteTarget, draft: string, text: string, promptItems: PromptAttachment[], request = beginOpen()): Promise<void> {
+async function sendRemote(s: Session, target: RemoteTarget, draft: string, text: string, promptItems: PromptAttachment[], opening?: number): Promise<void> {
   const filePaths = [...state.attachments], browserItems = state.browserAttachments.get(s.id) ?? [];
   if ((state.moodboardAttachments.get(s.id) ?? []).length) throw new Error(`Moodboards can’t be sent to ${target.name} yet. Remove them, or run on this computer.`);
   // Images and screenshots are copied to the other computer natively (remote/images.rs).
@@ -11422,6 +11438,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     const check = await call<RemoteRepoCheck>('remote_repo_check', { projectId: s.projectId, attended: true });
     if (!check.repo) throw new Error(`${project() ? projectTitle(project()!) : 'This project'} has no GitHub remote, so it can’t run on another computer.`);
     if (behindText(check) && !await confirmBehind(target.name, check)) return;
+    const request = beginOpen(opening);
     const contexts = await Promise.all(filePaths.map(path => fileContext(s, path)));
     const content = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + await github.contextFor(s.projectId, s.id, text) + await tokenSaver.contextFor(s.id);
     remoteChecks.delete(s.id);
@@ -12288,7 +12305,7 @@ document.addEventListener('submit', event => {
     try {
       if (form.id === 'board-task-form') { await saveBoardTaskForm(form, data); }
       else if (form.id === 'open-project-form') {
-        const path = String(data.get('path') || '').trim(); if (!path) return; await addProject(path);
+        const path = String(data.get('path') || '').trim(); if (!path) return; await addProject(path, form);
       } else if (form.id === 'rename-form') { const title = String(data.get('title') || '').trim(); if (!title) return; await call('update_session', { attended: true, sessionId: form.dataset.sessionId || state.sessionId, title }); closeModal(); await reloadSessions(); }
       else if (form.id.startsWith('worktree-')) { await worktrees.submit(form, data); }
       else if (form.id.startsWith('github-')) { await github.submit(form, data); }
