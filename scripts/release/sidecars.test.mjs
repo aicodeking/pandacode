@@ -175,3 +175,10 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
   const smoke = release.split('- name: Check packaged app startup')[1].split('- uses:')[0];
   assert.doesNotMatch(smoke, /\bif:|continue-on-error:/);
 });
+
+test('local universal builds fail before packaging without helpers', async () => {
+  for (const flags of [['--target', 'universal-apple-darwin'], ['-t', 'universal-apple-darwin']]) {
+    await assert.rejects(prepareTauri(['build', ...flags], assert.fail),
+      /Universal builds are not supported\. Build each architecture separately/);
+  }
+});

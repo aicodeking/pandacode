@@ -24,6 +24,9 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
     },
   });
   if (values.help || values.version) return args;
+  if (command === 'build' && values.target === 'universal-apple-darwin') {
+    throw new Error('Universal builds are not supported. Build each architecture separately (aarch64-apple-darwin and x86_64-apple-darwin).');
+  }
   const target = Object.keys(targets).find(key => values.target
     ? targets[key].triple === values.target
     : targets[key].platform === platform && targets[key].arch === arch);

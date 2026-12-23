@@ -193,20 +193,26 @@ release commit, run it on that exact commit before tagging. `main` can move whil
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
-SHA=<full 40-character commit to tag>
-git push origin "$SHA:refs/heads/release-smoke-$SHA"
-gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
-# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
-RUN=
-for _ in $(seq 24); do
-  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
-    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
-  [ -n "$RUN" ] && break
-  sleep 5
-done
-if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
-else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
-git push origin --delete "release-smoke-$SHA"   # after the run finishes
+(
+  SHA='<full 40-character commit to tag>'
+  BRANCH="release-smoke-${SHA}"
+  git push origin "${SHA}:refs/heads/${BRANCH}" || exit 1
+  gh workflow run release-smoke.yml --ref "${BRANCH}" || exit 1
+  for attempt in {1..24}; do
+    RUN=$(gh run list --workflow release-smoke.yml --branch "${BRANCH}" --event workflow_dispatch \
+      --json databaseId,headSha --jq "map(select(.headSha == \"${SHA}\"))[0].databaseId // empty") || exit 1
+    [ -n "${RUN}" ] && break
+    sleep 5
+  done
+  if [ -z "${RUN}" ]; then
+    echo "no release-smoke run for ${SHA} yet; check the Actions tab" >&2
+    exit 1
+  fi
+  result=0
+  gh run watch "${RUN}" --exit-status || result=$?
+  git push origin --delete "${BRANCH}" || exit 1
+  exit "${result}"
+)
 ```
 
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
