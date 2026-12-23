@@ -184,13 +184,15 @@ pub(crate) async fn native_boot_commit(
     window: tauri::WebviewWindow,
     token: String,
     revision: u64,
+    order: u64,
+    unsent: bool,
 ) -> Result<boot_composer::Commit> {
     if window.label() != "main" {
         return Err("The launch composer belongs to the main window.".into());
     }
     let (send, receive) = tokio::sync::oneshot::channel();
     window.with_webview(move |platform| {
-        let _ = send.send(boot_composer::commit(platform, &token, revision));
+        let _ = send.send(boot_composer::commit(platform, &token, revision, order, unsent));
     }).map_err(|error| error.to_string())?;
     receive.await.map_err(|error| error.to_string())
 }
@@ -201,12 +203,16 @@ pub(crate) fn native_boot_commit() -> bool { true }
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
-pub(crate) fn native_boot_saved(window: tauri::WebviewWindow, token: String) -> Result<()> {
+pub(crate) fn native_boot_saved(window: tauri::WebviewWindow, token: String, unsent: Option<bool>, order: Option<u64>) -> Result<()> {
     if window.label() != "main" {
         return Err("The launch composer belongs to the main window.".into());
     }
     let key = window.ns_window().map_err(|error| error.to_string())? as usize;
-    boot_composer::LAUNCH_DRAFT.acknowledge(key, &token);
+    if let Some(value) = unsent {
+        boot_composer::LAUNCH_DRAFT.report(key, &token, order.unwrap_or_default(), value);
+    } else {
+        boot_composer::LAUNCH_DRAFT.acknowledge(key, &token);
+    }
     Ok(())
 }
 

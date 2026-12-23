@@ -138,6 +138,8 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   };
   field?.addEventListener('keydown', onKeydown);
   const release = (element: HTMLTextAreaElement): void => {
+    window.__stopLaunchReports?.();
+    delete window.__stopLaunchReports;
     element.removeEventListener('keydown', onKeydown);
     releaseLaunchComposition();
   };
