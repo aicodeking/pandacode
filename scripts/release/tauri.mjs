@@ -14,8 +14,11 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
   // Read build flags on either side of the first Cargo separator. Preserve
   // the second one so parseArgs ignores flags meant for the app itself.
   const separator = flags.indexOf('--');
+  // parseArgs keeps the '=' in -t=value. Normalize only the parsing copy.
+  const options = flags.filter((_, i) => i !== separator);
   const { values } = parseArgs({
-    args: flags.filter((_, i) => i !== separator), strict: false, allowPositionals: true,
+    args: command === 'dev' ? options : options.map(arg => arg.replace(/^-t=/, '--target=')),
+    strict: false, allowPositionals: true,
     options: {
       target: { type: 'string', short: 't' }, profile: { type: 'string' },
       debug: { type: 'boolean', short: 'd' }, release: { type: 'boolean' },
@@ -27,10 +30,14 @@ export async function prepareTauri(args, build = buildSidecars, platform = proce
   if (command !== 'dev' && values.target === 'universal-apple-darwin') {
     throw new Error('Universal builds are not supported. Build each architecture separately (aarch64-apple-darwin and x86_64-apple-darwin).');
   }
-  const target = Object.keys(targets).find(key => values.target
-    ? targets[key].triple === values.target
-    : targets[key].platform === platform && targets[key].arch === arch);
-  if (!target) return args; // Leave other architectures to the upstream CLI.
+  const useHost = values.target === undefined || (command === 'dev' && !values.target);
+  const target = Object.keys(targets).find(key => useHost
+    ? targets[key].platform === platform && targets[key].arch === arch
+    : targets[key].triple === values.target);
+  if (!target) {
+    if (command === 'dev') return args;
+    throw new Error(`Unsupported helper target: ${values.target ?? platform + '-' + arch}. Cannot package without helpers.`);
+  }
   const debug = command === 'dev' ? !values.release : values.debug;
   const profile = values.profile ?? (debug ? 'debug' : 'release');
   await build(target, { profile, stage: true, offline: values.offline, frozen: values.frozen });

@@ -95,6 +95,8 @@ test('helper builds pass the requested offline and frozen flags to Cargo alongsi
 });
 
 test('local desktop builds stage the selected profile, forwarding Tauri and Cargo options', async () => {
+  const triple = 'aarch64-apple-darwin';
+  const targetFlags = [[`-t=${triple}`], ['-t', triple], [`-t${triple}`], [`--target=${triple}`], ['--target', triple]];
   for (const [args, profile, target, offline = false, frozen = false] of [
     [['--verbose', 'build', '--', '--offline'], 'release', 'linux-x86_64', true, false],
     [['-v', 'dev', '--', '--frozen'], 'debug', 'linux-x86_64', false, true],
@@ -110,7 +112,8 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     [['build', '--bundles', 'appimage'], 'release', 'linux-x86_64'],
     [['build', '--debug'], 'debug', 'linux-x86_64'],
     [['build', '--', '--profile', 'fast-release'], 'fast-release', 'linux-x86_64'],
-    [['build', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
+    ...['build', 'bundle'].flatMap(command =>
+      targetFlags.map(flags => [[command, ...flags], 'release', 'darwin-aarch64'])),
     [['bundle', '--bundles', 'app', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
     [['-v', 'bundle', '--debug'], 'debug', 'linux-x86_64'],
   ]) {
@@ -125,7 +128,7 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     assert.deepEqual(JSON.parse(result[insertAt + 1]), { bundle: { externalBin: expected } });
   }
   for (const args of [
-    ['info'], ['build', '--help'], ['dev', '-V'], ['build', '--target', 'unsupported'],
+    ['info'], ['build', '--help'], ['dev', '-V'], ['dev', '--target', 'unsupported'],
     ['bundle', '--help'], ['bundle', '--version'],
     ['-v', '--', 'dev'], ['--verbose', '--unknown', 'build'], ['-vv', 'help', 'build'],
     ['--help', 'dev'], ['-v', 'build', '--help'], ['--verbose'],
@@ -177,6 +180,14 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
   assert.match(release, /run: node scripts\/release\/build.mjs[\s\S]*run: node scripts\/release\/ci-startup-smoke.mjs\s+- uses: actions\/upload-artifact/);
   const smoke = release.split('- name: Check packaged app startup')[1].split('- uses:')[0];
   assert.doesNotMatch(smoke, /\bif:|continue-on-error:/);
+});
+
+test('unknown targets fail before packaging without helpers', async () => {
+  for (const command of ['build', 'bundle']) {
+    for (const flag of ['--target=unsupported', '--target==aarch64-apple-darwin', '-t==aarch64-apple-darwin']) {
+      await assert.rejects(prepareTauri([command, flag], assert.fail), /Unsupported helper target/);
+    }
+  }
 });
 
 test('local universal builds fail before packaging without helpers', async () => {
