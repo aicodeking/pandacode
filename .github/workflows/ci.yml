@@ -364,8 +364,9 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Leave time for Clippy before the longer macOS release smoke; cold-cache Intel Mac took 134 of 150 minutes.
-    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 210 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
+    # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
+    # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
@@ -511,7 +512,7 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
       # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
-      # Skipped on Intel Mac, whose 210-min budget
+      # Skipped on Intel Mac, whose job budget
       # is already tight on a cold cache: macOS runs them on computer + darwin-aarch64, x86_64 on rust
       # (ubuntu-latest) + windows-x86_64.
       - if: matrix.target != 'darwin-x86_64'
@@ -541,8 +542,9 @@ jobs:
       # arm64 is split too; linux-x86_64 still runs the unmodified profile in the rust job above.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.
-        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 180 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
+        # Cold macOS runners can exceed 75 minutes compiling the release test binary; on Intel Mac
+        # 180 was not enough (still compiling when it timed out).
+        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:

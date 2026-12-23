@@ -187,7 +187,8 @@ workflow refuses a tag whose commit has not passed CI.
 both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
 took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
 cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
-the shipped profile. Each smoke builds the native helpers in release mode first.
+the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
+step limit is 300. Each smoke builds the native helpers in release mode first.
 `release-smoke.yml` runs the same smoke on the unmodified
 release profile on macOS arm64 every week, with dependencies restored from the
 darwin-aarch64 row's cache. The hosted run can take over three hours and has a
