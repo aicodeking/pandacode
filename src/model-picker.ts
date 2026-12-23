@@ -528,10 +528,6 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     if (!teamSelected && model && onSpeedSelect && tiers.length) kinds.push('speed');
     if (expanded && !kinds.includes(expanded)) expanded = undefined;
     const modelDefault = model?.defaultReasoningEffort;
-    const canSetEffort = Boolean(onEffortSelect && model && efforts.length);
-    const canSetSpeed = Boolean(onSpeedSelect && tiers.length) && !teamSelected;
-    settings.hidden = !canSetEffort && !canSetSpeed && !teamSelected;
-    const disabled = pending || !provider?.installed;
     const choices: Record<Kind, Choice[]> = {
       effort: [{ id: '', name: 'Default', description: defaultEffortDescription(model) }, ...efforts],
       speed: [{ id: '', name: 'Standard', description: "The model's standard speed." }, ...withSaved(tiers, chosenOf('speed'))],
