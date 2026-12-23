@@ -33,7 +33,11 @@ impl WorkerCommand {
         let program = crate::engine_helper(PROGRAM)
             .inspect_err(|error| eprintln!("Could not find {PROGRAM}: {error}"))
             .unwrap_or_default();
-        Self { program, args: Vec::new(), env: Vec::new() }
+        Self {
+            program,
+            args: Vec::new(),
+            env: Vec::new(),
+        }
     }
 }
 
@@ -55,12 +59,17 @@ impl Child {
         }
         // A relative program would be looked up on `PATH`.
         if !command.program.is_absolute() {
-            eprintln!("Could not start {PROGRAM}: no absolute path ({:?})", command.program);
+            eprintln!(
+                "Could not start {PROGRAM}: no absolute path ({:?})",
+                command.program
+            );
             return Err(Failure::Died);
         }
         let mut process = command_for(command, cpu_only)
             .spawn()
-            .inspect_err(|error| eprintln!("Could not start {}: {error}", command.program.display()))
+            .inspect_err(|error| {
+                eprintln!("Could not start {}: {error}", command.program.display())
+            })
             .map_err(|_| Failure::Died)?;
         let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
             let _ = process.kill();
@@ -87,6 +96,7 @@ impl Child {
     fn request(
         &mut self,
         bytes: Vec<u8>,
+        expected_kind: u8,
         timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Frame, Failure> {
@@ -105,12 +115,18 @@ impl Child {
                     self.last_used = Instant::now();
                     return match frame.kind {
                         KIND_ERR => Err(Failure::Engine(
-                            frame.parse::<ErrorReply>().map(|e| e.message).map_err(|_| Failure::Died)?,
+                            frame
+                                .parse::<ErrorReply>()
+                                .map(|e| e.message)
+                                .map_err(|_| Failure::Died)?,
                         )),
-                        _ => Ok(frame),
+                        kind if kind == expected_kind && frame.pcm.is_empty() => Ok(frame),
+                        _ => Err(Failure::Died),
                     };
                 }
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Failure::Died),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Failure::Died)
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
         }
@@ -146,7 +162,11 @@ fn spawn_writer(mut stdin: std::process::ChildStdin) -> Result<mpsc::Sender<Vec<
         .name("speech-worker-in".into())
         .spawn(move || {
             for bytes in outgoing {
-                if stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_err() {
+                if stdin
+                    .write_all(&bytes)
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -156,7 +176,9 @@ fn spawn_writer(mut stdin: std::process::ChildStdin) -> Result<mpsc::Sender<Vec<
 }
 
 /// Waits for the hello, then forwards each reply frame (or the first read error).
-fn spawn_reader(mut stdout: std::process::ChildStdout) -> Result<mpsc::Receiver<io::Result<Frame>>, Failure> {
+fn spawn_reader(
+    mut stdout: std::process::ChildStdout,
+) -> Result<mpsc::Receiver<io::Result<Frame>>, Failure> {
     let (incoming, frames) = mpsc::channel();
     std::thread::Builder::new()
         .name("speech-worker-out".into())
@@ -195,11 +217,23 @@ const CPU_SLOWDOWN: f64 = 4.0;
 
 /// Transcription limit after any load: `floor` plus the audio scaled by the model's pace
 /// (3x its benchmark, at least 2x the audio; 10x when unbenchmarked), 4x that on the CPU.
-pub fn transcribe_timeout(floor: Duration, audio: Duration, seconds_per30s: Option<f64>, cpu: bool) -> Duration {
+pub fn transcribe_timeout(
+    floor: Duration,
+    audio: Duration,
+    seconds_per30s: Option<f64>,
+    cpu: bool,
+) -> Duration {
     let per_audio = seconds_per30s
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .map_or(UNBENCHMARKED_PER_AUDIO, |s| (s / 30.0 * BENCHMARK_HEADROOM).max(MIN_PER_AUDIO));
-    floor + audio.mul_f64(if cpu { per_audio * CPU_SLOWDOWN } else { per_audio })
+        .map_or(UNBENCHMARKED_PER_AUDIO, |s| {
+            (s / 30.0 * BENCHMARK_HEADROOM).max(MIN_PER_AUDIO)
+        });
+    floor
+        + audio.mul_f64(if cpu {
+            per_audio * CPU_SLOWDOWN
+        } else {
+            per_audio
+        })
 }
 
 /// Parent side: at most one child, one request at a time (the mutex is held for the request).
@@ -222,7 +256,11 @@ impl Worker {
         Self::with_timeouts(command, Duration::from_secs(15), LOAD_TIMEOUT)
     }
 
-    pub fn with_timeouts(command: WorkerCommand, floor: Duration, load_timeout: Duration) -> Arc<Self> {
+    pub fn with_timeouts(
+        command: WorkerCommand,
+        floor: Duration,
+        load_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             command,
             child: Mutex::new(None),
@@ -248,7 +286,12 @@ impl Worker {
     #[cfg(test)]
     pub fn status(&self) -> (Option<PathBuf>, bool) {
         match self.child.try_lock() {
-            Ok(guard) => (guard.as_ref().and_then(|c| c.loaded.as_ref().map(|l| l.0.clone())), false),
+            Ok(guard) => (
+                guard
+                    .as_ref()
+                    .and_then(|c| c.loaded.as_ref().map(|l| l.0.clone())),
+                false,
+            ),
             Err(_) => (None, true),
         }
     }
@@ -266,7 +309,11 @@ impl Worker {
         model: &Path,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Loaded, Failure> {
-        if let Some(loaded) = slot.as_ref().and_then(|c| c.loaded.as_ref()).filter(|l| l.0 == model) {
+        if let Some(loaded) = slot
+            .as_ref()
+            .and_then(|c| c.loaded.as_ref())
+            .filter(|l| l.0 == model)
+        {
             return Ok(loaded.1.clone());
         }
         // A cancelled (queued) request never unloads the model in memory.
@@ -281,10 +328,17 @@ impl Worker {
         let mut last = Failure::Died;
         for (backend, cpu_only) in [(Backend::Auto, false), (Backend::Cpu, true)] {
             let mut child = Child::spawn(&self.command, cpu_only)?;
-            let bytes = encode(KIND_LOAD, &LoadRequest { path: path.clone(), backend }, &[])
-                .map_err(|_| Failure::Died)?;
+            let bytes = encode(
+                KIND_LOAD,
+                &LoadRequest {
+                    path: path.clone(),
+                    backend,
+                },
+                &[],
+            )
+            .map_err(|_| Failure::Died)?;
             match child
-                .request(bytes, timeout, cancelled)
+                .request(bytes, KIND_OK, timeout, cancelled)
                 .and_then(|f| f.parse::<Loaded>().map_err(|_| Failure::Died))
             {
                 Ok(loaded) => {
@@ -322,7 +376,10 @@ impl Worker {
         // A failed load leaves the slot as it was (or empty); only a failed request kills.
         let result = self.ensure_loaded(&mut slot, model, &stop).and_then(|_| {
             let result = work(slot.as_mut().ok_or(Failure::Died)?, &stop);
-            if result.as_ref().is_err_and(|f| !matches!(f, Failure::Engine(_))) {
+            if result
+                .as_ref()
+                .is_err_and(|f| !matches!(f, Failure::Engine(_)))
+            {
                 if let Some(child) = slot.take() {
                     child.kill();
                 }
@@ -334,12 +391,17 @@ impl Worker {
     }
 
     /// Waits for the engine lock, giving up when `stop` turns true.
-    fn lock_unless(&self, stop: &dyn Fn() -> bool) -> Result<std::sync::MutexGuard<'_, Option<Child>>, Failure> {
+    fn lock_unless(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<std::sync::MutexGuard<'_, Option<Child>>, Failure> {
         loop {
             match self.child.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) if stop() => return Err(Failure::Cancelled),
+                Err(std::sync::TryLockError::WouldBlock) if stop() => {
+                    return Err(Failure::Cancelled)
+                }
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(POLL),
             }
         }
@@ -349,7 +411,11 @@ impl Worker {
     #[cfg(test)]
     pub fn load(&self, model: &Path, cancelled: &dyn Fn() -> bool) -> Result<Loaded, Failure> {
         self.with_child(model, cancelled, |child, _| {
-            child.loaded.as_ref().map(|l| l.1.clone()).ok_or(Failure::Died)
+            child
+                .loaded
+                .as_ref()
+                .map(|l| l.1.clone())
+                .ok_or(Failure::Died)
         })
     }
 
@@ -366,7 +432,7 @@ impl Worker {
         self.with_child(model, cancelled, |child, stop| {
             let timeout = transcribe_timeout(self.floor, audio, request.seconds_per30s, child.cpu);
             child
-                .request(bytes, timeout, stop)?
+                .request(bytes, KIND_TEXT, timeout, stop)?
                 .parse::<Text>()
                 .map(|t| t.text)
                 .map_err(|_| Failure::Died)
@@ -375,7 +441,8 @@ impl Worker {
 
     /// Kills the child; requests issued before this call are cancelled first (later ones run).
     pub fn unload(&self) {
-        self.cancel_through.fetch_max(self.issued.load(Ordering::Acquire), Ordering::AcqRel);
+        self.cancel_through
+            .fetch_max(self.issued.load(Ordering::Acquire), Ordering::AcqRel);
         if let Some(child) = self.lock().take() {
             child.kill();
         }
@@ -392,7 +459,11 @@ impl Worker {
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         let result = then();
-        if slot.as_ref().and_then(|c| c.loaded.as_ref()).is_some_and(|l| l.0 == model) {
+        if slot
+            .as_ref()
+            .and_then(|c| c.loaded.as_ref())
+            .is_some_and(|l| l.0 == model)
+        {
             if let Some(child) = slot.take() {
                 child.kill();
             }
@@ -408,7 +479,10 @@ impl Worker {
     /// Unloads when idle for `after`; never waits on an in-flight request.
     pub fn unload_if_idle(&self, after: Duration) {
         if let Ok(mut slot) = self.child.try_lock() {
-            if slot.as_ref().is_some_and(|c| c.last_used.elapsed() >= after) {
+            if slot
+                .as_ref()
+                .is_some_and(|c| c.last_used.elapsed() >= after)
+            {
                 if let Some(child) = slot.take() {
                     child.kill();
                 }
@@ -427,5 +501,48 @@ impl Drop for Worker {
         if let Some(child) = self.child.get_mut().ok().and_then(Option::take) {
             child.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn reject_and_recover(kind: u8, pcm: Vec<f32>) {
+        let worker = Worker::new(WorkerCommand {
+            args: vec!["--echo".into()],
+            ..WorkerCommand::current()
+        });
+        let model = Path::new("a.gguf");
+        worker.load(model, &|| false).unwrap();
+
+        // Substitute only the incoming channel so the real child and its teardown stay in play.
+        let (sender, frames) = mpsc::channel();
+        worker.lock().as_mut().unwrap().frames = frames;
+        sender
+            .send(Ok(Frame {
+                kind,
+                header: br#"{"text":"incorrect"}"#.to_vec(),
+                pcm,
+            }))
+            .unwrap();
+        let transcribe =
+            || worker.transcribe(model, &TranscribeRequest::default(), &[0.0], &|| false);
+        assert_eq!(transcribe(), Err(Failure::Died));
+        assert_eq!(worker.child_pid(), None);
+        assert_eq!(transcribe().unwrap(), "1 samples");
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn rejects_wrong_kind() {
+        reject_and_recover(KIND_OK, vec![]);
+        reject_and_recover(0xff, vec![]);
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn rejects_text_with_pcm() {
+        reject_and_recover(KIND_TEXT, vec![0.5]);
     }
 }
