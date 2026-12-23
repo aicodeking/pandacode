@@ -19,6 +19,24 @@ use tauri::Manager;
 const MAX_VERSION: usize = 64;
 const MAX_ERROR: usize = 300;
 
+/// Limit gaps between chunks, never the total time for a large signed update.
+const DOWNLOAD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) async fn phone_download<T>(
+    progress: &tokio::sync::Notify,
+    transfer: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut transfer => return result,
+            _ = progress.notified() => continue,
+            _ = tokio::time::sleep(DOWNLOAD_IDLE) => return Err("Update download stalled.".into()),
+        }
+    }
+}
+
 /// What is known about this computer's update, shared by the webview's updater and the remote
 /// `host.*` methods.
 #[derive(Debug, Default, PartialEq)]
@@ -676,5 +694,36 @@ mod tests {
             assert!(!read(|state| state.desktop_busy), "{phase:?}");
         }
         assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::await_holding_lock)]
+    async fn stalled_phone_download_releases_the_claim() {
+        let _test = EngineHold::new();
+        let phone = claim(Owner::Phone).unwrap();
+        let progress = tokio::sync::Notify::new();
+        let transfer = async {
+            progress.notify_one();
+            tokio::time::sleep(DOWNLOAD_IDLE * 2).await;
+            Ok(())
+        };
+        let error = phone_download(&progress, transfer).await.unwrap_err();
+        phone.fail(&error);
+        assert_eq!(status_json("1")["error"], "Update download stalled.");
+        assert!(!engines_held());
+        assert!(claim(Owner::Desktop).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn moving_phone_download_has_no_total_limit() {
+        let progress = tokio::sync::Notify::new();
+        let transfer = async {
+            for _ in 0..5 {
+                tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+                progress.notify_one();
+            }
+            Ok(5)
+        };
+        assert_eq!(phone_download(&progress, transfer).await, Ok(5));
     }
 }

@@ -35,7 +35,15 @@ fn stop(process: &Mutex<Child>) {
 
 /// Kills every helper and waits for it: before exit, and before an update replaces its file.
 pub(crate) fn stop_all() {
-    let running = std::mem::take(&mut *lock(&RUNNING));
+    stop_registered(&RUNNING, || {});
+}
+
+fn stop_registered(registry: &Mutex<Vec<Weak<Mutex<Child>>>>, taken: impl FnOnce()) {
+    // Keep registration and other stops behind this reap. Helper::drop takes only
+    // the child lock, and startup releases the registry before using the child.
+    let mut registered = lock(registry);
+    let running = std::mem::take(&mut *registered);
+    taken();
     for process in running.iter().filter_map(Weak::upgrade) {
         stop(&process);
     }
@@ -236,5 +244,36 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::EngineFailure);
             assert!(error.message.contains("no absolute path"), "{program:?}: {error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_stops_wait_for_the_same_child() {
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let process = Arc::new(Mutex::new(child));
+        let registry = Mutex::new(vec![Arc::downgrade(&process)]);
+        let (taken, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (started, ready) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registry = &registry;
+            scope.spawn(move || stop_registered(registry, || {
+                taken.send(()).unwrap();
+                wait.recv().unwrap();
+            }));
+            paused.recv().unwrap();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                stop_registered(registry, || {});
+                done.send(()).unwrap();
+            });
+            ready.recv().unwrap();
+            let early = finished.recv_timeout(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(lock(&process).try_wait().unwrap().is_some());
+        });
     }
 }

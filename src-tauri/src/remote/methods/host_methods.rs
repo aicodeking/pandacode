@@ -47,31 +47,39 @@ const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The gate both writes pass before the network or the machine is touched: a Full grant and the
 /// host's switch, because installing swaps the program the user runs.
-fn allow_write(full_access: bool) -> Result<()> {
+fn allow_write(full_access: bool, headless: bool) -> Result<()> {
     if !full_access {
         return Err(full_access_off());
+    }
+    // The serve runtime has no updater plugin. UpdaterExt panics on missing state.
+    if headless {
+        return Err("Updates are not available on this host.".into());
     }
     Ok(())
 }
 
-/// The real check: Tauri's updater reads the release manifest (`tauri.conf.json` `plugins.updater`).
-/// The plugin sets no request timeout, so the check imposes one: it is the call a phone waits on,
-/// and it must never hold its lane for ever.
-async fn real_check(app: &tauri::AppHandle) -> std::result::Result<Option<String>, String> {
+/// Both the status check and the fresh manifest fetched under the install claim are bounded.
+/// Updater 2.14.1 creates the resulting Update with timeout: None, so this limits only the check.
+async fn manifest(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build().map_err(|error| error.to_string())?;
-    let update = updater.check().await.map_err(|error| error.to_string())?;
-    Ok(update.map(|update| update.version))
+    updater.check().await.map_err(|error| error.to_string())
 }
 
-/// The phone download: the update's own download (and its signature check) with no extra timeout, so a
-/// big file on a slow link still finishes.
-async fn download(app: &tauri::AppHandle) -> std::result::Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|error| error.to_string())?;
-    let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Err(NOTHING.into()) };
-    // Progress is ignored: the phone watched `host.updateStatus` already.
-    let bytes = update.download(|_, _| {}, || {}).await.map_err(|error| error.to_string())?;
+async fn real_check(app: &tauri::AppHandle) -> Result<Option<String>> {
+    Ok(manifest(app).await?.map(|update| update.version))
+}
+
+async fn download(app: &tauri::AppHandle) -> Result<(tauri_plugin_updater::Update, Vec<u8>)> {
+    let Some(update) = manifest(app).await? else { return Err(NOTHING.into()) };
+    let progress = tokio::sync::Notify::new();
+    let bytes = app_updates::phone_download(&progress, async {
+        update.download(|size, _| {
+            if size > 0 {
+                progress.notify_one();
+            }
+        }, || {}).await.map_err(|error| error.to_string())
+    }).await?;
     Ok((update, bytes))
 }
 
@@ -106,7 +114,7 @@ struct CheckUpdate;
 impl Run for CheckUpdate {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            allow_write(ctx.full_access)?;
+            allow_write(ctx.full_access, crate::headless::active())?;
             let version = ctx.app.package_info().version.to_string();
             run_check(&version, || Box::pin(async move { real_check(ctx.app).await })).await
         })
@@ -187,7 +195,7 @@ struct UpdateAndRestart;
 impl Run for UpdateAndRestart {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            allow_write(ctx.full_access)?;
+            allow_write(ctx.full_access, crate::headless::active())?;
             let version = ctx.app.package_info().version.to_string();
             let decide = || {
                 let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting(), state.desktop_busy, state.pending.clone()));
@@ -263,7 +271,7 @@ mod tests {
             let start = source.find(run).unwrap_or_else(|| panic!("{run}"));
             let body = &source[start..];
             let body = &body[..body.find("\n    }\n").unwrap()];
-            let gate = body.find("allow_write(ctx.full_access)?").unwrap_or_else(|| panic!("{run} checks the switch"));
+            let gate = body.find("allow_write(ctx.full_access, crate::headless::active())?").unwrap_or_else(|| panic!("{run} checks the switch"));
             let effect = body[gate..].find(before).map(|at| gate + at).unwrap_or_else(|| panic!("{run} reaches {before}"));
             assert!(gate < effect, "{run} gates before it acts");
         }
@@ -339,5 +347,12 @@ mod tests {
             assert!(!body.contains(forbidden), "host.updateStatus must not {forbidden}");
         }
         assert!(body.contains("status_json"));
+    }
+
+    #[test]
+    fn headless_refuses_updates() {
+        assert_eq!(allow_write(true, true), Err("Updates are not available on this host.".into()));
+        assert_eq!(allow_write(false, true), Err(full_access_off()));
+        assert_eq!(allow_write(true, false), Ok(()));
     }
 }

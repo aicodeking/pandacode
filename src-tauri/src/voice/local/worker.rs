@@ -114,7 +114,7 @@ impl Child {
                 Ok(Ok(frame)) => {
                     self.last_used = Instant::now();
                     return match frame.kind {
-                        KIND_ERR => Err(Failure::Engine(
+                        KIND_ERR if frame.pcm.is_empty() => Err(Failure::Engine(
                             frame
                                 .parse::<ErrorReply>()
                                 .map(|e| e.message)
@@ -522,7 +522,11 @@ mod reply_tests {
         sender
             .send(Ok(Frame {
                 kind,
-                header: br#"{"text":"incorrect"}"#.to_vec(),
+                header: if kind == KIND_ERR {
+                    br#"{"message":"engine error"}"#.to_vec()
+                } else {
+                    br#"{"text":"incorrect"}"#.to_vec()
+                },
                 pcm,
             }))
             .unwrap();
@@ -544,5 +548,11 @@ mod reply_tests {
     #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
     fn rejects_text_with_pcm() {
         reject_and_recover(KIND_TEXT, vec![0.5]);
+    }
+
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's --echo")]
+    fn rejects_error_with_pcm() {
+        reject_and_recover(KIND_ERR, vec![0.5]);
     }
 }
