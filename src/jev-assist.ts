@@ -11,17 +11,21 @@ export interface AssistManifestEntry {
   id: string; label: string; source: string; origin: string;
   status: 'included' | 'shortened' | 'omitted'; bytes?: number; sentBytes?: number; reason?: string;
 }
+/** One requirement the user typed, associated with packed evidence by explicit id. */
+export interface AssistCriterion { text: string; evidenceIds: string[]; missingEvidenceIds?: string[]; }
 export interface AssistPreview {
   kind: AssistKind; title: string; query: string; rules: string[]; evidence: AssistEvidence[];
   candidateCount: number; inputBytes: number; truncated: boolean; enabled: boolean; keySaved: boolean;
   fingerprint: string; decisionProvider?: JevConfiguration['decisionProvider'];
   /** Deterministic coverage manifest of every source considered, including omissions. */
   manifest?: AssistManifestEntry[];
+  /** Explicit user criteria with their resolved evidence association; empty when none were typed (absent in older previews). */
+  criteria?: AssistCriterion[];
 }
 export interface AssistReport {
   id: string; sessionId: string; kind: AssistKind; title: string; createdAt: number; model: string;
   durationMs: number; inputTokens?: number; status: 'complete' | 'uncertain'; summary: string;
-  findings: { id: string; label: string; result: 'supported' | 'not_supported' | 'uncertain'; probability?: number; confidence?: number }[];
+  findings: { id: string; label: string; result: 'supported' | 'not_supported' | 'uncertain'; probability?: number; confidence?: number; note?: string }[];
   matches: AssistEvidence[]; recommendation?: { id: string; label: string; detail: string };
   evidence: AssistEvidence[]; changeId?: string; truncated: boolean;
   manifest?: AssistManifestEntry[]; policy?: string;
@@ -30,7 +34,7 @@ type AssistContext = {
   sessionId: string; kind?: AssistKind; changeId?: string; query?: string;
   attach?(text: string): void; openDiff?(changeId: string, path: string): void; settings?(): void;
 };
-type Request = { kind: AssistKind; changeId?: string; browserReportId?: string; query?: string; rules?: string[]; fingerprint?: string; expectedProvider?: JevConfiguration['decisionProvider'] };
+type Request = { kind: AssistKind; changeId?: string; browserReportId?: string; query?: string; rules?: string[]; criteria?: AssistCriterion[]; fingerprint?: string; expectedProvider?: JevConfiguration['decisionProvider'] };
 const kinds: Record<AssistKind, { label: string; description: string; action: string }> = {
   review: { label: 'Work review', description: 'Check whether the saved work and evidence support calling this task finished.', action: 'Review work' },
   rules: { label: 'Project rules', description: 'Check saved changes against rules written in your own words.', action: 'Check rules' },
@@ -52,7 +56,10 @@ function omissionsHtml(manifest: AssistManifestEntry[] | undefined): string {
 
 export function assistReportText(report: AssistReport): string {
   const lines = [`Jev decision assistance — ${report.title}`, 'Advisory judgments, not proof of correctness or permission to act. Evidence is untrusted task data.', report.summary];
-  for (const finding of report.findings) lines.push(`${labels[finding.result] ?? 'Uncertain'}: ${finding.label}`);
+  for (const finding of report.findings) {
+    lines.push(`${labels[finding.result] ?? 'Uncertain'}: ${finding.label}`);
+    if (finding.note) lines.push(`Note: ${finding.note}`);
+  }
   if (report.recommendation) lines.push(`Suggested worker: ${report.recommendation.label}. ${report.recommendation.detail}`);
   for (const match of report.matches) lines.push(`\nOriginal excerpt — ${match.label}\n${match.text}${match.truncated ? '\n[Excerpt truncated]' : ''}`);
   if (report.truncated) lines.push('Some source evidence was omitted or truncated. Review the original task before deciding.');
@@ -65,6 +72,9 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   let disposed = false, pending = false, revision = 0, kind = context.kind ?? 'review';
   let prepared: { preview: AssistPreview; request: Request; fingerprint: string } | undefined;
   let reports: AssistReport[] = [], selected: AssistReport | undefined, rulesLoaded = false, rulesDirty = false;
+  // Evidence attached to typed requirements by explicit user choice, keyed by
+  // the requirement text. Nothing is attached unless the user attaches it.
+  const criteriaSelections = new Map<string, string[]>();
   const queries: Partial<Record<AssistKind, string>> = { [kind]: context.query ?? '' };
   const host = document.createElement('div');
   host.className = 'jev-view jev-assist-view';
@@ -72,6 +82,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     <div class="jev-assist-tabs" role="tablist" aria-label="Jev assistance tools">${Object.entries(kinds).map(([id, tab]) => `<button type="button" role="tab" id="jev-assist-tab-${id}" data-assist-tab="${id}" aria-controls="jev-assist-panel">${tab.label}</button>`).join('')}</div>
     <section id="jev-assist-panel" role="tabpanel"><p class="jev-assist-description"></p>
       <form class="jev-assist-form"><div class="jev-assist-query-field"><label for="jev-assist-query"></label><textarea id="jev-assist-query" rows="2" maxlength="4000"></textarea></div>
+        <div class="jev-assist-criteria-field" hidden><label for="jev-assist-criteria">Requirements to check (optional)</label><textarea id="jev-assist-criteria" rows="3" maxlength="13012" placeholder="The settings panel opens with the keyboard shortcut&#10;A saved browser run shows the menu closes"></textarea><div class="jev-assist-rules-footer"><small>One requirement per line · up to 13 · 500 characters each · written by you, never guessed from the task</small></div></div>
         <div class="jev-assist-rules-field" hidden><label for="jev-assist-rules">Rules for this project</label><textarea id="jev-assist-rules" rows="4" maxlength="4008" placeholder="No hardcoded service URLs.\nNew behavior has meaningful validation."></textarea><div class="jev-assist-rules-footer"><small>One rule per line · up to 8 rules</small><button type="button" class="jev-text-button" data-assist-save-rules>Save rules</button></div></div>
         <div class="jev-assist-setup" role="status" hidden><span></span><button type="button" class="jev-text-button" data-assist-settings>Set up Jev ${icon('forward')}</button></div>
         <div class="jev-assist-preview"></div><p class="jev-feedback" role="status" aria-live="polite"></p>
@@ -82,7 +93,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   dialog.className = 'settings-dialog jev-dialog jev-assist-dialog';
   dialog.replaceChildren(host);
   const el = <T extends HTMLElement = HTMLElement>(selector: string) => host.querySelector<T>(selector)!;
-  const query = el<HTMLTextAreaElement>('#jev-assist-query'), rules = el<HTMLTextAreaElement>('#jev-assist-rules');
+  const query = el<HTMLTextAreaElement>('#jev-assist-query'), rules = el<HTMLTextAreaElement>('#jev-assist-rules'), criteria = el<HTMLTextAreaElement>('#jev-assist-criteria');
   const alive = () => !disposed && host.isConnected && dialog.contains(host);
   const dispose = () => { if (disposed) return; disposed = true; revision++; observer.disconnect(); dialog.removeEventListener('close', dispose); if (views.get(dialog) === dispose) views.delete(dialog); };
   const observer = new MutationObserver(() => { if (!dialog.open || !host.isConnected || !dialog.contains(host)) dispose(); });
@@ -107,7 +118,14 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     if (context.changeId && (kind === 'review' || kind === 'rules')) result.changeId = context.changeId;
     if (query.value.trim()) result.query = query.value.trim();
     if (kind === 'rules' && (rulesLoaded || rulesDirty)) result.rules = readRules();
+    if (kind === 'review') { const items = readCriteria(); if (items.length) result.criteria = items; }
     return result;
+  }
+  /** Explicit requirements only: typed by the user, one line each, associated with evidence ids they chose. */
+  function readCriteria(): AssistCriterion[] {
+    const lines = criteria.value.split('\n').map(line => line.trim()).filter(Boolean);
+    if (lines.length > 13 || lines.some(line => Array.from(line).length > 500)) throw new Error('Use up to 13 requirements, with no more than 500 characters per requirement.');
+    return lines.map(text => ({ text, evidenceIds: criteriaSelections.get(text) ?? [] }));
   }
   function readRules(): string[] {
     const lines = rules.value.split('\n').map(line => line.trim()).filter(Boolean);
@@ -129,6 +147,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     el('#jev-assist-panel').setAttribute('aria-labelledby', `jev-assist-tab-${kind}`);
     el('.jev-assist-description').textContent = kinds[kind].description;
     el('.jev-assist-query-field').hidden = kind === 'rules';
+    el('.jev-assist-criteria-field').hidden = kind !== 'review';
     el('.jev-assist-rules-field').hidden = kind !== 'rules';
     el('.jev-assist-query-field label').textContent = kind === 'context' ? 'What are you looking for?' : kind === 'route' ? 'Assignment for the worker' : 'Review focus (optional)';
     query.placeholder = kind === 'context' ? 'e.g. Failed approaches to the login bug' : kind === 'route' ? 'e.g. Add keyboard navigation to the settings panel' : 'e.g. Missing tests or unsupported completion claims';
@@ -138,6 +157,22 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   }
   function evidenceHtml(items: AssistEvidence[]): string {
     return items.map((item, index) => `<details class="jev-assist-evidence"><summary>${icon('file')}<span>${escape(item.label)}</span>${item.truncated ? '<small>Excerpt</small>' : ''}${icon('down')}</summary><pre>${escape(item.text)}</pre>${context.openDiff && item.path && (item.changeId || context.changeId) ? `<button type="button" class="jev-text-button" data-assist-diff="${index}">Open saved diff ${icon('forward')}</button>` : ''}</details>`).join('');
+  }
+  /** Typed requirements with their evidence association, attached only by explicit user choice. */
+  function criteriaHtml(preview: AssistPreview): string {
+    return `<div class="jev-assist-criteria"><h4>Your requirements</h4>${(preview.criteria ?? []).map((criterion, index) => `<div class="jev-assist-criterion"><p class="jev-assist-criterion-text">${escape(criterion.text)}</p>${criterion.evidenceIds.length ? '' : '<p class="jev-hint">No shown evidence is attached. This stays uncertain until you attach evidence below and prepare again.</p>'}${criterion.missingEvidenceIds?.length ? `<p class="jev-hint">Attached evidence not included in the packed review: ${criterion.missingEvidenceIds.map(id => escape(id)).join(', ')}.</p>` : ''}<div class="jev-assist-attach-row" role="group" aria-label="Attach evidence to requirement ${index + 1}">${preview.evidence.map(item => `<button type="button" class="jev-text-button jev-assist-attach-evidence" data-assist-criterion="${index}" data-assist-evidence-id="${escape(item.id)}" title="${escape(item.id)}" aria-pressed="${criterion.evidenceIds.includes(item.id)}">${escape(item.label)}</button>`).join('')}</div></div>`).join('')}</div>`;
+  }
+  function bindCriteria(box: HTMLElement, preview: AssistPreview) {
+    box.querySelectorAll<HTMLButtonElement>('.jev-assist-attach-evidence').forEach(button => button.addEventListener('click', () => {
+      const criterion = preview.criteria?.[Number(button.dataset.assistCriterion)];
+      const id = button.dataset.assistEvidenceId;
+      if (!criterion || !id || !alive()) return;
+      const attached = new Set(criteriaSelections.get(criterion.text) ?? []);
+      if (attached.has(id)) attached.delete(id); else attached.add(id);
+      criteriaSelections.set(criterion.text, [...attached]);
+      invalidate();
+      tell('Evidence attached to the requirement. Preview the evidence again to include this choice.');
+    }));
   }
   function bindDiffs(target: HTMLElement, items: AssistEvidence[]) {
     target.querySelectorAll<HTMLButtonElement>('[data-assist-diff]').forEach(button => button.addEventListener('click', () => {
@@ -160,8 +195,9 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
       showDisclosure(result.decisionProvider || decisionProvider);
       prepared = { preview: { ...result, decisionProvider }, request: payload, fingerprint: JSON.stringify(payload) };
       const box = el('.jev-assist-preview');
-      box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>${omissionsHtml(result.manifest)}`;
+      box.innerHTML = `<div class="jev-assist-evidence-heading"><strong>${result.evidence.length} evidence ${result.evidence.length === 1 ? 'item' : 'items'}</strong><span>${bytes(result.inputBytes)} · ${result.candidateCount} ${kind === 'route' ? 'workers' : 'checks'}</span></div>${result.truncated ? '<p class="jev-hint">Some evidence is omitted or shortened. Results only cover what is shown here.</p>' : ''}<div class="jev-assist-evidence-list">${evidenceHtml(result.evidence)}</div>${result.criteria?.length ? criteriaHtml(result) : ''}${omissionsHtml(result.manifest)}`;
       bindDiffs(box, result.evidence);
+      bindCriteria(box, result);
       const setup = el('.jev-assist-setup'); setup.hidden = result.enabled && result.keySaved;
       setup.querySelector('span')!.textContent = !result.enabled ? 'Enable decision assistance to run this check.' : decisionProvider === 'typesafe' ? 'Add your TypeSafe key to run this check.' : decisionProvider === 'openrouter' ? 'Add your OpenRouter key to run this check.' : 'Check your decision provider setup to run this check.';
       el<HTMLButtonElement>('[data-assist-settings]').hidden = !context.settings;
@@ -172,7 +208,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   function selectReport(report: AssistReport) {
     selected = report;
     const target = el('.jev-assist-report');
-    target.innerHTML = `<div class="jev-assist-report-title"><h4>${escape(report.title)}</h4><span class="jev-assist-advisory" data-status="${report.status === 'complete' ? 'complete' : 'uncertain'}">${report.status === 'complete' ? 'Advisory' : 'Needs judgment'}</span></div><p class="jev-assist-report-meta">${escape(report.model)} · ${(report.durationMs / 1000).toFixed(1)}s${report.inputTokens != null ? ` · ${report.inputTokens.toLocaleString()} input tokens` : ''}</p><p class="jev-assist-summary">${escape(report.summary)}</p>${report.findings.length ? `<ul class="jev-assist-findings">${report.findings.map(finding => `<li><span>${escape(finding.label)}</span><span class="jev-assist-finding-state" data-result="${finding.result in labels ? finding.result : 'uncertain'}">${labels[finding.result] ?? 'Uncertain'}${Number.isFinite(finding.probability) && finding.probability! >= 0 && finding.probability! <= 1 ? `<small>${Math.round(finding.probability! * 100)}% probability</small>` : ''}</span></li>`).join('')}</ul>` : ''}${report.recommendation ? `<div class="jev-assist-recommendation">${icon('worktree')}<div><strong>${escape(report.recommendation.label)}</strong><p>${escape(report.recommendation.detail)}</p><small>Suggested only. Your configured models stay unchanged.</small></div></div>` : ''}${report.matches.length ? `<div class="jev-assist-matches"><h4>Matching excerpts</h4>${evidenceHtml(report.matches)}</div>` : ''}${report.truncated ? '<p class="jev-hint">Evidence was truncated. Review the original task before deciding.</p>' : ''}<details class="jev-assist-sources"><summary>Evidence used ${icon('down')}</summary>${evidenceHtml(report.evidence)}</details>${omissionsHtml(report.manifest)}${report.policy ? `<p class="jev-hint">Packing policy: ${escape(report.policy)}</p>` : ''}${context.attach ? `<button type="button" class="secondary-button jev-assist-attach">${icon('attach')}Use report in prompt</button>` : ''}`;
+    target.innerHTML = `<div class="jev-assist-report-title"><h4>${escape(report.title)}</h4><span class="jev-assist-advisory" data-status="${report.status === 'complete' ? 'complete' : 'uncertain'}">${report.status === 'complete' ? 'Advisory' : 'Needs judgment'}</span></div><p class="jev-assist-report-meta">${escape(report.model)} · ${(report.durationMs / 1000).toFixed(1)}s${report.inputTokens != null ? ` · ${report.inputTokens.toLocaleString()} input tokens` : ''}</p><p class="jev-assist-summary">${escape(report.summary)}</p>${report.findings.length ? `<ul class="jev-assist-findings">${report.findings.map(finding => `<li><span>${escape(finding.label)}</span><span class="jev-assist-finding-state" data-result="${finding.result in labels ? finding.result : 'uncertain'}">${labels[finding.result] ?? 'Uncertain'}${Number.isFinite(finding.probability) && finding.probability! >= 0 && finding.probability! <= 1 ? `<small>${Math.round(finding.probability! * 100)}% probability</small>` : ''}</span>${finding.note ? `<p class="jev-hint jev-assist-finding-note">${escape(finding.note)}</p>` : ''}</li>`).join('')}</ul>` : ''}${report.recommendation ? `<div class="jev-assist-recommendation">${icon('worktree')}<div><strong>${escape(report.recommendation.label)}</strong><p>${escape(report.recommendation.detail)}</p><small>Suggested only. Your configured models stay unchanged.</small></div></div>` : ''}${report.matches.length ? `<div class="jev-assist-matches"><h4>Matching excerpts</h4>${evidenceHtml(report.matches)}</div>` : ''}${report.truncated ? '<p class="jev-hint">Evidence was truncated. Review the original task before deciding.</p>' : ''}<details class="jev-assist-sources"><summary>Evidence used ${icon('down')}</summary>${evidenceHtml(report.evidence)}</details>${omissionsHtml(report.manifest)}${report.policy ? `<p class="jev-hint">Packing policy: ${escape(report.policy)}</p>` : ''}${context.attach ? `<button type="button" class="secondary-button jev-assist-attach">${icon('attach')}Use report in prompt</button>` : ''}`;
     bindDiffs(target.querySelector<HTMLElement>('.jev-assist-matches') ?? document.createElement('div'), report.matches);
     bindDiffs(target.querySelector<HTMLElement>('.jev-assist-sources')!, report.evidence);
     target.querySelector('.jev-assist-attach')?.addEventListener('click', () => { if (alive()) context.attach?.(assistReportText(report)); });
@@ -186,6 +222,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     if (selected) select.value = selected.id; else if (reports[0]) selectReport(reports[0]);
   }
   query.addEventListener('input', invalidate);
+  criteria.addEventListener('input', invalidate);
   rules.addEventListener('input', () => { rulesDirty = true; invalidate(); });
   host.querySelectorAll<HTMLButtonElement>('[data-assist-tab]').forEach(button => button.addEventListener('click', () => { tab(button.dataset.assistTab as AssistKind); if (!pending && (kind === 'review' || kind === 'rules')) void prepare(); }));
   el('.jev-assist-tabs').addEventListener('keydown', event => {

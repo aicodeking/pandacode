@@ -11,7 +11,7 @@ const probe = String.raw`
   if(command === 'jev_assist_prepare') {
     const request = structuredClone(args.request);
     if(window.__assistDelayPrepare) await new Promise(resolve=>{window.__assistReleasePrepare=resolve;});
-    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence',decisionProvider:window.__assistConfig.decisionProvider,...(window.__assistCoverage||{})};
+    return {kind:request.kind,title:request.kind==='route'?'Worker suggestion':'Work review',query:request.query||'',rules:request.rules||window.__assistRules,evidence:[evidence],candidateCount:window.__assistEmpty?0:2,inputBytes:523,truncated:false,enabled:window.__assistConfig.decisionsEnabled,keySaved:window.__assistConfig.typesafeKeySaved,fingerprint:'fixture-saved-evidence',decisionProvider:window.__assistConfig.decisionProvider,...(window.__assistCoverage||{}),...(request.criteria?{criteria:request.criteria.map(criterion=>({text:criterion.text,evidenceIds:criterion.evidenceIds.filter(id=>id===evidence.id),missingEvidenceIds:criterion.evidenceIds.filter(id=>id!==evidence.id)}))}:{})};
   }
   if(command === 'jev_assist_save_rules') {
     if(window.__assistDelayRules) await new Promise(resolve=>{window.__assistReleaseRules=resolve;});
@@ -31,7 +31,7 @@ const probe = String.raw`
     if(args.request.expectedProvider && args.request.expectedProvider !== window.__assistConfig.decisionProvider) throw new Error('Decision provider changed. Preview the evidence again.');
     if(window.__assistDelayRun) await new Promise(resolve=>{window.__assistReleaseRun=resolve;});
     if(window.__assistFail) throw new Error('TypeSafe could not complete this request.');
-    const result = {id:crypto.randomUUID(),sessionId:args.sessionId,kind:args.request.kind,title:args.request.kind==='route'?'Worker suggestion':'Work review',createdAt:Date.now(),model:'jev',durationMs:320,inputTokens:156,status:'uncertain',summary:'More evidence is needed before calling this finished.',findings:[{id:'one',label:'Implementation covers the requested behavior',result:'uncertain',probability:.54,confidence:.62},{id:'two',label:'<script>unsafe</script>',result:'unknown'}],matches:args.request.kind==='context'?[evidence]:[],recommendation:args.request.kind==='route'?{id:'worker-1',label:'Fast worker',detail:'Best match among the configured candidates.'}:undefined,evidence:[evidence],changeId:'change-1',truncated:false,...(window.__assistCoverage||{})};
+    const result = {id:crypto.randomUUID(),sessionId:args.sessionId,kind:args.request.kind,title:args.request.kind==='route'?'Worker suggestion':'Work review',createdAt:Date.now(),model:'jev',durationMs:320,inputTokens:156,status:'uncertain',summary:'More evidence is needed before calling this finished.',findings:[{id:'one',label:'Implementation covers the requested behavior',result:'uncertain',probability:.54,confidence:.62},{id:'two',label:'<script>unsafe</script>',result:'unknown'},...(args.request.criteria||[]).map((criterion,index)=>({id:'criterion_'+index,label:criterion.text,result:criterion.evidenceIds.length?'supported':'uncertain',probability:.9,note:criterion.evidenceIds.length?'A browser check attached to this requirement observed <img src=x onerror=window.__assistInjected=1> a failure.':'No shown evidence is attached to this requirement.'}))],matches:args.request.kind==='context'?[evidence]:[],recommendation:args.request.kind==='route'?{id:'worker-1',label:'Fast worker',detail:'Best match among the configured candidates.'}:undefined,evidence:[evidence],changeId:'change-1',truncated:false,...(window.__assistCoverage||{})};
     window.__assistHistory.unshift(structuredClone(result)); return result;
   }
 `;
@@ -257,4 +257,64 @@ test('coverage omissions are escaped and visible in previews and saved reports; 
   await open(page);
   await expect(page.locator('.jev-assist-report')).toContainText('More evidence is needed');
   await expect(page.locator('.jev-assist-report .jev-assist-omissions')).toHaveCount(0);
+});
+
+test('review requirements allow 13 full Unicode lines and reject a 501-character line', async ({page}) => {
+  await setup(page); await open(page);
+  const criteria = page.locator('#jev-assist-criteria');
+  const lines = Array.from({length:13}, () => '🦀'.repeat(500)).join('\n');
+  await expect(criteria).toHaveAttribute('maxlength', '13012');
+  await criteria.fill(lines);
+  await page.locator('[data-assist-prepare]').click();
+  await expect.poll(async () => (await calls(page,'jev_assist_prepare')).length).toBe(2);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request.criteria).toHaveLength(13);
+  await criteria.fill('🦀'.repeat(501));
+  await page.locator('[data-assist-prepare]').click();
+  await expect(page.locator('.jev-feedback')).toContainText('500 characters per requirement');
+  expect(await calls(page,'jev_assist_prepare')).toHaveLength(2);
+});
+
+test('review requirements are typed explicitly, attached by choice, and truthfully labeled', async ({page}) => {
+  await setup(page); await open(page);
+  await expect(page.locator('.jev-assist-criteria-field')).toBeVisible();
+  // Over-limit input is refused locally without calling prepare again.
+  await page.locator('#jev-assist-criteria').fill(Array.from({length:14},(_,i)=>`Requirement ${i}`).join('\n'));
+  await page.locator('[data-assist-prepare]').click();
+  await expect(page.locator('.jev-feedback')).toContainText('up to 13 requirements');
+  expect(await calls(page,'jev_assist_prepare')).toHaveLength(1);
+  await page.locator('#jev-assist-criteria').fill('The settings panel opens with the keyboard.\nA saved browser run shows the menu closes');
+  await page.locator('[data-assist-prepare]').click(); await prepared(page);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request.criteria).toEqual([
+    {text:'The settings panel opens with the keyboard.',evidenceIds:[]},
+    {text:'A saved browser run shows the menu closes',evidenceIds:[]},
+  ]);
+  await expect(page.locator('.jev-assist-criterion')).toHaveCount(2);
+  await expect(page.locator('.jev-assist-criterion').first()).toContainText('No shown evidence is attached');
+  // Attaching evidence is an explicit choice that invalidates the prepared fingerprint.
+  await page.locator('.jev-assist-attach-evidence').first().click();
+  await expect(page.locator('.jev-assist-preview')).toBeEmpty();
+  await expect(page.locator('[data-assist-run]')).toBeDisabled();
+  await page.locator('[data-assist-prepare]').click(); await prepared(page);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request.criteria[0].evidenceIds).toEqual(['change-1:file-1']);
+  expect((await calls(page,'jev_assist_prepare')).at(-1).args.request.criteria[1].evidenceIds).toEqual([]);
+  await expect(page.locator('.jev-assist-criterion').first()).not.toContainText('No shown evidence is attached');
+  await page.screenshot({path:'/private/tmp/pandacode-jev-assist-criteria-preview.png'});
+  await page.locator('[data-assist-run]').click();
+  const note = page.locator('.jev-assist-finding-note').first();
+  await expect(note).toContainText('<img src=x onerror=window.__assistInjected=1>');
+  await expect(note).toContainText('observed');
+  await expect(page.locator('.jev-assist-report')).toContainText('No shown evidence is attached to this requirement.');
+  await expect(page.locator('.jev-assist-report script')).toHaveCount(0);
+  await expect(page.locator('.jev-assist-report img')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__assistInjected)).toBeUndefined();
+  await page.getByRole('button',{name:'Use report in prompt',exact:true}).click();
+  const text = await page.evaluate(() => (window as any).__assistAttached);
+  expect(text).toContain('Note: A browser check attached to this requirement observed');
+  expect(text).toContain('No shown evidence is attached to this requirement.');
+  // The optional field only belongs to work review.
+  await page.getByRole('tab',{name:'Project rules',exact:true}).click();
+  await expect(page.locator('.jev-assist-criteria-field')).toBeHidden();
+  await page.getByRole('tab',{name:'Work review',exact:true}).click();
+  await expect(page.locator('.jev-assist-criteria-field')).toBeVisible();
+  await expect(page.locator('#jev-assist-criteria')).toHaveValue('The settings panel opens with the keyboard.\nA saved browser run shows the menu closes');
 });
