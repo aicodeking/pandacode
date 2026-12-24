@@ -35,6 +35,19 @@ pub const ASSETS: &[(&str, &str)] = &[
 ];
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 
+/// ONNX Runtime 1.31.0 for x86_64 Linux, where `ort` loads it at runtime (`load-dynamic`):
+/// Microsoft's official release archive. The app checks the archive, extracts only the shared
+/// library and the helper checks that library again before it loads it.
+pub const ONNXRUNTIME_URL: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz";
+pub const ONNXRUNTIME_ARCHIVE_SHA256: &str =
+    "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57";
+pub const ONNXRUNTIME_ARCHIVE_MEMBER: &str =
+    "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0";
+pub const ONNXRUNTIME_FILE: &str = "libonnxruntime.so";
+pub const ONNXRUNTIME_SHA256: &str =
+    "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorKind {
     CorruptAsset,
@@ -110,6 +123,11 @@ pub fn read_assets(model: &Path, tokenizer: &Path) -> Result<(Vec<u8>, Vec<u8>),
         read_verified(model, ASSETS[0])?,
         read_verified(tokenizer, ASSETS[1])?,
     ))
+}
+
+/// Checks the downloaded ONNX Runtime library before `ort` loads it by path.
+pub fn verify_runtime(path: &Path) -> Result<(), ErrorReply> {
+    read_verified(path, (ONNXRUNTIME_FILE, ONNXRUNTIME_SHA256)).map(|_| ())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

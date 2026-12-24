@@ -370,4 +370,11 @@ fn missing_or_wrong_hash_is_a_corrupt_asset() {
         p::read_assets(&missing, &manifest).unwrap_err().kind,
         p::ErrorKind::CorruptAsset
     );
+    let runtime = p::verify_runtime(&manifest).unwrap_err();
+    assert_eq!(runtime.kind, p::ErrorKind::CorruptAsset);
+    assert!(runtime.message.contains("libonnxruntime.so") && runtime.message.contains("sha256"));
+    assert_eq!(
+        p::verify_runtime(&missing).unwrap_err().kind,
+        p::ErrorKind::CorruptAsset
+    );
 }

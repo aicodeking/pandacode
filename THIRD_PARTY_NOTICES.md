@@ -102,7 +102,7 @@ The models in the built-in catalog are not bundled; each is downloaded from its 
 
 ## Panda Router profiler
 
-On arm64 macOS, Linux and Windows, PandaCode ships `pandacode-profiler` (`src-tauri/engines/profiler`) beside the app executable. This helper runs on demand and uses the libraries below. PandaCode downloads the [profiler model and tokenizer data](docs/model-routing.md#privacy) separately.
+On arm64 macOS, Linux and Windows and on x86_64 Linux (glibc 2.28 or later), PandaCode ships `pandacode-profiler` (`src-tauri/engines/profiler`) beside the app executable. This helper runs on demand and uses the libraries below. On x86_64 Linux, the ONNX Runtime shared library is downloaded separately from Microsoft's 1.31.0 GitHub release, as are the [profiler model and tokenizer data](docs/model-routing.md#privacy).
 
 | Component | Licence | Attribution |
 |-----------|---------|-------------|

@@ -247,6 +247,33 @@ jobs:
         run: |
           npm ci
           npm run build:selfhost
+      # Panda Router's profiler files for the Linux x86_64 parity tests: the pinned model and
+      # tokenizer, plus the ONNX Runtime archive x86_64 Linux loads at runtime (the same pins as
+      # `ASSETS` and `ONNXRUNTIME_*` in engines/protocol/src/profiler.rs).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .panda-router
+          key: panda-router-v4-b52d463905808efd892c91917e3010985359e259fe7a514ae083967c98fa2216-ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45-ortlib469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e
+      - name: Fetch Panda Router profiler
+        run: |
+          base=https://raw.githubusercontent.com/aicodeking/PandaOrchestrator/83e408c794ef1d09b6d13b6ad8734e984f552402/artifacts/panda-router-v4
+          mkdir -p .panda-router
+          while read -r sha file; do
+            [ -f ".panda-router/$file" ] || curl -fsSL --retry 3 -o ".panda-router/$file" "$base/$file"
+            echo "$sha  .panda-router/$file" | shasum -a 256 -c -
+          done <<'EOF'
+          b52d463905808efd892c91917e3010985359e259fe7a514ae083967c98fa2216 model.int8.onnx
+          ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45 tokenizer.json
+          EOF
+          ort=onnxruntime-linux-x64-1.31.0.tgz
+          if [ ! -f .panda-router/libonnxruntime.so ]; then
+            curl -fsSL --retry 3 -o "/tmp/$ort" "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/$ort"
+            echo "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57  /tmp/$ort" | shasum -a 256 -c -
+            tar -xzf "/tmp/$ort" -C /tmp onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0
+            cp /tmp/onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0 .panda-router/libonnxruntime.so
+            echo "469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e  .panda-router/libonnxruntime.so" | shasum -a 256 -c -
+          fi
+          echo "PANDA_ROUTER_ASSETS=$PWD/.panda-router" >> "$GITHUB_ENV"
       # Unit-test harness binaries in deps/ cannot serve as the app's sibling engines.
       - run: npm run engines:build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
@@ -278,7 +305,8 @@ jobs:
 
   router:
     # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
-    # executable the desktop app launches, with the pinned assets below.
+    # executable the desktop app launches, with the pinned assets below. The Linux
+    # x86_64 profiler loads ONNX Runtime at runtime and runs in the `rust` job.
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
     timeout-minutes: 75
