@@ -2189,6 +2189,10 @@ fn web_blocked_command(command: &str) -> bool {
         "computer_stop",
         "computer_take_over",
         "computer_hand_back",
+        // These return a bridge channel's bearer token. A web tab must not be able to read
+        // a credential that lets anyone post messages as a paired sender.
+        "bot_bridge_setup",
+        "bot_bridge_new_token",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
