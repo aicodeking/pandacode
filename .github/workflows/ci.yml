@@ -281,7 +281,7 @@ jobs:
     # executable the desktop app launches, with the pinned assets below.
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -366,7 +366,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
     # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
-    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 180 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:

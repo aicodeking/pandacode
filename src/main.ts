@@ -411,9 +411,9 @@ let jevTestRequest = 0;
 let architectSetupRequest = 0;
 /** Explicit choices supersede pending picks. Automatic thread changes only advance state.generation. */
 let overlayOpenRequest = 0, lastOpenAt = 0, openCount = 0;
-/** Recent turns, oldest first. A refused action gives its turn back to the one before it, whose `open` runs what it
- *  had to put off meanwhile. The first turn stands for launch, before any choice. */
-type OpenTurn = { request: number; at: number; open?: () => Promise<unknown>; refused?: number[] };
+/** Recent turns, oldest first. Each one ends `opened`, holding its place with `open` while a later one is undecided, or
+ *  refused: the turn before it counts again and its `open` runs. The first turn stands for launch, before any choice. */
+type OpenTurn = { request: number; at: number; open?: () => Promise<unknown>; opened?: boolean; refused?: number[] };
 let openTurns: OpenTurn[] = [{ request: 0, at: 0 }];
 function superseded(at: number): boolean {
   // Prefer a delivered click on a millisecond tie or a backwards wall-clock step.
@@ -421,8 +421,13 @@ function superseded(at: number): boolean {
 }
 // Claim navigation at the action, before any listing, creation or other await.
 function beginOpen(expected = overlayOpenRequest, at = Date.now()): number {
-  // A send can wait for validation before it is allowed to claim navigation. One made during a refused action still may.
-  if (expected !== overlayOpenRequest && !openTurns.at(-1)?.refused?.includes(expected)) return expected;
+  // A send claims only once it is validated. Its place is right after the turn it was sent in, or the one that turn went back to.
+  const sent = Math.max(0, openTurns.findIndex(turn => turn.request === expected || turn.refused?.includes(expected)));
+  if (sent < openTurns.length - 1) {
+    const request = ++openCount;
+    openTurns = [...openTurns.slice(0, sent + 1), { request, at: openTurns[sent].at }, ...openTurns.slice(sent + 1)];
+    return request;
+  }
   const queued = queuedOverlayTask, turn = overlayOpenRequest;
   if (queued) holdOpen(turn, async () => { if (overlayReady) await openOverlayTask(queued, turn); else queuedOverlayTask = queued; });
   queuedOverlayTask = undefined;
@@ -438,13 +443,36 @@ function holdOpen(request: number, open: () => Promise<unknown>): void {
 }
 /** `request` opened nothing (no agent, a bad path, a failed creation): the choice before it counts again. */
 function refuseOpen(request: number): void {
-  const latest = request === overlayOpenRequest;
-  if (request) openTurns = openTurns.filter(turn => turn.request !== request);
+  const index = openTurns.findIndex(turn => turn.request === request);
+  if (index < 1) return; // Given back already, or launch itself.
+  const { open, ...before } = openTurns[index - 1], latest = request === overlayOpenRequest;
+  const kept = { ...before, ...(open && !latest ? { open } : {}), refused: [...before.refused ?? [], request, ...openTurns[index].refused ?? []] };
+  openTurns = [...openTurns.slice(0, index - 1), kept, ...openTurns.slice(index + 1)];
   if (!latest) return;
-  const { open, ...last } = openTurns[openTurns.length - 1];
-  openTurns = [...openTurns.slice(0, -1), { ...last, refused: [...last.refused ?? [], request] }];
-  overlayOpenRequest = last.request; lastOpenAt = last.at;
+  overlayOpenRequest = before.request; lastOpenAt = before.at;
   if (open) run(open());
+}
+/** `request` is on screen, so nothing gives its turn back any more. */
+function markOpened(request: number): void {
+  openTurns = openTurns.map(turn => turn.request === request ? { request, at: turn.at, opened: true, refused: turn.refused } : turn);
+}
+/** The end of every action that took a turn: one that neither opened anything nor holds its place gives the turn back. */
+function endOpen(request: number): void {
+  if (openTurns.some(turn => turn.request === request && !turn.opened && !turn.open)) refuseOpen(request);
+}
+async function settleOpen<T>(request: number, work: () => Promise<T>): Promise<T> {
+  try { return await work(); } finally { endOpen(request); }
+}
+/** Takes a turn now, before anything is awaited, and ends it with `work`. */
+function takeTurn<T>(work: (request: number) => Promise<T>, expected?: number): Promise<T> {
+  const request = beginOpen(expected);
+  return settleOpen(request, () => work(request));
+}
+/** Opens what `request` chose, or holds it while a later action is undecided. True when it opened now. */
+async function openOrHold(request: number, open: () => Promise<unknown>): Promise<boolean> {
+  if (request !== overlayOpenRequest) { holdOpen(request, () => settleOpen(request, open)); return false; }
+  await open();
+  return true;
 }
 let jevDecisionsEnabled = false;
 function setJevAvailability(enabled: boolean): void {
@@ -1274,10 +1302,14 @@ async function detectPullRequest(sessionId: string): Promise<void> {
 const dialogOpens = new WeakMap<object, number>();
 async function callForDialogOpen<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (command !== 'create_worktree' && command !== 'import_conversations') return call<T>(command, args);
-  const request = beginOpen();
-  const result = await call<T>(command, args);
-  if (result && typeof result === 'object') dialogOpens.set(result, request);
-  return result;
+  const request = beginOpen(), content = dialogEl().firstElementChild;
+  try {
+    const result = await call<T>(command, args);
+    // A dialog closed or replaced meanwhile opens nothing. Otherwise afterCreate or onImported ends the turn.
+    if (content?.isConnected && dialogEl().open && result && typeof result === 'object') dialogOpens.set(result, request);
+    else refuseOpen(request);
+    return result;
+  } catch (error) { refuseOpen(request); throw error; }
 }
 const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   call: callForDialogOpen, modal, closeModal, notify, notifyError, showChoices,
@@ -1333,10 +1365,12 @@ const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   },
   afterCreate: async (created, live, current) => {
     state.sessions.unshift(created); renderNavigation();
+    const request = dialogOpens.get(created);
     // Only a dialog that is still open may close and navigate; a canceled one leaves the user where they are.
-    if (!live) return;
-    closeModal();
-    if (current && dialogOpens.get(created) === overlayOpenRequest) { state.query = ''; await selectSession(created.id, true, undefined, 'pick'); }
+    if (live) closeModal();
+    if (request === undefined) return;
+    if (live && current) await openOrHold(request, () => { state.query = ''; return selectSession(created.id, true, undefined, 'pick'); });
+    endOpen(request);
   },
   settle: async task => { await changeTaskStage(task, 'completed', false); },
   extraItems: task => github.menuItems(task),
@@ -1567,10 +1601,14 @@ function openCommandPanel(task: Session, kind: string, argumentsText = ''): void
     if (action === 'import') { const result = await call<CommandPanel>('codex_command', { attended: true, sessionId: task.id, request: { action: 'importSelected', ids: payload.ids } }); slashPicker?.refresh(); return result; }
     if (action === 'stop') { await call('codex_jobs', { sessionId: task.id, stopId: payload.id }); return load(); }
     if (action === 'resume' || action === 'fork') {
-      const request = beginOpen();
-      const adopted = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id, remoteId: payload.id });
-      if (!state.sessions.some(s => s.id === adopted.id)) state.sessions.unshift(adopted);
-      if (request === overlayOpenRequest && state.sessionId === task.id) { closeModal(); await selectSession(adopted.id, true, undefined, 'pick'); } else scheduleNavigation(); return;
+      return takeTurn(async request => {
+        const adopted = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id, remoteId: payload.id });
+        if (!state.sessions.some(s => s.id === adopted.id)) state.sessions.unshift(adopted);
+        const latest = request === overlayOpenRequest;
+        if (latest && state.sessionId !== task.id) { scheduleNavigation(); return; }
+        if (latest) closeModal();
+        if (!await openOrHold(request, () => selectSession(adopted.id, true, undefined, 'pick'))) scheduleNavigation();
+      });
     }
   } }); }).catch(report);
 }
@@ -1598,11 +1636,23 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   notify(`Signing in: ${command}`);
 }
 async function instruction(task: Session, text: string): Promise<void> {
-  if (task.id !== state.sessionId) return;
-  const prompt = promptField();
-  // A recording owns the locked draft: leave it untouched and say how to send.
-  if (!prompt || !voiceDictation.prepareSubmit()) return;
-  prompt.value = text; state.drafts.set(task.id, text); await send();
+  if (task.id === state.sessionId) {
+    const prompt = promptField();
+    // A recording owns the locked draft: leave it untouched and say how to send.
+    if (!prompt || !voiceDictation.prepareSubmit()) return;
+    prompt.value = text; state.drafts.set(task.id, text); await send();
+    // Left before it went out (Council was still turning on): the text is still that thread's draft.
+    if (task.id === state.sessionId || state.drafts.get(task.id) !== text) return;
+    state.drafts.delete(task.id);
+  }
+  if (deletedSessions.has(task.id)) return;
+  // Another thread is open: it goes out the way a queued message does, and a failure leaves it as that thread's draft.
+  // No `attended` flag, so native code runs this turn without host computer tools (tests/origin-scan.test.mjs).
+  const target = taskOf(task.id) ?? task, hold = state.queueHolds.get(task.id), at = Date.now();
+  // A running thread refuses a send, and that failure would clear its live state: the text waits as its draft.
+  if (isRunning(task.id)) { restoreComposerDraft(target, text); return; }
+  try { await deliverQueued(target, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at }); }
+  catch (error) { setQueueHold(task.id, hold); restoreComposerDraft(target, text); throw error; }
 }
 async function exportTask(task: Session, name?: string): Promise<void> {
   // One default name for the save dialog and the browser download: the task title, made safe for a file name.
@@ -1658,8 +1708,7 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
     const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
     const link = document.createElement('a'); link.href = url; link.download = fileName; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }));
-  start.addEventListener('click', () => runAction(async () => {
-    const opening = beginOpen();
+  start.addEventListener('click', () => runAction(() => takeTurn(async opening => {
     const text = await call<string>('export_debug_bundle', request());
     const projectId = fixProjectSelect?.value ?? task.projectId;
     if (rememberProject) { try { if (rememberProject.checked) localStorage.setItem('pandacode.debugFixProject', projectId); else localStorage.removeItem('pandacode.debugFixProject'); } catch { /* Storage unavailable: this thread still starts in the chosen project; the choice just is not remembered. */ } }
@@ -1668,13 +1717,15 @@ async function exportDebugBundle(task: Session, anchor?: HTMLElement): Promise<v
     const draft = `${DEBUG_FIX_PREAMBLE}\n\n${bundle}`;
     upsertSession(created);
     state.drafts.set(created.id, draft);
-    if (opening !== overlayOpenRequest) { renderNavigation(); return; }
-    closeModal();
-    await selectSession(created.id, true, undefined, 'pick');
-    const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
-    if (prompt?.dataset.sessionId === created.id) { prompt.value = draft; resizePrompt(); }
-    notify('Fix thread started');
-  }));
+    if (opening === overlayOpenRequest) closeModal();
+    const opened = await openOrHold(opening, async () => {
+      await selectSession(created.id, true, undefined, 'pick');
+      const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+      if (prompt?.dataset.sessionId === created.id) { prompt.value = draft; resizePrompt(); }
+      notify('Fix thread started');
+    });
+    if (!opened) renderNavigation();
+  })));
 }
 
 const disposeMessageActions = bindMessageActions($('#transcript'), {
@@ -3829,12 +3880,13 @@ async function openFromTile(id: string, scrollTop: number | undefined): Promise<
   const anchor = tile?.ids[drawnFrom(tile)]?.[0];
   rowsSeed = tile ? { sessionId: id, first: tile.first } : undefined;
   const generation = state.generation;
-  const request = beginOpen();
-  const page = scrollTop === undefined || anchor === undefined ? undefined : await tileOpenPage(id, anchor);
-  // Another open while older pages were read wins.
-  if (request !== overlayOpenRequest || generation !== state.generation) return;
-  // Applied as soon as the page draws (openThread), not after the task's details: the pane never shows its bottom first.
-  await selectSession(id, false, scrollTop === undefined || anchor === undefined ? undefined : { top: scrollTop, anchor, page }, 'pick');
+  await takeTurn(async request => {
+    const page = scrollTop === undefined || anchor === undefined ? undefined : await tileOpenPage(id, anchor);
+    // Another open while older pages were read wins.
+    if (request === overlayOpenRequest && generation !== state.generation) return;
+    // Applied as soon as the page draws (openThread), not after the task's details: the pane never shows its bottom first.
+    await openOrHold(request, () => selectSession(id, false, scrollTop === undefined || anchor === undefined ? undefined : { top: scrollTop, anchor, page }, 'pick'));
+  });
 }
 /** Where a thread opened from a tile starts: the tile's scroll offset, while the pane draws from the same turn, and
  *  the page holding that turn when the remembered one does not (`tileOpenPage`). */
@@ -6051,7 +6103,7 @@ async function startHubTask({ projectId, prompt, title, link, send: start }: { p
     field.dispatchEvent(new Event('input', { bubbles: true }));
     field.focus();
     field.setSelectionRange(prompt.length, prompt.length);
-    if (start) await send();
+    if (start && !press.held) await send();
     return true;
   } });
 }
@@ -6191,11 +6243,9 @@ async function saveBoardTaskForm(form: HTMLFormElement, data: FormData): Promise
   }
   const current = form.isConnected && dialogEl().open && generation === state.generation;
   if (current) closeModal();
-  if (request === overlayOpenRequest && current) { state.query = ''; await selectSession(saved.id, false, undefined, 'pick'); }
-  else {
-    if (request !== undefined && current) holdOpen(request, () => selectSession(saved.id, false, undefined, 'pick'));
-    renderBoardView(); if (!id) notify('Task added to Pending.');
-  }
+  const opened = request !== undefined && current && await openOrHold(request, () => { state.query = ''; return selectSession(saved.id, false, undefined, 'pick'); });
+  if (request !== undefined) endOpen(request);
+  if (!opened) { renderBoardView(); if (!id) notify('Task added to Pending.'); }
   renderNavigation();
 }
 async function changeBoardStage(stage: 'review' | 'completed'): Promise<void> {
@@ -6363,8 +6413,8 @@ async function startBoardTask(id: string): Promise<void> {
     const eligible = taskOf(id);
     if (!eligible || deletedSessions.has(id) || eligible.archived || taskStage(eligible) === 'completed' || isRunning(id) || finishingStreams.has(id) || taskBusyConfiguring(id)) return;
     configuringSessions.add(id); locked = true;
-    if (request !== overlayOpenRequest) holdOpen(request, () => selectSession(id, false, undefined, 'pick'));
-    else if (state.sessionId !== id || !state.boardPanel) await selectSession(id, false, undefined, 'pick');
+    if (request === overlayOpenRequest && state.sessionId === id && state.boardPanel) markOpened(request);
+    else await openOrHold(request, () => selectSession(id, false, undefined, 'pick'));
     const summary = taskOf(id) ?? eligible;
     let description = fullTaskDescription?.id === id ? fullTaskDescription.value : summary.taskDescription;
     if (fullTaskDescription?.id !== id && (description?.length ?? 0) >= TASK_DESCRIPTION_PREVIEW_LENGTH) {
@@ -6396,7 +6446,8 @@ async function startBoardTask(id: string): Promise<void> {
     throw error;
   } finally {
     startingBoardTasks.delete(id);
-    if (locked) configuringSessions.delete(id); else refuseOpen(request);
+    if (locked) configuringSessions.delete(id);
+    endOpen(request);
   }
 }
 
@@ -6573,15 +6624,17 @@ async function forkAtMessage(sessionId: string, messageId: number, edit = false)
     const fork = await call<Session>('fork_session_at_message', { sessionId, messageId, exclusive: edit });
     state.sessions = [fork, ...state.sessions.filter(task => task.id !== fork.id)];
     if (draft) state.drafts.set(fork.id, draft);
-    if (request === overlayOpenRequest && generation === state.generation) {
+    const opened = (request !== overlayOpenRequest || generation === state.generation) && await openOrHold(request, async () => {
       await selectSession(fork.id, true, undefined, 'pick');
       if (draft !== undefined) promptField()?.focus();
+    });
+    if (opened) {
       notify(draft !== undefined ? 'Rewound to before your message. Edit it and send.' : 'Conversation forked. Both tasks use the same checkout.');
     } else {
       scheduleNavigation();
       notify('Conversation forked. Your new task is in the task list.');
     }
-  } finally { pendingMessageForks.delete(key); }
+  } finally { pendingMessageForks.delete(key); endOpen(request); }
 }
 async function editAtMessage(sessionId: string, messageId: number): Promise<void> {
   if (isRunning(sessionId)) throw new Error('Stop the agent before editing a message.');
@@ -6811,6 +6864,9 @@ async function openThread(id: string, focusComposer: boolean, initialScroll?: In
   if (deletedSessions.has(id)) return;
   const s = taskOf(id); if (!s) return;
   if (reason === 'choice') beginOpen();
+  if (reason !== 'restore') markOpened(overlayOpenRequest);
+  // Anything the user opens replaces a shared channel; a thread changing by itself stays behind it.
+  if (state.sharedChannelId && (reason !== 'restore' || isPendingDraft(id))) closeSharedChannel();
   finishPendingDraftOpen();
   // Startup opening the first thread preserves workspace menus like Filter projects (just as redraws do).
   if (!state.sessionId) closeContentMenus(); else closeMenus();
@@ -7104,6 +7160,7 @@ async function selectProject(id: string): Promise<void> {
   beginOpen(); // An empty project opens no thread.
   const first = listedSessions().find(s => s.projectId === id && !s.archived);
   if (first) { await selectSession(first.id, false, undefined, 'pick'); return; }
+  if (state.sharedChannelId) closeSharedChannel();
   // The departing thread saves its docked panel, never Full View's forced Design tab.
   design.leaveFullView(); leaveDraft(''); saveThreadPanel();
   const generation = ++state.generation; activateProject(id, false); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = [];
@@ -7313,30 +7370,37 @@ async function removeProject(id: string): Promise<void> {
   renderNavigation(); renderHeader();
 }
 
-async function addProject(path: string, form: HTMLFormElement): Promise<void> {
-  const request = beginOpen();
-  const target = openingProjectForTask;
-  let added: Project;
-  try {
-    added = await call<Project>('add_project', { path });
+function addProject(path: string, form: HTMLFormElement): Promise<void> {
+  return takeTurn(async request => {
+    const target = openingProjectForTask;
+    const added = await call<Project>('add_project', { path });
     state.projects = await call<Project[]>('list_projects');
-  } catch (error) { refuseOpen(request); throw error; }
-  if (request !== overlayOpenRequest) {
-    if (form.isConnected) closeModal();
-    renderNavigation();
-    return;
-  }
-  if (target) {
-    if (target !== openingProjectForTask) { refuseOpen(request); renderNavigation(); return; }
-    if (target.id === state.sessionId && target.generation === state.generation && newTaskView()) {
+    const current = () => target?.id === state.sessionId && target.generation === state.generation && newTaskView();
+    if (request !== overlayOpenRequest) {
+      if (form.isConnected) closeModal();
+      renderNavigation();
+      await openOrHold(request, async () => {
+        if (!target) await showAddedProject(added, request);
+        else if (current()) await changeTaskProject(added.id, request);
+      });
+      return;
+    }
+    if (!target) { await showAddedProject(added, request, true); return; }
+    if (target !== openingProjectForTask) { renderNavigation(); return; }
+    if (current()) {
       await changeTaskProject(added.id, request);
       if (target === openingProjectForTask) { closeModal(); promptField()?.focus(); }
-    } else { if (target === openingProjectForTask) closeModal(); renderNavigation(); }
-    notify(`Opened ${projectTitle(added)}`); return;
-  }
+    } else { closeModal(); renderNavigation(); }
+    notify(`Opened ${projectTitle(added)}`);
+  });
+}
+async function showAddedProject(added: Project, request: number, fromDialog = false): Promise<void> {
+  markOpened(request);
+  if (state.sharedChannelId) closeSharedChannel();
   design.leaveFullView(); leaveDraft(''); saveThreadPanel();
   const generation = ++state.generation; activateProject(added.id, false); setProjectFilter(added.id); clearOpenSession(); restoreThreadPanel(); renderInspector(); state.messages = []; state.attachments = []; state.hasOlder = false;
-  closeModal(); render(); if (generation !== state.generation) return; await refreshInspector();
+  if (fromDialog) closeModal();
+  render(); if (generation !== state.generation) return; await refreshInspector();
   notify(`Opened ${projectTitle(added)}`);
 }
 /** Repoints a project at `path` (its folder was renamed or moved), keeping its tasks and history attached. */
@@ -7450,9 +7514,11 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     case 'usage': case 'hooks': case 'preferences': case 'imports': case 'conversations': case 'plugins': case 'jobs': openCommandPanel(task, action, argumentsText); break;
     case 'fork': {
-      const request = beginOpen(opening);
-      const fork = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); upsertSession(fork);
-      if (request === overlayOpenRequest) await selectSession(fork.id, true, undefined, 'pick'); else renderNavigation();
+      const fork = await takeTurn(async request => {
+        const created = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); upsertSession(created);
+        if (!await openOrHold(request, () => selectSession(created.id, true, undefined, 'pick'))) renderNavigation();
+        return created;
+      }, opening);
       if (argumentsText) await instruction(fork, argumentsText); break;
     }
     case 'archive': {
@@ -7471,10 +7537,11 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     case 'cd': {
       if (!argumentsText) { showOpenProject(); break; }
-      const request = beginOpen(opening);
-      const added = await call<Project>('add_project', { path: argumentsText }).catch((error: unknown) => { if (request !== opening) refuseOpen(request); throw error; });
-      if (!state.projects.some(p => p.id === added.id)) state.projects.push(added);
-      if (request === overlayOpenRequest) await createTask(added.id, request); else renderNavigation();
+      await takeTurn(async request => {
+        const added = await call<Project>('add_project', { path: argumentsText });
+        if (!state.projects.some(p => p.id === added.id)) state.projects.push(added);
+        if (!await openOrHold(request, () => createTask(added.id, request))) renderNavigation();
+      }, opening);
       break;
     }
     case 'plan': case 'fast': {
@@ -7488,7 +7555,7 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       break;
     }
     case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText)); break;
-    case 'new': if (opening === undefined || opening === overlayOpenRequest) await createTask(); break;
+    case 'new': await takeTurn(request => openOrHold(request, () => createTask(undefined, request)), opening); break;
     case 'model': await showModel($('#model-picker-trigger')); break;
     case 'permissions': await showMode($('#mode-picker-trigger')); break;
     case 'settings': await showSettings(); break;
@@ -9613,14 +9680,14 @@ async function changeTaskProject(projectId: string, request?: number): Promise<v
   let selected = session();
   if (!selected || !newTaskView() || taskBusyConfiguring(selected.id)) throw new Error('A project can only be changed before starting the task.');
   if (selected.worktreePath && selected.projectId !== projectId) throw new Error('A worktree task stays with its original project. Start a new task to use another project.');
-  request ??= beginOpen();
-  const generation = state.generation;
+  if (request === undefined) return takeTurn(turn => changeTaskProject(projectId, turn));
+  const generation = state.generation, id = selected.id;
   while (provisionalCorrections.has(selected.id)) await provisionalCorrections.get(selected.id)?.catch(() => undefined);
-  if (request !== overlayOpenRequest) return;
-  selected = taskOf(selected!.id);
+  if (request !== overlayOpenRequest) { await openOrHold(request, async () => { if (state.sessionId === id) await changeTaskProject(projectId, request); }); return; }
+  selected = taskOf(id);
   if (!selected || selected.id !== state.sessionId || generation !== state.generation || !newTaskView() || taskBusyConfiguring(selected.id)) throw new Error('Select the task again to change its project.');
   if (selected.worktreePath && selected.projectId !== projectId) throw new Error('A worktree task stays with its original project. Start a new task to use another project.');
-  if (selected.projectId === projectId) { promptField()?.focus(); return; }
+  if (selected.projectId === projectId) { markOpened(request); promptField()?.focus(); return; }
   const previousProjectId = selected.projectId;
   configuringSessions.add(selected.id);
   try {
@@ -9634,6 +9701,7 @@ async function changeTaskProject(projectId: string, request?: number): Promise<v
       renderNavigation();
       return;
     }
+    markOpened(request);
     // The user may have left and reselected this task while the write ran.
     // Reload its new project before permitting any file or composer action.
     if (generation !== state.generation) {
@@ -9883,16 +9951,21 @@ async function showDeploy(anchor: HTMLElement): Promise<void> {
       closeChoiceMenu();
       const projectId = state.projectId;
       // Reuse a same-project New task already opening, as another New task press would.
-      const opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight : undefined;
+      let opening = pressInFlight?.press.key === `task:${projectId}` ? pressInFlight : undefined;
       // Keep creation and submission in one press: the next platform opens its own draft afterwards.
       await pressCreation({ key: `deploy:${projectId}:${id}`, action: 'new-task', work: async press => {
-        const ready = await (opening ? opening.settled : startTask(projectId, press));
-        if (opening) press.opened = opening.press.opened;
+        const shared = opening;
+        opening = undefined; // Run again after holding its place, it opens its own draft.
+        const ready = await (shared ? shared.settled : startTask(projectId, press));
+        if (shared) {
+          press.opened = shared.press.opened;
+          if (!press.opened && press.request !== overlayOpenRequest) { holdPress(press); return false; }
+        }
         const draft = ready ? openedDraft(projectId) : undefined;
         const prompt = promptField();
         if (!draft || !prompt || prompt.dataset.sessionId !== draft.id) return false;
         prompt.value = deployBrief(id as import('./deploy').DeployTarget);
-        await send();
+        if (press.held) { state.drafts.set(draft.id, prompt.value); resizePrompt(); } else await send();
         return true;
       } }, opening?.press);
     } };
@@ -9929,11 +10002,12 @@ async function awaitHydratedDraft(expectedId = state.sessionId): Promise<boolean
  * another project's New task) is kept, only the latest, and runs once the first ends. Each press settles true when its
  * work opened what it was for, false when it was dropped for a later press or opened nothing, so a caller that acts on
  * the new thread afterwards (Deploy, a GitHub task) never acts on whatever thread happens to be open. */
-type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; work: (press: CreationPress) => Promise<boolean> };
+type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; thread?: string; held?: boolean; work: (press: CreationPress) => Promise<boolean> };
 let pressInFlight: { press: CreationPress; settled: Promise<boolean> } | undefined;
 let pressQueued: { press: CreationPress; settled: Promise<boolean>; done: (opened: boolean) => void; failed: (error: unknown) => void } | undefined;
 function pressCreation(input: Omit<CreationPress, 'request'> & { request?: number }, reuse?: CreationPress): Promise<boolean> {
-  const repeated = [pressInFlight, pressQueued].find(item => item?.press.key === input.key);
+  // A press whose draft was opened and then left untouched has nothing to show again: pressing again starts over.
+  const repeated = [pressInFlight, pressQueued].find(item => item?.press.key === input.key && (!item.press.thread || taskOf(item.press.thread)));
   if (repeated) {
     // Pressed again after choosing something else: this is the latest choice once more.
     if (repeated.press.request !== overlayOpenRequest) renewTurn(repeated.press, input.request ?? beginOpen());
@@ -9941,7 +10015,10 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
       lastOpenAt = Date.now();
       openTurns = openTurns.map(turn => turn.request === overlayOpenRequest ? { ...turn, at: lastOpenAt } : turn);
     }
-    repeated.press.generation = state.generation;
+    repeated.press.generation = state.generation; repeated.press.held = false;
+    // Its draft is known but was left while it loaded: this press shows it.
+    const { thread } = repeated.press;
+    if (thread && thread !== state.sessionId) run(selectSession(thread, true, undefined, 'pick'));
     return repeated.settled;
   }
   const creating = creatingTask && !pressInFlight;
@@ -9953,7 +10030,7 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
   const press: CreationPress = { ...input, request: input.request ?? beginOpen() };
   if (reuse) renewTurn(reuse, press.request);
   if (pressInFlight) {
-    if (pressQueued) { refuseOpen(pressQueued.press.request); pressQueued.done(false); }
+    if (pressQueued) { holdPress(pressQueued.press); pressQueued.done(false); }
     let done: (opened: boolean) => void = () => {}, failed: (error: unknown) => void = () => {};
     const settled = new Promise<boolean>((resolve, reject) => { done = resolve; failed = reject; });
     pressQueued = { press, settled, done, failed }; showCreationBusy();
@@ -9964,14 +10041,19 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
   const settled = new Promise<boolean>((resolve, reject) => { markDone = resolve; markFailed = reject; });
   pressInFlight = { press, settled }; showCreationBusy();
   if (bootPending) bootPrompt?.reserve();
-  press.work(press).then(markDone, markFailed).finally(() => {
-    if (!press.opened) refuseOpen(press.request);
-    pressInFlight = undefined;
-    const queued = pressQueued; pressQueued = undefined;
+  press.work(press).finally(() => {
+    // Cleared first: giving the turn back can start a press that held its place.
+    const queued = pressQueued; pressInFlight = pressQueued = undefined;
+    if (press.opened) markOpened(press.request); else endOpen(press.request);
     if (queued) pressCreation(queued.press).then(queued.done, queued.failed);
     showCreationBusy();
-  });
+  }).then(markDone, markFailed);
   return settled;
+}
+/** A press overtaken by a later action runs again if that action, and any after it, is refused. It is `held` then: it
+ *  opens its draft, filled in, but sending it is left to the user. */
+function holdPress(press: CreationPress): void {
+  holdOpen(press.request, () => pressCreation({ ...press, opened: undefined, thread: undefined, held: true }));
 }
 /** Moves a press to a newer turn and drops the one it held. */
 function renewTurn(press: CreationPress, request: number): void {
@@ -10004,7 +10086,8 @@ function createTask(projectId = state.projectId, request?: number): Promise<bool
 }
 async function startTask(projectId: string, press: CreationPress): Promise<boolean> {
   if (bootPending) await bootPending.catch(() => undefined);
-  if (creatingTask || press.request !== overlayOpenRequest) return false;
+  if (press.request !== overlayOpenRequest) { holdPress(press); return false; }
+  if (creatingTask) return false;
   design.exitFullView(false);
   const projects = state.projects.filter(p => !isChatProject(p));
   const active = projects.find(p => p.id === projectId)
@@ -10022,7 +10105,8 @@ async function startTask(projectId: string, press: CreationPress): Promise<boole
     const harness = pickHarness(providersForChoiceNow() ?? (lastLaunchHasDefault() ? state.providers : await providersForChoice()));
     const composing = launchComposition();
     if (composing) await composing;
-    if (press.request !== overlayOpenRequest || press.generation !== state.generation) return false;
+    if (press.request !== overlayOpenRequest) { holdPress(press); return false; }
+    if (press.generation !== state.generation) return false;
     if (!harness) { notify('Open Settings to check your installed agents.'); return false; }
     // An untouched draft is replaced so current defaults apply. Coming from elsewhere, a kept draft
     // (typed text or a worktree) is reopened; from inside one, New task starts another.
@@ -10031,7 +10115,7 @@ async function startTask(projectId: string, press: CreationPress): Promise<boole
     const retry = pendingDrafts.retryDraftForProject(active.id);
     // A settled draft (its worktree removed) is never reopened.
     const existing = !retry && state.sessions.find(task => task.draft && task.id !== current && task.projectId === active.id && !deletedSessions.has(task.id) && taskStage(task) !== 'completed');
-    if (existing) { press.opened = true; bootPrompt?.bind(existing.id); state.query = ''; closeModal(); await selectSession(existing.id, true, undefined, 'pick'); return true; }
+    if (existing) { press.opened = true; press.thread = existing.id; bootPrompt?.bind(existing.id); state.query = ''; closeModal(); await selectSession(existing.id, true, undefined, 'pick'); return true; }
     const provisional = !providersKnown;
     const model = rememberedModel(harness.id), effort = rememberedEffort(harness.id);
     // The empty draft draws and takes the keyboard on this frame; the created one takes its place when it answers.
@@ -10053,15 +10137,22 @@ async function startTask(projectId: string, press: CreationPress): Promise<boole
     }
     catch (error) { abandonPendingDraft(pending); throw error; }
     noteProvisional(created, provisional);
-    press.opened = true;
+    press.opened = true; press.thread = created.id;
   } finally { creatingTask = false; }
   const initialTeam: TeamSnapshot | null = defaultTeamConfig
     ? { sessionId: created.id, config: structuredClone(defaultTeamConfig), status: 'ready', round: 0, revision: 0, workers: [], updatedAt: created.updatedAt }
     : null;
   if (initialTeam) teams.set(created.id, initialTeam);
-  const bound = pending ? bindPendingDraft(pending, created) : (state.sessions.unshift(created), true);
+  // Pressed again after leaving the placeholder: the press is a later choice than that, so its draft still opens.
+  const again = pending !== undefined && state.sessionId !== pending.id && press.generation === state.generation;
+  const bound = pending ? bindPendingDraft(pending, created, again) : (state.sessions.unshift(created), true);
   if (!bound) teams.delete(created.id);
   checkProvisionalTasks();
+  if (again) {
+    seedEmptyThread(created.id);
+    press.opened = press.request === overlayOpenRequest;
+    return openOrHold(press.request, () => selectSession(created.id, true, undefined, 'pick'));
+  }
   // Moved on meanwhile (another thread, the placeholder left): the created draft stays hidden, as a kept draft would.
   if (!bound || !pending || state.sessionId !== pending.id || state.generation !== pending.generation) { renderNavigation(); return false; }
   // A brand-new draft has no history and its team state is known: it opens at once with no redundant open_thread read.
@@ -10159,12 +10250,12 @@ function releasePlaceholder(id: string): string {
   return typed;
 }
 /** The created draft takes the placeholder's place, typed text and attachments. False when the placeholder was left
- *  untouched (discarded by leaveDraft): the created draft is discarded too. */
-function bindPendingDraft(pending: PendingDraft, created: Session): boolean {
+ *  untouched (discarded by leaveDraft): the created draft is discarded too, unless New task was pressed `again`. */
+function bindPendingDraft(pending: PendingDraft, created: Session, again = false): boolean {
   const discarded = deletedSessions.has(pending.id), index = state.sessions.findIndex(task => task.id === pending.id);
   const sideDraft = btwDrafts.get(pending.id);
   const typed = releasePlaceholder(pending.id);
-  if (discarded) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
+  if (discarded && !again) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
   const waiting = draftWaitingSends.get(pending.id);
   if (waiting) {
@@ -10213,32 +10304,33 @@ function abandonPendingDraft(pending: PendingDraft): void {
 }
 /** A projectless chat: its own folder, the usual harness and model. `from` is a New task moved to No project:
  *  the chat takes over its choices, typed text and attachments, so the draft is left empty and discarded on the way out. */
-async function createChat(from: Session | undefined, press?: Pick<CreationPress, 'request' | 'generation' | 'opened'>): Promise<void> {
+async function createChat(from: Session | undefined, press?: CreationPress | Pick<CreationPress, 'request' | 'generation' | 'opened' | 'thread'>): Promise<void> {
   if (creatingTask || (from && (from.id !== state.sessionId || deletedSessions.has(from.id)))) return;
-  if (!press) {
-    const own: Pick<CreationPress, 'request' | 'generation' | 'opened'> = { request: beginOpen() };
-    return createChat(from, own).finally(() => { if (!own.opened) refuseOpen(own.request); });
-  }
+  if (!press) return takeTurn(request => createChat(from, { request }));
+  const hold = () => 'work' in press ? holdPress(press) : holdOpen(press.request, () => settleOpen(press.request, () => createChat(from, { request: press.request })));
   if (bootPending) await bootPending.catch(() => undefined);
-  if (creatingTask || press.request !== overlayOpenRequest) return;
+  if (press.request !== overlayOpenRequest) { hold(); return; }
+  if (creatingTask) return;
   closeModelPicker(); closeProjectPicker();
   press.generation = state.generation;
   // A chat nobody has written in yet is reopened, as New task reopens its draft.
   const unused = from ? undefined : state.sessions.find(task => chatTask(task) && task.lastPromptAt == null && !task.resumeId && !task.archived && !deletedSessions.has(task.id) && taskStage(task) !== 'completed');
   if (unused) {
     if (state.projectFilter) setProjectFilter('');
-    press.opened = true; bootPrompt?.bind(unused.id); state.query = ''; closeModal(); await selectSession(unused.id, true, undefined, 'pick'); return;
+    press.opened = true; press.thread = unused.id; bootPrompt?.bind(unused.id); state.query = ''; closeModal(); await selectSession(unused.id, true, undefined, 'pick'); return;
   }
   // Held from before the harness list is awaited until the chat exists: a second click meanwhile makes no second chat.
   creatingTask = true;
   let created: Session;
   try {
     const harness = pickHarness(await providersForChoice());
-    if (press.request !== overlayOpenRequest || press.generation !== state.generation) return;
+    if (press.request !== overlayOpenRequest) { hold(); return; }
+    if (press.generation !== state.generation) return;
     if (!harness) { notify('Open Settings to check your installed agents.'); return; }
     if (from) {
       while (provisionalCorrections.has(from.id)) await provisionalCorrections.get(from.id)?.catch(() => undefined);
-      if (press.request !== overlayOpenRequest || press.generation !== state.generation || from.id !== state.sessionId || deletedSessions.has(from.id)) return;
+      if (press.request !== overlayOpenRequest) { hold(); return; }
+      if (press.generation !== state.generation || from.id !== state.sessionId || deletedSessions.has(from.id)) return;
       from = taskOf(from!.id) ?? from;
     }
     if (!from) leaveDraft('');
@@ -10255,28 +10347,31 @@ async function createChat(from: Session | undefined, press?: Pick<CreationPress,
   // chat_create announces the new row, so the refresh may already have listed it.
   upsertSession(created);
   checkProvisionalTasks();
-  if (from) {
-    // Wait out any correction that started while chat_create/list_projects ran so leaveDraft sees configuringSessions clear.
-    while (provisionalCorrections.has(from.id)) await provisionalCorrections.get(from.id)?.catch(() => undefined);
-    if (press.request !== overlayOpenRequest || press.generation !== state.generation) { renderNavigation(); return; }
-    const prompt = promptField(), open = prompt?.dataset.sessionId === from.id;
-    const typed = open ? prompt!.value : state.drafts.get(from.id) ?? '';
-    if (typed) state.drafts.set(created.id, typed);
-    state.drafts.delete(from.id);
-    if (open) prompt!.value = '';
-    attachments.restore(created.id, attachments.list(from.id)); attachments.clear(from.id);
-    const browserItems = state.browserAttachments.get(from.id);
-    if (browserItems?.length) state.browserAttachments.set(created.id, browserItems);
-    state.browserAttachments.delete(from.id);
-    // Project files and moodboards belong to the project, so a chat cannot send them.
-    if ((from.id === state.sessionId && state.attachments.length) || state.moodboardAttachments.get(from.id)?.length) notify('Project files and moodboards stay with the project, so they were not moved to the chat.');
-    state.moodboardAttachments.delete(from.id);
-  }
-  if (press.request !== overlayOpenRequest || press.generation !== state.generation) { renderNavigation(); return; }
-  press.opened = true;
-  if (state.projectFilter) setProjectFilter('');
-  if (!from) bootPrompt?.bind(created.id);
-  state.query = ''; closeModal(); await selectSession(created.id, true, undefined, 'pick');
+  // Wait out any correction that started while chat_create/list_projects ran so leaveDraft sees configuringSessions clear.
+  while (from && provisionalCorrections.has(from.id)) await provisionalCorrections.get(from.id)?.catch(() => undefined);
+  if (press.request === overlayOpenRequest && press.generation !== state.generation) { renderNavigation(); return; }
+  const opened = await openOrHold(press.request, async () => {
+    if (from) {
+      if (from.id !== state.sessionId || deletedSessions.has(from.id)) return;
+      const prompt = promptField(), open = prompt?.dataset.sessionId === from.id;
+      const typed = open ? prompt!.value : state.drafts.get(from.id) ?? '';
+      if (typed) state.drafts.set(created.id, typed);
+      state.drafts.delete(from.id);
+      if (open) prompt!.value = '';
+      attachments.restore(created.id, attachments.list(from.id)); attachments.clear(from.id);
+      const browserItems = state.browserAttachments.get(from.id);
+      if (browserItems?.length) state.browserAttachments.set(created.id, browserItems);
+      state.browserAttachments.delete(from.id);
+      // Project files and moodboards belong to the project, so a chat cannot send them.
+      if (state.attachments.length || state.moodboardAttachments.get(from.id)?.length) notify('Project files and moodboards stay with the project, so they were not moved to the chat.');
+      state.moodboardAttachments.delete(from.id);
+    }
+    press.opened = true; press.thread = created.id;
+    if (state.projectFilter) setProjectFilter('');
+    if (!from) bootPrompt?.bind(created.id);
+    state.query = ''; closeModal(); await selectSession(created.id, true, undefined, 'pick');
+  });
+  if (!opened) renderNavigation();
 }
 /** Drops a chat's hidden project (and its empty folder) once no task uses it. */
 async function forgetChat(projectId: string): Promise<void> {
@@ -10854,8 +10949,10 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
 }
 /** Settings → PandaOS: a fresh chat for the setup agent, named after the setup. autoSend sends the prompt at once;
  * otherwise it waits in the composer so the user can read and edit it first. Rejects leave Settings open. */
-async function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
-  const request = beginOpen();
+function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
+  return takeTurn(request => openPandaOsAgent(options, request));
+}
+async function openPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch, request: number): Promise<void> {
   if (bootPending) await bootPending.catch(() => undefined);
   const { provider, installGuard, autoSend } = options;
   const model = options.model ?? rememberedModel(provider), title = options.title.trim().slice(0, 200);
@@ -10869,18 +10966,26 @@ async function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsL
   }
   state.projects = await call<Project[]>('list_projects');
   upsertSession(created);
-  if (request === overlayOpenRequest) {
+  if (!autoSend) state.drafts.set(created.id, options.prompt);
+  // Once, whether the chat opens now, later or never. Opening now selects it first.
+  let unsent = autoSend;
+  const sendOnce = async () => {
+    if (!unsent) return;
+    unsent = false;
+    await instruction(taskOf(created.id) ?? created, options.prompt);
+  };
+  const opened = await openOrHold(request, async () => {
     if (state.projectFilter) setProjectFilter('');
     state.query = '';
     await selectSession(created.id, false, undefined, 'pick');
-  } else renderNavigation();
-  const task = state.sessions.find(item => item.id === created.id) ?? created;
-  if (autoSend) await instruction(task, options.prompt);
-  if (request === overlayOpenRequest) closeSettings();
-  const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
-  if (autoSend) { if (request === overlayOpenRequest) prompt?.focus({ preventScroll: true }); return; }
-  state.drafts.set(task.id, options.prompt);
-  if (prompt && prompt.dataset.sessionId === task.id) { prompt.value = options.prompt; resizePrompt(); prompt.focus(); prompt.setSelectionRange(0, 0); }
+    const task = state.sessions.find(item => item.id === created.id) ?? created;
+    await sendOnce();
+    if (request === overlayOpenRequest) closeSettings();
+    const prompt = document.querySelector<HTMLTextAreaElement>('#prompt');
+    if (autoSend) { if (request === overlayOpenRequest) prompt?.focus({ preventScroll: true }); return; }
+    if (prompt && prompt.dataset.sessionId === task.id) { prompt.value = options.prompt; resizePrompt(); prompt.focus(); prompt.setSelectionRange(0, 0); }
+  });
+  if (!opened) { renderNavigation(); await sendOnce(); }
 }
 /** Dictation's setup opens Settings → Voice on its missing step (where audio goes, or a model to download), not the top of the page. */
 async function showVoiceSettings(): Promise<void> {
@@ -11085,14 +11190,17 @@ async function showConversationImport(): Promise<void> {
       installed,
       defaultModel: provider => rememberedModel(provider),
       openTask: id => { closeModal(); run(selectSession(id, true)); },
-      onImported: result => run((async () => {
+      onImported: result => run(settleOpen(dialogOpens.get(result) ?? 0, async () => {
         // New folders become projects; reload both lists, then open the first import.
         state.projects = await call<Project[]>('list_projects');
         await reloadSessions();
         const count = result.imported.length;
         if (count) notify(`Imported ${count} ${count === 1 ? 'conversation' : 'conversations'}`);
-        if (dialogOpens.get(result) === overlayOpenRequest && count && !result.failed.length) { closeModal(); await selectSession(result.imported[0].id, true, undefined, 'pick'); } else renderNavigation();
-      })()),
+        const request = dialogOpens.get(result), first = result.imported[0];
+        if (request === undefined || !first || result.failed.length) { renderNavigation(); return; }
+        if (request === overlayOpenRequest) closeModal();
+        if (!await openOrHold(request, () => selectSession(first.id, true, undefined, 'pick'))) renderNavigation();
+      })),
     });
   } catch {
     if (dialog.open && host.isConnected) host.innerHTML = '<p role="alert">Unable to open the importer. Close this window and try again.</p>';
@@ -11104,12 +11212,11 @@ function botsOptions(providers: Provider[]): import('./bots').BotsOptions {
     call, providers, notify, notifyError, loadModels,
     defaultModel: provider => rememberedModel(provider),
     running: id => isRunning(id),
-    openTask: id => run((async () => {
-      const request = beginOpen();
+    openTask: id => run(takeTurn(async request => {
       closeModal();
       await reloadSessions();
-      if (request === overlayOpenRequest) await selectSession(id, true, undefined, 'pick');
-    })()),
+      await openOrHold(request, () => selectSession(id, true, undefined, 'pick'));
+    })),
     openChat: id => run((async () => { closeModal(); await openBot(id); })()),
   };
 }
@@ -11437,11 +11544,11 @@ async function sendCloud(s: Session, target: CloudTarget, draft: string, text: s
     state.attachments = state.attachments.filter(path => !filePaths.includes(path));
     remoteChoice = LOCAL;
     await reloadSessions();
-    if (request === overlayOpenRequest) { state.query = ''; await selectSession(started.id, true, undefined, 'pick'); } else renderNavigation();
+    if (!await openOrHold(request, () => { state.query = ''; return selectSession(started.id, true, undefined, 'pick'); })) renderNavigation();
   } catch (error) {
     if (!accepted) restoreComposerDraft(s, draft);
     throw error;
-  } finally { configuringSessions.delete(s.id); finishSubmit(); }
+  } finally { configuringSessions.delete(s.id); finishSubmit(); endOpen(request); }
 }
 async function initRemote(): Promise<void> {
   let signedIn = false;
@@ -11488,13 +11595,13 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   if (imageIds.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
   const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
   clearComposerDraft(s);
-  let accepted = false;
+  let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {
     const check = await call<RemoteRepoCheck>('remote_repo_check', { projectId: s.projectId, attended: true });
     if (!check.repo) throw new Error(`${project() ? projectTitle(project()!) : 'This project'} has no GitHub remote, so it can’t run on another computer.`);
     if (behindText(check) && !await confirmBehind(target.name, check)) return;
-    const request = beginOpen(opening);
+    request = beginOpen(opening);
     const contexts = await Promise.all(filePaths.map(path => fileContext(s, path)));
     const content = text + contexts.join('') + browserContextText(browserItems) + attachments.contextFor(promptItems) + await github.contextFor(s.projectId, s.id, text) + await tokenSaver.contextFor(s.id);
     remoteChecks.delete(s.id);
@@ -11549,7 +11656,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     if (remaining.length) state.browserAttachments.set(s.id, remaining); else state.browserAttachments.delete(s.id);
     state.attachments = state.attachments.filter(path => !filePaths.includes(path));
     await reloadSessions();
-    if (request === overlayOpenRequest) { state.query = ''; await selectSession(sessionId, true, undefined, 'pick'); } else renderNavigation();
+    if (!await openOrHold(request, () => { state.query = ''; return selectSession(sessionId, true, undefined, 'pick'); })) renderNavigation();
     // A busy or dirty checkout on the host gave way to a worktree: say so once, under the prompt.
     const mirror = taskOf(sessionId);
     if (started.note && mirror) showComposerNote(mirror, started.note);
@@ -11566,6 +11673,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     configuringSessions.delete(s.id); remoteStartCancels.delete(s.id);
     if (remoteChecks.delete(s.id) && s.id === state.sessionId) renderComposer();
     finishSubmit();
+    if (request !== undefined) endOpen(request);
   }
 }
 /** The sidebar shows tasks or bots; the bar at its bottom switches between them. */
@@ -11726,6 +11834,7 @@ async function refreshSharedChannel(channelId = state.sharedChannelId): Promise<
   } catch (error) { if (channelId === state.sharedChannelId) notifyError(errorText(error)); }
 }
 function activateSharedChannel(channelId: string): void {
+  markOpened(overlayOpenRequest);
   voiceDictation.detach();
   // Full View gives the inspector back first: design.syncPanel would drop what it saved and leave Design stuck open.
   design.leaveFullView();
@@ -11745,16 +11854,24 @@ function closeSharedChannel(): void {
   syncChannelWorkingLabel();
   render(); renderInspector(); renderBots();
 }
-function sharedChannelUi(): SharedChannelUiOptions {
-  return { call, bots: sidebarBots, modal, closeModal, changed: () => reloadBotProjects(false), openChannel: activateSharedChannel, notify, notifyError };
+function sharedChannelUi(request?: number): SharedChannelUiOptions {
+  return {
+    // A new channel takes its turn when it is submitted, not once it exists. Both ways it can fail end in notifyError.
+    call: (command, args) => { if (command === 'bot_shared_channel_create') request = beginOpen(); return call(command, args); },
+    bots: sidebarBots, modal, closeModal, changed: () => reloadBotProjects(false),
+    openChannel: id => run(openOrHold(request ?? beginOpen(), async () => activateSharedChannel(id))),
+    notify, notifyError: text => { if (request !== undefined) endOpen(request); notifyError(text); },
+  };
 }
 async function createSharedChannel(): Promise<void> {
   const { openCreateChannel } = await loadSharedChannels();
   openCreateChannel(sharedChannelUi());
 }
 async function openSharedChannel(id: string): Promise<void> {
-  const { openSharedChannel } = await loadSharedChannels();
-  await openSharedChannel(id, sharedChannelUi());
+  await takeTurn(async request => {
+    const { openSharedChannel } = await loadSharedChannels();
+    await openSharedChannel(id, sharedChannelUi(request));
+  });
 }
 async function showSharedChannelMenu(anchor: HTMLElement, channelId: string): Promise<void> {
   const channel = sidebarChannels.find(item => item.id === channelId); if (!channel) return;
@@ -11892,13 +12009,13 @@ async function applyNextBotModel(sessionId: string): Promise<void> {
   } catch (error) { console.warn('The bot keeps its model until the next turn ends:', error); }
 }
 /** Opens a bot's conversation in this app, creating it the first time. */
-async function openBot(botId: string): Promise<void> {
-  const request = beginOpen();
+function openBot(botId: string): Promise<void> { return takeTurn(request => openBotThread(botId, request)); }
+async function openBotThread(botId: string, request: number): Promise<void> {
   const bot = sidebarBots.find(item => item.id === botId); if (bot) respondedBots.delete(bot.projectId);
   const id = await call<string>('bot_desktop_thread', { botId });
   if (bot) { sidebarBots = sidebarBots.map(item => item.id === botId ? { ...item, desktopSession: id } : item); renderBots(); }
   if (!state.sessions.some(task => task.id === id)) await reloadSessions();
-  if (request === overlayOpenRequest) await selectSession(id, true, undefined, 'pick'); else renderNavigation();
+  if (!await openOrHold(request, () => selectSession(id, true, undefined, 'pick'))) renderNavigation();
 }
 async function showAgentUsage(): Promise<void> {
   const dialog = modal('Agent usage', '<div id="agent-usage-host"><p role="status">Loading usage panel…</p></div>', 'agent-usage-dialog');
@@ -12702,24 +12819,26 @@ async function openTrayPick(id: string, at: number): Promise<void> {
   const request = ++openCount, later = openTurns.findIndex(turn => turn.at > at);
   openTurns = [...openTurns.slice(0, later), { request, at, open: () => openPickedSession(id, request, 'tray') }, ...openTurns.slice(later)];
 }
-async function openPickedSession(id: string, request: number, source: 'tray' | 'overlay', opened?: () => Promise<void>, listed = false): Promise<void> {
+function openPickedSession(id: string, request: number, source: 'tray' | 'overlay', opened?: () => Promise<void>, listed = false): Promise<void> {
   queuedOverlayTask = undefined;
-  if ((source === 'overlay' && !listed) || !taskOf(id)) {
-    let listing = reloadSessions();
-    for (;;) {
-      await listing;
-      if (deletedSessions.has(id)) return;
-      if (request !== overlayOpenRequest) { holdOpen(request, () => openPickedSession(id, request, source, opened, true)); return; }
-      if (taskOf(id)) break;
-      if (!sessionsListDiscarded) return;
-      // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
-      listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
+  return settleOpen(request, async () => {
+    if ((source === 'overlay' && !listed) || !taskOf(id)) {
+      let listing = reloadSessions();
+      for (;;) {
+        await listing;
+        if (deletedSessions.has(id)) return;
+        if (request !== overlayOpenRequest) { holdOpen(request, () => openPickedSession(id, request, source, opened, true)); return; }
+        if (taskOf(id)) break;
+        if (!sessionsListDiscarded) return;
+        // Deletion invalidated the listing. Join the replacement from sessions-changed if it already exists.
+        listing = sessionsTrailing ?? sessionsLoading ?? reloadSessions();
+      }
     }
-  }
-  if (deletedSessions.has(id)) return;
-  if (source === 'overlay' && state.view !== 'conversation') state.boardPanel = true;
-  await selectSession(id, true, undefined, 'pick');
-  await opened?.();
+    if (deletedSessions.has(id)) return;
+    if (source === 'overlay' && state.view !== 'conversation') state.boardPanel = true;
+    await selectSession(id, true, undefined, 'pick');
+    await opened?.();
+  });
 }
 async function openOverlayTask(event: OverlayTask, request = beginOpen()): Promise<void> {
   await openPickedSession(event.sessionId, request, 'overlay', async () => {

@@ -6,26 +6,28 @@ import ts from 'typescript';
 
 // Runs the shipped menu bar listener, launcher/dock open, project switches and thread removal (src/main.ts) without starting the full app in Node.
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
-function shippedSource() {
+function shippedSource(extra = []) {
   const found = [];
   const visit = node => {
-    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['startingBoardTasks', 'fileExplorer', 'overlayOpenRequest', 'openTurns', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad'].includes(item.name.getText(source)))) found.push(node);
-    if (ts.isFunctionDeclaration(node) && ['saveBoardTaskForm', 'startBoardTask', 'refuseOpen', 'holdOpen', 'renewTurn', 'openTrayPick', 'superseded', 'openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace', 'beginOpen', 'botsOptions', 'changeTaskProject', 'createTask', 'startTask', 'pressCreation', 'showCreationBusy', 'selectPendingDraft', 'forkAtMessage', 'editAtMessage', 'newChat', 'createChat', 'performAgentUiAction'].includes(node.name?.text)) found.push(node);
+    if (ts.isVariableStatement(node) && node.declarationList.declarations.some(item => ['startingBoardTasks', 'fileExplorer', 'overlayOpenRequest', 'openTurns', 'sessionsReload', 'sessionsLoading', 'reconcileNextSessionsLoad', ...(node.parent === source ? extra : [])].includes(item.name.getText(source)))) found.push(node);
+    if (ts.isFunctionDeclaration(node) && ['saveBoardTaskForm', 'startBoardTask', 'refuseOpen', 'holdOpen', 'renewTurn', 'openTrayPick', 'superseded', 'openPickedSession', 'openOverlayTask', 'removeDeletedSessions', 'selectProject', 'addProject', 'taskOf', 'session', 'selectSession', 'openThread', 'clearOpenSession', 'reloadSessions', 'loadSessions', 'openStartupWorkspace', 'beginOpen', 'botsOptions', 'changeTaskProject', 'createTask', 'startTask', 'pressCreation', 'showCreationBusy', 'selectPendingDraft', 'forkAtMessage', 'editAtMessage', 'newChat', 'createChat', 'performAgentUiAction', 'openBot', 'openBotThread', 'markOpened', 'endOpen', 'settleOpen', 'takeTurn', 'openOrHold', 'holdPress', 'showAddedProject', 'openSharedChannel', 'activateSharedChannel', 'closeSharedChannel', 'sharedChannelUi', ...extra].includes(node.name?.text)) found.push(node);
     if (ts.isIfStatement(node) && node.getText(source).includes("'tray-open-session'") && !ts.isBlock(node.thenStatement)) found.push(node);
     if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) && node.expression.expression.getText(source) === 'mountAgentsDock') found.push(node);
     if (ts.isVariableDeclaration(node) && node.initializer?.getText(source).startsWith("subscribe('overlay-open-task'")) found.push(node.initializer);
     ts.forEachChild(node, visit);
   };
   visit(source);
-  assert.equal(found.length, 43, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
+  assert.equal(found.length - extra.length, 56, 'main.ts has one shared open counter, tray-open-session listener and Agents dock mount, and each named function once');
   return stripTypeScriptTypes(found.map(node => node.getText(source)).join(';\n'));
 }
 const code = shippedSource();
+// The same with leaving, discarding and handing over a New task draft, which the other tests leave out.
+const draftCode = shippedSource(['bindPendingDraft', 'releasePlaceholder', 'leaveDraft', 'discardDraft', 'draftKept']);
 
 // Stands in for every app service these paths touch but the tests do not look at.
 const inert = new Proxy(() => undefined, { get: (_, key) => key === 'then' ? undefined : inert, apply: () => inert });
 
-function mount({ webMode = false, known = [], sessionId = '', subscribed = Promise.resolve(() => undefined), readyError } = {}) {
+function mount({ webMode = false, known = [], sessionId = '', subscribed = Promise.resolve(() => undefined), readyError, shippedCode = code, scope: given = {} } = {}) {
   const runs = [], reloads = [], selected = [], calls = [], warnings = [], workers = [];
   const state = {
     projects: [{ id: 'P' }], view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
@@ -54,7 +56,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     refreshInspector: async () => {},
     openThreadRead: async id => { selected.push(id); return { task: { id }, page: { messages: [] } }; },
     queuedOverlayTask: undefined, openingProjectForTask: undefined,
-    run: work => { runs.push(work); },
+    run: work => { work.catch(() => undefined); runs.push(work); },
     subscribe: (name, callback) => { if (name === 'overlay-open-task') { queue = callback; return; } assert.equal(name, 'tray-open-session'); open = callback; return subscribed; },
     call: async name => {
       if (name === 'list_sessions') {
@@ -71,12 +73,13 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     mountAgentsDock: (_, deps) => { dock = deps; },
     console: { warn: (...args) => warnings.push(args) },
     ensureArchitectView: async () => ({ openWorker: async id => { workers.push(id); } }),
+    ...given,
   };
   const names = new Proxy(scope, {
     has: (_, key) => typeof key === 'string' && (key in scope || !(key in globalThis)),
     get: (_, key) => key === Symbol.unscopables ? undefined : key in scope ? scope[key] : inert,
   });
-  const shipped = new Function('names', `with (names) { ${code}\nreturn { loading: () => sessionsLoading, saveBoardTaskForm, startBoardTask, fileExplorer, performAgentUiAction, botsOptions, changeTaskProject, createTask, selectPendingDraft, forkAtMessage, editAtMessage, newChat, createChat, reloadSessions, selectSession, openStartupWorkspace, openOverlayTask, removeDeletedSessions, selectProject, addProject }; }`)(names);
+  const shipped = new Function('names', `with (names) { ${shippedCode}\nreturn { extra: name => eval(name), request: () => overlayOpenRequest, openBot, openSharedChannel, sharedChannelUi, loading: () => sessionsLoading, saveBoardTaskForm, startBoardTask, fileExplorer, performAgentUiAction, botsOptions, changeTaskProject, createTask, selectPendingDraft, forkAtMessage, editAtMessage, newChat, createChat, reloadSessions, selectSession, openStartupWorkspace, openOverlayTask, removeDeletedSessions, selectProject, addProject }; }`)(names);
   return {
     list: (index, ...ids) => lists[index].resolve(ids.map(id => ({ id }))),
     ...shipped, changed: shipped.reloadSessions, manual: shipped.selectSession, queue,
@@ -88,6 +91,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     },
     replay: resume.resolve,
     state, scope, reloads, selected, calls, warnings, workers, event: open, tick: at => { now = at; }, open: id => open({ sessionId: id }), settled: () => Promise.all(runs),
+    drained: async () => { for (let seen = -1; seen !== runs.length;) { seen = runs.length; await Promise.allSettled(runs); } },
     launcher: id => runs.push(shipped.openOverlayTask({ sessionId: id })), overlay: shipped.openOverlayTask, remove: ids => shipped.removeDeletedSessions(ids),
     dock: id => dock.openTask(id),
   };
@@ -708,3 +712,527 @@ test('New task and New chat stop showing busy when the queued press is turned aw
   assert.equal(buttons['new-task'].hasAttribute('aria-busy'), false);
   assert.equal(buttons['new-chat'].hasAttribute('aria-busy'), false);
 });
+
+// Every action that claims a turn opens, holds its place, or gives the turn back.
+function slowAgents(tray) {
+  const providers = Promise.withResolvers();
+  Object.assign(tray.scope, { providersForChoiceNow: () => undefined, lastLaunchHasDefault: () => false, providersForChoice: () => providers.promise, chatTask: () => false });
+  return () => providers.resolve([]);
+}
+function onCall(tray, answers) {
+  const call = tray.scope.call;
+  tray.scope.call = (name, args) => name in answers ? answers[name](args) : call(name, args);
+}
+const refusing = message => async () => { throw new Error(message); };
+
+for (const listed of ['before', 'after']) {
+  for (const action of ['fork', 'edit', 'change project', 'open bot']) {
+    test(`a failed ${action} gives a waiting pick its turn back (listed ${listed} the failure)`, async () => {
+      const tray = mount({ known: ['C'], sessionId: 'C' }), reply = Promise.withResolvers();
+      tray.state.sessions[0].projectId = 'P';
+      Object.assign(tray.scope, { contextBlocks: typed => ({ typed }), isRunning: () => false, sidebarBots: [] });
+      onCall(tray, { fork_session_at_message: () => reply.promise, get_message_content: () => reply.promise, configure_session: () => reply.promise, bot_desktop_thread: () => reply.promise });
+      tray.open('A');
+      const acting = action === 'fork' ? tray.forkAtMessage('C', 1) : action === 'edit' ? tray.editAtMessage('C', 1)
+        : action === 'open bot' ? tray.openBot('bot') : tray.changeTaskProject('Q');
+      const failed = assert.rejects(acting, /broken/);
+      if (listed === 'before') { tray.list(0, 'A', 'C'); await tray.drained(); }
+      assert.deepEqual(tray.selected, []);
+      reply.reject(new Error('broken'));
+      await failed;
+      if (listed === 'after') { tray.state.sessions = [...tray.state.sessions]; tray.list(0, 'A', 'C'); }
+      await tray.drained();
+      assert.deepEqual(tray.selected, ['A']);
+    });
+  }
+}
+
+for (const target of ['missing', 'deleted', 'unlisted']) {
+  for (const agents of ['before', 'after']) {
+    test(`New task opens when a later pick turns out ${target} (agents known ${agents} that)`, async () => {
+      const tray = mount({ known: target === 'deleted' ? ['X'] : [] }), agentsKnown = slowAgents(tray);
+      if (target === 'deleted') tray.scope.deletedSessions.add('X');
+      const creating = tray.createTask('P');
+      if (target === 'deleted') tray.dock('X'); else tray.open('X');
+      if (agents === 'before') { agentsKnown(); await creating; }
+      assert.deepEqual(tray.selected, []);
+      if (target === 'unlisted') tray.reloads[0].reject(new Error('offline')); else tray.list(0);
+      await tray.drained();
+      if (agents === 'after') { agentsKnown(); await creating; }
+      await tray.drained();
+      assert.deepEqual(tray.selected, ['draft']);
+    });
+  }
+}
+
+for (const later of ['deleted', 'unlisted']) {
+  test(`a waiting pick opens when the dock pick after it is ${later}`, async () => {
+    const tray = mount();
+    if (later === 'deleted') tray.scope.deletedSessions.add('B');
+    tray.open('A');
+    tray.dock('B');
+    tray.list(0, 'A');
+    if (later === 'deleted') tray.list(1, 'A');
+    else { while (tray.reloads.length < 2) await Promise.resolve(); tray.reloads[1].reject(new Error('offline')); }
+    await tray.drained();
+    assert.deepEqual(tray.selected, ['A']);
+  });
+}
+
+for (const [first, opened] of [['New task', 'draft'], ['New chat', 'chat']]) {
+  test(`${first} that is ready before a later Open project fails still opens`, async () => {
+    const tray = mount({ known: ['chat'] }), agentsKnown = slowAgents(tray), folder = Promise.withResolvers();
+    onCall(tray, { add_project: () => folder.promise, chat_create: async () => ({ id: 'chat' }), list_projects: async () => [{ id: 'P' }] });
+    const creating = first === 'New task' ? tray.createTask('P') : tray.newChat();
+    const adding = assert.rejects(tray.addProject('/x', { isConnected: true }), /not a folder/);
+    agentsKnown();
+    await creating;
+    assert.deepEqual(tray.selected, []);
+    folder.reject(new Error('not a folder'));
+    await adding;
+    await tray.drained();
+    assert.deepEqual(tray.selected, [opened]);
+  });
+
+  test(`${first} opens when the creation queued behind it fails`, async () => {
+    const tray = mount({ known: ['chat'] }), agentsKnown = slowAgents(tray), created = [];
+    onCall(tray, {
+      chat_create: async () => { created.push('chat'); if (first === 'New task') throw new Error('no folder'); return { id: 'chat' }; },
+      create_session: async () => { created.push('task'); if (first === 'New chat') throw new Error('no task'); return []; },
+      list_projects: async () => [{ id: 'P' }],
+    });
+    tray.scope.abandonPendingDraft = () => { tray.state.sessions = tray.state.sessions.filter(task => task.id !== 'draft'); tray.state.sessionId = ''; };
+    const creating = first === 'New task' ? tray.createTask('P') : tray.newChat();
+    const failed = assert.rejects(first === 'New task' ? tray.newChat() : tray.createTask('P'), /no (folder|task)/);
+    agentsKnown();
+    await creating;
+    await failed;
+    await tray.drained();
+    assert.equal(tray.state.sessionId, opened);
+    assert.deepEqual(created, first === 'New task' ? ['chat', 'task'] : ['task', 'chat']);
+  });
+}
+
+function draftMount(options) {
+  const tray = mount({ ...options, shippedCode: draftCode });
+  tray.state.messages = []; tray.state.attachments = [];
+  Object.assign(tray.scope, {
+    isPendingDraft: id => id === 'draft', unreadableFields: () => [], isRunning: () => false,
+    attachments: { list: () => [], hasPending: () => false, clear() {}, retarget() {}, restore() {} },
+    voiceDictation: { ownsThread: () => false, detach() {}, migrateThread() {} }, btwPanel: { hasUnlinkedDraft: () => false, forgetUnlinkedDraft() {}, moveUnlinkedDraft() {} },
+    btwDrafts: new Map(), draftWaitingSends: new Map(), explicitHarnessSaves: new Map(), provisionalTasks: new Set(), promptField: () => null,
+  });
+  tray.scope.pendingDrafts.canPaintDraftFirst = () => false;
+  tray.scope.pendingDrafts.openPendingDraft = () => {
+    const previousId = tray.state.sessionId;
+    tray.state.sessions = [{ id: 'draft', draft: true, projectId: 'P' }, ...tray.state.sessions];
+    tray.scope.run(tray.selectPendingDraft('draft', true));
+    return { id: 'draft', previousId, generation: tray.state.generation };
+  };
+  return tray;
+}
+
+for (const typed of ['', 'half a thought']) {
+  test(`New task pressed again after a thread click opens the draft already being created (typed: ${Boolean(typed)})`, async () => {
+    const tray = draftMount({ known: ['C'], sessionId: 'C' }), created = Promise.withResolvers();
+    let creations = 0;
+    onCall(tray, { create_session: () => { creations++; return created.promise; } });
+    const first = tray.createTask('P');
+    assert.equal(tray.state.sessionId, 'draft');
+    if (typed) tray.state.drafts.set('draft', typed);
+    await tray.manual('C');
+    const second = tray.createTask('P');
+    created.resolve({ id: 'D', draft: true, projectId: 'P' });
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    await tray.drained();
+    assert.equal(tray.state.sessionId, 'D');
+    assert.equal(tray.state.drafts.get('D') ?? '', typed);
+    assert.equal(creations, 1);
+    assert.deepEqual(tray.state.sessions.map(task => task.id).sort(), ['C', 'D']);
+  });
+}
+
+test('New task pressed again after a thread click reopens the kept draft that is still loading', async () => {
+  const tray = draftMount({ known: ['C', 'K'], sessionId: 'C' }), loading = Promise.withResolvers(), read = tray.scope.openThreadRead;
+  Object.assign(tray.state.sessions[1], { draft: true, projectId: 'P' });
+  tray.state.drafts.set('K', 'kept');
+  tray.scope.openThreadRead = async id => { const page = await read(id); if (id === 'K') await loading.promise; return page; };
+  onCall(tray, { create_session: refusing('a second draft was created') });
+  const first = tray.createTask('P');
+  await Promise.resolve();
+  assert.equal(tray.state.sessionId, 'K');
+  await tray.manual('C');
+  const second = tray.createTask('P');
+  loading.resolve();
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  await tray.drained();
+  assert.equal(tray.state.sessionId, 'K');
+});
+
+test('a fork that finished while a later pick was undecided opens when that pick is missing', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' });
+  onCall(tray, { fork_session_at_message: async () => ({ id: 'F' }) });
+  const forking = tray.forkAtMessage('C', 1);
+  tray.open('X');
+  await forking;
+  assert.deepEqual(tray.selected, []);
+  tray.list(0, 'C', 'F');
+  await tray.drained();
+  assert.deepEqual(tray.selected, ['F']);
+});
+
+test('a New task that held its place stays closed once a later pick opened, whatever is refused afterwards', async () => {
+  const tray = mount({ known: ['B'] }), agentsKnown = slowAgents(tray);
+  onCall(tray, { add_project: refusing('not a folder') });
+  const creating = tray.createTask('P');
+  tray.open('X');
+  agentsKnown();
+  await creating;
+  tray.open('B');
+  tray.list(0, 'B');
+  await tray.drained();
+  await assert.rejects(tray.addProject('/x', { isConnected: true }), /not a folder/);
+  await tray.drained();
+  assert.deepEqual(tray.selected, ['B']);
+});
+
+test('opening a shared channel is the latest choice, and a thread picked after it leaves the channel', async () => {
+  const tray = mount({ known: ['B'] });
+  tray.scope.loadSharedChannels = async () => ({ openSharedChannel: async (id, ui) => ui.openChannel(id) });
+  tray.open('A');
+  await tray.openSharedChannel('launch');
+  tray.list(0, 'A', 'B');
+  await tray.drained();
+  assert.equal(tray.state.sharedChannelId, 'launch');
+  assert.deepEqual(tray.selected, []);
+  tray.open('B');
+  await tray.drained();
+  assert.equal(tray.state.sharedChannelId, '');
+  assert.deepEqual(tray.selected, ['B']);
+});
+
+for (const failed of [false, true]) {
+  test(`a new channel keeps the place of its submission (creation failed: ${failed})`, async () => {
+    const tray = mount(), ui = tray.sharedChannelUi(), reply = Promise.withResolvers();
+    onCall(tray, { bot_shared_channel_create: () => reply.promise });
+    tray.open('A');
+    const creating = ui.call('bot_shared_channel_create').then(channel => ui.openChannel(channel.id), error => ui.notifyError(error.message));
+    tray.open('X');
+    if (failed) reply.reject(new Error('taken')); else reply.resolve({ id: 'launch' });
+    await creating;
+    tray.list(0, 'A');
+    while (tray.reloads.length < 2) await Promise.resolve();
+    tray.list(1, 'A');
+    await tray.drained();
+    assert.equal(tray.state.sharedChannelId ?? '', failed ? '' : 'launch');
+    assert.deepEqual(tray.selected, failed ? ['A'] : []);
+  });
+}
+
+const sendCode = shippedSource(['sendCloud', 'sendRemote', 'performSlashAction', 'callForDialogOpen']);
+function sendMount() {
+  const tray = mount({ known: ['C', 'S'], sessionId: 'C', shippedCode: sendCode });
+  tray.state.attachments = []; tray.state.messages = [];
+  Object.assign(tray.scope, {
+    harnessRefusal: () => undefined, provider: () => undefined, stream: () => ({ tools: [] }), isRunning: () => false, behindText: () => undefined,
+    attachments: { imageIds: () => [], contextFor: () => '', consume() {} }, github: { contextFor: async () => '' }, tokenSaver: { contextFor: async () => '' },
+    voiceDictation: { beginSubmit: () => () => {} }, remoteChecks: new Set(), remoteStartCancels: new Set(), runEndings: new Map(), transientId: -1,
+    trackRemoteStart: (_id, _target, start) => start('start'), browserContextText: () => '', MAX_IMAGES: 4, project: () => undefined,
+    projectTitle: () => 'P', console: { warn() {}, error() {} },
+  });
+  return tray;
+}
+const sends = {
+  sendCloud: (tray, opening) => tray.extra('sendCloud')(tray.state.sessions[0], { provider: 'x' }, 'hi', 'hi', [], opening),
+  sendRemote: (tray, opening) => tray.extra('sendRemote')(tray.state.sessions[0], { name: 'Mac', deviceId: 'd' }, 'hi', 'hi', [], opening),
+  '/fork': (tray, opening) => tray.extra('performSlashAction')('fork', '', tray.state.sessions[0], opening),
+};
+for (const [name, send] of Object.entries(sends)) {
+  test(`${name} that fails gives a waiting pick its turn back`, async () => {
+    const tray = sendMount();
+    onCall(tray, { cloud_agent_start: refusing('offline'), remote_start_task: refusing('offline'), fork_codex_task: refusing('offline'), remote_repo_check: async () => ({ repo: 'r' }) });
+    tray.open('A');
+    // A failed start on another computer reports itself in the composer and returns quietly.
+    await send(tray, tray.request()).catch(error => assert.match(error.message, /offline/));
+    tray.list(0, 'A', 'C', 'S');
+    await tray.drained();
+    assert.deepEqual(tray.selected, ['A']);
+  });
+
+  for (const later of ['missing', 'known']) {
+    test(`${name} validated after a later ${later} pick was made keeps the place it was sent in`, async () => {
+      const tray = sendMount(), opening = tray.request();
+      onCall(tray, { cloud_agent_start: async () => ({ id: 'S' }), remote_start_task: async () => ({ sessionId: 'S' }), fork_codex_task: async () => ({ id: 'S' }), remote_repo_check: async () => ({ repo: 'r' }) });
+      const known = later === 'known' ? ['X'] : [];
+      tray.state.sessions.push(...known.map(id => ({ id })));
+      tray.open('X');
+      const sending = send(tray, opening);
+      assert.deepEqual(tray.selected, known);
+      tray.list(0, 'C', 'S', ...known);
+      tray.list(1, 'C', 'S', ...known);
+      await sending;
+      await tray.drained();
+      assert.deepEqual(tray.selected, [later === 'known' ? 'X' : 'S']);
+    });
+  }
+}
+
+for (const dialog of ['open', 'closed']) {
+  test(`a worktree or import that fails or lands in a closed dialog gives its turn back (dialog: ${dialog})`, async () => {
+    const tray = sendMount(), content = { isConnected: true };
+    tray.scope.dialogEl = () => ({ open: dialog === 'open', firstElementChild: content });
+    onCall(tray, { create_worktree: dialog === 'open' ? refusing('exists') : async () => ({ id: 'W' }) });
+    tray.open('A');
+    await tray.extra('callForDialogOpen')('create_worktree').catch(error => assert.match(error.message, /exists/));
+    tray.list(0, 'A', 'C', 'S');
+    await tray.drained();
+    assert.deepEqual(tray.selected, ['A']);
+  });
+}
+
+test('an opened project that a later missing pick overtook still opens', async () => {
+  const tray = mount({ known: ['C'], sessionId: 'C' });
+  let closed = 0;
+  tray.scope.closeModal = () => { closed++; };
+  const adding = tray.addProject('/x', { isConnected: true });
+  tray.open('X');
+  await adding;
+  assert.equal(tray.state.sessionId, 'C');
+  tray.list(0, 'C');
+  await tray.drained();
+  assert.equal(tray.state.sessionId, '', 'the empty project is open');
+  assert.equal(closed, 1, 'only its own dialog closes');
+});
+
+test('a queued press replaced by another that fails opens after all, once', async () => {
+  const tray = mount({ known: ['chat'] }), agentsKnown = slowAgents(tray), failures = [];
+  let harnesses = 0;
+  Object.assign(tray.scope, { pickHarness: () => ({ id: 'agent' }), abandonPendingDraft: () => { tray.state.sessionId = ''; } });
+  onCall(tray, { chat_create: async () => { harnesses++; return { id: 'chat' }; }, create_session: refusing('no task'), list_projects: async () => [{ id: 'P' }] });
+  const first = tray.createTask('P'), chat = tray.newChat(), last = tray.createTask('Q').catch(error => failures.push(error.message));
+  agentsKnown();
+  assert.deepEqual(await Promise.all([first, chat]), [false, false]);
+  await last;
+  await tray.drained();
+  assert.deepEqual(failures, ['no task']);
+  assert.equal(tray.state.sessionId, 'chat');
+  assert.equal(harnesses, 1);
+});
+
+test('New task pressed again after its untouched draft was left and discarded opens a fresh one', async () => {
+  const tray = draftMount({ known: ['C'], sessionId: 'C' }), loading = Promise.withResolvers(), read = tray.scope.openThreadRead;
+  let creations = 0;
+  tray.scope.openThreadRead = async id => { const page = await read(id); if (id === 'D1') await loading.promise; return page; };
+  tray.scope.afterNextPaint = async () => {};
+  onCall(tray, { create_session: async () => ({ id: `D${++creations}`, draft: true, projectId: 'P' }) });
+  const first = tray.createTask('P');
+  while (tray.state.sessionId !== 'D1') await Promise.resolve();
+  const leaving = tray.manual('C');
+  const second = tray.createTask('P');
+  loading.resolve();
+  await Promise.all([first, leaving]);
+  assert.equal(await second, true);
+  await tray.drained();
+  assert.equal(tray.state.sessionId, creations === 1 ? 'D1' : 'D2');
+  assert.ok(tray.state.sessions.some(task => task.id === tray.state.sessionId));
+});
+
+const launchCode = shippedSource(['launchPandaOsAgent', 'openPandaOsAgent', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction'])
+  .replace("import('./deploy')", 'loadDeploy()');
+/** Records what is sent and where: `composer` through the open thread's prompt, `background` to a thread that is not open. */
+function launchMount() {
+  const tray = mount({ known: ['C', 'B'], sessionId: 'C', shippedCode: launchCode }), sent = [], prompts = new Map();
+  tray.state.messages = []; tray.state.attachments = []; tray.state.queueHolds = new Map();
+  const promptField = () => {
+    const id = tray.state.sessionId;
+    if (!prompts.has(id)) prompts.set(id, { dataset: { sessionId: id }, value: '', focused: 0, focus() { this.focused++; }, setSelectionRange() {}, dispatchEvent() {} });
+    return prompts.get(id);
+  };
+  let settingsClosed = 0;
+  Object.assign(tray.scope, {
+    promptField, document: new Proxy({ querySelector: selector => selector === '#prompt' ? promptField() : inert }, { get: (known, key) => known[key] ?? inert }), isRunning: () => false, finishingStreams: new Map(), rememberedModel: () => 'default',
+    upsertSession: task => { if (!tray.state.sessions.some(item => item.id === task.id)) tray.state.sessions.push(task); },
+    send: async () => { sent.push(`composer ${tray.state.sessionId}: ${promptField().value}`); tray.state.drafts.delete(tray.state.sessionId); },
+    deliverQueued: async (task, entry) => { sent.push(`background ${task.id}: ${entry.text}`); },
+    restoreComposerDraft: (task, text) => { tray.state.drafts.set(task.id, text); }, closeSettings: () => { settingsClosed++; },
+  });
+  const chat = Promise.withResolvers();
+  onCall(tray, { chat_create: () => chat.promise, list_projects: async () => [{ id: 'P' }] });
+  const launch = (autoSend = true) => tray.extra('launchPandaOsAgent')({ provider: 'agent', prompt: 'set up', title: '', mode: 'ask', autoSend });
+  return { tray, sent, prompt: promptField, chat, launch, settingsClosed: () => settingsClosed };
+}
+
+test('a PandaOS launch that is still the latest selects its chat, then sends', async () => {
+  const { tray, sent, prompt, chat, launch, settingsClosed } = launchMount();
+  const launching = launch();
+  chat.resolve({ id: 'S' });
+  await launching;
+  assert.deepEqual(tray.selected, ['S']);
+  assert.deepEqual(sent, ['composer S: set up']);
+  assert.equal(settingsClosed(), 1);
+  assert.equal(prompt().focused, 1);
+});
+
+test('an overtaken PandaOS launch sends once, and a later refusal opens its chat without sending again', async () => {
+  const { tray, sent, chat, launch, settingsClosed } = launchMount();
+  const launching = launch();
+  tray.open('X');
+  chat.resolve({ id: 'S' });
+  await launching;
+  assert.equal(tray.state.sessionId, 'C');
+  assert.deepEqual(sent, ['background S: set up']);
+  assert.equal(settingsClosed(), 0);
+  tray.list(0, 'C', 'B', 'S');
+  await tray.drained();
+  assert.equal(tray.state.sessionId, 'S');
+  assert.deepEqual(sent, ['background S: set up']);
+});
+
+test('an overtaken PandaOS launch sends once behind a thread that opened, and leaves it alone', async () => {
+  const { tray, sent, prompt, chat, launch, settingsClosed } = launchMount();
+  const launching = launch();
+  tray.open('B');
+  chat.resolve({ id: 'S' });
+  await launching;
+  await tray.drained();
+  assert.equal(tray.state.sessionId, 'B');
+  assert.deepEqual(sent, ['background S: set up']);
+  assert.deepEqual([settingsClosed(), prompt().focused, prompt().value], [0, 0, '']);
+});
+
+test('a PandaOS launch refused before its background send ends still sends once', async () => {
+  const { tray, sent, chat, launch } = launchMount(), delivery = Promise.withResolvers(), deliver = tray.scope.deliverQueued;
+  tray.scope.deliverQueued = async (...args) => { await deliver(...args); await delivery.promise; };
+  const launching = launch();
+  tray.open('X');
+  chat.resolve({ id: 'S' });
+  for (let turn = 0; !sent.length && turn < 100; turn++) await Promise.resolve();
+  assert.equal(sent.length, 1);
+  tray.list(0, 'C', 'B', 'S');
+  await tray.drained();
+  assert.equal(tray.state.sessionId, 'S');
+  delivery.resolve();
+  await launching;
+  assert.deepEqual(sent, ['background S: set up']);
+});
+
+for (const overtaken of [false, true]) {
+  test(`a PandaOS launch whose send fails reports it and leaves Settings open (overtaken: ${overtaken})`, async () => {
+    const { tray, chat, launch, settingsClosed } = launchMount();
+    Object.assign(tray.scope, { send: refusing('offline'), deliverQueued: refusing('offline') });
+    const failed = assert.rejects(launch(), /offline/);
+    if (overtaken) tray.open('B');
+    chat.resolve({ id: 'S' });
+    await failed;
+    assert.equal(tray.state.drafts.get('S'), 'set up', 'the prompt is kept in its chat');
+    assert.equal(settingsClosed(), 0);
+  });
+}
+
+test('a PandaOS launch left while its send still waited goes out in the background, once', async () => {
+  const { tray, sent, chat, launch } = launchMount();
+  // As with Council turning on: send() gives up without a word once another thread is open.
+  tray.scope.send = async () => { await tray.manual('B'); };
+  const launching = launch();
+  chat.resolve({ id: 'S' });
+  await launching;
+  assert.deepEqual(sent, ['background S: set up']);
+  assert.equal(tray.state.drafts.has('S'), false);
+  assert.equal(tray.state.sessionId, 'B');
+});
+
+test('an overtaken PandaOS review keeps its prompt as a draft and sends nothing', async () => {
+  const { tray, sent, prompt, chat, launch } = launchMount();
+  const launching = launch(false);
+  tray.open('X');
+  chat.resolve({ id: 'S' });
+  await launching;
+  assert.equal(tray.state.drafts.get('S'), 'set up');
+  tray.list(0, 'C', 'B', 'S');
+  await tray.drained();
+  assert.equal(tray.state.sessionId, 'S');
+  assert.equal(prompt().value, 'set up');
+  assert.deepEqual(sent, []);
+});
+
+test('/fork with a message sends it to the fork even when another thread was opened meanwhile', async () => {
+  const { tray, sent } = launchMount(), fork = Promise.withResolvers();
+  onCall(tray, { fork_codex_task: () => fork.promise });
+  const forking = tray.extra('performSlashAction')('fork', 'try again', tray.state.sessions[0], tray.request());
+  tray.open('B');
+  fork.resolve({ id: 'S' });
+  await forking;
+  assert.equal(tray.state.sessionId, 'B');
+  assert.deepEqual(sent, ['background S: try again']);
+});
+
+test('/plan with a message for a thread left and now running keeps it as that thread\'s draft, sending nothing', async () => {
+  const { tray, sent } = launchMount(), preference = Promise.withResolvers(), drafted = [];
+  const task = tray.state.sessions.find(item => item.id === 'C');
+  const status = id => tray.state.sessions.find(item => item.id === id)?.status;
+  tray.scope.isRunning = id => status(id) === 'running';
+  tray.scope.restoreComposerDraft = (target, text) => { drafted.push([target.id, text]); tray.state.drafts.set(target.id, text); };
+  tray.scope.deliverQueued = async (target, entry) => { sent.push(`background ${target.id}: ${entry.text}`); target.status = 'idle'; };
+  onCall(tray, { set_task_preference: () => preference.promise });
+  const planning = tray.extra('performSlashAction')('plan', 'map it out', task, tray.request());
+  await tray.manual('B');
+  task.status = 'running';
+  preference.resolve({});
+  await planning;
+  assert.equal(tray.state.sessionId, 'B');
+  assert.deepEqual(sent, []);
+  assert.equal(status('C'), 'running');
+  assert.deepEqual(drafted, [['C', 'map it out']]);
+  assert.equal(tray.state.drafts.get('C'), 'map it out');
+});
+
+const presses = {
+  'GitHub task': async tray => tray.extra('startHubTask')({ projectId: 'P', prompt: 'ship', send: true }),
+  Deploy: async tray => {
+    let menu;
+    Object.assign(tray.scope, { project: () => ({ id: 'P' }), chatTask: () => false, showChoices: async (_anchor, load) => { menu = await load(); } });
+    tray.state.projectId = 'P';
+    await tray.extra('showDeploy')();
+    return menu.onSelect('vercel');
+  },
+};
+for (const [name, press] of Object.entries(presses)) {
+  for (const overtaken of [false, true]) {
+    test(`a ${name} press ${overtaken ? 'that held its place opens its filled-in draft without sending' : 'sends its prompt'}`, async () => {
+      const { tray, sent, prompt } = launchMount(), agentsKnown = slowAgents(tray);
+      tray.state.sessions.push({ id: 'S', draft: true, projectId: 'P' });
+      Object.assign(tray.scope, {
+        draftKept: () => false, voiceDictation: { prepareSubmit: () => true, detach() {} }, github: { status: async () => {} },
+        loadDeploy: async () => ({ deployItems: () => [], deployBrief: target => target }),
+      });
+      const list = Promise.withResolvers();
+      onCall(tray, { list_sessions: () => list.promise });
+      const pressing = press(tray);
+      while (!tray.scope.pressInFlight) await Promise.resolve();
+      if (overtaken) tray.open('X');
+      agentsKnown();
+      await pressing;
+      if (overtaken) { assert.deepEqual(sent, []); list.resolve([...tray.state.sessions]); }
+      await tray.drained();
+      assert.equal(tray.state.sessionId, 'S');
+      assert.ok(prompt().value);
+      assert.equal(sent.length, overtaken ? 0 : 1);
+    });
+  }
+}
+
+const worktreeCode = shippedSource(['callForDialogOpen', '{ loadWorktrees, worktrees }']);
+for (const live of [true, false]) {
+  test(`a worktree dialog ${live ? 'still open opens its task' : 'closed just after its task was created gives its turn back'}`, async () => {
+    const options = {}, tray = mount({ known: ['C'], sessionId: 'C', shippedCode: worktreeCode, scope: { createLazyWorktrees: (_, given) => Object.assign(options, given) } });
+    tray.scope.dialogOpens = new WeakMap();
+    tray.scope.dialogEl = () => ({ open: true, firstElementChild: { isConnected: true } });
+    onCall(tray, { create_worktree: async () => ({ id: 'W' }) });
+    tray.open('A');
+    const created = await options.call('create_worktree');
+    await options.afterCreate(created, live, true);
+    tray.list(0, 'A', 'C', 'W');
+    await tray.drained();
+    assert.deepEqual(tray.selected, [live ? 'W' : 'A']);
+  });
+}

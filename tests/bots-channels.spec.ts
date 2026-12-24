@@ -146,4 +146,31 @@ test.describe('shared bot channels', () => {
     await expect(channel.locator('.bc-assigned')).toHaveCount(1);
     await expect(channel.locator('.bc-assigned')).toContainText('Assigned to Scout');
   });
+
+  for (const choice of ['New task', 'menu bar pick', 'bot', 'the thread underneath']) {
+    test(`choosing ${choice} leaves the open channel`, async ({ page }) => {
+      await showBots(page);
+      await expect(page.locator('#prompt')).toBeVisible();
+      const underneath = await page.locator('#prompt').getAttribute('data-session-id');
+      const other = await page.evaluate(open => [...document.querySelectorAll<HTMLElement>('#navigation .task-item[data-id]')].map(row => row.dataset.id!).find(id => id !== open), underneath);
+      expect(other).toBeTruthy();
+      await sidebar(page).getByRole('button', { name: '#launch' }).click();
+      const channel = page.locator('.conversation-pane.channel-thread .bc-channel');
+      await expect(channel).toBeVisible();
+      await expect(page.locator('#shared-channel-prompt')).toBeVisible();
+
+      if (choice === 'New task') await page.keyboard.press('ControlOrMeta+n');
+      else if (choice === 'bot') await sidebar(page).locator('.bot-row-open').first().click();
+      else await page.evaluate(id => (window as any).__previewEmit('tray-open-session', { sessionId: id }), choice === 'menu bar pick' ? other : underneath);
+
+      await expect(page.locator('#prompt')).toBeVisible();
+      await expect(page.locator('#shared-channel-prompt')).toHaveCount(0);
+      await expect(page.locator('.conversation-pane')).not.toHaveClass(/channel-thread/);
+      await expect(channel).toHaveCount(0);
+      await expect(sidebar(page).locator('.channel-row[aria-current="page"]')).toHaveCount(0);
+      if (choice === 'New task') await expect(page.locator('.new-task-welcome')).toBeVisible();
+      if (choice === 'menu bar pick') await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', other!);
+      if (choice === 'the thread underneath') await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', underneath!);
+    });
+  }
 });

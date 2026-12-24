@@ -101,7 +101,7 @@ fn card_model(id: &str) -> PoolModel {
     PoolModel { provider: "test".into(), model: id.into(), name: id.into() }
 }
 
-fn assets() -> Option<PathBuf> {
+pub(super) fn assets() -> Option<PathBuf> {
     if !crate::panda_router::ONNX_AVAILABLE {
         eprintln!("note: this target builds without ONNX Runtime; skipping ONNX parity tests");
         return None;
@@ -397,9 +397,6 @@ fn onnx_matches_python() {
     }
     if strict() {
         check_routes(&router, &fx, |r| &r.onnx, 1e-4);
-        // A helper that dies between requests is replaced without the caller noticing.
-        crate::panda_router::stop_profilers();
-        assert_eq!(onnx.token_ids(&format_input(&fx.tasks[0].text, &ctx(&fx.tasks[0].context))).unwrap(), fx.tasks[0].ids);
         return;
     }
     let pool: Vec<PoolModel> = fx.pool.iter().map(|id| card_model(id)).collect();

@@ -246,10 +246,41 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `stop_all` ends every helper of its process, so it runs in a process of its own: the tests
+    /// beside this one keep their helpers.
     #[cfg(unix)]
     #[test]
     fn stop_all_ends_a_helper_that_is_still_loading() {
-        let _tests = crate::app_updates::test_lock();
+        use std::io::{BufRead, BufReader, Read};
+        const CHILD: &str = "PANDACODE_TEST_STOP_ALL";
+        const LOADING: &str = "helper is loading";
+        if std::env::var_os(CHILD).is_some() {
+            return stop_all_while_loading(|| {
+                println!("{LOADING}");
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+            });
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(concat!(module_path!(), "::stop_all_ends_a_helper_that_is_still_loading").trim_start_matches("pandacode_lib::"))
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert!(output.by_ref().lines().map_while(Result::ok).any(|line| line.contains(LOADING)), "the child got to its helper");
+        // Registered after the child's helper and before its `stop_all`.
+        let bystander = Helper::start(Path::new("/bin/cat")).unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success() && rest.contains("1 passed"), "{rest}");
+        assert!(lock(&bystander.process).try_wait().unwrap().is_none(), "another test's helper survives");
+    }
+
+    #[cfg(unix)]
+    fn stop_all_while_loading(before_stop: impl FnOnce()) {
         // `cat` says nothing until it is written to, so the load waits for its hello.
         let helper = Helper::start(Path::new("/bin/cat")).unwrap();
         let process = helper.process.clone();
@@ -260,12 +291,23 @@ mod tests {
         });
         assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "still loading");
         assert!(lock(&process).try_wait().unwrap().is_none(), "still running");
-        // Tests beside this one keep their helpers.
-        lock(&RUNNING).retain(|other| Arc::ptr_eq(other, &process));
-        stop_all();
+        before_stop();
+        assert!(stop_all());
         assert!(lock(&process).try_wait().unwrap().is_some(), "gone when stop_all returns");
         let error = result.recv_timeout(Duration::from_secs(10)).expect("the load ends with its helper").unwrap_err();
         assert_eq!(error.kind, ErrorKind::EngineFailure, "{error}");
+    }
+
+    #[test]
+    fn a_helper_that_dies_between_requests_is_replaced() {
+        let Some(dir) = crate::panda_router::tests::assets() else { return };
+        let profiler = OnnxProfiler::load(&dir).unwrap();
+        let ids = profiler.token_ids("Fix the bug").unwrap();
+        // Only this client's own helper: `stop_all` would end those of the tests beside it.
+        let process = lock(&profiler.helper).as_ref().unwrap().process.clone();
+        assert!(crate::app_updates::stop_child(&mut lock(&process), Child::kill));
+        assert_eq!(profiler.token_ids("Fix the bug").unwrap(), ids);
+        assert!(!Arc::ptr_eq(&process, &lock(&profiler.helper).as_ref().unwrap().process));
     }
 
     #[test]
