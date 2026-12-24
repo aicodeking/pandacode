@@ -161,7 +161,7 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
       - name: Build installer
-        # build.mjs stages pandacode-speech and, on arm64, pandacode-profiler.
+        # build.mjs stages pandacode-speech and, on arm64 and x86_64 Linux, pandacode-profiler.
         # On macOS it checks each signed Contents/MacOS helper with lipo and
         # codesign --verify --strict in the DMG and any .app.tar.gz updater.
         run: node scripts/release/build.mjs

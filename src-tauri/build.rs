@@ -29,18 +29,22 @@ fn main() {
 }
 
 /// `cfg(panda_onnx)`: targets whose `pandacode-profiler` helper can run Panda Router's ONNX profiler.
-/// No prebuilt ONNX Runtime links and runs on baseline x86_64 hardware: there is none for Intel macOS,
-/// the Linux one needs glibc 2.38 (releases build on Ubuntu 22.04), and the Windows one is built with
+/// arm64 targets link a prebuilt static ONNX Runtime. x86_64 Linux (glibc) loads Microsoft's shared
+/// library at runtime (`ort`'s `load-dynamic`), downloaded and checked like the model, so the Ubuntu
+/// 22.04 baseline is unchanged and older glibc keeps the keyword heuristic (`unsupported_os` in
+/// model_routing.rs). No prebuilt runtime runs on Intel macOS, x86_64 Windows is built with
 /// /arch:AVX2 (its static initializers crash with 0xc000001d on older CPUs). Other targets route with
 /// the keyword heuristic. Keep in step with engines/profiler (build.rs and Cargo.toml).
 fn panda_onnx() {
     println!("cargo:rustc-check-cfg=cfg(panda_onnx)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if matches!(
         (os.as_str(), arch.as_str()),
         ("macos" | "linux" | "windows", "aarch64")
-    ) {
+    ) || (os == "linux" && arch == "x86_64" && env == "gnu")
+    {
         println!("cargo:rustc-cfg=panda_onnx");
     }
 }

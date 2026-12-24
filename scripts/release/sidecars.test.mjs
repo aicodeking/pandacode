@@ -19,7 +19,7 @@ const matrix = [
 
 for (const [target, triple, platform, arch] of matrix) {
   test(`${target} stages only its native engines and merges their paths into the release config`, async t => {
-    const names = arch === 'arm64' ? ['pandacode-speech', 'pandacode-profiler'] : ['pandacode-speech'];
+    const names = arch === 'arm64' || target === 'linux-x86_64' ? ['pandacode-speech', 'pandacode-profiler'] : ['pandacode-speech'];
     const extension = platform === 'win32' ? '.exe' : '';
     const bases = names.map(name => `target/sidecars/release/${name}`);
     const inherited = { TRANSCRIBE_CMAKE_ARGS: '-DA=ON -DB=OFF', RUSTFLAGS: '-C opt-level=3', TAURI_SIGNING_PRIVATE_KEY: 'test' };
@@ -66,7 +66,7 @@ test('native test helpers use the matching host profile without a target subdire
   await buildSidecars('darwin-aarch64', { profile: 'release', runCommand });
   const prefix = ['cargo', 'build', '--manifest-path', 'src-tauri/Cargo.toml', '--locked'];
   assert.deepEqual(calls, [
-    [...prefix, '-p', 'pandacode-speech'],
+    [...prefix, '-p', 'pandacode-speech', '-p', 'pandacode-profiler'],
     [...prefix, '--release', '-p', 'pandacode-speech', '-p', 'pandacode-profiler'],
   ]);
   assert.equal(sidecars('linux-x86_64', 'debug')[0].staged, 'target/sidecars/debug/pandacode-speech-x86_64-unknown-linux-gnu');
@@ -116,7 +116,7 @@ test('helper builds pass the requested offline and frozen flags to Cargo alongsi
     const calls = [];
     const runCommand = async (command, args) => calls.push([command, ...args]);
     await buildSidecars('linux-x86_64', { ...options, runCommand });
-    assert.deepEqual(calls, [['cargo', 'build', '--manifest-path', 'src-tauri/Cargo.toml', '--locked', ...flags, '-p', 'pandacode-speech']]);
+    assert.deepEqual(calls, [['cargo', 'build', '--manifest-path', 'src-tauri/Cargo.toml', '--locked', ...flags, '-p', 'pandacode-speech', '-p', 'pandacode-profiler']]);
   }
 });
 
@@ -150,7 +150,7 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     assert.deepEqual(result.slice(0, insertAt + 1), [...args.slice(0, insertAt), '--config']);
     assert.deepEqual(result.slice(insertAt + 2), args.slice(insertAt));
     const expected = [`target/sidecars/${profile}/pandacode-speech`];
-    if (target === 'darwin-aarch64') expected.push(`target/sidecars/${profile}/pandacode-profiler`);
+    if (target === 'darwin-aarch64' || target === 'linux-x86_64') expected.push(`target/sidecars/${profile}/pandacode-profiler`);
     assert.deepEqual(JSON.parse(result[insertAt + 1]), { bundle: { externalBin: expected } });
   }
   for (const args of [

@@ -359,7 +359,7 @@ npm run release:build            # builds the host's target
 ```
 
 The script checks that all version files agree and builds `pandacode-speech` for
-every target plus `pandacode-profiler` on arm64. It stages the helpers under
+every target plus `pandacode-profiler` on arm64 and x86_64 Linux. It stages the helpers under
 `src-tauri/target/sidecars/release/` with the Rust target triple and a final
 `.exe` on Windows. It passes the unsuffixed paths relative to `src-tauri/` as
 [`bundle.externalBin`](https://v2.tauri.app/develop/sidecar/) in `tauri build --config`.

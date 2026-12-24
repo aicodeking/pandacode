@@ -105,6 +105,10 @@ keyring = { version = "3", default-features = false, features = ["sync-secret-se
 # WKWebView and WebView2 hand pasted images over as files, so other targets skip it.
 arboard = { version = "3", features = ["wayland-data-control"] }
 
+# Extracts the downloaded ONNX Runtime shared library on x86_64 Linux (see model_routing.rs).
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))'.dependencies]
+tar = "=0.4.46"
+
 [dev-dependencies]
 # Paused tokio clock for deterministic usage-check timing tests (test builds only).
 tokio = { version = "1", features = ["test-util"] }

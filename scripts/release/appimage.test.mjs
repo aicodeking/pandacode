@@ -17,7 +17,7 @@ function header({ blockSize = 131072, compression = 6, magic = 0x73717368 } = {}
   return buffer;
 }
 
-async function fakeAppImage(directory, { wayland = true, hook = '#!/bin/bash\nexport GDK_BACKEND=x11\n', profiler = false, mode = 0o755 } = {}) {
+async function fakeAppImage(directory, { wayland = true, hook = '#!/bin/bash\nexport GDK_BACKEND=x11\n', profiler = true, mode = 0o755 } = {}) {
   const path = join(directory, 'PandaCode_1.2.3_amd64.AppImage');
   const bytes = Buffer.alloc(200, 1);
   header().copy(bytes, OFFSET);
@@ -97,8 +97,9 @@ test('arm64 requires both engines and repairs their modes even when nothing else
   const directory = await mkdtemp(join(tmpdir(), 'pandacode-appimage-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const releaseTarget = 'linux-aarch64';
-  const missing = await fakeAppImage(directory);
+  const missing = await fakeAppImage(directory, { profiler: false });
   await assert.rejects(repackAppImage(missing.path, { releaseTarget, command: missing.command }), /pandacode-profiler/);
+  await assert.rejects(repackAppImage(missing.path, { releaseTarget: 'linux-x86_64', command: missing.command }), /pandacode-profiler/);
   const { path, command } = await fakeAppImage(directory, {
     profiler: true, mode: 0o644, wayland: false, hook: 'export GDK_BACKEND="${GDK_BACKEND:-x11}"\n',
   });
