@@ -327,10 +327,14 @@ files and signatures, plus `latest.json`. Require the expected version, complete
 six-platform manifest, matching checksums and valid updater signatures again.
 
 All six jobs start each packaged helper and check its protocol greeting without
-loading a model (`scripts/release/ci-startup-smoke.mjs`). Windows checks the NSIS
-install directory and Linux extracts the executables from the final AppImage.
-Both jobs also check that the desktop process stays alive. This leaves window
-rendering and model inference untested by the startup check. Before calling
+loading a model (`scripts/release/ci-startup-smoke.mjs`). macOS uses the signed
+`PandaCode.app` that the build compared with the DMG and updater archive, Windows
+checks the NSIS install directory and Linux extracts the executables from the final
+AppImage. Each job then starts the desktop app and fails if it exits within 30
+seconds (15 on Linux). Staying alive is not proof of rendering: window rendering and
+model inference remain untested by the startup check, and macOS starts the
+executable directly, not through Finder or Gatekeeper. On macOS and Windows a setup
+error waits in an alert, so the process stays alive and the check passes. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 

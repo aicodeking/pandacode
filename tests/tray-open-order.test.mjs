@@ -22,7 +22,7 @@ function shippedSource(extra = []) {
 }
 const code = shippedSource();
 // The same with leaving, discarding and handing over a New task draft, which the other tests leave out.
-const draftCode = shippedSource(['bindPendingDraft', 'releasePlaceholder', 'leaveDraft', 'discardDraft', 'draftKept']);
+const draftCode = shippedSource(['planningTasks', 'bindPendingDraft', 'releasePlaceholder', 'leaveDraft', 'discardDraft', 'draftKept']);
 
 // Stands in for every app service these paths touch but the tests do not look at.
 const inert = new Proxy(() => undefined, { get: (_, key) => key === 'then' ? undefined : inert, apply: () => inert });
@@ -814,7 +814,7 @@ for (const [first, opened] of [['New task', 'draft'], ['New chat', 'chat']]) {
 }
 
 function draftMount(options) {
-  const tray = mount({ ...options, shippedCode: draftCode });
+  const tray = mount({ shippedCode: draftCode, ...options });
   tray.state.messages = []; tray.state.attachments = [];
   Object.assign(tray.scope, {
     isPendingDraft: id => id === 'draft', unreadableFields: () => [], isRunning: () => false,
@@ -929,7 +929,7 @@ for (const failed of [false, true]) {
   });
 }
 
-const sendCode = shippedSource(['sendCloud', 'sendRemote', 'performSlashAction', 'callForDialogOpen']);
+const sendCode = shippedSource(['planningTasks', 'sendCloud', 'sendRemote', 'performSlashAction', 'callForDialogOpen']);
 function sendMount() {
   const tray = mount({ known: ['C', 'S'], sessionId: 'C', shippedCode: sendCode });
   tray.state.attachments = []; tray.state.messages = [];
@@ -1037,7 +1037,9 @@ test('New task pressed again after its untouched draft was left and discarded op
   assert.ok(tray.state.sessions.some(task => task.id === tray.state.sessionId));
 });
 
-const launchCode = shippedSource(['launchPandaOsAgent', 'openPandaOsAgent', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction'])
+const launchCode = shippedSource(['planningTasks', 'launchPandaOsAgent', 'openPandaOsAgent', 'sendPandaOsPrompt', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction'])
+  .replace("import('./deploy')", 'loadDeploy()');
+const planCode = shippedSource(['planningTasks', 'leaveDraft', 'discardDraft', 'draftKept', 'instruction', 'performSlashAction'])
   .replace("import('./deploy')", 'loadDeploy()');
 /** Records what is sent and where: `composer` through the open thread's prompt, `background` to a thread that is not open. */
 function launchMount() {
@@ -1155,7 +1157,7 @@ test('an overtaken PandaOS review keeps its prompt as a draft and sends nothing'
   assert.deepEqual(sent, []);
 });
 
-test('/fork with a message sends it to the fork even when another thread was opened meanwhile', async () => {
+test('/fork with a message keeps it as the fork\'s draft when another thread was opened meanwhile', async () => {
   const { tray, sent } = launchMount(), fork = Promise.withResolvers();
   onCall(tray, { fork_codex_task: () => fork.promise });
   const forking = tray.extra('performSlashAction')('fork', 'try again', tray.state.sessions[0], tray.request());
@@ -1163,27 +1165,93 @@ test('/fork with a message sends it to the fork even when another thread was ope
   fork.resolve({ id: 'S' });
   await forking;
   assert.equal(tray.state.sessionId, 'B');
-  assert.deepEqual(sent, ['background S: try again']);
+  assert.deepEqual(sent, []);
+  assert.equal(tray.state.drafts.get('S'), 'try again');
 });
 
-test('/plan with a message for a thread left and now running keeps it as that thread\'s draft, sending nothing', async () => {
-  const { tray, sent } = launchMount(), preference = Promise.withResolvers(), drafted = [];
-  const task = tray.state.sessions.find(item => item.id === 'C');
-  const status = id => tray.state.sessions.find(item => item.id === id)?.status;
-  tray.scope.isRunning = id => status(id) === 'running';
+/** Types `/plan map it out` in `id`, opens B while the preference is still saving, then lets it finish (`before` runs first). */
+async function planThenLeave({ tray, sent }, id, before = () => {}, answer = { resolve: {} }) {
+  const preference = Promise.withResolvers(), drafted = [], task = tray.state.sessions.find(item => item.id === id);
   tray.scope.restoreComposerDraft = (target, text) => { drafted.push([target.id, text]); tray.state.drafts.set(target.id, text); };
-  tray.scope.deliverQueued = async (target, entry) => { sent.push(`background ${target.id}: ${entry.text}`); target.status = 'idle'; };
+  tray.scope.deliverQueued = async (target, entry) => { sent.push(`background ${target.id}: ${entry.text}`); };
   onCall(tray, { set_task_preference: () => preference.promise });
   const planning = tray.extra('performSlashAction')('plan', 'map it out', task, tray.request());
   await tray.manual('B');
-  task.status = 'running';
-  preference.resolve({});
+  before(task);
+  if (answer.reject) preference.reject(answer.reject); else preference.resolve(answer.resolve);
   await planning;
   assert.equal(tray.state.sessionId, 'B');
+  return drafted;
+}
+
+const leftThreads = {
+  idle: () => {}, running: task => { task.status = 'running'; }, archived: task => { task.archived = true; },
+};
+for (const [name, change] of Object.entries(leftThreads)) {
+  test(`/plan with a message for a thread left meanwhile (${name}) keeps it as that thread's draft, sending nothing`, async () => {
+    const mounted = launchMount(), { tray, sent } = mounted;
+    tray.scope.isRunning = id => tray.state.sessions.find(item => item.id === id)?.status === 'running';
+    const drafted = await planThenLeave(mounted, 'C', change);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(drafted, [['C', 'map it out']]);
+  });
+}
+
+test('/plan with a message and an image for a thread left meanwhile keeps both there, sending nothing', async () => {
+  const mounted = launchMount(), { tray, sent } = mounted, images = new Map([['C', ['shot.png']]]);
+  tray.scope.attachments = { list: id => images.get(id) ?? [], consume: id => images.delete(id) };
+  const drafted = await planThenLeave(mounted, 'C');
   assert.deepEqual(sent, []);
-  assert.equal(status('C'), 'running');
   assert.deepEqual(drafted, [['C', 'map it out']]);
-  assert.equal(tray.state.drafts.get('C'), 'map it out');
+  assert.deepEqual(images.get('C'), ['shot.png']);
+});
+
+for (const [action, text] of [['init', '/init'], ['recap', '/recap'], ['plan', 'map it out']]) {
+  test(`/${action} left while its send still waited stays as that thread's draft, once`, async () => {
+    const { tray, sent } = launchMount(), drafted = [];
+    Object.assign(tray.scope, {
+      slashInstruction: name => `/${name}`, send: async () => { await tray.manual('B'); },
+      restoreComposerDraft: (...args) => { drafted.push(args); },
+    });
+    onCall(tray, { set_task_preference: async () => ({}) });
+    await tray.extra('performSlashAction')(action, action === 'plan' ? text : '', tray.state.sessions[0], tray.request());
+    assert.equal(tray.state.sessionId, 'B');
+    assert.deepEqual([sent, drafted], [[], []]);
+    assert.equal(tray.state.drafts.get('C'), text);
+  });
+}
+
+/** An open New task D whose composer the slash command has just cleared, with the shipped leaveDraft. */
+function newTaskMount() {
+  const tray = draftMount({ known: ['B'], sessionId: 'D', shippedCode: planCode });
+  tray.state.sessions.push({ id: 'D', draft: true, projectId: 'P' });
+  tray.state.queueHolds = new Map();
+  return { tray, sent: [] };
+}
+const newTaskListed = tray => tray.state.sessions.some(task => task.id === 'D');
+
+test('/plan with a message in a New task left meanwhile keeps the task and its text', async () => {
+  const mounted = newTaskMount(), { tray, sent } = mounted;
+  const drafted = await planThenLeave(mounted, 'D');
+  assert.ok(newTaskListed(tray), 'the New task is still there');
+  assert.equal(tray.calls.includes('discard_draft'), false);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(drafted, [['D', 'map it out']]);
+});
+
+test('/plan that fails in a New task left meanwhile keeps the task for its restored text', async () => {
+  const mounted = newTaskMount(), { tray } = mounted;
+  await assert.rejects(planThenLeave(mounted, 'D', undefined, { reject: new Error('offline') }), /offline/);
+  assert.ok(newTaskListed(tray));
+});
+
+test('an untouched New task is still discarded when left, also after a /plan there finished', async () => {
+  const { tray } = newTaskMount();
+  Object.assign(tray.scope, { voiceDictation: { ...tray.scope.voiceDictation, prepareSubmit: () => false } });
+  onCall(tray, { set_task_preference: async () => ({}) });
+  await tray.extra('performSlashAction')('plan', 'map it out', tray.state.sessions.find(task => task.id === 'D'), tray.request());
+  await tray.manual('B');
+  assert.equal(newTaskListed(tray), false);
 });
 
 const presses = {

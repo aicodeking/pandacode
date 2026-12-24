@@ -1640,19 +1640,10 @@ async function instruction(task: Session, text: string): Promise<void> {
     const prompt = promptField();
     // A recording owns the locked draft: leave it untouched and say how to send.
     if (!prompt || !voiceDictation.prepareSubmit()) return;
+    // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
     prompt.value = text; state.drafts.set(task.id, text); await send();
-    // Left before it went out (Council was still turning on): the text is still that thread's draft.
-    if (task.id === state.sessionId || state.drafts.get(task.id) !== text) return;
-    state.drafts.delete(task.id);
-  }
-  if (deletedSessions.has(task.id)) return;
-  // Another thread is open: it goes out the way a queued message does, and a failure leaves it as that thread's draft.
-  // No `attended` flag, so native code runs this turn without host computer tools (tests/origin-scan.test.mjs).
-  const target = taskOf(task.id) ?? task, hold = state.queueHolds.get(task.id), at = Date.now();
-  // A running thread refuses a send, and that failure would clear its live state: the text waits as its draft.
-  if (isRunning(task.id)) { restoreComposerDraft(target, text); return; }
-  try { await deliverQueued(target, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at }); }
-  catch (error) { setQueueHold(task.id, hold); restoreComposerDraft(target, text); throw error; }
+  // Another thread is open: the text waits as this one's draft, beside its attachments, until the user sends it.
+  } else if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
 }
 async function exportTask(task: Session, name?: string): Promise<void> {
   // One default name for the save dialog and the browser download: the task title, made safe for a file name.
@@ -2336,11 +2327,13 @@ function unreadableFields(row: Session | Project | undefined): readonly string[]
 }
 /** Tasks shown in lists: a New task draft appears only after its first prompt. */
 function listedSessions(): Session[] { return state.sessions.filter(task => !task.draft); }
+/** Threads whose `/plan` text left the composer and waits for plan mode to turn on: a New task among them is kept. */
+const planningTasks = new Set<string>();
 function draftKept(id: string): boolean {
   const prompt = promptField();
   const typed = prompt?.dataset.sessionId === id ? prompt.value : state.drafts.get(id) ?? '';
   const projectFiles = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id);
-  return voiceDictation.ownsThread(id) || btwPanel.hasUnlinkedDraft(id) || Boolean(typed.trim()) || Boolean(projectFiles?.length) || attachments.hasPending(id) || Boolean(attachments.list(id).length) || Boolean(state.browserAttachments.get(id)?.length) || Boolean(state.moodboardAttachments.get(id)?.length);
+  return planningTasks.has(id) || voiceDictation.ownsThread(id) || btwPanel.hasUnlinkedDraft(id) || Boolean(typed.trim()) || Boolean(projectFiles?.length) || attachments.hasPending(id) || Boolean(attachments.list(id).length) || Boolean(state.browserAttachments.get(id)?.length) || Boolean(state.moodboardAttachments.get(id)?.length);
 }
 function discardDraft(id: string): void {
   state.sessions = state.sessions.filter(task => task.id !== id);
@@ -7549,9 +7542,12 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       const settings = task.codexSettings;
       const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : Boolean(settings?.serviceTier);
       const enabled = argumentsText === 'off' ? false : argumentsText === 'on' || (action === 'plan' && Boolean(argumentsText)) ? true : !current;
-      const updated = await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } }); Object.assign(task, updated);
+      const planText = action === 'plan' && !['on', 'off'].includes(argumentsText) ? argumentsText : '';
+      if (planText) planningTasks.add(task.id);
+      try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
+      finally { planningTasks.delete(task.id); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
-      if (action === 'plan' && argumentsText && !['on', 'off'].includes(argumentsText)) await instruction(task, argumentsText);
+      if (planText) await instruction(task, planText);
       break;
     }
     case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText)); break;
@@ -10952,6 +10948,22 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
 function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
   return takeTurn(request => openPandaOsAgent(options, request));
 }
+/** Sends a launch's prompt to its new chat, in the background when another thread is open. A failure leaves it as the chat's draft. */
+async function sendPandaOsPrompt(task: Session, text: string): Promise<void> {
+  if (task.id === state.sessionId) {
+    await instruction(task, text);
+    // Sent, or left before it went out (see `instruction`): then it goes out below.
+    if (task.id === state.sessionId || state.drafts.get(task.id) !== text) return;
+    state.drafts.delete(task.id);
+  }
+  if (deletedSessions.has(task.id)) return;
+  // No `attended` flag, so native code runs this turn without host computer tools (tests/origin-scan.test.mjs).
+  const target = taskOf(task.id) ?? task, hold = state.queueHolds.get(task.id), at = Date.now();
+  // A running thread refuses a send, and that failure would clear its live state: the text waits as its draft.
+  if (isRunning(task.id)) { restoreComposerDraft(target, text); return; }
+  try { await deliverQueued(target, { id: '', sessionId: task.id, position: 0, text, attachments: [], createdAt: at, updatedAt: at }); }
+  catch (error) { setQueueHold(task.id, hold); restoreComposerDraft(target, text); throw error; }
+}
 async function openPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch, request: number): Promise<void> {
   if (bootPending) await bootPending.catch(() => undefined);
   const { provider, installGuard, autoSend } = options;
@@ -10972,7 +10984,7 @@ async function openPandaOsAgent(options: import('./pandaos-settings').PandaOsLau
   const sendOnce = async () => {
     if (!unsent) return;
     unsent = false;
-    await instruction(taskOf(created.id) ?? created, options.prompt);
+    await sendPandaOsPrompt(taskOf(created.id) ?? created, options.prompt);
   };
   const opened = await openOrHold(request, async () => {
     if (state.projectFilter) setProjectFilter('');

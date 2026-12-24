@@ -179,8 +179,9 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       - name: Check packaged app startup (not GUI behavior)
-        # All six targets must launch the bundled engines and receive their
-        # greetings. Windows and Linux also launch the desktop app.
+        # All six targets must launch the bundled engines, receive their greetings,
+        # then launch the desktop app and see it stay alive. That does not prove it
+        # rendered.
         timeout-minutes: 4
         run: node scripts/release/ci-startup-smoke.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

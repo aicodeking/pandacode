@@ -94,9 +94,10 @@ Wayland portal implementation.
 
 CI (`.github/workflows/ci.yml`) typechecks, runs the unit tests, builds the
 website and runs `cargo check`, `cargo test --lib` and strict Clippy on Linux.
-The release workflow builds each installer on its native runner and, on Windows
-and Linux, installs or launches the packaged app and checks that it stays alive
-for a fixed interval (`scripts/release/ci-startup-smoke.mjs`). Staying alive
+The release workflow builds each installer on its native runner, then launches the
+packaged app (the signed `PandaCode.app` on macOS, the installed app on Windows, the
+AppImage on Linux) and checks that it stays alive for a fixed interval
+(`scripts/release/ci-startup-smoke.mjs`). Staying alive
 proves only that the process did not exit: it does not prove the webview
 rendered, the window accepted input, or a provider turn completed. Browser
 fixtures on a Mac do not establish native Windows/Linux compatibility either.
