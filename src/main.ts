@@ -17,6 +17,7 @@ import './team-progress.css';
 import './council.css';
 import './design-mode.css';
 import './motion.css';
+import './relay.css';
 import './sidebar-tree.css';
 import './inspector-bar.css';
 import './message-queue.css';
@@ -189,6 +190,7 @@ import { mountTextUndo } from './text-undo';
 import { forgetProjectIcon, projectIconHtml } from './project-icons';
 import './token-saver.css';
 import { projectTitle } from './project-title';
+import { mountRelayExtras, relayCardHtml } from './relay';
 import { councilNotice } from './council';
 // design-mode-panel.ts and design-mode.ts load lazily via createLazyDesignMode.
 // No CSS of its own (architect.css arrives with ./architect): safe in the always-loaded bundle.
@@ -1084,6 +1086,8 @@ const { loadTokenSaver, tokenSaver } = createLazyTokenSaver({
     if (current) { current.outerHTML = tokenSaver.button(sessionId); trayStateChanged(); }
   },
 }, report);
+/* Context relay's composer Extras: quick access to the relay preferences Settings → Relay also edits. */
+const relayExtras = mountRelayExtras();
 const { loadCouncil, council } = createLazyCouncil({
   call,
   team: sessionId => teams.get(sessionId) ?? null,
@@ -4376,6 +4380,7 @@ function messageHtml(m: Message, afterTrace = false, actions = true, thread = sh
     if (!handoff) return '';
     return `<details class="provider-handoff"><summary>${providerLogo(handoff.fromProvider)}${icon('forward')}${providerLogo(handoff.toProvider)}<span>Conversation carried forward</span>${icon('down')}</summary><p>${escape(handoff.summary)}</p></details>`;
   }
+  if (m.role === 'relay') return relayCardHtml(m) ?? '';
   if (m.role === 'coordination') return renderCoordination(m);
   if (m.role === 'tool') {
     const tool = decodeToolActivity(m.content);
@@ -5647,7 +5652,7 @@ function composerToolbarHtml({ tools, context }: ComposerToolbar): string {
 }
 function composerToolbarContents(s: Session, modelLocked: boolean, modeLocked: boolean): ComposerToolbar {
   return {
-    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${tokenSaver.button(s.id)}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
+    tools: `<div class="composer-tools">${modelTriggerHtml(s, modelLocked, true)}${modeTriggerHtml(s, modeLocked, true)}${teamButton(s)}${tokenSaver.button(s.id)}${relayExtras.button()}${s.remoteDevice ? '' : council.button(s.id)}${designModeAvailable(s) ? designMode.button(s.id) : ''}</div>`,
     context: `${contextReadoutHtml(s)}${contextBarHtml(s, newTaskView())}`,
   };
 }
@@ -12277,6 +12282,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'deploy': await showDeploy(element); break;
     case 'tab-simulator': case 'simulator': if (name === 'simulator' && state.inspector && state.inspectorTab === 'simulator' && !inspectorSuppressed) { design.cancelColdOpen('switch'); state.inspectorTab = 'changes'; renderInspector(); } else openInspectorTab('simulator'); break;
     case 'token-saver': if (!isPendingDraft(state.sessionId)) tokenSaver.open(element, state.sessionId); break;
+    case 'relay-extras': relayExtras.open(element); break;
     case 'council': if (!isPendingDraft(state.sessionId) && element.getAttribute('aria-disabled') !== 'true') council.open(element, state.sessionId, element.dataset.councilFocus === 'target' || element.dataset.councilFocus === 'maxRounds' ? element.dataset.councilFocus : undefined); break;
     case 'council-keep-fixing': case 'council-accept': if (!isPendingDraft(state.sessionId) && element.closest<HTMLElement>('.council-strip')?.dataset.sessionId === state.sessionId) await council.act(state.sessionId, name === 'council-accept' ? 'accept' : 'keep', element); break;
     case 'council-strip-toggle': if (!isPendingDraft(state.sessionId)) council.toggle(state.sessionId); break;

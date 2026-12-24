@@ -476,7 +476,7 @@ test('workspace startup leaves optional composer controls to post-paint work', a
   }
 });
 
-test('the immediate workspace JavaScript stays under 433 KiB gzip and leaves heavy chunks lazy', async t => {
+test('the immediate workspace JavaScript stays under 437 KiB gzip and leaves heavy chunks lazy', async t => {
   const html = await readFile(new URL('index.html', distDir), 'utf8');
   const entry = html.match(/<script[^>]+src="([^"]+)"/)?.[1];
   assert.ok(entry, 'built entry script exists');
@@ -513,6 +513,7 @@ test('the immediate workspace JavaScript stays under 433 KiB gzip and leaves hea
   assert.ok(seen.size <= 21, `workspace JavaScript uses ${seen.size} chunks (limit 21)`);
   // 431 KiB: the composer-docked agent questions and approvals added ~0.55 KiB eager (upstream had 8 B of headroom at 430).
   // +2 KiB: native computer use added the queue/steer origin and outcome tallies, which must load eagerly.
-  const limit = 433 * 1024;
+  // +4 KiB: Context Relay checkpoints and resume controls load with the workspace.
+  const limit = 437 * 1024;
   assert.ok(bytes < limit, `workspace JavaScript totals ${bytes} bytes gzip (limit ${limit})`);
 });
