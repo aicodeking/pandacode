@@ -132,6 +132,8 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
         no_fresh_resume_fallback: false,
         install_lock: None,
         auto_retry: false,
+        team_environment: Default::default(),
+        team_use_global_environment: true,
     };
     apply_instructions(&mut config, &BTreeSet::from(["off".into()]));
     assert!(config.skill.is_none());

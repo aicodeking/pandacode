@@ -19,6 +19,8 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         no_fresh_resume_fallback: false,
         install_lock: None,
         auto_retry: false,
+        team_environment: Default::default(),
+        team_use_global_environment: true,
     }
 }
 

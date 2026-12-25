@@ -13,7 +13,7 @@ const DISCOVERY_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 pub async fn discover(cwd: &Path) -> Result<Catalog, String> {
     let path =
         crate::providers::executable("zcode").ok_or("Install ZCode to discover its commands.")?;
-    let mut command = crate::providers::provider_command("zcode", &path)?;
+    let mut command = crate::providers::provider_command("zcode", &path, true)?;
     command.arg("app-server");
     let snapshot = crate::providers::zcode::create_snapshot(command, cwd, DISCOVERY_OUTPUT_LIMIT)
         .await
