@@ -132,6 +132,8 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "provider_remove_mimo_key", "provider_save_alibaba_key", "provider_remove_alibaba_key",
     "provider_save_deepseek_key", "provider_remove_deepseek_key", "provider_save_commandcode_key",
     "provider_remove_commandcode_key", "provider_set_mimo_endpoint", "save_opencode_models", "themes_list",
+    "provider_save_proxy", "provider_remove_proxy", "provider_set_active_proxy", "provider_set_use_global_proxy",
+    "provider_set_provider_proxy", "provider_set_global_no_proxy", "provider_test_proxy",
     "theme_install", "theme_remove", "theme_import", "skills_curate", "skills_import_folder", "skills_list", "skills_found",
     "skills_matrix", "skills_remove", "skills_scan", "skills_set_pinned", "skill_manager_list",
     "skill_manager_reset", "skill_manager_set", "cloud_set_inherit_environment", "local_models_save_host",
