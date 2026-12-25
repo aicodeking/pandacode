@@ -56,6 +56,7 @@ fn a_warm_agent_is_used_only_for_the_exact_launch_it_was_started_for() {
         changed(|c| c.reasoning_effort = Some("high".into())),
         changed(|c| c.resume_id = Some("another".into())),
         changed(|c| c.instructions = "new".into()),
+        changed(|c| c.github_pin = Some("alice@github.com".into())),
         key(&base, &[]),
         key_with(&base, &tools, "work#1"),
     ] {
