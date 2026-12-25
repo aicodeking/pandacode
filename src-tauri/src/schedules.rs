@@ -7,6 +7,7 @@
 mod firing;
 mod wording;
 pub(crate) mod tools;
+pub(crate) mod triggers;
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +17,7 @@ use crate::{storage::Store, AppState, Result};
 pub(crate) use firing::GLOBAL_CLAIM_CLEANUP_TEST_LOCK;
 pub(crate) use firing::{claim_cleanup, run_finished, wait_for_claim_cleanup, ClaimCleanup};
 pub(crate) use wording::{cadence, message};
+use triggers::TriggerConfig;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,6 +62,7 @@ CREATE TABLE IF NOT EXISTS task_schedules(id TEXT PRIMARY KEY,
   run_count INTEGER NOT NULL DEFAULT 0, max_runs INTEGER, consecutive_failures INTEGER NOT NULL DEFAULT 0,
   trigger_ok INTEGER, workflow_id TEXT, chain_from_id TEXT, saved_remotely INTEGER NOT NULL DEFAULT 0,
   agent_provider TEXT, agent_model TEXT,
+  trigger_config TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(trigger_config)),
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS task_schedules_due ON task_schedules(enabled,next_run_at);
 CREATE INDEX IF NOT EXISTS task_schedules_session ON task_schedules(session_id);
@@ -138,6 +141,8 @@ pub struct TaskSchedule {
     pub workflow_id: Option<String>,
     /// For a workflow `after` step: the step whose run must come first.
     pub chain_from_id: Option<String>,
+    /// External events that run this schedule (`None` when it has no triggers).
+    pub trigger_config: Option<TriggerConfig>,
     pub created_at: i64,
     pub updated_at: i64,
     /// Title of the thread that created it (for the trace), not part of the IPC type.
@@ -185,6 +190,7 @@ pub struct ScheduleInput {
     /// A harness id from the known list, with the model to run it on. Both or neither.
     pub agent_provider: Option<String>,
     pub agent_model: Option<String>,
+    pub trigger_config: Option<TriggerConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -242,7 +248,7 @@ pub(crate) fn remote_team_gate(store: &Store, schedule: &TaskSchedule, remote_fu
     Ok(leads_team.then_some(REMOTE_TEAM_SKIP))
 }
 
-const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id,t.agent_provider,t.agent_model";
+const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id,t.agent_provider,t.agent_model,t.trigger_config";
 const FROM: &str = "FROM task_schedules t JOIN sessions s ON s.id=t.session_id JOIN projects p ON p.id=s.project_id LEFT JOIN sessions w ON w.id=t.watch_session_id LEFT JOIN sessions c ON c.id=t.created_by_session";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
@@ -276,6 +282,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
         chain_from_id: r.get(26)?,
         agent_provider: r.get(27)?,
         agent_model: r.get(28)?,
+        trigger_config: r
+            .get::<_, String>(29)
+            .map(|text| TriggerConfig::from_json(&text))
+            .ok()
+            .filter(|config| !config.is_default()),
     })
 }
 
@@ -426,6 +437,10 @@ fn validate(store: &Store, input: &ScheduleInput, existing: Option<&str>, now: i
     };
     plan.agent_provider = agent_provider;
     plan.agent_model = agent_model;
+    plan.trigger_config = match input.trigger_config.clone().unwrap_or_default().normalized()? {
+        config if config.is_default() => None,
+        config => Some(config),
+    };
     Ok(Plan { input: plan, next_run_at })
 }
 
@@ -471,12 +486,13 @@ fn chain_from(store: &Store, plan: &ScheduleInput, project_id: &str, id: &str, e
 pub(crate) fn create(store: &Store, input: &ScheduleInput, created_by: &str, created_by_session: Option<&str>, now: i64) -> Result<TaskSchedule> {
     let Plan { input, next_run_at } = validate(store, input, None, now)?;
     let id = crate::storage::id();
+    let trigger_config = input.trigger_config.as_ref().map(TriggerConfig::to_json).transpose()?.unwrap_or_else(|| "{}".into());
     store
         .db
         .execute(
-            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id,agent_provider,agent_model)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17,?18,?19)",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id, input.agent_provider, input.agent_model],
+            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id,agent_provider,agent_model,trigger_config)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17,?18,?19,?20)",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id, input.agent_provider, input.agent_model, trigger_config],
         )
         .map_err(|e| e.to_string())?;
     get(store, &id)
@@ -503,10 +519,11 @@ fn update_schedule(store: &Store, id: &str, input: &ScheduleInput, remote: Optio
         || before.only_on_success != input.only_on_success
         || before.chain_from_id != input.chain_from_id
         || (input.kind == "once" && before.next_run_at != next_run_at);
+    let trigger_config = input.trigger_config.as_ref().map(TriggerConfig::to_json).transpose()?.unwrap_or_else(|| "{}".into());
     transaction
         .execute(
-            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END,agent_provider=?17,agent_model=?18 WHERE id=?1",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed, input.agent_provider, input.agent_model],
+            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END,agent_provider=?17,agent_model=?18,trigger_config=?19 WHERE id=?1",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed, input.agent_provider, input.agent_model, trigger_config],
         )
         .map_err(|e| e.to_string())?;
     let schedule = get(store, id)?;

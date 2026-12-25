@@ -103,7 +103,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "bot_rule_delete", "bot_schedule_delete", "bot_message_markers", "bot_shared_channel_archive",
     "bot_shared_channel_create", "bot_shared_channel_detail", "bot_shared_channel_stop",
     "bot_shared_channel_update", "bot_shared_channels", "schedule_delete", "schedule_runs", "schedule_snooze",
-    "scheduler_settings", "schedules_list",
+    "scheduler_settings", "schedules_list", "workflow_kv_get", "workflow_kv_set", "workflow_kv_delete",
     // Design Mode, progress, Jev records and Assist (HTTP only), moodboards.
     "design_audit", "design_canvas_read", "design_canvas_repack", "design_canvas_save", "design_comments",
     "design_delete", "design_doc_read", "design_doc_save", "design_list", "design_read", "design_rename",
@@ -154,7 +154,7 @@ pub(super) const WEB_ISOLATED_BY_ORIGIN: &[&str] = &[
     "start_task", "set_task_stage", "bot_message", "bot_run_schedule_now", "bot_schedule_create",
     "bot_schedule_set_enabled", "bot_set_paused", "bot_failover_decide", "bot_shared_channel_post",
     "bot_shared_channel_continue", "bot_shared_channel_reassign", "schedule_create", "schedule_update",
-    "schedule_set_enabled", "schedule_run_now", "scheduler_set_settings", "orchestration_link_respond",
+    "schedule_set_enabled", "schedule_run_now", "schedule_webhook_run", "scheduler_set_settings", "orchestration_link_respond",
     "remote_cancel_start",
 ];
 
