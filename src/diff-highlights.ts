@@ -202,6 +202,64 @@ async function nativeRuns(compile: Compile, language: string, source: string): P
   } catch { /* Unsupported language, older host or invalid frame: keep the original rows. */ }
 }
 
+function installPreviewSheet(): void {
+  if (previewSheet) return;
+  const styles = new CSSStyleSheet();
+  nativeRules(styles, ':is(.diff-viewer-raw span,.code-preview .code-line code,.cr-code)');
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, styles];
+  previewSheet = styles;
+}
+
+/** Colors and changed-word marks for the Changes panel's light rows (one text node each), or undefined where the engine
+ * has no CSS Custom Highlight API. */
+export function createRowHighlights(compile: Compile) {
+  if (!supported() || !('adoptedStyleSheets' in document)) return;
+  try { installPreviewSheet(); } catch { return; }
+  const painter = createPainter();
+  const marks = new Map<Element, { group: string; ranges: Range[] }>();
+  let disposed = false;
+  previews++;
+  function unmark(row: Element): void {
+    const mark = marks.get(row);
+    if (!mark) return;
+    marks.delete(row);
+    const group = CSS.highlights.get(mark.group);
+    for (const range of mark.ranges) group?.delete(range);
+    if (group && !group.size) CSS.highlights.delete(mark.group);
+  }
+  return {
+    compile: (language: string, source: string) => nativeRuns(compile, language, source),
+    paint(row: Element, runs: PackedHighlights, line: number): void {
+      if (!disposed) painter.observe(row, { runs, line });
+    },
+    /** The rules for these two highlight names are in changes-rows.css. */
+    mark(row: Element, side: 'add' | 'del', spans: readonly (readonly [number, number])[]): void {
+      const text = row.firstChild;
+      if (disposed || !spans.length || !(text instanceof Text)) return;
+      const group = `pandacode-diff-word-${side}`;
+      if (!CSS.highlights.has(group)) CSS.highlights.set(group, new Highlight());
+      const highlight = CSS.highlights.get(group)!;
+      const ranges = spans.map(([from, to]) => {
+        const range = new Range();
+        range.setStart(text, from);
+        range.setEnd(text, to);
+        highlight.add(range);
+        return range;
+      });
+      marks.set(row, { group, ranges });
+    },
+    forget(row: Element): void { painter.forget(row); unmark(row); },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      previews--;
+      painter.dispose();
+      for (const row of [...marks.keys()]) unmark(row);
+    },
+  };
+}
+export type RowHighlights = NonNullable<ReturnType<typeof createRowHighlights>>;
+
 /** Document previews already have one code node per line. A bounded raw patch
  * starts as one text node and only needs line wrappers after a successful IPC. */
 export async function highlightPreview(host: HTMLElement, language: string, source: string, compile: Compile) {
@@ -210,12 +268,7 @@ export async function highlightPreview(host: HTMLElement, language: string, sour
   if (!runs || !host.isConnected) return;
   const painter = createPainter();
   try {
-    if (!previewSheet) {
-      const styles = new CSSStyleSheet();
-      nativeRules(styles, ':is(.diff-viewer-raw span,.code-preview .code-line code)');
-      document.adoptedStyleSheets = [...document.adoptedStyleSheets, styles];
-      previewSheet = styles;
-    }
+    installPreviewSheet();
     if (host.localName === 'pre') {
       const fragment = document.createDocumentFragment();
       for (const line of source.split(/(?<=\n)/)) {

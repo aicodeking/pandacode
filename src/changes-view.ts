@@ -3,6 +3,7 @@ import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
 import './changes-view.css';
+import './changes-rows.css';
 import { errorText } from './error-text';
 
 export interface ChangesViewDeps {
@@ -376,7 +377,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
         slot.classList.add('cv-diff-next');
         entry.body.append(slot);
       } else entry.body.replaceChildren(slot);
-      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS });
+      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', light: true, truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS });
       Object.assign(entry, { viewer, slot, shown: raw });
       void viewer.ready.then(() => {
         if (disposed || entry.viewer !== viewer) return;

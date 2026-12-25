@@ -121,8 +121,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Intel macOS took 71 of 90 minutes at opt-level "s". macOS builds take 40-48 minutes at opt-level 3
     # with one codegen unit on a normal runner, but the slow runners macos-latest often hands out compile
-    # it about 3.7 times slower (about 150-180 minutes), so both macOS targets get 200.
-    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 200 || 90 }}
+    # it about 3.7 times slower (about 150-180 minutes), and hosted Mac speed varies
+    # widely, so both macOS targets get 330.
+    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 330 || 90 }}
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       # Empty on Apple silicon: an empty value adds no CMake arguments.
@@ -180,9 +181,9 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       - name: Check packaged app startup (not GUI behavior)
         # All six targets must launch the bundled engines, receive their greetings,
-        # then launch the desktop app and see it stay alive. That does not prove it
-        # rendered.
-        timeout-minutes: 4
+        # then launch the desktop app and see it stay alive. macOS and Windows must
+        # also report the page's first frame; on Linux staying alive proves no rendering.
+        timeout-minutes: 6
         run: node scripts/release/ci-startup-smoke.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

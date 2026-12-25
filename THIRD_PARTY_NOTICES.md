@@ -66,6 +66,40 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## diff 9.0.0
+
+PandaCode uses [jsdiff](https://github.com/kpdecker/jsdiff) to compare text in the Changes panel.
+
+BSD 3-Clause License
+
+Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## transcribe.cpp 0.4.1 (on-device speech engine)
 
 - Source: https://github.com/handy-computer/transcribe.cpp (tag `v0.4.1`), through the Rust crates `transcribe-cpp` and `transcribe-cpp-sys` 0.4.1
@@ -89,12 +123,12 @@ Licences as declared in each crate's crates.io metadata at the version in `src-t
 | Crate | Version | Licence | Why |
 |-------|---------|---------|-----|
 | transcribe-cpp, transcribe-cpp-sys | 0.4.1 | MIT | On-device speech engine bindings |
-| cpal | 0.16.0 | Apache-2.0 | Microphone capture |
+| cpal | 0.17.3 | Apache-2.0 | Microphone capture |
 | rubato | 5.0.1 | MIT OR Apache-2.0 | Resampling to 16 kHz |
 | fs4 | 1.1.0 | MIT OR Apache-2.0 | Free-space check before model downloads |
 | objc2-av-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT | macOS microphone permission |
 
-They also pull in these transitive crates: alsa 0.9.1 (Apache-2.0/MIT), alsa-sys 0.3.1 (MIT), audio-codec-algorithms 0.8.1 (0BSD OR Apache-2.0), audioadapter 5.0.0, audioadapter-buffers 5.2.0 and audioadapter-sample 5.2.0 (MIT OR Apache-2.0), cmake 0.1.58 (MIT OR Apache-2.0, build only), coreaudio-rs 0.13.0 (MIT/Apache-2.0), dasp_sample 0.11.0 (MIT OR Apache-2.0), mach2 0.4.3 (BSD-2-Clause OR MIT OR Apache-2.0), mime_guess 2.0.5 (MIT), num-derive 0.4.2 (MIT OR Apache-2.0), objc2-audio-toolbox, objc2-core-audio and objc2-core-audio-types 0.3.2 (Zlib OR Apache-2.0 OR MIT), primal-check 0.3.4 (MIT OR Apache-2.0), realfft 3.5.1 (MIT), rustfft 6.4.1 (MIT OR Apache-2.0), strength_reduce 0.2.4 (MIT OR Apache-2.0), transpose 0.2.3 (MIT OR Apache-2.0), unicase 2.10.0 (MIT OR Apache-2.0), visibility 0.1.1 (Zlib OR MIT OR Apache-2.0), windowfunctions 0.1.1 (MIT), windows 0.54.0, windows-core 0.54.0 and windows-result 0.1.2 (MIT OR Apache-2.0).
+They also pull in these transitive crates: alsa 0.11.0 (Apache-2.0/MIT), alsa-sys 0.4.0 (MIT), audio-codec-algorithms 0.8.1 (0BSD OR Apache-2.0), audioadapter 5.0.0, audioadapter-buffers 5.2.0 and audioadapter-sample 5.2.0 (MIT OR Apache-2.0), cmake 0.1.58 (MIT OR Apache-2.0, build only), coreaudio-rs 0.14.2 (MIT/Apache-2.0), dasp_sample 0.11.0 (MIT OR Apache-2.0), mach2 0.5.0 (BSD-2-Clause OR MIT OR Apache-2.0), mime_guess 2.0.5 (MIT), num-derive 0.4.2 (MIT OR Apache-2.0), objc2-audio-toolbox, objc2-core-audio and objc2-core-audio-types 0.3.2 (Zlib OR Apache-2.0 OR MIT), primal-check 0.3.4 (MIT OR Apache-2.0), realfft 3.5.1 (MIT), rustfft 6.4.1 (MIT OR Apache-2.0), strength_reduce 0.2.4 (MIT OR Apache-2.0), transpose 0.2.3 (MIT OR Apache-2.0), unicase 2.10.0 (MIT OR Apache-2.0), visibility 0.1.1 (Zlib OR MIT OR Apache-2.0), windowfunctions 0.1.1 (MIT), windows 0.62.2, windows-core 0.62.2 and windows-result 0.4.1 (MIT OR Apache-2.0).
 
 ## Speech models
 

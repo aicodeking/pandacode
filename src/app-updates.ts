@@ -66,7 +66,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     // Native owns the installing phase even if the page goes away.
     if (!nativeDesktop || state.kind === 'installing') return;
     const update = state.kind === 'available' || state.kind === 'downloading' || state.kind === 'ready' ? state.version : null;
-    void call('app_update_publish', { current: running, pending: update, error: state.kind === 'error' ? state.message : null, phase: state.kind }).catch(() => { /* A phone's view of it only. */ });
+    void call('app_update_publish', { current: running, pending: update, error: state.kind === 'error' ? state.message : null, phase: state.kind, mode }).catch(() => { /* A phone's view, and the setting for a launch whose page never starts. */ });
   };
   // The running version is the phone's "PandaCode x.y.z" line; empty until read, and Rust falls back
   // to its own package version for the gap.
@@ -167,6 +167,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       try { localStorage.setItem(KEY, next); } catch { /* A per-device preference only. */ }
       if (next !== 'off' && state.kind !== 'ready') void check();
       syncTimers();
+      publish();
       listeners.forEach(listener => listener());
     },
     check,

@@ -1,4 +1,4 @@
-// Warm paths for the inspector's Changes view: the viewer module, its worker pool and
+// Warm paths for the full diff viewer: the viewer module, its worker pool and
 // themes start only on real intent (preloadDiffsWhenWanted: a diff target hovered or focused, or
 // preloadDiffsAfterPaint when a diff or code view is about to mount), never on a timer or because a
 // panel is visible: the engine (worker JSC heap, Shiki WASM, grammars) costs hundreds of MB in
@@ -65,8 +65,9 @@ export function preloadDiffsAfterPaint(): void {
   }, delay));
 }
 
-/** Pointing at or focusing one of these is a diff about to be opened: change rows, Open diff, the Changes tab. */
-export const DIFF_INTENT = '.turn-changes, [data-action="open-turn-diff"], [data-action="tab-changes"], .cv-file, .change-review-files';
+/** Pointing at or focusing one of these is a full diff viewer about to open: a turn's change rows, Open diff, a review's
+ * files. The Changes tab and its files are not here: that panel draws light rows without the engine (changes-rows.ts). */
+export const DIFF_INTENT = '.turn-changes, [data-action="open-turn-diff"], .change-review-files';
 let watching: Pick<Document, 'addEventListener'> | undefined;
 
 /**

@@ -1,0 +1,737 @@
+//! Daily checked copies of the database, and putting one back when the live file is damaged
+//! (docs/crash-recovery.md, "Database backups").
+//!
+//! Copies live in `<database>.backups/`, owner-only. Only a file named `<ms>.sqlite3` counts: it
+//! gets that name after its WAL is merged, `quick_check` passed and it reached the disk. Until
+//! then it is `partial.sqlite3`, which every pass sweeps. Content the user deletes for good is
+//! taken out of the copies too (`settle_deleted`).
+
+use super::helpers::ImmediateTxError;
+use super::{schema_v38, Result, Store};
+use rusqlite::{types::Value, Connection, OpenFlags};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+const KEEP: usize = 2;
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+/// Past this age (or without any copy) a clone is made even while agents run.
+const OVERDUE_MS: i64 = 2 * DAY_MS;
+/// After a failed copy or too little disk space.
+const RETRY_MS: i64 = 6 * HOUR_MS;
+/// Free space a copy must leave.
+const RESERVE: u64 = 5 * 1024 * 1024 * 1024;
+const TICK: Duration = Duration::from_secs(300);
+/// Ticks (an hour) between tries to take deleted content out of a copy that cannot be changed now.
+const DELETED_RETRY_TICKS: u32 = 12;
+/// Without runs for this many ticks counts as idle even when background services still write.
+const MAX_NOISY_TICKS: u32 = 6;
+const PARTIAL: &str = "partial.sqlite3";
+/// What sits beside a database file. The database itself comes last: see `finish_restore`.
+const FILE_SUFFIXES: [&str; 4] = ["-wal", "-shm", "-journal", ""];
+
+/// Rows a user deletes for good, and which rows of a copy count as holding their content.
+/// Threads go through `sessions` on every path (task, bot, project cascade, mirror); a
+/// never-sent New task is swept at each launch and holds nothing. Tables PandaCode also deletes
+/// from as routine (a sent queue entry, old bot activity, team notes) are left out: every such
+/// deletion would rewrite the copies (docs/crash-recovery.md lists what can remain).
+const DELETABLE: [(&str, &str); 7] = [
+    ("sessions", "(o.draft=0 OR EXISTS(SELECT 1 FROM main.messages m WHERE m.session_id=o.id))"),
+    ("moodboards", "1"),
+    ("moodboard_images", "1"),
+    ("bots", "1"),
+    ("bot_memories", "1"),
+    ("bot_schedules", "1"),
+    ("task_schedules", "1"),
+];
+
+/// The clock, disk and clone call, so tests control them.
+pub(crate) struct Host<'a> {
+    pub now: &'a dyn Fn() -> i64,
+    pub free: &'a dyn Fn(&Path) -> io::Result<u64>,
+    pub clone: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+}
+
+const SYSTEM: Host<'static> = Host { now: &super::now, free: &available_space, clone: &clone_file };
+
+fn available_space(path: &Path) -> io::Result<u64> {
+    fs4::available_space(path)
+}
+
+/// Copy-on-write by path. Never open the live database here: closing any descriptor of it would
+/// drop SQLite's own POSIX locks in this process.
+#[cfg(target_os = "macos")]
+fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (from, to) = (path(from)?, path(to)?);
+    // SAFETY: two NUL-terminated paths that outlive the call.
+    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_file(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Made(PathBuf),
+    /// Someone is using the database or the folder, or this copy needs an idle app: try at the
+    /// next tick.
+    Busy,
+    LowSpace,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Backup {
+    pub path: PathBuf,
+    /// When it was made (epoch ms).
+    pub at: i64,
+}
+
+impl Backup {
+    pub(crate) fn date(&self) -> String {
+        chrono::DateTime::from_timestamp_millis(self.at)
+            .map(|at| at.with_timezone(&chrono::Local).format("%-d %B %Y at %H:%M").to_string())
+            .unwrap_or_default()
+    }
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+/// `path` with `suffix` added to its file name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+pub(crate) fn folder(db: &Path) -> PathBuf {
+    beside(db, ".backups")
+}
+
+/// The good copies, newest first.
+pub(crate) fn copies(db: &Path) -> Vec<Backup> {
+    let mut found: Vec<Backup> = fs::read_dir(folder(db))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let at = entry.file_name().to_str()?.strip_suffix(".sqlite3")?.parse().ok()?;
+            Some(Backup { path: entry.path(), at })
+        })
+        .collect();
+    found.sort_by_key(|copy| std::cmp::Reverse(copy.at));
+    found
+}
+
+pub(crate) fn private_folder(dir: &Path) -> io::Result<()> {
+    if let Err(error) = fs::create_dir(dir) {
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other("the path is taken by something that is not a folder"));
+    }
+    #[cfg(unix)]
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Owner-only, then flushed to the disk.
+fn seal(file: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    File::options().read(true).write(true).open(file)?.sync_all()
+}
+
+/// Nothing stops the desktop and `pandacode serve` from using one data folder: only the holder of
+/// the returned file changes the copies or finishes a restore. None while another process does.
+fn lock_folder(dir: &Path) -> Result<Option<File>> {
+    private_folder(dir).map_err(text)?;
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join("lock")).map_err(text)?;
+    Ok(lock.try_lock().is_ok().then_some(lock))
+}
+
+fn sync_folder(dir: Option<&Path>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = dir {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn remove(file: &Path) -> io::Result<()> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn sweep(partial: &Path) -> io::Result<()> {
+    FILE_SUFFIXES.iter().try_for_each(|suffix| remove(&beside(partial, suffix)))
+}
+
+fn size(file: &Path) -> u64 {
+    fs::metadata(file).map_or(0, |meta| meta.len())
+}
+
+/// `quick_check` without CHECK constraints: rows whose saved JSON is damaged are repaired or
+/// tolerated one by one, and are no reason to go without a backup.
+fn check(db: &Connection) -> Result<()> {
+    schema_v38::register_recovery_utf8(db).map_err(text)?;
+    db.execute_batch("PRAGMA ignore_check_constraints=ON").map_err(text)?;
+    let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(text)?;
+    if verdict == "ok" { Ok(()) } else { Err(format!("quick_check: {verdict}")) }
+}
+
+fn open_copy(path: &Path) -> Result<Connection> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(text)
+}
+
+/// The files SQLite uses: behind a link the WAL is beside the real file, not beside the link.
+fn live_path(store: &Store) -> PathBuf {
+    store.db.path().filter(|path| !path.is_empty()).map_or_else(|| store.path.clone(), PathBuf::from)
+}
+
+/// Clones the database, then its WAL, under the store lock and a write transaction: nothing can
+/// be committed and the WAL cannot be reset meanwhile, so replaying it over the clone gives this
+/// exact moment even while another connection checkpoints. Never waits for either lock.
+fn clone_under_lock(store: &Mutex<Store>, partial: &Path, host: &Host) -> Result<Option<io::Result<()>>> {
+    let Ok(store) = store.try_lock() else { return Ok(None) };
+    let db = live_path(&store);
+    let timeout: i64 = store.db.pragma_query_value(None, "busy_timeout", |row| row.get(0)).map_err(text)?;
+    store.db.busy_timeout(Duration::ZERO).map_err(text)?;
+    let cloned = store.try_in_transaction_immediate(|| {
+        Ok((host.clone)(&db, partial).and_then(|()| match (host.clone)(&beside(&db, "-wal"), &beside(partial, "-wal")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }))
+    });
+    store.db.pragma_update(None, "busy_timeout", timeout).map_err(text)?;
+    match cloned {
+        Ok(result) => Ok(Some(result)),
+        Err(ImmediateTxError::Busy(_)) => Ok(None),
+        Err(ImmediateTxError::Other(error)) => Err(error),
+    }
+}
+
+fn vacuum_into(db: &Path, partial: &Path) -> Result<()> {
+    let reader = open_copy(db)?;
+    schema_v38::register_recovery_utf8(&reader).map_err(text)?;
+    reader.execute("VACUUM INTO ?1", [partial.to_string_lossy()]).map(drop).map_err(text)
+}
+
+/// Makes one checked copy and drops all but the newest `KEEP`. While agents run (`!idle`) only a
+/// clone will do: it holds the store for milliseconds, where `VACUUM INTO` reads for minutes.
+fn make(store: &Mutex<Store>, db: &Path, host: &Host, idle: bool) -> Result<Outcome> {
+    let dir = folder(db);
+    let Some(_lock) = lock_folder(&dir)? else { return Ok(Outcome::Busy) };
+    let partial = dir.join(PARTIAL);
+    sweep(&partial).map_err(text)?;
+    let made = fill(store, db, &partial, host, idle);
+    if !matches!(made, Ok(Outcome::Made(_))) {
+        sweep(&partial).map_err(text)?;
+    }
+    made
+}
+
+fn fill(store: &Mutex<Store>, db: &Path, partial: &Path, host: &Host, idle: bool) -> Result<Outcome> {
+    let free = (host.free)(&folder(db)).map_err(text)?;
+    // A clone shares its blocks with the live file; merging the WAL writes up to the WAL's size.
+    let Some(live) = store.try_lock().ok().map(|store| live_path(&store)) else { return Ok(Outcome::Busy) };
+    if free < RESERVE + size(&beside(&live, "-wal")) {
+        return Ok(Outcome::LowSpace);
+    }
+    let Some(cloned) = clone_under_lock(store, partial, host)? else { return Ok(Outcome::Busy) };
+    // From here on only the copy, or a separate reader, is touched.
+    let _background = crate::crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
+    if cloned.is_err() {
+        sweep(partial).map_err(text)?;
+        if !idle {
+            return Ok(Outcome::Busy);
+        }
+        if free < RESERVE + 2 * size(db) {
+            return Ok(Outcome::LowSpace);
+        }
+        vacuum_into(db, partial)?;
+    }
+    {
+        // One plain file: merges the WAL and drops it.
+        let copy = Connection::open_with_flags(partial, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+        let mode: String = copy.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0)).map_err(text)?;
+        if mode != "delete" {
+            return Err("the copy's WAL could not be merged".into());
+        }
+        check(&copy)?;
+    }
+    seal(partial).map_err(text)?;
+    // Later than every copy there is, also after the clock was set back.
+    let at = copies(db).first().map_or(0, |newest| newest.at + 1).max((host.now)());
+    let path = folder(db).join(format!("{at}.sqlite3"));
+    fs::rename(partial, &path).and_then(|()| sync_folder(path.parent())).map_err(text)?;
+    for old in copies(db).iter().skip(KEEP) {
+        remove(&old.path).map_err(text)?;
+    }
+    Ok(Outcome::Made(path))
+}
+
+fn due(copies: &[Backup], now: i64) -> bool {
+    none_within(copies, now, DAY_MS)
+}
+
+fn overdue(copies: &[Backup], now: i64) -> bool {
+    none_within(copies, now, OVERDUE_MS)
+}
+
+fn none_within(copies: &[Backup], now: i64, age: i64) -> bool {
+    !copies.iter().any(|copy| (0..age).contains(&(now - copy.at)))
+}
+
+/// Has `store`'s connection write every row deleted from a `DELETABLE` table into
+/// `deleted_content`, in the deleting transaction and whichever code path or cascade did it.
+/// The triggers are this connection's own; older versions ignore the table.
+fn record_deletions(store: &Store) -> Result<()> {
+    if store.trackers_usable {
+        store.db.execute_batch("CREATE TABLE IF NOT EXISTS deleted_content(seq INTEGER PRIMARY KEY, kind TEXT, id TEXT)").map_err(text)?;
+    }
+    // A newer schema gets no new table. Triggers without it would make every deletion fail.
+    store.db.prepare("SELECT seq,kind,id FROM main.deleted_content").map_err(text)?;
+    DELETABLE.iter().try_for_each(|(table, _)| {
+        store.db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER IF NOT EXISTS record_deleted_{table} AFTER DELETE ON main.{table}
+             BEGIN INSERT INTO deleted_content(kind,id) VALUES('{table}',OLD.id); END;"
+        )).map_err(text)
+    })
+}
+
+/// A `DELETABLE` entry with the recorded ids that are still gone.
+type Deleted = ((&'static str, &'static str), Vec<Value>);
+
+fn deleted_rows(db: &Connection) -> rusqlite::Result<Vec<Deleted>> {
+    DELETABLE.into_iter().map(|(table, counts)| {
+        let mut query = db.prepare(&format!("SELECT d.id FROM deleted_content d WHERE d.kind=?1 AND NOT EXISTS(SELECT 1 FROM {table} l WHERE l.id=d.id)"))?;
+        let ids = query.query_map([table], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(((table, counts), ids))
+    }).collect()
+}
+
+/// Takes what the user deleted out of every copy. A copy that cannot be changed now (too little
+/// space, damage) stays as it is, unless a newer one is good, and the record stays until every
+/// copy is done. Rows missing from the live database for any other reason are never looked at.
+fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
+    let newest = || -> Result<Option<i64>> {
+        store.lock().map_err(text)?.db.query_row("SELECT MAX(seq) FROM deleted_content", [], |row| row.get(0)).map_err(text)
+    };
+    if newest()?.is_none() {
+        return Ok(());
+    }
+    // A copy another process is making may still get the rows: look again when it is done.
+    let Some(_lock) = lock_folder(&folder(db))? else { return Ok(()) };
+    let Some(last) = newest()? else { return Ok(()) };
+    let deleted = deleted_rows(&store.lock().map_err(text)?.db).map_err(text)?;
+    let _background = crate::crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
+    let (mut clean, mut failed) = (Vec::new(), None);
+    for copy in copies(db) {
+        let Err(error) = take_out(&copy.path, &deleted, host) else {
+            clean.push(copy);
+            continue;
+        };
+        let replaced = clean.iter().any(|newer| open_copy(&newer.path).and_then(|newer| check(&newer)).is_ok());
+        let error = match replaced.then(|| remove(&copy.path)) {
+            Some(Err(gone)) => format!("{error}; {gone}"),
+            _ => error,
+        };
+        failed.get_or_insert(format!("the copy from {}: {error}", copy.date()));
+    }
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    store.lock().map_err(text)?.db.execute("DELETE FROM deleted_content WHERE seq<=?1", [last]).map(drop).map_err(text)
+}
+
+fn holds(copy: &Path, deleted: &[Deleted]) -> Result<bool> {
+    let copy = open_copy(copy)?;
+    for ((table, counts), ids) in deleted {
+        let mut query = copy.prepare(&format!("SELECT 1 FROM main.{table} o WHERE o.id=?1 AND {counts}")).map_err(text)?;
+        for id in ids {
+            if query.exists([id]).map_err(text)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Deletes the rows, and what cascades from them, from a second copy that then takes `copy`'s
+/// name in one rename, so there is a whole checked copy at every moment.
+fn take_out(copy: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
+    if !holds(copy, deleted)? {
+        return Ok(());
+    }
+    let partial = copy.with_file_name(PARTIAL);
+    sweep(&partial).map_err(text)?;
+    let done = rewrite(copy, &partial, deleted, host);
+    if done.is_err() {
+        sweep(&partial).map_err(text)?;
+    }
+    done
+}
+
+fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
+    let need = |bytes: u64| match (host.free)(copy.parent().unwrap_or(copy)) {
+        Ok(free) if free < bytes => Err("too little free disk space".to_string()),
+        result => result.map(drop).map_err(text),
+    };
+    need(RESERVE)?;
+    if (host.clone)(copy, partial).is_err() {
+        need(RESERVE + size(copy))?;
+        sweep(partial).and_then(|()| fs::copy(copy, partial)).map_err(text)?;
+    }
+    {
+        let db = Connection::open_with_flags(partial, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+        schema_v38::register_recovery_utf8(&db).map_err(text)?;
+        // No journal: after an error the file is thrown away. `secure_delete` blanks the text.
+        db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON").map_err(text)?;
+        for ((table, _), ids) in deleted {
+            let mut delete = db.prepare(&format!("DELETE FROM main.{table} WHERE id=?1")).map_err(text)?;
+            for id in ids {
+                delete.execute([id]).map_err(text)?;
+            }
+        }
+        check(&db)?;
+    }
+    seal(partial).and_then(|()| fs::rename(partial, copy)).and_then(|()| sync_folder(copy.parent())).map_err(text)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Activity {
+    Idle,
+    Running,
+    Stopped,
+}
+
+/// Idle: no run at two ticks in a row and nothing saved between them, or no run for
+/// `MAX_NOISY_TICKS` (some services save now and then on their own).
+#[derive(Default)]
+struct Quiet {
+    ticks: u32,
+    changes: Option<u64>,
+}
+
+impl Quiet {
+    fn tick(&mut self, activity: Activity, changes: u64) -> bool {
+        if activity != Activity::Idle {
+            *self = Self::default();
+            return false;
+        }
+        self.ticks += 1;
+        self.changes.replace(changes) == Some(changes) || self.ticks > MAX_NOISY_TICKS
+    }
+}
+
+/// Starts the backup thread: one wakeup per `TICK`, which also settles the deletions since the
+/// last one. It only ever tries the store lock for the clone, holds it for single queries
+/// otherwise, and dies with the process, so quitting never waits for it.
+pub(crate) fn start(store: std::sync::Arc<Mutex<Store>>, activity: impl Fn() -> Activity + Send + 'static) -> Result<()> {
+    let db = {
+        let store = store.lock().map_err(text)?;
+        record_deletions(&store)?;
+        store.path.clone()
+    };
+    let run = move || {
+        let mut quiet = Quiet::default();
+        let mut not_before = 0;
+        let mut skip = 0;
+        loop {
+            if skip > 0 {
+                skip -= 1;
+            } else if let Err(error) = settle_deleted(&store, &db, &SYSTEM) {
+                eprintln!("PandaCode: deleted content is still in a database backup: {error}");
+                skip = DELETED_RETRY_TICKS - 1;
+            }
+            std::thread::sleep(TICK);
+            let activity = activity();
+            if activity == Activity::Stopped {
+                return;
+            }
+            let Some(changes) = store.try_lock().ok().map(|store| store.db.total_changes()) else { continue };
+            let now = super::now();
+            // The lower bound frees a wait set before the clock was moved back.
+            let (idle, copies) = (quiet.tick(activity, changes), copies(&db));
+            if !(idle && due(&copies, now) || overdue(&copies, now)) || (not_before - DAY_MS..not_before).contains(&now) {
+                continue;
+            }
+            let wait = match make(&store, &db, &SYSTEM, idle) {
+                Ok(Outcome::Made(_)) => DAY_MS,
+                Ok(Outcome::Busy) => 0,
+                Ok(Outcome::LowSpace) => {
+                    eprintln!("PandaCode: no database backup, too little free disk space");
+                    RETRY_MS
+                }
+                Err(error) => {
+                    eprintln!("PandaCode: the database backup failed: {error}");
+                    RETRY_MS
+                }
+            };
+            not_before = now + wait;
+        }
+    };
+    std::thread::Builder::new().name("database-backup".into()).spawn(run).map(drop).map_err(text)
+}
+
+/// The database is missing or empty although there are copies of it.
+const LOST: &str = "the database file is missing or empty";
+/// Starts every error about a restore. It can quote SQLite's words about the copy.
+const NOT_IN_PLACE: &str = "The database backup could not be put in place";
+
+/// No database file, or one without a byte in it. SQLite would start a new database there.
+fn absent(db: &Path) -> bool {
+    let missing = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+    match fs::metadata(db) {
+        Ok(meta) => meta.len() == 0,
+        // A link to a file that is not there (an unmounted disk) is for SQLite to refuse.
+        Err(error) => missing(error) && fs::symlink_metadata(db).is_err_and(missing),
+    }
+}
+
+/// Fails before a lost database is replaced by an empty one whose copies would push out the
+/// good ones. Without any copy it is a first launch. Costs a normal open one `stat`.
+pub(crate) fn refuse_lost(db: &Path) -> Result<()> {
+    if absent(db) && !copies(db).is_empty() { Err(LOST.into()) } else { Ok(()) }
+}
+
+pub(crate) fn is_lost(error: &str) -> bool {
+    error == LOST
+}
+
+/// Whether opening failed with SQLITE_CORRUPT or SQLITE_NOTADB, or found the database lost.
+/// `Store::open` reports text, and these are the bundled SQLite's own words for the two codes (a
+/// test compares them).
+pub(crate) fn is_damage(error: &str) -> bool {
+    is_lost(error) || !error.starts_with(NOT_IN_PLACE) && ["database disk image is malformed", "file is not a database", "malformed database schema"].iter().any(|words| error.contains(words))
+}
+
+/// The newest copy that still passes its check.
+pub(crate) fn newest_good(db: &Path) -> Option<Backup> {
+    copies(db).into_iter().find(|copy| {
+        let checked = open_copy(&copy.path).and_then(|opened| check(&opened));
+        if let Err(error) = &checked {
+            eprintln!("PandaCode: the database backup from {} is not usable: {error}", copy.date());
+        }
+        checked.is_ok()
+    })
+}
+
+fn staged(db: &Path) -> PathBuf {
+    beside(db, ".restoring")
+}
+
+/// Puts `backup` in the database's place. Once the complete copy is named `.restoring` the
+/// restore is decided; an interruption after that is finished by the next launch.
+pub(crate) fn restore(db: &Path, backup: &Backup) -> Result<()> {
+    let _lock = lock_restore(db)?;
+    let (partial, ready) = (beside(db, ".restoring-partial"), staged(db));
+    let copy = || -> io::Result<()> {
+        remove(&partial)?;
+        fs::copy(&backup.path, &partial)?;
+        // The damaged files are named after this time, also when a later launch finishes.
+        File::options().write(true).open(&partial)?.set_modified(SystemTime::now())?;
+        seal(&partial)?;
+        fs::rename(&partial, &ready)?;
+        sync_folder(db.parent())
+    };
+    copy().map_err(|error| {
+        let _ = remove(&partial);
+        format!("The database backup could not be restored: {error}")
+    })?;
+    finish_locked(db)
+}
+
+/// Two processes must not move the same files. An error rather than a wait: the other one can hold
+/// the lock for minutes, and the next start goes on with whatever it left.
+fn lock_restore(db: &Path) -> Result<File> {
+    lock_folder(&folder(db)).map_err(|error| format!("{NOT_IN_PLACE}: {error}"))?.ok_or_else(|| {
+        format!("{NOT_IN_PLACE}: another PandaCode is using this data folder's backups. Nothing was changed. Close it, or wait until it is done, and start PandaCode again")
+    })
+}
+
+/// Finishes a decided restore: the damaged files move aside, never deleted, then the copy takes
+/// the name in one rename. The WAL goes first, since it must never meet the restored file.
+/// Also how a server's owner restores: any copy put at `.restoring` is taken at the next start.
+/// Costs a normal open one `stat`.
+pub(crate) fn finish_restore(db: &Path) -> Result<()> {
+    if fs::symlink_metadata(staged(db)).is_err() {
+        return Ok(());
+    }
+    let _lock = lock_restore(db)?;
+    finish_locked(db)
+}
+
+fn finish_locked(db: &Path) -> Result<()> {
+    let ready = staged(db);
+    // Another process may have finished it before this one got the lock.
+    let Ok(meta) = fs::symlink_metadata(&ready) else { return Ok(()) };
+    if let Err(error) = settle_copy(&ready, super::now()) {
+        if absent(db) {
+            // The damaged files are already aside: this may be the only history there is.
+            let name = ready.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!("{NOT_IN_PLACE}: {error}. It is kept as {name} in PandaCode's data folder and tried again at the next start"));
+        }
+        // Never the live file's place, and not in the way of the next launch either.
+        let _ = fs::rename(&ready, unused(beside(db, ".restoring-failed")));
+        return Err(format!("{NOT_IN_PLACE}: {error}"));
+    }
+    let finish = || -> io::Result<()> {
+        let at: chrono::DateTime<chrono::Utc> = meta.modified()?.into();
+        let aside = beside(db, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
+        for suffix in FILE_SUFFIXES {
+            let from = beside(db, suffix);
+            if fs::symlink_metadata(&from).is_ok() {
+                fs::rename(&from, unused(beside(&aside, suffix)))?;
+            }
+        }
+        fs::rename(&ready, db)?;
+        sync_folder(db.parent())
+    };
+    finish().map_err(|error| format!("{NOT_IN_PLACE}: {error}"))
+}
+
+/// Queued messages that wait for the user: from a restored copy, or taken by a process that was
+/// killed before it saved their prompt (`live_checkpoint`).
+pub(crate) const RESTORED_QUEUE: &str =
+    "CREATE TABLE IF NOT EXISTS restored_queue(id TEXT PRIMARY KEY REFERENCES queued_messages(id) ON DELETE CASCADE);";
+
+/// What the copy still had to send may have gone out since it was made, so nothing in it sends
+/// itself again. Queued messages stay, listed in `restored_queue`: `hold_restored` holds their
+/// queues at every launch until the user sends or removes them. Usage-limit resumes and one-off
+/// schedules that came due are turned off (`settle_schedules` has the repeating ones). Waiting bot
+/// posts become interrupted ones, which bot startup recovery settles as failed. A reply or message
+/// that was under way (`live_checkpoint`) gets an owner that never runs, so the next open gives it
+/// back, the message held too. Older versions ignore the extra table, and a copy an older version
+/// made may lack any table or column named here.
+fn settle_copy(copy: &Path, now: i64) -> Result<()> {
+    let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+    check(&db)?;
+    let settle = db.unchecked_transaction().map_err(text)?;
+    if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
+        settle.execute_batch(RESTORED_QUEUE).map_err(text)?;
+        settle.execute("INSERT OR IGNORE INTO restored_queue SELECT id FROM queued_messages", []).map_err(text)?;
+    }
+    for table in ["live_replies", "queue_deliveries"] {
+        // A copy from before these tables has none.
+        if settle.table_exists(None, table).map_err(text)? {
+            settle.execute(&format!("UPDATE {table} SET owner='restored-'||owner"), []).map_err(text)?;
+        }
+    }
+    if has(&settle, "sessions", "resume_at_reset")? {
+        settle.execute("UPDATE sessions SET resume_at_reset=0 WHERE resume_at_reset=1", []).map_err(text)?;
+    }
+    for table in ["bot_messages", "bot_shared_channel_deliveries"] {
+        if has(&settle, table, "status")? {
+            settle.execute(&format!("UPDATE {table} SET status='in_progress' WHERE status='queued'"), []).map_err(text)?;
+        }
+    }
+    settle_schedules(&settle, now)?;
+    settle_wakes(&settle)?;
+    settle.commit().map_err(text)
+}
+
+/// Whether a copy, maybe from an older version, has this column.
+fn has(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    db.column_exists(None, table, column).map_err(text)
+}
+
+/// One-off schedules that came due are off. Overdue repeating ones and bot check-ins stay on and
+/// move to the slot their scheduler would pick after a run now. A pending `after` run is
+/// forgotten: the schedule waits for the next end of the task it watches.
+fn settle_schedules(db: &Connection, now: i64) -> Result<()> {
+    use crate::bots::schedule::{local_offset_ms, next_run, next_run_zoned};
+    for table in ["task_schedules", "bot_schedules"] {
+        if !has(db, table, "next_run_at")? {
+            continue;
+        }
+        db.execute(&format!("UPDATE {table} SET enabled=0 WHERE enabled=1 AND kind='once' AND next_run_at<=?1"), [now]).map_err(text)?;
+        // Only tasks have weekly schedules, and only they look at the clock change again.
+        let tasks = table == "task_schedules";
+        let days = if tasks { "days" } else { "'[]'" };
+        let mut overdue = db.prepare(&format!("SELECT rowid,kind,interval_minutes,time_of_day,{days} FROM {table} WHERE enabled=1 AND kind NOT IN ('once','after') AND next_run_at<=?1")).map_err(text)?;
+        let slots = overdue.query_map([now], |row| {
+            // A value that cannot be read gives no next slot: such a schedule never ran either.
+            let (kind, minutes, time) = (row.get::<_, String>(1).unwrap_or_default(), row.get(2).unwrap_or_default(), row.get::<_, Option<String>>(3).unwrap_or_default());
+            let days: Vec<i64> = row.get::<_, String>(4).ok().and_then(|days| serde_json::from_str(&days).ok()).unwrap_or_default();
+            let next = if tasks { next_run_zoned(&kind, minutes, time.as_deref(), &days, now, local_offset_ms) } else { next_run(&kind, minutes, time.as_deref(), now, local_offset_ms(now)) };
+            Ok((row.get(0)?, next))
+        }).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()).map_err(text)?;
+        for (row, next) in slots {
+            db.execute(&format!("UPDATE {table} SET next_run_at=?2 WHERE rowid=?1"), (row, next)).map_err(text)?;
+        }
+    }
+    if has(db, "task_schedules", "trigger_ok")? {
+        db.execute("UPDATE task_schedules SET next_run_at=NULL,trigger_ok=NULL WHERE kind='after' AND next_run_at IS NOT NULL", []).map_err(text)?;
+    }
+    if has(db, "bots", "next_heartbeat_at")? {
+        db.execute("UPDATE bots SET next_heartbeat_at=?1+heartbeat_minutes*60000 WHERE heartbeat_minutes>0 AND next_heartbeat_at<=?1", [now]).map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Turns PandaCode starts by itself at launch: for threads on other computers that settled, for the
+/// answer to a link request, and for queued workers of a team at rest.
+fn settle_wakes(db: &Connection) -> Result<()> {
+    if has(db, "machine_threads", "reported_by")? {
+        // Without `reported_by`, `recover_wakes` cannot claim one again. A thread still running on
+        // its computer reports when it ends; one whose computer is unknown is interrupted at open.
+        db.execute("UPDATE machine_threads SET reported=1,reported_by=NULL WHERE session_id NOT IN (SELECT id FROM sessions WHERE status IN ('running','waiting') AND remote_device IS NOT NULL)", []).map_err(text)?;
+    }
+    // As `abandon_wake`: a wake its agent never answered goes, or `recover_wakes` delivers it again.
+    db.execute(
+        "DELETE FROM messages WHERE role='coordination' AND content LIKE '%\"kind\":\"machine_link\"%'
+           AND id IN (SELECT (SELECT MAX(id) FROM messages m WHERE m.session_id=s.id) FROM sessions s)",
+        [],
+    ).map_err(text)?;
+    if has(db, "architect_teams", "content")? {
+        // Opening the copy interrupts a running team, and with it the workers that wait to start.
+        db.execute(
+            "UPDATE architect_teams SET content=json_set(content,'$.status','running')
+             WHERE CASE WHEN json_valid(content,2) THEN json_extract(content,'$.status')='ready'
+               AND EXISTS(SELECT 1 FROM json_each(content,'$.workers') w WHERE json_extract(content,w.fullkey||'.status')='queued') END",
+            [],
+        ).map_err(text)?;
+    }
+    Ok(())
+}
+
+/// Holds every queue that still has a message listed in `restored_queue`. Until there is one the
+/// table does not exist and this is one failed `prepare`.
+pub(crate) fn hold_restored(store: &Store) {
+    let Ok(mut query) = store.db.prepare("SELECT q.id,q.session_id FROM restored_queue r JOIN queued_messages q ON q.id=r.id") else { return };
+    let held = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(String, String)>>>());
+    match held {
+        Ok(entries) => entries.iter().for_each(|(id, session)| crate::message_queue::hold_returned(id, session)),
+        Err(error) => eprintln!("PandaCode: could not hold the restored queues: {error}"),
+    }
+}
+
+/// `path`, or the first `path.N` that does not exist: a rename must not replace an older file.
+fn unused(path: PathBuf) -> PathBuf {
+    let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+    if !taken(&path) {
+        return path;
+    }
+    (2..).map(|n| beside(&path, &format!(".{n}"))).find(|other| !taken(other)).unwrap_or(path)
+}
+
+#[cfg(test)]
+#[path = "backup_tests.rs"]
+mod tests;

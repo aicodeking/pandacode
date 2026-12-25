@@ -214,7 +214,6 @@ jobs:
   rust:
     name: Rust check and tests (Linux)
     runs-on: ubuntu-22.04
-    # Tests and clippy, then the up-to-55-minute release smoke.
     timeout-minutes: 120
     env:
       # Same x86_64 transcribe-cpp floor as the linux-x86_64 release row (see release.yml).
@@ -249,31 +248,33 @@ jobs:
           npm run build:selfhost
       # Unit-test harness binaries in deps/ cannot serve as the app's sibling engines.
       - run: npm run engines:build
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
         env:
           PANDACODE_REQUIRE_RELAY_TEST: '1'
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+      # Compiles the release-only code (cfg(not(debug_assertions)) and cfg(not(dev))) that the tests
+      # and clippy above never see. `tauri build` adds the same feature; it embeds dist/.
+      - name: App library check (release profile)
+        run: cargo check --locked --release --manifest-path src-tauri/Cargo.toml --lib --features tauri/custom-protocol
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # libasound2-plugins (installed above) defines `jack`, which lists with no JACK server, so the
       # smoke also checks that dictation on a saved `jack` falls back to this default.
       - name: Null ALSA default input
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
-      # The real audio smoke under the unmodified release profile (rust-platforms' darwin-aarch64 and linux-aarch64 rows split the pandacode crate into 16 codegen units).
+      # The capture crate under the shipped release profile, as in rust-platforms (see the comment there).
       - name: Real audio smoke (release profile)
-        timeout-minutes: 55
+        timeout-minutes: 20
         env:
           PANDACODE_REQUIRE_REAL_MIC: '1'
         shell: bash
-        # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run,
-        # and require the jack/oss fallback line, which the test skips silently if jack is missing.
-        # `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
+        # Require the last line, and the jack/oss fallback line, which the smoke skips silently if
+        # jack is missing. `shell: bash` runs with `-eo pipefail`, so a crash still fails through `tee`.
         run: |
-          npm run engines:build -- release
-          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
+          cargo run --locked --release --manifest-path src-tauri/Cargo.toml -p pandacode-capture --example real_audio 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          grep -qx 'real_audio: ok' "$RUNNER_TEMP/real-audio.log"
           grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"
 
   router:
@@ -337,7 +338,14 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run engines:build
-      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
+      # The updater test against a loopback server (src/app_updates/tests/loopback.rs) needs Tauri's mock
+      # runtime and its own cfg, so this job builds its one test binary with both instead of building the
+      # app twice. The grep fails if the cfg is lost, because a filter that matches nothing passes.
+      - name: Computer use, turn-origin and updater loopback tests
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --features tauri/test --config 'build.rustflags=["--cfg","updater_loopback"]' -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload app_updates::tests::loopback:: 2>&1 | tee "$RUNNER_TEMP/computer.log"
+          grep -Eq '^test app_updates::tests::loopback::verified_download_survives_refusal_and_installs_only_in_a_fixture \.\.\. ok$' "$RUNNER_TEMP/computer.log"
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
@@ -364,9 +372,7 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
-    # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
-    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 180 || 120) }}
+    timeout-minutes: 120
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
@@ -509,7 +515,7 @@ jobs:
       - run: npm run build
       - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
       - run: npm run engines:build
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
       # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
       # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
       # Skipped on Intel Mac, whose job budget
@@ -525,39 +531,25 @@ jobs:
         if: runner.os == 'Linux'
         run: printf '%s\n' 'pcm.!default { type null; hint { show on; description "CI null capture" } }' > ~/.asoundrc
       # The real audio stack under the shipped release profile: cpal 0.16's undefined behaviour only
-      # crashed optimised builds, so debug tests passed while the released app segfaulted.
+      # crashed optimised builds, so debug tests passed while the released app segfaulted. All the
+      # microphone code, and every generic cpal function it instantiates, is in the pandacode-capture
+      # crate, which the app links; the smoke builds that crate with the app's own [profile.release]
+      # and runs it, so no row needs to compile the app (docs/releasing.md says what this can miss).
       # macOS and Linux require a recording; the Windows x64 runner may have no usable input, so there
       # the smoke lists devices, opens the default if one exists, and passes without one.
-      # Intel Mac and Windows x64 build the exact shipped profile. Trade-off on darwin-aarch64 and
-      # linux-aarch64 (CGU_OVERRIDE): the pandacode test crate (the lib plus all its tests) is split into 16 codegen
-      # units instead of the shipped 1, still at opt-level 3 with thin LTO. That includes cpal's generic
-      # code monomorphised into pandacode, such as the CoreAudio input callback (`build_input_stream_raw`)
-      # where cpal 0.16's undefined behaviour lived, so that row does NOT test that path as shipped.
-      # Only non-generic dependency code builds exactly as shipped. As one unit, LLVM optimises the crate
-      # on a single core: about 29 minutes on a normal macos-latest arm64 runner, but over 120 on the slow
-      # ones that runner pool often hands out (their dev-profile clippy takes about 7 minutes instead of 2).
-      # The Apple silicon shipped-profile smoke is release-smoke.yml (weekly and on demand, see
-      # docs/releasing.md); scripts/release/release-smoke.test.mjs keeps the two commands in step.
-      # On ubuntu-24.04-arm a single codegen unit exhausted memory (runner shutdown, exit 143), so Linux
-      # arm64 is split too; linux-x86_64 still runs the unmodified profile in the rust job above.
+      # release-smoke.yml runs the same command; scripts/release/release-smoke.test.mjs keeps them in
+      # step and fails if the profile stops being the app's.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold macOS runners can exceed 75 minutes compiling the release test binary; on Intel Mac
-        # 180 was not enough (still compiling when it timed out).
-        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
+        timeout-minutes: 20
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
           PANDACODE_REQUIRE_REAL_MIC: ${{ runner.os != 'Windows' && '1' || '' }}
-          # Unquoted in the command so it splits into two arguments, or into none on the other rows.
-          CGU_OVERRIDE: ${{ (matrix.target == 'darwin-aarch64' || matrix.target == 'linux-aarch64') && '--config profile.release.package.pandacode.codegen-units=16' || '' }}
         shell: bash
-        # `--exact` passes a filter that matches nothing (`0 passed`), so require the one test to run;
-        # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
-        # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
+        # Require the last line, and on Linux the jack/oss fallback line, which the smoke skips silently
+        # if jack is missing. `shell: bash` runs with `-eo pipefail`, so a crash still fails through `tee`.
         run: |
-          npm run engines:build -- release
-          # shellcheck disable=SC2086 # CGU_OVERRIDE must split into its two arguments
-          cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
+          cargo run --locked --release --manifest-path src-tauri/Cargo.toml -p pandacode-capture --example real_audio 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
+          grep -qx 'real_audio: ok' "$RUNNER_TEMP/real-audio.log"
           if [ "$RUNNER_OS" = Linux ]; then grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"; fi

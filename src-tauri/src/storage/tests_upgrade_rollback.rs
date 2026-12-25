@@ -717,11 +717,12 @@ fn multi_version_existing_install_upgrade_and_rollback_matrix() {
 
         let upgraded = Store::open(&fixture.path()).unwrap();
         let mut before_rollback = snapshot(&upgraded.db, false);
-        if release < 161 {
-            let audit = before_rollback.get("task_model_runs").unwrap();
-            assert!(audit.rows.is_empty());
-            original.insert("task_model_runs".into(), TableSnapshot {
-                columns: audit.columns.clone(),
+        let audit = (release < 161).then_some("task_model_runs");
+        for table in audit.into_iter().chain(["live_replies", "queue_deliveries"]) {
+            let added = before_rollback.get(table).unwrap();
+            assert!(added.rows.is_empty());
+            original.insert(table.into(), TableSnapshot {
+                columns: added.columns.clone(),
                 rows: Vec::new(),
             });
         }

@@ -50,6 +50,16 @@ pub(super) fn available_ram_bytes() -> u64 {
     memory().1
 }
 
+impl super::LocalModelsState {
+    /// Total and available bytes, and whether macOS itself reports critical pressure (elsewhere the
+    /// level is only derived from the same two numbers). None when the system gave no answer.
+    pub(crate) fn memory_reading() -> Option<(u64, u64, bool)> {
+        let (total, available, pressure) = memory();
+        (total > 0 && available > 0)
+            .then_some((total, available, cfg!(target_os = "macos") && pressure == MemoryPressure::Critical))
+    }
+}
+
 pub(super) fn mlx_supported() -> bool {
     cfg!(target_os = "macos") && apple_silicon(&cpu_name())
 }
@@ -745,6 +755,12 @@ fn m5_and_desktop_gpu_bandwidth_produce_hardware_specific_estimates() {
     let cpu = evaluate_with_undetected_vram(model, &hardware, EndpointScope::Loopback, true);
     assert!(discrete.fits_in_gpu);
     assert!(discrete.estimated_tok_per_sec.unwrap() > cpu.estimated_tok_per_sec.unwrap());
+}
+
+#[test]
+fn memory_reading_is_plausible_on_this_machine() {
+    let (total, available, _) = super::LocalModelsState::memory_reading().expect("memory is readable here");
+    assert!(total > GIB / 4 && available <= total);
 }
 
 #[test]

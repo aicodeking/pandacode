@@ -9,12 +9,14 @@
 //! (`remote/methods/host_methods.rs`) read and write the same state as the page — so a phone sees a
 //! check the desktop already made without a second request to GitHub, and the page's own automatic
 //! check keeps working unchanged. Whichever side checked last wins; that is deliberate.
+//! A page that never starts cannot check at all: `page_fallback` then checks once from Rust.
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
 
+pub(crate) mod page_fallback;
 pub(crate) mod targets;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
@@ -358,8 +360,16 @@ fn install_supported_now() -> bool {
 /// updater's state kind: `downloading` and `installing` hold off a phone's install. Whether this
 /// copy can install is never taken from the page (an `installable` argument is ignored), and the
 /// command is desktop-only: a browser tab cannot reach it (`web_server::web_blocked_command`).
+/// `mode` is the user's update setting, kept for a launch whose page never starts (`page_fallback`).
 #[tauri::command]
-pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
+pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>, mode: Option<String>) {
+    if let Some(mode) = mode {
+        page_fallback::remember_setting(&mode);
+    }
+    publish(current, pending, error, phase);
+}
+
+fn publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
         state.desktop_busy = desktop_busy(phase.as_deref());
         if state.restarting() {
@@ -459,7 +469,7 @@ mod tests {
         let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
         let profiler = || Router::load(&dir).err().unwrap();
         let _hold = EngineHold::new();
-        let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
+        let publish = |phase: &str| super::publish(String::new(), None, None, Some(phase.into()));
 
         let guard = claim(Owner::Desktop).unwrap();
         guard.hold("2");
@@ -497,7 +507,7 @@ mod tests {
         for phase in ["downloading", "ready", "current", "error"] {
             let guard = claim(Owner::Desktop).unwrap();
             guard.hold("2");
-            app_update_publish(String::new(), None, None, Some(phase.into()));
+            publish(String::new(), None, None, Some(phase.into()));
             drop(guard);
             assert!(!ENGINES_HELD.load(Ordering::SeqCst), "{phase}");
             refused(phase);
@@ -621,7 +631,7 @@ mod tests {
     #[test]
     fn phone_download_excludes_desktop_without_holding_helpers() {
         let _test = EngineHold::new();
-        app_update_publish("1".into(), Some("2".into()), None, Some("ready".into()));
+        publish("1".into(), Some("2".into()), None, Some("ready".into()));
         let phone = claim(Owner::Phone).unwrap();
         assert!(claim(Owner::Desktop).is_none());
         assert!(!engines_held());
@@ -631,7 +641,7 @@ mod tests {
         desktop.hold("2");
         assert!(engines_held());
         assert!(claim(Owner::Phone).is_none());
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         assert!(engines_held(), "native install survives page reload");
         assert_eq!(status_json("1")["update"]["version"], "2");
         assert_eq!(status_json("1")["restarting"], true);
@@ -647,7 +657,7 @@ mod tests {
         assert!(!engines_held());
         assert!(claim(Owner::Phone).is_none());
         drop(desktop);
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         let phone = claim(Owner::Phone).unwrap();
         phone.hold("2");
         assert!(engines_held());
@@ -661,14 +671,14 @@ mod tests {
     #[test]
     fn a_reload_or_stale_release_cannot_end_the_next_install() {
         let _test = EngineHold::new();
-        app_update_publish("1".into(), Some("2".into()), None, Some("installing".into()));
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), Some("2".into()), None, Some("installing".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         let first = claim(Owner::Phone).unwrap();
         let stale = InstallClaim { id: first.id, owner: first.owner };
         drop(first);
         let phone = claim(Owner::Phone).unwrap();
         phone.hold("2");
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         stale.fail("old failure");
         assert!(engines_held());
         assert!(claim(Owner::Desktop).is_none());
@@ -694,10 +704,10 @@ mod tests {
         let _tests = test_lock();
         // A page that has not read its version yet publishes an empty `current` first: the status
         // answers this build's version rather than going blank.
-        app_update_publish(String::new(), None, None, None);
+        publish(String::new(), None, None, None);
         assert_eq!(status_json("9.9.9")["currentVersion"], "9.9.9");
 
-        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some("available".into()));
+        publish("0.3.161".into(), Some("0.3.162".into()), None, Some("available".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], json!({"version": "0.3.162"}));
@@ -707,7 +717,7 @@ mod tests {
 
         // A later publish with a found version cleared and an error records both, and keeps the
         // version it already knew instead of blanking it.
-        app_update_publish(String::new(), None, Some("Couldn’t check: offline.".into()), Some("error".into()));
+        publish(String::new(), None, Some("Couldn’t check: offline.".into()), Some("error".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], Value::Null);
@@ -720,7 +730,7 @@ mod tests {
     fn a_publisher_cannot_spoof_installability() {
         let _tests = test_lock();
         // The command takes no `installable` argument: a page's extra key binds to nothing.
-        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, None);
+        publish("0.3.161".into(), Some("0.3.162".into()), None, None);
         assert_eq!(status_json("9.9.9")["installable"], install_supported_now());
         assert_eq!(installable_now(), install_supported_now());
         assert_eq!(HostUpdateState::default().to_json("1", false)["installable"], false);
@@ -733,13 +743,13 @@ mod tests {
     fn the_desktops_own_download_or_install_holds_off_a_phone_restart() {
         let _tests = test_lock();
         for phase in ["downloading", "installing"] {
-            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
+            publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
             assert!(read(|state| state.desktop_busy), "{phase}");
             assert!(claim(Owner::Phone).is_none(), "{phase}: the desktop owns the install");
             assert!(!read(HostUpdateState::restarting), "{phase}");
         }
         for phase in [None, Some("ready"), Some("error"), Some("available"), Some("current")] {
-            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
+            publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
             assert!(!read(|state| state.desktop_busy), "{phase:?}");
         }
         assert!(claim(Owner::Phone).is_some());

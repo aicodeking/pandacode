@@ -66,6 +66,11 @@ and `host.updateAndRestart` write the same state, so whichever side checked last
 Both phone calls need Full access for remote tasks, and the restart they ask for drops every phone's
 connection (clients re-subscribe when presence returns).
 
+If the window has been in view for two minutes without drawing its first usable frame, the app itself
+(`src-tauri/src/app_updates/page_fallback.rs`) checks `latest.json` once and, when there is a newer
+version, offers to install the signed update in a native dialog. It makes no check when this copy cannot
+install updates or the update setting the window last saved is Off; with nothing saved yet, it checks.
+
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
 a new key; if it leaks, rotate it the same way. The maintainer's copy lives outside the
@@ -166,7 +171,7 @@ npm test
 npm run test:release
 npm ci --prefix website && npm run site:build   # the website build CI runs
 npm run engines:build  # put native debug helpers beside the app before testing
-cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings
 npx playwright test    # or a focused subset; see AGENTS.md
@@ -183,17 +188,36 @@ commit, if it moves) in one commit, then let CI pass on it;
 step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
-`ci.yml`'s real-audio smoke builds the pandacode test crate with 16 codegen units on
-both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
-took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
-cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
-the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
-step limit is 300. Each smoke builds the native helpers in release mode first.
-`release-smoke.yml` runs the same smoke on the unmodified
-release profile on macOS arm64 every week, with dependencies restored from the
-darwin-aarch64 row's cache. The hosted run can take over three hours and has a
-350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
-release commit, run it on that exact commit before tagging. `main` can move while you
+The real-audio smoke (`src-tauri/engines/capture/examples/real_audio.rs`) exists because
+cpal 0.16 let CoreAudio write through a pointer to an immutable local, so optimised builds
+could segfault while listing microphones although every debug test passed; 0.3.108 shipped with
+it. All the app's microphone code, and every generic cpal function it instantiates, is in the small
+`pandacode-capture` crate, which the app links. The smoke builds that crate with the
+app's own `[profile.release]` (opt level, one codegen unit, thin LTO, `panic = "abort"`), lists
+the inputs, and records from the default one. `ci.yml` runs it on Linux x64 and arm64, both Macs
+and Windows x64 without building the app.
+
+**What the small build proves.** The microphone code that ships lists, opens and records under
+today's release profile on each of those platforms without crashing (a Windows runner without an
+input only lists). A crash that comes from how
+cpal or the capture crate is optimised shows up without the app around it: a program of a few
+lines that lists inputs through cpal 0.16.0 segfaulted on Apple silicon when built with the
+profile 0.3.108 shipped (`opt-level = "s"`), with all five Rust versions tried (1.92.0 to 1.100.1).
+
+**What it does not prove.** The same program ran cleanly at today's `opt-level = 3` and in a debug
+build. A passing smoke therefore says nothing about other profiles, and does not show that cpal has
+no such bug, only that this compiler and profile do not turn one into a crash. Changing the
+profile or the Rust version needs a new run. The small build also cannot see
+effects of the app around the code: thin LTO across the app's crates, and extra features the app
+turns on in shared crates such as `objc2` (cpal's own features are the same).
+
+For that rest, the weekly run of `release-smoke.yml` also builds the whole app in the release profile
+on macOS arm64 and runs the same smoke inside it. It is a test build, so Cargo makes panics unwind
+there. It can take over four hours and does not gate a release: a dispatched run skips it. If it
+fails, treat it as a bug in the released app.
+
+`release-smoke.yml` runs the small smoke on macOS arm64 both weekly and on demand, with nothing
+restored from a cache. Also run it on the exact release commit before tagging. `main` can move while you
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
@@ -222,7 +246,9 @@ wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scra
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
 counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
 `scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
-its command drifts from `ci.yml`'s smoke or the override reaches another row.
+its command drifts from `ci.yml`'s smoke, the release profile or its overrides change, or the app
+stops recording through that crate. No push or pull request run compiles the whole app in the release
+profile; the weekly job and the Release workflow do, including on a manual run without publishing.
 
 ### The database-evidence pin gate
 
@@ -306,9 +332,10 @@ Release → Run workflow) and leave **publish** unchecked: the installers are ke
 as workflow artifacts for 14 days, and the CI check is skipped. Its
 `verify_preflight` job downloads all six platform artifacts and the SBOM artifact
 and checks the installer checksums and, when an updater signing key is set, the
-updater signatures and `latest.json`. This dry run is optional: a release does
-not need one, because the tag run builds, signs, notarizes and verifies the same
-way before `publish` creates the GitHub Release. Checking
+updater signatures and `latest.json`. Do this dry run on the release
+commit before pushing the tag. No other run before the tag builds the whole app
+in its release form on macOS and Windows, so without it a packaging failure shows
+up only after the tag exists, and fixing it takes a new version number. Checking
 **publish** on a manual run requires green CI for that commit. The workflow then
 creates the release and the
 `vX.Y.Z` tag at the selected commit.
@@ -331,10 +358,11 @@ loading a model (`scripts/release/ci-startup-smoke.mjs`). macOS uses the signed
 `PandaCode.app` that the build compared with the DMG and updater archive, Windows
 checks the NSIS install directory and Linux extracts the executables from the final
 AppImage. Each job then starts the desktop app and fails if it exits within 30
-seconds (15 on Linux). Staying alive is not proof of rendering: window rendering and
-model inference remain untested by the startup check, and macOS starts the
-executable directly, not through Finder or Gatekeeper. On macOS and Windows a setup
-error waits in an alert, so the process stays alive and the check passes. Before calling
+seconds (15 on Linux). On macOS and Windows it also sets `PANDACODE_BOOT_TRACE=1` and requires the
+page's `js:first-frame` mark on the app's stderr within two minutes, so an app waiting in a setup
+error alert fails. Launch times are printed and never judged. On Linux staying alive is not proof of
+rendering. Model inference and everything after the first frame remain untested, and macOS starts the
+executable directly, not through Finder or Gatekeeper. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 

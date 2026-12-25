@@ -64,6 +64,7 @@ html .workspace :is(#transcript,.thread-mirror-rows,#stream-region) .turn-card>.
 .turn-card-reply .message-content{padding-left:0}
 .turn-card-reply .markdown>:first-child{margin-top:0}
 .turn-card-reply .markdown>:last-child{margin-bottom:0}
+.turn-card-reply[data-overflow]:not([data-open])>.turn-card-reply-body :is([data-reply-inert] pre,pre[data-reply-inert]){overflow:clip}
 .turn-card-reply[data-overflow]:not([data-open])>.turn-card-reply-body{max-height:calc(1em * 1.6 * 6);overflow:clip;
   -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 3.2em),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 3.2em),transparent)}
 /* --reply-more-gap: what a shown Read more adds above the row; turn-card.ts measureReplies reads it to hold the scroll. */

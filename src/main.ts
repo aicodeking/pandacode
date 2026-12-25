@@ -1635,14 +1635,18 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   await terminalPanel.runCommand(command, task.provider === 'muse' ? 'muse' : undefined);
   notify(`Signing in: ${command}`);
 }
+/** The prompt field of `id` while that thread is on screen: a shared channel covers the thread that stays selected behind it. */
+function shownPrompt(id: string): HTMLTextAreaElement | null {
+  return id === state.sessionId && !state.sharedChannelId ? promptField() : null;
+}
 async function instruction(task: Session, text: string): Promise<void> {
-  if (task.id === state.sessionId) {
-    const prompt = promptField();
+  const prompt = shownPrompt(task.id);
+  if (prompt) {
     // A recording owns the locked draft: leave it untouched and say how to send.
-    if (!prompt || !voiceDictation.prepareSubmit()) return;
+    if (!voiceDictation.prepareSubmit()) return;
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
     prompt.value = text; state.drafts.set(task.id, text); await send();
-  // Another thread is open: the text waits as this one's draft, beside its attachments, until the user sends it.
+  // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
   } else if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
 }
 async function exportTask(task: Session, name?: string): Promise<void> {
@@ -9998,7 +10002,7 @@ async function awaitHydratedDraft(expectedId = state.sessionId): Promise<boolean
  * another project's New task) is kept, only the latest, and runs once the first ends. Each press settles true when its
  * work opened what it was for, false when it was dropped for a later press or opened nothing, so a caller that acts on
  * the new thread afterwards (Deploy, a GitHub task) never acts on whatever thread happens to be open. */
-type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; thread?: string; held?: boolean; work: (press: CreationPress) => Promise<boolean> };
+type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; thread?: string; held?: boolean; work: (press: CreationPress) => Promise<boolean>; again?: (request: number) => Promise<boolean> };
 let pressInFlight: { press: CreationPress; settled: Promise<boolean> } | undefined;
 let pressQueued: { press: CreationPress; settled: Promise<boolean>; done: (opened: boolean) => void; failed: (error: unknown) => void } | undefined;
 function pressCreation(input: Omit<CreationPress, 'request'> & { request?: number }, reuse?: CreationPress): Promise<boolean> {
@@ -10047,9 +10051,9 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
   return settled;
 }
 /** A press overtaken by a later action runs again if that action, and any after it, is refused. It is `held` then: it
- *  opens its draft, filled in, but sending it is left to the user. */
+ *  opens its draft, filled in, but sending it is left to the user. A New task runs `again` whole, so Enter waits for its session. */
 function holdPress(press: CreationPress): void {
-  holdOpen(press.request, () => pressCreation({ ...press, opened: undefined, thread: undefined, held: true }));
+  holdOpen(press.request, () => press.again?.(press.request) ?? pressCreation({ ...press, opened: undefined, thread: undefined, held: true }));
 }
 /** Moves a press to a newer turn and drops the one it held. */
 function renewTurn(press: CreationPress, request: number): void {
@@ -10075,7 +10079,7 @@ function showCreationBusy(): void {
 function newChat(): Promise<boolean> { return pressCreation({ key: 'chat', action: 'new-chat', work: press => createChat(undefined, press).then(() => true) }); }
 /** Settles true once a draft for `projectId` is open from this press (see pressCreation), false when it opened none. */
 function createTask(projectId = state.projectId, request?: number): Promise<boolean> {
-  const run = pressCreation({ key: `task:${projectId}`, action: 'new-task', request, work: press => startTask(projectId, press) });
+  const run = pressCreation({ key: `task:${projectId}`, action: 'new-task', request, work: press => startTask(projectId, press), again: turn => createTask(projectId, turn) });
   const tracked: Promise<unknown> = Promise.allSettled([taskCreation, run]).finally(() => { if (taskCreation === tracked) taskCreation = undefined; });
   taskCreation = tracked;
   return run;
@@ -10948,12 +10952,12 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
 function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
   return takeTurn(request => openPandaOsAgent(options, request));
 }
-/** Sends a launch's prompt to its new chat, in the background when another thread is open. A failure leaves it as the chat's draft. */
+/** Sends a launch's prompt to its new chat, in the background when another thread or a shared channel is open. A failure leaves it as the chat's draft. */
 async function sendPandaOsPrompt(task: Session, text: string): Promise<void> {
-  if (task.id === state.sessionId) {
+  if (shownPrompt(task.id)) {
     await instruction(task, text);
     // Sent, or left before it went out (see `instruction`): then it goes out below.
-    if (task.id === state.sessionId || state.drafts.get(task.id) !== text) return;
+    if (shownPrompt(task.id) || state.drafts.get(task.id) !== text) return;
     state.drafts.delete(task.id);
   }
   if (deletedSessions.has(task.id)) return;

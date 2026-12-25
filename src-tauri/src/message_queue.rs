@@ -7,7 +7,7 @@ use crate::{providers::RunInput, storage::Store, turn_origin::{self, Origin}, Ap
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex, PoisonError},
 };
 use tauri::{Emitter, State};
@@ -91,6 +91,30 @@ pub fn queue_hold_reason(session_id: &str) -> Option<String> {
 
 pub fn queue_holds_snapshot() -> HashMap<String, String> {
     HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner).holds.clone()
+}
+
+/// Entries of `restored_queue` this process has held its queue for.
+static RETURNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Holds the queue of an entry a killed process or a restored copy left (`restored_queue`).
+pub(crate) fn hold_returned(id: &str, session_id: &str) {
+    RETURNED.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
+    set_queue_hold_state(session_id, true, Some("stopped"));
+}
+
+/// Another process on this data folder can give an entry back while this one runs, whose queue is
+/// not held. The first take here holds it instead; the user's own next one goes through.
+/// Ask before deleting the entry, which takes its `restored_queue` row along.
+fn newly_returned(db: &rusqlite::Connection, id: &str) -> bool {
+    // The table does not exist until something was given back.
+    let session = db.prepare_cached("SELECT q.session_id FROM restored_queue r JOIN queued_messages q ON q.id=r.id WHERE r.id=?1")
+        .and_then(|mut query| query.query_row([id], |row| row.get::<_, String>(0)));
+    let Ok(session) = session else { return false };
+    let new = !RETURNED.lock().unwrap_or_else(PoisonError::into_inner).contains(id);
+    if new {
+        hold_returned(id, &session);
+    }
+    new
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -236,8 +260,17 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// entry) keeps that origin (`turn_origin::send_origin`): the webview delivers queued entries
 /// but never chooses their origin. A native drain that launches the entry itself calls
 /// `turn_origin::delivered` straight after, so no record outlives it.
+/// Until the prompt is saved (or [`restore`] undoes the take) `live_checkpoint` keeps the entry,
+/// so a kill in between gives it back.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
-    let entry = withdraw(store, id)?;
+    let entry = store.in_transaction_immediate(|| {
+        if newly_returned(&store.db, id) {
+            return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
+        }
+        let entry = withdraw(store, id)?;
+        crate::live_checkpoint::record_delivery(store, &entry)?;
+        Ok(entry)
+    })?;
     record_deliveries(&entry.session_id, 1);
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
@@ -277,7 +310,7 @@ pub(crate) fn take_all_ready(
         let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
         for entry in rows {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !ready(&entry) {
+            if newly_returned(transaction, &entry.id) || !ready(&entry) {
                 break;
             }
             entries.push(entry);
@@ -368,13 +401,14 @@ pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMess
 pub(crate) fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     store.require_session(&entry.session_id)?;
     let encoded = validate(&entry.text, &entry.attachments)?;
-    store
-        .db
-        .prepare_cached(
+    store.in_transaction_immediate(|| {
+        store.db.prepare_cached(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?6,?7)",
         )
         .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now(), entry.unattended]))
         .map_err(|e| e.to_string())?;
+        crate::live_checkpoint::forget_delivery(store, &entry.id)
+    })?;
     get(store, &entry.id)
 }
 

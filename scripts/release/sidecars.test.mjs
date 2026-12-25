@@ -177,16 +177,17 @@ test('CI lints and tests every engine crate, builds siblings before app tests an
     assert.match(body, /run: npm run engines:build\n[\s\S]*cargo test --locked --manifest-path src-tauri\/Cargo.toml --lib/);
     if (name === 'rust' || name === 'rust-platforms') {
       assert.match(body, /cargo clippy .*--workspace --all-targets -- -D warnings/);
-      assert.match(body, /cargo test .* -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler/);
+      assert.match(body, /cargo test .* -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler/);
     }
   }
-  for (const body of [job(ci, 'rust'), job(ci, 'rust-platforms'), await workflow('release-smoke.yml')]) {
-    assert.match(body, /npm run engines:build -- release\n(?: *#.*\n)* *cargo test --locked --release .*real_audio/);
-  }
-  const filters = job(ci, 'computer').split('--lib -- ')[1].split('\n')[0].replace(/'$/, '').split(' ');
+  const computer = job(ci, 'computer');
+  assert.match(computer, /--lib --features tauri\/test --config 'build\.rustflags=\["--cfg","updater_loopback"\]' -- /);
+  assert.match(computer, /grep -Eq '\^test app_updates::tests::loopback::verified_download\w+ /);
+  const filters = computer.split(`"updater_loopback"]' -- `)[1].split('\n')[0].split(' ');
   for (const name of [
     'app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close',
     'tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once',
+    'app_updates::tests::loopback::',
     'tray::tests::closing_before_first_frame_preserves_pending_native_draft',
     'deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload',
   ]) assert.ok(filters.includes(name), name);

@@ -335,7 +335,9 @@ WantedBy=multi-user.target
   Log in each CLI/provider once; a keyring's old values are not migrated.
 - **NTP required.** Connect refuses requests whose timestamp is more than a minute off.
 - One instance per data dir. Don't run serve and the desktop app on the same data dir:
-  serve skips the single-instance guard. This matters most across **versions**: a newer
+  serve skips the single-instance guard. Replies, queued messages and database backups are
+  kept safe if it happens anyway ([docs/crash-recovery.md](crash-recovery.md)), but that is a
+  safety net, not a supported setup. This matters most across **versions**: a newer
   build repairs the shared database on open, and doing that underneath a running older
   build can leave it unable to write or even to read its teams. A build that knows the new
   schema heals such a process (it drops the dangling triggers and falls back to the

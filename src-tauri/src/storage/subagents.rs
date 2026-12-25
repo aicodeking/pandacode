@@ -388,6 +388,7 @@ impl Store {
         } else {
             self.start_turn_message(sid, content)?
         };
+        crate::live_checkpoint::prompt_saved(self, sid, content)?;
         for child in reported {
             // A thread still running (its computer went offline) stays unreported: the wake told
             // of it once (`reported_by`), and its end reports as usual.

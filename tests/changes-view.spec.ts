@@ -80,9 +80,315 @@ test('loads the first eight eagerly and the rest near the viewport', async ({ pa
   await expect.poll(async () => (await loads(page)).includes('src/f59.ts:false')).toBe(true);
 });
 
+const watchEngine = async (page: Page): Promise<string[]> => {
+  const started: string[] = [];
+  page.on('worker', worker => started.push(`worker ${worker.url()}`));
+  // `worker.js?worker` is Vite's dev-only wrapper around the Worker constructor, not the worker.
+  page.on('request', request => { if (/\.wasm|wasm-[\w-]+\.js|worker\.js(?!\?worker$)/i.test(request.url())) started.push(request.url()); });
+  page.on('console', message => { if (message.text().startsWith('PandaCode diff engine:')) started.push(message.text()); });
+  return started;
+};
+
+test('the panel draws, refreshes and scrolls diffs without the diff engine until a full viewer opens', async ({ page }) => {
+  test.slow();
+  const started = await watchEngine(page);
+  await mount(page, FILES.filter(f => f.path !== 'README.md'), DIFFS);
+  const rows = page.locator('.diff-viewer[data-diff-engine="rows"][data-diff-state="ready"]');
+  await expect(rows).toHaveCount(4, { timeout: 15_000 });
+  await page.locator('.cv-body').evaluate(body => { body.scrollTop = body.scrollHeight; });
+  await page.evaluate(text => { const h = (window as any).harness; h.diffs['src/app/main.ts'] = text; h.view.update({ ...h.status }, undefined, { refetch: true }); }, patch('src/app/main.ts', 6, 1));
+  await expect(page.locator('.cv-file[data-path="src/app/main.ts"]')).toContainText('added5');
+  await page.waitForTimeout(500);
+  expect(started).toEqual([]);
+  // The full viewer (a review, a file's own diff, the editor) still brings the engine.
+  await page.evaluate(async text => {
+    const { mountDiffViewer } = await import(/* @vite-ignore */ '/src/diff-viewer.ts' as string);
+    const host = document.createElement('div');
+    host.id = 'full';
+    document.body.append(host);
+    await mountDiffViewer(host, { patch: text, path: 'a.ts' }).ready;
+  }, patch('a.ts', 2, 1));
+  await expect(page.locator('#full diffs-container')).toHaveCount(1);
+  expect(started.some(entry => entry.startsWith('worker '))).toBe(true);
+});
+
+test('a file only the engine can color keeps the engine', async ({ page }) => {
+  test.slow();
+  await mount(page, FILES.filter(f => f.path === 'README.md'), DIFFS);
+  await expect(page.locator('.cv-file[data-path="README.md"] diffs-container')).toHaveCount(1, { timeout: 15_000 });
+});
+
+const RICH = `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -9,3 +9,4 @@ class Box\n keep\n-const a = foo(1);\n+const a = bar(1);\n+\n \ttab "שלום"\n`;
+test('light rows show numbers, signs, changed words and hunk headers, and copy only code', async ({ page }) => {
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH });
+  const rows = page.locator('.cr-row');
+  await expect(rows).toHaveCount(6);
+  expect(await rows.evaluateAll(els => els.map(el => [(el as HTMLElement).dataset.kind, el.querySelector('.cr-no')!.textContent, el.querySelector('.cr-code')!.textContent, getComputedStyle(el.querySelector('.cr-code')!, '::before').content]))).toEqual([
+    ['hunk', '', '@@ -9,3 +9,4 @@ class Box', 'none'], ['context', '9', 'keep', 'none'], ['del', '10', 'const a = foo(1);', '"-"'],
+    ['add', '10', 'const a = bar(1);', '"+"'], ['add', '11', '\n', '"+"'], ['context', '12', '\ttab "שלום"', 'none'],
+  ]);
+  expect(await page.evaluate(() => ['add', 'del'].map(side => [...(CSS as any).highlights.get(`pandacode-diff-word-${side}`)].map(String)))).toEqual([['bar'], ['foo']]);
+  const heights = await rows.evaluateAll(els => els.map(el => el.getBoundingClientRect().height));
+  expect(heights[0]).toBeCloseTo(20, 0);
+  for (const height of heights.slice(1)) expect(height).toBeCloseTo(19.2, 0);
+  const tones = await rows.evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor));
+  expect(new Set([tones[1], tones[2], tones[3]]).size).toBe(3);
+  const copied = await page.evaluate(() => {
+    const selection = getSelection()!;
+    selection.selectAllChildren(document.querySelector('.cr')!);
+    return selection.toString();
+  });
+  expect(copied.trim()).toBe('keep\nconst a = foo(1);\nconst a = bar(1);\n\n\ttab "שלום"');
+  // One labelled Tab stop per diff.
+  const region = page.getByRole('region', { name: 'Read-only diff' });
+  await region.focus();
+  await expect(region).toBeFocused();
+  expect(await page.locator('.cv-file-body [tabindex="0"]').count()).toBe(1);
+  // Dropping the diff takes its marks with it.
+  await page.evaluate(() => (window as any).harness.view.update({ branch: 'main', isRepo: true, files: [] }));
+  expect(await page.evaluate(() => (CSS as any).highlights.has('pandacode-diff-word-add'))).toBe(false);
+});
+
+test('light rows show each number before its code to a screen reader, and dragging over the numbers selects whole lines', async ({ page }) => {
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH });
+  await expect(page.locator('.cr-row')).toHaveCount(6);
+  const read = (await page.locator('.cr').ariaSnapshot()).replace(/\\"/g, '"').replace(/\s+/g, ' ');
+  const order = ['@@ -9,3 +9,4 @@ class Box', '9 keep', '10 - const a = foo(1);', '10 + const a = bar(1);', '11 +', '12 tab'].map(text => read.indexOf(text));
+  expect(order, read).toEqual([...order].sort((a, b) => a - b));
+  expect(order).not.toContain(-1);
+  expect(read.match(/class Box/g)).toHaveLength(1);
+  expect(read.match(/\b9 keep/g)).toHaveLength(1);
+  const box = async (kind: string) => (await page.locator(`.cr-row[data-kind="${kind}"]`).first().boundingBox())!;
+  const from = await box('add'), to = await box('del');
+  await page.mouse.move(from.x + from.width - 10, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + 40, to.y + to.height / 2, { steps: 4 });
+  await page.mouse.move(to.x + 8, to.y + to.height / 2, { steps: 4 });
+  await page.mouse.up();
+  expect((await page.evaluate(() => getSelection()!.toString())).trim()).toBe('const a = foo(1);\nconst a = bar(1);');
+});
+
+test('light rows take no layer of their own: layers grow with files, not with rows or hunks', async ({ page, browserName }) => {
+  const wide = 'wide_'.repeat(30);
+  const text = (path: string, hunks: number) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${Array.from({ length: hunks }, (_, h) => `@@ -${h * 90 + 9},10 +${h * 90 + 9},10 @@ part ${h}\n${[...'-+'].map(sign => `${sign}const a = "${wide}";\n`.repeat(10)).join('')}`).join('')}`;
+  const paths = ['a.ts', 'b.ts'];
+  const count = async (hunks: number) => {
+    await mount(page, paths.map(path => ({ path, index: ' ', working: 'M' })), Object.fromEntries(paths.map(path => [path, text(path, hunks)])));
+    await expect(page.locator('.cr-row')).toHaveCount(2 * 21 * hunks);
+    const sticky = await page.evaluate(() => [...document.querySelectorAll('.cr *')].filter(el => getComputedStyle(el).position === 'sticky').length);
+    if (browserName !== 'webkit') return { sticky, layers: 0 };
+    // Playwright has no public layer API: this reads WebKit's inspector protocol through its internals.
+    const session = (page as any)._connection.toImpl(page).delegate._session;
+    await session.send('LayerTree.enable');
+    const { root } = await session.send('DOM.getDocument', {});
+    const { layers } = await session.send('LayerTree.layersForNode', { nodeId: root.nodeId });
+    expect(layers.length).toBeGreaterThan(0);
+    return { sticky, layers: layers.length };
+  };
+  const few = await count(2), many = await count(20);
+  expect(many.layers - few.layers).toBeLessThanOrEqual(4);
+  expect([few.sticky, many.sticky]).toEqual([2, 2]);
+});
+
+test('light rows take one gutter that lines up with every row and stays put sideways', async ({ page }) => {
+  const wide = `const wide = "${'wide_'.repeat(40)}";`, many = (sign: string, n: number) => `${sign}${wide}\n`.repeat(n);
+  const text = `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -9,43 +9,122 @@ class Box\n${many(' ', 3)}${many('-', 40)}${many('+', 119)}\\ No newline at end of file\n@@ -90,1 +170,1 @@ next\n-a\n+b\n`;
+  for (const scale of [1, 1.3]) {
+    await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': text });
+    await page.evaluate(value => document.documentElement.style.setProperty('--ui-scale', String(value)), scale);
+    await expect(page.locator('.cr-row')).toHaveCount(167);
+    await expect(page.locator('.cr-row[data-kind="add"][data-eof]')).toHaveCount(1);
+    // A sign starts where its code column does: its indent undoes the column's own, wide or narrow.
+    expect(await page.locator('.cr-row:is([data-kind="add"],[data-kind="del"]) .cr-code').evaluateAll(codes => codes.filter(code => {
+      const sign = getComputedStyle(code, '::before'), indent = parseFloat(getComputedStyle(code).paddingLeft);
+      return Math.abs(parseFloat(sign.marginLeft) + indent) > 0.1 || Math.abs(parseFloat(sign.width) - indent) > 0.1;
+    }).length)).toBe(0);
+    for (const left of [0, 200]) {
+      const { drawn, rows, edge } = await page.locator('.cr').evaluate((table, left) => {
+        table.scrollLeft = left;
+        // Every printed text: its line, its color's kind, its middle and its right edge (moved by the sideways scroll).
+        const texts = (root: Element, kind: string, shift: number) => {
+          const found: { said: string; middle: number; end: number }[] = [], walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) for (const { index, 0: said } of node.textContent!.matchAll(/[^\n]+/g)) {
+            const range = new Range();
+            range.setStart(node, index);
+            range.setEnd(node, index + said.length);
+            const box = range.getBoundingClientRect();
+            found.push({ said: `${kind} ${said}`, middle: (box.top + box.bottom) / 2, end: box.right + shift });
+          }
+          return found;
+        };
+        return {
+          drawn: [...table.querySelectorAll<HTMLElement>('.cr-gutter > *')].flatMap(el => texts(el, el.dataset.kind!, 0)),
+          rows: [...table.querySelectorAll<HTMLElement>('.cr-row')].flatMap(el => texts(el.querySelector(el.dataset.kind === 'hunk' ? '.cr-code' : '.cr-no')!, el.dataset.kind!, left)),
+          edge: table.querySelector('.cr-gutter')!.getBoundingClientRect().left - table.getBoundingClientRect().left,
+        };
+      }, left);
+      expect(drawn).toHaveLength(166);
+      expect(drawn.map(line => line.said)).toEqual(rows.map(row => row.said));
+      expect(Math.max(...drawn.map((line, i) => Math.abs(line.middle - rows[i].middle)))).toBeLessThan(0.25);
+      expect(Math.max(...drawn.map((line, i) => Math.abs(line.end - rows[i].end)))).toBeLessThan(0.25);
+      expect(edge).toBeCloseTo(0, 0);
+    }
+  }
+});
+
+test('light rows compare each changed pair once, also when its rows leave the page and come back', async ({ page }) => {
+  await mount(page, [], {});
+  const pairs = 300;
+  const counts = await page.evaluate(async pairs => {
+    const source = await (await fetch('/src/changes-rows.ts')).text();
+    const { wordsWithSpaceDiff } = await import(/* @vite-ignore */ /["'](\/[^"']*\/diff\.js[^"']*)["']/.exec(source)![1]);
+    const { diffRows, mountDiffRows, parsePatchFiles } = await import(/* @vite-ignore */ '/src/changes-rows.ts' as string);
+    let compared = 0;
+    const diff = wordsWithSpaceDiff.diff;
+    wordsWithSpaceDiff.diff = function (...args: unknown[]) { compared++; return diff.apply(this, args); };
+    const lines = (sign: string, word: string) => Array.from({ length: pairs }, (_, i) => `${sign}const ${word} = ${i};\n`).join('');
+    const patch = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,${pairs} +1,${pairs} @@\n${lines('-', 'before')}${lines('+', 'after')}`;
+    const host = document.body.appendChild(document.createElement('div'));
+    host.style.cssText = 'height:300px;overflow:auto;--diff-line-height:20px';
+    const marked: string[] = [];
+    const mounted = mountDiffRows(host, diffRows(parsePatchFiles(patch).flatMap((p: any) => p.files)[0]), '', host, { compile: async () => undefined, paint() {}, mark(_: Element, side: string, spans: unknown[]) { if (spans.length) marked.push(side); }, forget() {}, dispose() {} });
+    await mounted.ready;
+    const seen: number[] = [];
+    // Down and up twice: every block is drawn at least twice.
+    for (const to of [1, 0, 1, 0]) {
+      for (let step = 0; step <= 30; step++) {
+        host.scrollTop = (to ? step : 30 - step) / 30 * host.scrollHeight;
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      }
+      seen.push(compared);
+    }
+    wordsWithSpaceDiff.diff = diff;
+    mounted.dispose();
+    return { seen, drawn: marked.length, sides: [...new Set(marked)].sort() };
+  }, pairs);
+  expect(counts.seen).toEqual([pairs, pairs, pairs, pairs]);
+  expect(counts.sides).toEqual(['add', 'del']);
+  expect(counts.drawn).toBeGreaterThan(2 * pairs);
+});
+
+test('changed lines keep visible + and - signs in forced colours', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'Playwright cannot emulate forced colours in WebKit');
+  await page.emulateMedia({ forcedColors: 'active' });
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH });
+  await expect(page.locator('.cr-row')).toHaveCount(6);
+  // How far the brightest and darkest pixels of the sign's column are apart, 0 to 255.
+  const contrast = async (kind: string) => {
+    const code = (await page.locator(`.cr-row[data-kind="${kind}"] .cr-code`).first().boundingBox())!;
+    const shot = await page.screenshot({ clip: { x: code.x + 1, y: code.y + 2, width: 9, height: code.height - 4 } });
+    return page.evaluate(async data => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+      const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
+      context.drawImage(bitmap, 0, 0);
+      const green = context.getImageData(0, 0, bitmap.width, bitmap.height).data.filter((_, i) => i % 4 === 1);
+      return Math.max(...green) - Math.min(...green);
+    }, shot.toString('base64'));
+  };
+  expect(await contrast('context')).toBeLessThan(10);
+  expect(await contrast('add')).toBeGreaterThan(100);
+  expect(await contrast('del')).toBeGreaterThan(100);
+});
+
+test('light rows take their colors from the native highlighter', async ({ page }) => {
+  // The browser preview's highlighter only colors patches.
+  const text = 'diff --git a/x.patch b/x.patch\n--- a/x.patch\n+++ b/x.patch\n@@ -1,2 +1,3 @@\n @@ -1 +1 @@\n++added\n+-removed\n plain\n'.replace('-1,2 +1,3', '-1,2 +1,4');
+  await mount(page, [{ path: 'x.patch', index: ' ', working: 'M' }], { 'x.patch': text });
+  const colored = () => page.evaluate(() => [...(CSS as any).highlights].filter(([name]: [string]) => /^pandacode-diff-\d+$/.test(name)).flatMap(([, group]: [string, any]) => [...group].map(String)).sort());
+  await expect.poll(colored).toEqual(['+added', '-removed', '@@ -1 +1 @@']);
+});
+
+test('a long diff keeps few rows mounted, holds its scroll height and reaches any line at every interface size', async ({ page }) => {
+  const rows = 4001;
+  await mount(page, [{ path: 'large.ts', index: ' ', working: 'M' }], { 'large.ts': patch('large.ts', rows - 1, 0) });
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1);
+  for (const scale of [1, 1.3]) {
+    await page.evaluate(value => document.documentElement.style.setProperty('--ui-scale', String(value)), scale);
+    const height = 19.2 * scale;
+    expect(await page.locator('.cr-list').evaluate(el => el.getBoundingClientRect().height)).toBeCloseTo(rows * height, -2);
+    for (const line of [3001, 1, rows]) {
+      await page.locator('.cv-body').evaluate((body, top) => { body.scrollTop = top; }, (line - 1) * height - 200);
+      const row = page.locator('.cr-row', { has: page.locator('.cr-no', { hasText: new RegExp(`^${line}$`) }) });
+      await expect(row).toBeInViewport();
+      expect(await page.locator('.cr-row').count()).toBeLessThan(rows / 4);
+    }
+  }
+  // Rows of equal length: mounting other blocks never moves the sideways scroll range.
+  expect(await page.locator('.cr').evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+});
+
+test('a long diff keeps its sideways position while its widest rows leave the page', async ({ page }) => {
+  // Double-width characters, emoji and one character many columns wide: no count of characters gives their width.
+  for (const wide of ['漢'.repeat(120), '👩‍💻🙂'.repeat(40), '﷽'.repeat(30)]) {
+    const lines = Array.from({ length: 900 }, (_, i) => `+${i < 50 ? wide : `const value${i} = ${i};`}`);
+    await mount(page, [{ path: 'wide.ts', index: ' ', working: 'M' }], { 'wide.ts': `diff --git a/wide.ts b/wide.ts\n--- a/wide.ts\n+++ b/wide.ts\n@@ -0,0 +1,900 @@\n${lines.join('\n')}\n` });
+    await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1);
+    const table = page.locator('.cr'), body = page.locator('.cv-body');
+    const left = await table.evaluate(el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft; });
+    expect(left).toBeGreaterThan(300);
+    for (const at of [0.5, 1, 0]) {
+      await body.evaluate((el, at) => { el.scrollTop = at * el.scrollHeight; }, at);
+      const line = at === 0 ? 1 : at === 1 ? 900 : 450;
+      await expect(page.locator('.cr-no', { hasText: new RegExp(`^${line}$`) })).toHaveCount(1);
+      expect(Math.abs(await table.evaluate(el => el.scrollLeft) - left)).toBeLessThanOrEqual(1);
+    }
+    // The held width is only as wide as the rows were, and follows the interface size.
+    const range = () => table.evaluate(el => el.scrollWidth / parseFloat(getComputedStyle(el).fontSize));
+    const before = await range();
+    await body.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect(page.locator('.cr-no', { hasText: /^900$/ })).toHaveCount(1);
+    await expect(page.locator('.cr-no', { hasText: /^1$/ })).toHaveCount(0);
+    expect(Math.abs(await range() - before)).toBeLessThan(0.2);
+    await page.evaluate(() => document.documentElement.style.setProperty('--ui-scale', '1.3'));
+    expect(Math.abs(await range() - before)).toBeLessThan(0.2);
+  }
+});
+
+test('disposing a long diff before its rows are first drawn settles ready', async ({ page }) => {
+  await mount(page, [], {});
+  expect(await page.evaluate(async () => {
+    const { mountDiffRows } = await import(/* @vite-ignore */ '/src/changes-rows.ts' as string);
+    const host = document.body.appendChild(document.createElement('div'));
+    const rows = Array.from({ length: 900 }, (_, i) => ({ kind: 'add', no: i + 1, text: `line ${i}` }));
+    const mounted = mountDiffRows(host, rows, '', host, { compile: async () => undefined, paint() {}, mark() {}, forget() {}, dispose() {} });
+    mounted.dispose();
+    return Promise.race([mounted.ready.then(() => 'ready'), new Promise(resolve => setTimeout(resolve, 2_000, 'pending'))]);
+  })).toBe('ready');
+});
+
+test('a long diff colors the rows in view, holds few color ranges and drops them with the file', async ({ page }) => {
+  // The browser preview's highlighter only colors patches; each row is one added line of a patch, so one range.
+  const rows = 2_500;
+  const text = `diff --git a/long.patch b/long.patch\n--- a/long.patch\n+++ b/long.patch\n@@ -0,0 +1,${rows} @@\n${Array.from({ length: rows }, (_, i) => `++line ${i + 1}`).join('\n')}\n`;
+  await mount(page, [{ path: 'long.patch', index: ' ', working: 'M' }], { 'long.patch': text });
+  await expect(page.locator('.diff-viewer[data-diff-engine="rows"][data-diff-state="ready"]')).toHaveCount(1);
+  const state = () => page.evaluate(() => {
+    const ranges = [...(CSS as any).highlights].filter(([name]: [string]) => /^pandacode-diff-\d+$/.test(name)).flatMap(([, group]: [string, any]) => [...group] as Range[]);
+    const colored = new Set(ranges.map(range => range.startContainer.parentElement));
+    const view = document.querySelector('.cv-body')!.getBoundingClientRect();
+    const visible = [...document.querySelectorAll('.cr-row')].filter(row => { const box = row.getBoundingClientRect(); return box.bottom > view.top && box.top < view.bottom; });
+    return {
+      ranges: ranges.length, detached: ranges.filter(range => !range.startContainer.isConnected).length,
+      lines: visible.map(row => Number(row.querySelector('.cr-no')!.textContent)),
+      plain: visible.filter(row => !colored.has(row.querySelector('.cr-code'))).length,
+    };
+  });
+  for (const [at, line] of [[0.5, rows / 2], [1, rows], [0, 1]]) {
+    await page.locator('.cv-body').evaluate((el, at) => { el.scrollTop = at * (el.scrollHeight - el.clientHeight); }, at);
+    await expect.poll(async () => { const now = await state(); return now.lines.includes(line) && now.lines.length > 10 && now.plain === 0; }).toBe(true);
+    const now = await state();
+    expect(now.ranges).toBeLessThan(rows / 4);
+    expect(now.detached).toBe(0);
+  }
+  await page.evaluate(() => (window as any).harness.view.update({ branch: 'main', isRepo: true, files: [] }));
+  await expect.poll(() => page.evaluate(() => (CSS as any).highlights.size)).toBe(0);
+});
+
 test('virtual diff rows and placeholders follow interface size and host CSS', async ({ page }) => {
   test.slow();
-  const paths = ['large-a.ts', 'large-b.ts'];
+  // Go is a language only the engine colors, so these mount its virtualized rows.
+  const paths = ['large-a.go', 'large-b.go'];
   const rows = 4001;
   await mount(page, paths.map(path => ({ path, index: ' ', working: 'M' })),
     Object.fromEntries(paths.map(path => [path, patch(path, rows - 1, 0)])));
@@ -170,7 +476,7 @@ test('update keeps unchanged diffs mounted and re-mounts only changed patches', 
   await expect.poll(() => same('src/app/main.ts')).toBe(false);
   await expect(page.locator('.cv-file[data-path="src/app/main.ts"] .cv-stat')).toHaveText('+6-1');
   await expect(page.locator('.cv-adds')).toHaveText('+12');
-  await expect.poll(() => page.evaluate(selector => document.querySelector(selector)?.querySelector('diffs-container')?.shadowRoot?.textContent ?? '', viewer('src/app/main.ts'))).toContain('added5');
+  await expect.poll(() => page.evaluate(selector => document.querySelector(selector)?.textContent ?? '', viewer('src/app/main.ts'))).toContain('added5');
   for (const file of FILES.filter(f => f.path !== 'src/app/main.ts')) expect(await same(file.path)).toBe(true);
   // A status code change refetches just that path from the other side.
   const mark = (await loads(page)).length;
@@ -193,14 +499,12 @@ test('narrow panels keep trailing folders, keep code unbroken (scrolls) and slim
   await expect(dir).toHaveAttribute('title', 'packages/frontend/src/components/settings');
   await expect.poll(() => dir.textContent()).toMatch(/^…\/(?:[a-z]+\/)*settings$/);
   await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1, { timeout: 15_000 });
-  const metrics = () => page.evaluate(() => {
-    const root = document.querySelector('diffs-container')!.shadowRoot!;
-    const line = root.querySelector<HTMLElement>('[data-content] [data-line-type="change-addition"]')!;
-    const separator = root.querySelector<HTMLElement>('[data-content] [data-separator="metadata"]')!;
-    return { wordBreak: getComputedStyle(line).wordBreak, firstRow: line.getClientRects()[0] && line.querySelector('span')!.getClientRects()[0].top - line.getBoundingClientRect().top, separator: separator.getBoundingClientRect().height };
+  const { overflows, wraps, separator } = await page.evaluate(() => {
+    const table = document.querySelector<HTMLElement>('.cr')!, line = table.querySelector<HTMLElement>('[data-kind="add"] .cr-code')!;
+    return { overflows: table.scrollWidth > table.clientWidth, wraps: getComputedStyle(line).whiteSpace !== 'pre', separator: table.querySelector('[data-kind="hunk"]')!.getBoundingClientRect().height };
   });
-  await expect.poll(async () => (await metrics()).wordBreak).not.toBe('break-all');
-  const { separator } = await metrics();
+  expect(overflows).toBe(true);
+  expect(wraps).toBe(false);
   expect(separator).toBeLessThanOrEqual(21);
   await page.screenshot({ path: 'test-results/changes-view-narrow.png', clip: { x: 0, y: 0, width: 410, height: 260 } });
 });

@@ -2,7 +2,6 @@
 //! PCH") and opened `plughw:<index>`; 0.17's `name()` is the raw PCM id. Pure, so it runs anywhere.
 
 use super::*;
-use capture::{alsa_falls_back, alsa_picker_names, alsa_resolve, parse_asound_cards, AlsaCard};
 
 /// `/proc/asound/cards` on a laptop with an Intel HDA card, HDMI audio and a USB microphone.
 const PROC_CARDS: &str = " 0 [PCH            ]: HDA-Intel - HDA Intel PCH

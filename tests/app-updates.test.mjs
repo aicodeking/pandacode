@@ -108,6 +108,21 @@ test('the idle automatic updater sleeps between release checks', async t => {
   assert.equal(updates.state, last);
 });
 
+test('native learns the update setting at launch and on every change', async t => {
+  const modes = [];
+  const updates = await desktop(t, null, async (command, args) => {
+    if (command === 'app_update_publish') modes.push(args.mode);
+    return true;
+  });
+  await updates.check();
+  assert.deepEqual([...new Set(modes)], ['automatic']);
+  updates.setMode('off');
+  assert.equal(modes.at(-1), 'off');
+  updates.setMode('notify');
+  assert.equal(modes.at(-1), 'notify');
+  await updates.check();
+});
+
 test('a downloaded update restarts only when no agent works and the user stepped away', () => {
   const now = 10_000_000;
   assert.equal(readyToRestart(false, now - IDLE_BEFORE_RESTART, now), true);
