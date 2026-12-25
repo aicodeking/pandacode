@@ -114,7 +114,7 @@ import { contextFill, contextSummary, fallbackModel, parseContextUsage } from '.
 import { chooseThreadPaneClosed, syncThreadPane, THREAD_PANE_SHORTCUT, threadPaneTip } from './thread-pane';
 import type { OpenCodeModels } from './preview-opencode';
 import { SECTIONS } from './settings-sections';
-import { MODE_TONES, approvalMode, approvalModes, toned, type ApprovalMode } from './approval-modes';
+import { MODE_TONES, approvalMode, approvalModes, supportsAutoWrites, toned, type ApprovalMode } from './approval-modes';
 import { PANDAOS_INSTALL_MODE_LOCKED, PANDAOS_INSTALL_TEAM_LOCKED } from './pandaos-locks';
 import { syncTrayState } from './tray-motion';
 /** Matches task-board.ts `taskStage` so board rendering stays out of startup. */
@@ -10408,9 +10408,20 @@ async function showMode(anchor: HTMLElement, target = session()): Promise<void> 
   const current = () => inPanel ? (btwSideTask() ?? btwDraftTask())?.id === s.id : s.id === state.sessionId;
   const locked = pandaOsInstallLocked(s.id);
   const modes = locked ? [composerApprovalMode(s)] : approvalModes(s.provider, s.mode);
-  await showChoices(anchor, { title: 'Permissions', width: 320, items: modes.map(mode => ({ ...mode, leading: toned(icon(mode.icon), MODE_TONES[mode.id]), selected: s.mode === mode.id })), onSelect: async id => {
+  const autoWritesRow = !locked && !isBtwDraft(s) && supportsAutoWrites(s.provider) ? [{ id: 'auto-writes', label: 'Auto-approve write requests', icon: 'edit', separator: true, description: 'Approve file writes and commands automatically. Reads, questions and Plan mode still ask.', selected: s.autoWrites }] : [];
+  await showChoices(anchor, { title: 'Permissions', width: 320, items: [...modes.map(mode => ({ ...mode, leading: toned(icon(mode.icon), MODE_TONES[mode.id]), selected: s.mode === mode.id })), ...autoWritesRow], onSelect: async id => {
     if (locked) return;
     if (!current() || generation !== state.generation || isRunning(s.id) || taskBusyConfiguring(s.id)) throw new Error('Select the task again to change its permissions.');
+    if (id === 'auto-writes') {
+      configuringSessions.add(s.id);
+      try {
+        const next = !s.autoWrites;
+        await call('update_session', { attended: true, sessionId: s.id, autoWrites: next });
+        s.autoWrites = next;
+        const entry = state.sessions.find(item => item.id === s.id); if (entry) entry.autoWrites = next;
+      } finally { configuringSessions.delete(s.id); }
+      return;
+    }
     if (isBtwDraft(s)) {
       const chosen = modes.find(mode => mode.id === id); if (!chosen) throw new Error('Choose an available approval behavior.');
       saveBtwDraft(s, { mode: id as Mode }); return;
@@ -11640,7 +11651,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     // A failure shows in the strip above the composer with Retry, so it is not also a toast.
     const started = await trackRemoteStart(s.id, target, startId => call<{ sessionId: string; note?: string }>('remote_start_task', {
       // The empty New task draft becomes the mirror, so no stray draft is left behind.
-      sessionId: s.id, deviceId: target.deviceId, projectId: s.projectId, prompt: content, provider: s.provider, model: s.model, mode: s.mode,
+      sessionId: s.id, deviceId: target.deviceId, projectId: s.projectId, prompt: content, provider: s.provider, model: s.model, mode: s.mode, autoWrites: s.autoWrites,
       effort: s.reasoningEffort ?? null, worktree: Boolean(s.worktreePath), branch: s.worktreeBranch || state.git?.branch || check.branch || null, startId, imageIds,
     }), undefined, onStage).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
     accepted = Boolean(started);

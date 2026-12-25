@@ -53,6 +53,7 @@ fn a_warm_agent_is_used_only_for_the_exact_launch_it_was_started_for() {
     for different in [
         changed(|c| c.model = "claude-sonnet-5-5".into()),
         changed(|c| c.mode = "full".into()),
+        changed(|c| c.auto_writes = true),
         changed(|c| c.reasoning_effort = Some("high".into())),
         changed(|c| c.resume_id = Some("another".into())),
         changed(|c| c.instructions = "new".into()),

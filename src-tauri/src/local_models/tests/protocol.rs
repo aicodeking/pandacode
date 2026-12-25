@@ -97,6 +97,7 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
             provider: "local".into(),
             model: key,
             mode: "auto".into(),
+            auto_writes: false,
             cwd: dir.0.clone(),
             prompt: "respond".into(),
             reasoning_effort: None,

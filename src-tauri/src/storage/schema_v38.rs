@@ -488,16 +488,43 @@ fn add_project_columns(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds the `projects` columns on every writable open. A database that already has them takes
+/// Whether session reads can project the write-approval setting rather than defaulting to off.
+pub(super) fn session_auto_writes_present(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='auto_writes')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn additive_columns_present(db: &Connection) -> Result<bool> {
+    Ok(project_columns_present(db)? && session_auto_writes_present(db)?)
+}
+
+/// Adds the additive `projects` and `sessions.auto_writes` columns inside the caller's transaction.
+fn add_additive_columns(db: &Connection) -> Result<()> {
+    add_project_columns(db)?;
+    if !session_auto_writes_present(db)? {
+        db.execute_batch("ALTER TABLE sessions ADD COLUMN auto_writes INTEGER NOT NULL DEFAULT 0 CHECK(auto_writes IN (0,1));")
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Adds the additive columns on every writable open. A database that already has them takes
 /// one read each; a race with another open re-checks under the write lock.
 fn ensure_project_columns(db: &mut Connection) -> Result<()> {
-    if project_columns_present(db)? {
+    if additive_columns_present(db)? {
         return Ok(());
     }
     let upgrade = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    add_project_columns(&upgrade)?;
+    let version: i64 = upgrade.pragma_query_value(None, "user_version", |row| row.get(0)).map_err(|e| e.to_string())?;
+    if version <= SCHEMA_VERSION {
+        add_additive_columns(&upgrade)?;
+    }
     upgrade.commit().map_err(|e| e.to_string())
 }
 
@@ -507,7 +534,7 @@ fn ensure_project_columns(db: &mut Connection) -> Result<()> {
 /// back and the error is logged (`repair_v38_objects` retries the bot indexes on the next open).
 /// The rest of the step is fatal.
 pub(super) fn upgrade_v38(migration: &Connection) -> Result<()> {
-    add_project_columns(migration)?;
+    add_additive_columns(migration)?;
     let guard = RollbackGuard::new(migration);
     if let Err(error) = run_savepoint(
         migration,
@@ -624,8 +651,8 @@ fn repair_v38_objects_with(
         return Ok(());
     }
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = v38_objects_present(db)?;
-    // Check the additive column even when every v38 object exists. If base objects
-    // need repair, the repair transaction adds it after restoring the projects table.
+    // Check the additive columns even when every v38 object exists. If base objects
+    // need repair, the repair transaction adds them after restoring the base tables.
     if !missing_base {
         ensure_project_columns(db)?;
     }
@@ -660,7 +687,7 @@ fn repair_v38_objects_in_transaction(
     let Some(objects) = or_skip(v38_objects_present(&repair), fatal, version)? else { return Ok(()) };
     let V38Objects { found, trackers, legacy, missing_base, stale_goal_index, .. } = objects;
     let rebuild_trackers = trackers < V38_TRACKER_OBJECTS;
-    let fatal = legacy || missing_base || rebuild_trackers || !project_columns_present(&repair)?;
+    let fatal = legacy || missing_base || rebuild_trackers || !additive_columns_present(&repair)?;
     if found >= V38_OBJECTS && !fatal {
         return Ok(());
     }
@@ -668,7 +695,7 @@ fn repair_v38_objects_in_transaction(
     if missing_base {
         repair.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
     }
-    add_project_columns(&repair)?;
+    add_additive_columns(&repair)?;
     if stale_goal_index {
         // Rebuilt in place before the plan, so the plan never sees it missing; a failed rebuild
         // keeps the old index (it still counts as present) and the rest of the repair goes on.

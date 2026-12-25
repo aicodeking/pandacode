@@ -53,7 +53,7 @@ fn design_read_replies_include_the_stored_archived_state() {
         .create_session(&project.id, "codex", "m", "ask")
         .unwrap();
     store
-        .update(&archived.id, None, Some(true), None, None)
+        .update(&archived.id, None, Some(true), None, None, None)
         .unwrap();
     let preview = preview::Image {
         data: std::sync::Arc::new("AAAA".into()),
