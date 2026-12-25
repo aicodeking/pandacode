@@ -384,5 +384,6 @@ export function createDiffHighlights(lib: typeof import('@pierre/diffs'), compil
     observed.clear();
     pending.clear();
   }
-  return { FileDiff: FlatFile, VirtualizedFileDiff: FlatVirtualFile, update, dispose, compact };
+  // Typed as pierre's own classes, so callers keep their annotation type (line comments).
+  return { FileDiff: FlatFile as unknown as typeof lib.FileDiff, VirtualizedFileDiff: FlatVirtualFile as unknown as typeof lib.VirtualizedFileDiff, update, dispose, compact };
 }
