@@ -818,6 +818,52 @@ fn a_restored_copy_wakes_no_task_for_what_had_settled_and_keeps_waiting_for_what
     assert_eq!(team(&store), "interrupted", "its queued worker is not started");
 }
 
+/// A run still under way on another computer or in the cloud when the copy was made had already
+/// ended and woken its `after` schedule before the restore; it ends again once PandaCode attaches.
+#[test]
+fn an_after_schedule_on_a_run_still_under_way_in_the_copy_does_not_fire_again() {
+    let temp = Temp::new();
+    let (live, ids) = store(&temp);
+    let db = temp.db();
+    let watched = {
+        let store = live.lock().unwrap();
+        let project = store.projects().unwrap()[0].id.clone();
+        let cloud = r#"{"provider":"daytona","stage":"running","runId":"run-1"}"#;
+        ["remote", "cloud", "idle"].map(|name| {
+            let id = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+            store.db.execute("UPDATE sessions SET title=?2,draft=0 WHERE id=?1", [&id, name]).unwrap();
+            match name {
+                "remote" => {
+                    // A thread a task started there, which keeps running through an open.
+                    store.db.execute("INSERT INTO machine_threads(parent_session_id,session_id,created_at) VALUES(?1,?2,1)", [&ids[1], &id]).unwrap();
+                    store.db.execute("UPDATE sessions SET status='running',remote_device='mac',remote_session=id WHERE id=?1", [&id]).unwrap()
+                }
+                "cloud" => store.db.execute("UPDATE sessions SET cloud=?2 WHERE id=?1", [&id, cloud]).unwrap(),
+                _ => 0,
+            };
+            store.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at) VALUES(?1,?2,'t','p','after',?3,'user',1,1)", [name, &ids[0], &id]).unwrap();
+            id
+        })
+    };
+    make_at(&live, &db, NOW);
+    drop(live);
+    fs::write(&db, [0xAA; 8192]).unwrap();
+    restore(&db, &newest_good(&db).unwrap()).unwrap();
+
+    let store = Store::open(&db).unwrap();
+    assert_eq!(crate::cloud_agents::active_runs(&store).unwrap(), [watched[1].clone()], "the cloud run is attached again");
+    let ended = |id: &str, at: i64| crate::schedules::trigger(&store, id, true, at).unwrap();
+    assert!(crate::remote::mirror::finish_once(&store, &watched[0], true, false).unwrap(), "the remote run ends through its finish path");
+    let at = super::super::now();
+    assert_eq!(ended(&watched[0], at) + ended(&watched[1], at), 0);
+    assert!(crate::schedules::due(&store, at).unwrap().is_empty());
+    let enabled = |id: &str| store.db.query_row("SELECT enabled FROM task_schedules WHERE id=?1", [id], |row| row.get::<_, bool>(0)).unwrap();
+    assert_eq!(["remote", "cloud", "idle"].map(enabled), [false, false, true]);
+    // The idle thread's next run is a new one.
+    assert_eq!(ended(&watched[2], at), 1);
+    assert_eq!(crate::schedules::due(&store, at).unwrap().into_iter().map(|due| due.id).collect::<Vec<_>>(), ["idle"]);
+}
+
 #[test]
 fn a_copy_from_before_a_table_or_column_is_settled_too() {
     for change in [
@@ -826,6 +872,9 @@ fn a_copy_from_before_a_table_or_column_is_settled_too() {
         "DROP TABLE task_schedules; DROP TABLE bot_schedules",
         "DROP TABLE live_replies; DROP TABLE queue_deliveries",
         "DROP TABLE architect_teams",
+        "ALTER TABLE sessions DROP COLUMN cloud",
+        // Threads on other computers came with `remote_device`, before `machine_threads`.
+        "DROP TABLE machine_threads; DROP INDEX sessions_remote; DROP INDEX sessions_remote_pending; ALTER TABLE sessions DROP COLUMN remote_device",
     ] {
         let temp = Temp::new();
         let (live, _) = store(&temp);
@@ -873,6 +922,73 @@ fn a_restore_waits_for_the_process_that_holds_the_backups() {
     }
 }
 
+/// `pandacode serve` on the same data folder keeps a lock in `<database>.live` while it runs.
+#[test]
+fn a_restore_refuses_while_another_process_runs_on_the_data_folder() {
+    let temp = Temp::new();
+    let (live, _) = store(&temp);
+    let db = temp.db();
+    let copy = make_at(&live, &db, NOW);
+    let before = rows(&db);
+    drop(live);
+    fs::write(&db, [0xAA; 8192]).unwrap();
+    let locks = db.with_added_extension("live");
+    fs::create_dir_all(&locks).unwrap();
+    // Left by a process that was killed: nobody holds it.
+    fs::write(locks.join(uuid::Uuid::new_v4().to_string()), b"").unwrap();
+    let serve = File::options().create_new(true).write(true).open(locks.join(uuid::Uuid::new_v4().to_string())).unwrap();
+    serve.lock().unwrap();
+    let (there, damaged) = (names(&temp.0), fs::read(&db).unwrap());
+    let error = restore(&db, &newest_good(&db).unwrap()).unwrap_err();
+    assert!(error.contains("pandacode serve") && error.contains("Nothing was changed") && error.contains("Stop it"), "{error}");
+    assert!(!is_damage(&error), "{error}");
+    assert_eq!((names(&temp.0), fs::read(&db).unwrap()), (there.clone(), damaged.clone()), "nothing is created or moved");
+    // A copy put up for the next start waits too.
+    fs::copy(&copy, staged(&db)).unwrap();
+    let error = crate::early_startup::open_store(&db).err().expect("opened under a running process");
+    assert!(error.contains("pandacode serve"), "{error}");
+    assert_eq!(fs::read(&db).unwrap(), damaged);
+    fs::remove_file(staged(&db)).unwrap();
+    serve.unlock().unwrap();
+    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    assert_eq!(rows(&db), before, "the stale lock does not block it");
+}
+
+/// A child process that is just starting shares the lock's file until it runs its own program.
+#[test]
+fn a_finished_backup_frees_the_folder_while_a_child_still_shares_its_lock() {
+    let temp = Temp::new();
+    let lock = lock_folder(&temp.0).unwrap().unwrap();
+    let _child = lock.0.try_clone().unwrap();
+    assert!(lock_folder(&temp.0).unwrap().is_none());
+    drop(lock);
+    assert!(lock_folder(&temp.0).unwrap().is_some());
+}
+
+/// This process's own locks never count as another process.
+#[test]
+fn only_a_lock_another_process_holds_counts() {
+    let temp = Temp::new();
+    let (live, ids) = store(&temp);
+    let db = temp.db();
+    assert!(!crate::live_checkpoint::another_process(&db), "no locks yet");
+    {
+        let store = live.lock().unwrap();
+        let part = crate::live_checkpoint::Part { generation: 1, end: 2, text: "so".into() };
+        crate::live_checkpoint::save(&store, &ids[0], &part).unwrap();
+    }
+    let locks = fs::read_dir(Path::new(live.lock().unwrap().db.path().unwrap()).with_added_extension("live")).unwrap().count();
+    assert_eq!(locks, 1, "the store holds its lock");
+    assert!(!crate::live_checkpoint::another_process(&db), "our own lock");
+    let dir = db.with_added_extension("live");
+    fs::create_dir_all(&dir).unwrap();
+    let other = File::options().create_new(true).write(true).open(dir.join(uuid::Uuid::new_v4().to_string())).unwrap();
+    other.lock().unwrap();
+    assert!(crate::live_checkpoint::another_process(&db));
+    other.unlock().unwrap();
+    assert!(!crate::live_checkpoint::another_process(&db));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_copy_of_a_database_behind_a_link_has_its_newest_commits() {
@@ -904,6 +1020,9 @@ fn a_restored_copy_gives_back_what_was_under_way_and_holds_the_message() {
     make_at(&live, &db, NOW);
     fs::write(staged(&db), fs::read(&newest_good(&db).unwrap().path).unwrap()).unwrap();
     // The process whose rows these are still runs: a restored copy's rows are leftovers anyway.
+    // Windows cannot move a database that is open.
+    #[cfg(windows)]
+    drop(live);
     finish_restore(&db).unwrap();
     for _ in 0..2 {
         message_queue::set_queue_held(&ids[0], false);

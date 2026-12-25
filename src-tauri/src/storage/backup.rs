@@ -155,10 +155,20 @@ fn seal(file: &Path) -> io::Result<()> {
 
 /// Nothing stops the desktop and `pandacode serve` from using one data folder: only the holder of
 /// the returned file changes the copies or finishes a restore. None while another process does.
-fn lock_folder(dir: &Path) -> Result<Option<File>> {
+fn lock_folder(dir: &Path) -> Result<Option<FolderLock>> {
     private_folder(dir).map_err(text)?;
     let lock = File::options().create(true).truncate(false).write(true).open(dir.join("lock")).map_err(text)?;
-    Ok(lock.try_lock().is_ok().then_some(lock))
+    Ok(lock.try_lock().is_ok().then(|| FolderLock(lock)))
+}
+
+/// Unlocks when dropped: closing the file is not enough while a child process that is just
+/// starting still shares it, and the next backup or restore would find the folder busy.
+struct FolderLock(File);
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 fn sync_folder(dir: Option<&Path>) -> io::Result<()> {
@@ -560,10 +570,16 @@ pub(crate) fn restore(db: &Path, backup: &Backup) -> Result<()> {
 
 /// Two processes must not move the same files. An error rather than a wait: the other one can hold
 /// the lock for minutes, and the next start goes on with whatever it left.
-fn lock_restore(db: &Path) -> Result<File> {
-    lock_folder(&folder(db)).map_err(|error| format!("{NOT_IN_PLACE}: {error}"))?.ok_or_else(|| {
+/// A process that runs on the database (`pandacode serve` beside the desktop) would go on writing
+/// to the damaged files once they are aside: its lock in `<database>.live` refuses the restore too.
+fn lock_restore(db: &Path) -> Result<FolderLock> {
+    let lock = lock_folder(&folder(db)).map_err(|error| format!("{NOT_IN_PLACE}: {error}"))?.ok_or_else(|| {
         format!("{NOT_IN_PLACE}: another PandaCode is using this data folder's backups. Nothing was changed. Close it, or wait until it is done, and start PandaCode again")
-    })
+    })?;
+    if crate::live_checkpoint::another_process(db) {
+        return Err(format!("{NOT_IN_PLACE}: another PandaCode, such as pandacode serve, is running on this data folder. Nothing was changed. Stop it, then start PandaCode again"));
+    }
+    Ok(lock)
 }
 
 /// Finishes a decided restore: the damaged files move aside, never deleted, then the copy takes
@@ -654,7 +670,8 @@ fn has(db: &Connection, table: &str, column: &str) -> Result<bool> {
 
 /// One-off schedules that came due are off. Overdue repeating ones and bot check-ins stay on and
 /// move to the slot their scheduler would pick after a run now. A pending `after` run is
-/// forgotten: the schedule waits for the next end of the task it watches.
+/// forgotten: the schedule waits for the next end of the task it watches, unless that task's run
+/// was still under way elsewhere, whose end it may have seen already: such a schedule is off.
 fn settle_schedules(db: &Connection, now: i64) -> Result<()> {
     use crate::bots::schedule::{local_offset_ms, next_run, next_run_zoned};
     for table in ["task_schedules", "bot_schedules"] {
@@ -679,6 +696,21 @@ fn settle_schedules(db: &Connection, now: i64) -> Result<()> {
     }
     if has(db, "task_schedules", "trigger_ok")? {
         db.execute("UPDATE task_schedules SET next_run_at=NULL,trigger_ok=NULL WHERE kind='after' AND next_run_at IS NOT NULL", []).map_err(text)?;
+        // A run still under way on another computer or in the cloud is attached again and ends
+        // again, although its end before the restore may have woken the schedule already. Other
+        // threads on other computers are interrupted at open (`storage::sql::restarting_session`).
+        let mut running = Vec::new();
+        if has(db, "sessions", "remote_device")? && has(db, "machine_threads", "session_id")? {
+            running.push("status IN ('running','waiting') AND remote_device IS NOT NULL AND id IN (SELECT session_id FROM machine_threads)");
+        }
+        if has(db, "sessions", "cloud")? {
+            // As `cloud_agents::active_runs`.
+            running.push("CASE WHEN json_valid(cloud) THEN json_extract(cloud,'$.runId') IS NOT NULL END");
+        }
+        if !running.is_empty() {
+            let running = format!("({})", running.join(") OR ("));
+            db.execute(&format!("UPDATE task_schedules SET enabled=0 WHERE enabled=1 AND kind='after' AND watch_session_id IN (SELECT id FROM sessions WHERE {running})"), []).map_err(text)?;
+        }
     }
     if has(db, "bots", "next_heartbeat_at")? {
         db.execute("UPDATE bots SET next_heartbeat_at=?1+heartbeat_minutes*60000 WHERE heartbeat_minutes>0 AND next_heartbeat_at<=?1", [now]).map_err(text)?;

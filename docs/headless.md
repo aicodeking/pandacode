@@ -335,8 +335,9 @@ WantedBy=multi-user.target
   Log in each CLI/provider once; a keyring's old values are not migrated.
 - **NTP required.** Connect refuses requests whose timestamp is more than a minute off.
 - One instance per data dir. Don't run serve and the desktop app on the same data dir:
-  serve skips the single-instance guard. Replies, queued messages and database backups are
-  kept safe if it happens anyway ([docs/crash-recovery.md](crash-recovery.md)), but that is a
+  serve skips the single-instance guard. If it happens anyway, unfinished replies and
+  queued messages are not given back twice, and a desktop restore of a damaged database
+  refuses to start while serve runs ([docs/crash-recovery.md](crash-recovery.md)), but that is a
   safety net, not a supported setup. This matters most across **versions**: a newer
   build repairs the shared database on open, and doing that underneath a running older
   build can leave it unable to write or even to read its teams. A build that knows the new
@@ -551,8 +552,13 @@ reads the file at startup: restart it after granting.
 A task that was mid-run when the server restarted shows as interrupted; send it another
 message (from any device) to resume. Queued messages survive and are delivered about ten
 seconds after startup, unless their task is archived or still inside a usage limit (the
-limit-resume send ends a run, which then delivers the queue). Cloud runs keep going on
-their machines through server restarts.
+limit-resume send ends a run, which then delivers the queue). A message that was on its way
+to its agent when the server died, or one in a restored database copy, is given back to its
+queue and holds it instead: nothing sends it by itself. Remove it from a phone or the web
+page (removing the last one frees the queue), or send a message in that thread from a
+phone, after which the queue follows that run. Schedules, bots and wakes never free such a
+queue ([docs/crash-recovery.md](crash-recovery.md#replies-and-queued-messages)). Cloud runs
+keep going on their machines through server restarts and are attached again at startup.
 
 Unless systemd runs it as a service, `serve` starts the crash guard (once the app is built,
 before its run loop): after a crash it restarts `serve` with the serving modifiers from the

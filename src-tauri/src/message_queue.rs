@@ -20,6 +20,8 @@ struct HoldState {
     // Allocate event sequence numbers in the same critical section as the hold change.
     seq: u64,
     holds: HashMap<String, String>,
+    /// Queues held only because entries were given back (`hold_returned`), until their hold changes.
+    returned: HashSet<String>,
 }
 
 static HELD_QUEUES: LazyLock<Mutex<HoldState>> = LazyLock::new(Default::default);
@@ -33,6 +35,7 @@ pub(crate) fn normalize_hold_reason(reason: Option<&str>) -> &str {
 
 pub fn set_queue_hold_state(session_id: &str, held: bool, reason: Option<&str>) -> u64 {
     let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    state.returned.remove(session_id);
     if held {
         state.holds.insert(session_id.to_owned(), normalize_hold_reason(reason).to_owned());
     } else {
@@ -50,6 +53,7 @@ pub fn transition_queue_hold_reason(session_id: &str, from: &str, to: &str) -> O
         return None;
     }
     *current = to.to_owned();
+    state.returned.remove(session_id);
     state.seq += 1;
     Some(state.seq)
 }
@@ -61,6 +65,7 @@ pub fn clear_queue_hold_if(session_id: &str, reasons: &[&str]) -> Option<u64> {
         return None;
     }
     state.holds.remove(session_id);
+    state.returned.remove(session_id);
     state.seq += 1;
     Some(state.seq)
 }
@@ -99,7 +104,44 @@ static RETURNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::defau
 /// Holds the queue of an entry a killed process or a restored copy left (`restored_queue`).
 pub(crate) fn hold_returned(id: &str, session_id: &str) {
     RETURNED.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
-    set_queue_hold_state(session_id, true, Some("stopped"));
+    let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    // A queue held for another reason (the user stopped it) stays theirs to resume.
+    if state.holds.insert(session_id.to_owned(), "stopped".to_owned()).is_none() {
+        state.returned.insert(session_id.to_owned());
+    }
+    state.seq += 1;
+}
+
+/// `serve` only, which has no page to resume a queue (the desktop's page decides itself): frees a
+/// queue held for returned entries once none of them is left in it. Ordinary entries may then go.
+pub(crate) fn release_returned_on_remove(store: &Store, session_id: &str, serve: bool) -> Option<u64> {
+    if !serve {
+        return None;
+    }
+    let left = store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM restored_queue r JOIN queued_messages q ON q.id=r.id WHERE q.session_id=?1)")
+        .and_then(|mut query| query.query_row([session_id], |row| row.get::<_, bool>(0)));
+    if left.unwrap_or(true) { None } else { release_returned(session_id) }
+}
+
+/// `serve` only: a person's own send in the thread frees a queue held for returned entries, as
+/// the desktop page does, so they follow its run. Unattended sends never call this.
+pub(crate) fn release_returned_on_send(session_id: &str, serve: bool) -> Option<u64> {
+    serve.then(|| release_returned(session_id)).flatten()
+}
+
+fn release_returned(session_id: &str) -> Option<u64> {
+    let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.returned.remove(session_id) {
+        return None;
+    }
+    state.holds.remove(session_id);
+    state.seq += 1;
+    Some(state.seq)
+}
+
+/// Tells windows and web tabs that a queue is no longer held.
+pub(crate) fn emit_released(app: &tauri::AppHandle, session_id: &str, seq: u64) {
+    let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id, "held": false, "holdSeq": seq }));
 }
 
 /// Another process on this data folder can give an entry back while this one runs, whose queue is
@@ -518,10 +560,19 @@ pub async fn queue_remove(app: tauri::AppHandle, state: State<'_, AppState>, id:
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let session_id = get(&store, &id).ok().map(|e| e.session_id);
         remove(&store, &id)?;
-        session_id
+        session_id.map(|session_id| {
+            let released = release_returned_on_remove(&store, &session_id, crate::headless::active());
+            (session_id, released)
+        })
     };
-    if let Some(session_id) = session_id {
+    if let Some((session_id, released)) = session_id {
+        if let Some(seq) = released {
+            emit_released(&app, &session_id, seq);
+        }
         let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+        if released.is_some() {
+            crate::headless::queue_changed(&app, &session_id);
+        }
     }
     Ok(())
 }
@@ -726,3 +777,98 @@ pub(crate) fn steer_refusal(error: &str, instead: &str) -> String {
 mod tests;
 #[cfg(test)]
 mod origin_tests;
+
+#[cfg(test)]
+mod returned_hold_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A queue with two entries a killed process or a restored copy gave back, and an ordinary one.
+    fn returned() -> (Store, String, [QueuedMessage; 3]) {
+        let (store, task) = super::tests::store();
+        let entries = ["one", "two", "new"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+        store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).unwrap();
+        for entry in &entries[..2] {
+            store.db.execute("INSERT INTO restored_queue VALUES(?1)", [&entry.id]).unwrap();
+        }
+        crate::storage::backup::hold_restored(&store);
+        assert_eq!(queue_hold_reason(&task).as_deref(), Some("stopped"));
+        (store, task, entries)
+    }
+
+    #[test]
+    fn on_serve_a_returned_hold_goes_with_the_last_returned_entry() {
+        let (store, task, [one, two, _]) = returned();
+        remove(&store, &one.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, true), None, "one is still there");
+        assert!(is_queue_held(&task));
+        remove(&store, &two.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, false), None, "the desktop page decides there");
+        assert!(is_queue_held(&task));
+        assert!(release_returned_on_remove(&store, &task, true).is_some());
+        assert!(!is_queue_held(&task));
+        assert_eq!(list(&store, Some(&task)).unwrap().len(), 1, "the ordinary entry stays and may go");
+    }
+
+    #[test]
+    fn on_serve_a_hand_send_frees_a_returned_hold_and_unattended_work_does_not() {
+        let (store, task, _) = returned();
+        // A schedule, a bot or a wake queues behind it, and the native drains still find it held.
+        add(&store, &task, "from a schedule", &json!([])).unwrap();
+        let drain = store.db.unchecked_transaction().unwrap();
+        assert!(take_all_ready(&drain, &task, |_| true).unwrap().is_empty());
+        drop(drain);
+        assert!(is_queue_held(&task));
+        assert_eq!(release_returned_on_send(&task, false), None, "the desktop page decides there");
+        assert!(release_returned_on_send(&task, true).is_some());
+        assert!(!is_queue_held(&task));
+        // Only a person's send from a phone calls it.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "message_queue.rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    if source.contains("release_returned_on_send(") {
+                        callers.push((path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), source));
+                    }
+                }
+            }
+        }
+        assert_eq!(callers.len(), 1, "{:?}", callers.iter().map(|(path, _)| path).collect::<Vec<_>>());
+        let (path, source) = &callers[0];
+        assert_eq!(path, "remote/host.rs");
+        let deliver = &source[source.find("async fn deliver_prompt(").unwrap()..];
+        let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
+        assert_eq!(source.matches("release_returned_on_send(").count(), 1);
+        assert!(deliver.contains("release_returned_on_send(&session_id, crate::headless::active())"));
+    }
+
+    #[test]
+    fn a_queue_held_for_another_reason_is_not_released_by_these() {
+        let (store, task) = super::tests::store();
+        let entry = add(&store, &task, "one", &json!([])).unwrap();
+        // Stopped by the user, then an entry comes back from another process.
+        set_queue_hold_state(&task, true, Some("stopped"));
+        store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).unwrap();
+        store.db.execute("INSERT INTO restored_queue VALUES(?1)", [&entry.id]).unwrap();
+        crate::storage::backup::hold_restored(&store);
+        assert_eq!(release_returned_on_send(&task, true), None);
+        remove(&store, &entry.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, true), None);
+        assert!(is_queue_held(&task));
+        set_queue_hold_state(&task, false, None);
+
+        // Held for a returned entry, then stopped or failed: that hold is no longer this one.
+        let (store, task, [one, two, _]) = returned();
+        set_queue_hold_state(&task, true, Some("stopped"));
+        assert_eq!(release_returned_on_send(&task, true), None);
+        [one, two].iter().for_each(|entry| remove(&store, &entry.id).unwrap());
+        assert_eq!(release_returned_on_remove(&store, &task, true), None);
+        assert!(is_queue_held(&task));
+        set_queue_hold_state(&task, false, None);
+    }
+}

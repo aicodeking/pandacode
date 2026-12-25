@@ -143,7 +143,7 @@ fn recover_store_with(file: &std::path::Path, error: String, ask: impl FnOnce(&s
 const RESTORE_TITLE: &str = "PandaCode's database is damaged";
 
 fn restore_text(date: &str) -> String {
-    format!("Your history cannot be opened. PandaCode has a checked copy from {date}. Restoring it loses what changed after that. The damaged files are kept.")
+    format!("Your history cannot be opened. PandaCode has a checked copy from {date}. Restoring it loses what changed after that and brings back the settings and access you had then. The damaged files are kept.")
 }
 
 /// Runs on the main thread during setup, like `crash_guard::desktop_startup_failed`'s alert.
@@ -165,13 +165,22 @@ fn ask_to_restore(date: &str) -> Option<bool> {
 fn ask_to_restore(date: &str) -> Option<bool> {
     let installed = |name: &str| ["/usr/bin", "/bin"].iter().map(|dir| std::path::Path::new(dir).join(name)).find(|path| path.is_file());
     ["zenity", "kdialog"].into_iter().find_map(|name| {
-        let status = std::process::Command::new(installed(name)?).args(question_args(name, date)).stdin(std::process::Stdio::null()).status().ok()?;
+        let status = question_command(&installed(name)?, name, date).stdin(std::process::Stdio::null()).status().ok()?;
         match status.code()? {
             0 => Some(true),
             1 | 2 => Some(false),
             _ => None,
         }
     })
+}
+
+/// Without an AppImage's library paths, which would make the system's program load its libraries.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn question_command(program: &std::path::Path, name: &str, date: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.args(question_args(name, date));
+    crate::child_env::sanitize(&mut command);
+    command
 }
 
 /// The date is all these get: other local users can read a program's arguments.
@@ -311,6 +320,27 @@ mod recover_tests {
             let args = question_args(program, "1 May 2026 at 10:00").join(" ");
             assert!(args.contains("Restore") && args.contains("Quit") && args.contains("1 May 2026") && !args.contains('/'), "{args}");
         }
+    }
+
+    #[test]
+    fn the_question_says_older_settings_and_access_come_back() {
+        let text = restore_text("1 May 2026 at 10:00");
+        assert!(text.contains("settings") && text.contains("access"), "{text}");
+    }
+
+    /// An AppImage's library paths must not reach `zenity` or `kdialog`.
+    #[test]
+    fn the_linux_question_starts_without_the_appimage_environment() {
+        let source = include_str!("early_startup.rs");
+        let body = |name: &str| { let at = &source[source.find(name).unwrap()..]; at[..at.find("\n}\n").unwrap()].to_owned() };
+        let command = body("fn question_command(");
+        assert!(command.contains("crate::child_env::sanitize(&mut command);") && command.ends_with("\n    command"), "{command}");
+        let ask = body("#[cfg(target_os = \"linux\")]\nfn ask_to_restore(");
+        assert!(ask.contains("question_command(&") && !ask.contains("Command::new("), "{ask}");
+        let program = std::path::Path::new("/usr/bin/zenity");
+        let built = question_command(program, "zenity", "1 May 2026 at 10:00");
+        assert_eq!(built.get_program(), program.as_os_str());
+        assert_eq!(built.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>(), question_args("zenity", "1 May 2026 at 10:00"));
     }
 }
 

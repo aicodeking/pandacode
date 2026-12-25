@@ -638,10 +638,15 @@ fn parse_queue_remove(params: &Value) -> Result<Box<dyn Run>> {
 impl Run for QueueRemove {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         let QueueRemove { session_id, id } = *self;
-        let session = session_id.clone();
+        let (session, app) = (session_id.clone(), ctx.app.clone());
         Box::pin(on_queue(ctx, session_id, true, move |store| {
             let mut holding = QUEUE_HOLDING.lock().map_err(|e| e.to_string())?;
-            remove_queued(store, &mut holding, &session, &id, std::time::Instant::now())
+            remove_queued(store, &mut holding, &session, &id, std::time::Instant::now())?;
+            // `serve`: the last entry given back after a crash or restore takes its queue's hold along.
+            if let Some(seq) = message_queue::release_returned_on_remove(store, &session, crate::headless::active()) {
+                message_queue::emit_released(&app, &session, seq);
+            }
+            Ok(())
         }))
     }
 }

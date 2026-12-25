@@ -21,6 +21,9 @@ const STEP: Duration = Duration::from_secs(5);
 /// The updater sets no limit of its own on the manifest request.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a question to the main thread may wait: a hung main thread must not hang the check.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
 const BUSY: &str = "Agents are still running, so PandaCode did not install the update. Quit and open PandaCode when they are done to be asked again.";
 const UPDATING: &str = "PandaCode is already installing an update.";
 const TYPED: &str = "You typed a message after PandaCode asked about the update, so it was not installed: restarting would have lost that text. Copy it somewhere safe, then quit and open PandaCode to be asked again.";
@@ -126,6 +129,19 @@ async fn may_install(host: &impl Host, warned: bool) -> Result<bool, String> {
     if typed { Err(TYPED.to_owned()) } else { Ok(true) }
 }
 
+/// The answer `ask` gets sent from the main thread, or `unknown` when it could not ask (false),
+/// the question was dropped or no answer came within [`ANSWER_LIMIT`].
+async fn from_main_thread<T: Send + 'static>(unknown: T, ask: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> bool) -> T {
+    let (answer, seen) = tokio::sync::oneshot::channel();
+    if !ask(answer) {
+        return unknown;
+    }
+    match tokio::time::timeout(ANSWER_LIMIT, seen).await {
+        Ok(Ok(answer)) => answer,
+        _ => unknown,
+    }
+}
+
 struct Desktop {
     app: tauri::AppHandle,
     setting: Option<PathBuf>,
@@ -154,12 +170,12 @@ impl Host for Desktop {
     type Package = (InstallClaim, tauri_plugin_updater::Update, Vec<u8>);
 
     async fn in_view(&self) -> bool {
-        let (answer, seen) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
-        let asked = self.app.run_on_main_thread(move || {
-            let _ = answer.send(app.get_window("main").is_some_and(|window| can_paint(&window)));
-        });
-        asked.is_ok() && seen.await.unwrap_or(false)
+        from_main_thread(false, |answer| {
+            self.app.run_on_main_thread(move || {
+                let _ = answer.send(app.get_window("main").is_some_and(|window| can_paint(&window)));
+            }).is_ok()
+        }).await
     }
 
     fn allowed(&self) -> bool {
@@ -199,12 +215,12 @@ impl Host for Desktop {
     #[cfg(target_os = "macos")]
     async fn unsent(&self) -> bool {
         use crate::boot_composer::{kept_text, LAUNCH_DRAFT};
-        let (answer, seen) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
-        let asked = self.app.run_on_main_thread(move || {
-            let _ = answer.send(LAUNCH_DRAFT.unsent(|key| kept_text(key, || app.get_window("main"))));
-        });
-        asked.is_err() || seen.await.unwrap_or(true)
+        from_main_thread(true, |answer| {
+            self.app.run_on_main_thread(move || {
+                let _ = answer.send(LAUNCH_DRAFT.unsent(|key| kept_text(key, || app.get_window("main"))));
+            }).is_ok()
+        }).await
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -615,5 +631,30 @@ mod tests {
             assert_eq!(fake.counts(), (1, 0, 0));
             assert!(fake.told.lock().unwrap().is_empty());
         }
+    }
+
+    /// A hung main thread must not hang the check: the question ends with its safe answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_main_thread_that_never_answers_gets_the_safe_answer_in_time() {
+        let mut kept = Vec::new();
+        for unknown in [false, true] {
+            let start = Instant::now();
+            let answer = tokio::time::timeout(ANSWER_LIMIT * 2, from_main_thread(unknown, |answer| {
+                kept.push(answer);
+                true
+            }));
+            assert_eq!(answer.await, Ok(unknown), "the question has a time limit");
+            assert_eq!(start.elapsed(), ANSWER_LIMIT);
+        }
+        let start = Instant::now();
+        assert!(!from_main_thread(false, |_| true).await, "a dropped question");
+        assert!(from_main_thread(true, |_| false).await, "a main thread that cannot be asked");
+        assert!(!from_main_thread(true, |answer: tokio::sync::oneshot::Sender<bool>| answer.send(false).is_ok()).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let source = include_str!("page_fallback.rs");
+        let desktop = &source[source.find("impl Host for Desktop").unwrap()..];
+        let body = |name: &str| { let at = &desktop[desktop.find(name).unwrap()..]; at[..at.find("\n    }\n").unwrap()].to_owned() };
+        assert!(body("async fn in_view(").contains("from_main_thread(false,"), "a window that does not answer is not in view");
+        assert!(body("#[cfg(target_os = \"macos\")]\n    async fn unsent(").contains("from_main_thread(true,"), "nor does its text count as sent");
     }
 }

@@ -75,14 +75,15 @@ fn claim(store: &Store) -> Result<Owner> {
         let file = dir.join(&id);
         let lock = File::options().create_new(true).write(true).open(&file).map_err(text)?;
         if lock.try_lock().is_ok() && file.exists() {
+            OWN.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
             return Ok(Owner { id, _lock: Some(lock) });
         }
     }
     Err("its lock file could not be locked".into())
 }
 
-/// Claimed at the first write. None (logged once) turns this off for the process: runs and the
-/// queue work without it.
+/// Claimed at the first write, or at start by [`claim_now`]. None (logged once) turns this off for
+/// the process: runs and the queue work without it.
 fn owner(store: &Store) -> Option<&str> {
     let claimed = store.live_owner.get_or_init(|| {
         if !store.trackers_usable {
@@ -102,6 +103,31 @@ fn alive(dir: Option<&Path>, owner: &str) -> bool {
         Ok(file) => file.try_lock().is_err(),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
+}
+
+/// The lock files this process holds: never another process's.
+static OWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes this process's lock now rather than at the first write, so that a restore by another
+/// process sees it run ([`another_process`]). For the desktop and `serve`, once their store is open.
+pub(crate) fn claim_now(store: &Store) {
+    owner(store);
+}
+
+/// Whether another process that runs on the database at `db` holds its lock now. A lock file
+/// nobody holds (left by a kill), one this process holds and one that cannot be checked do not count.
+pub(crate) fn another_process(db: &Path) -> bool {
+    // SQLite names the database by its real path, which can differ from `db`.
+    let real = db.parent().and_then(|dir| fs::canonicalize(dir).ok()).zip(db.file_name()).map(|(dir, name)| dir.join(name));
+    let mut dirs = vec![db.with_added_extension("live")];
+    if let Some(real) = real.map(|real| real.with_added_extension("live")).filter(|real| *real != dirs[0]) {
+        dirs.push(real);
+    }
+    let own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    dirs.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
+        !own.iter().any(|id| entry.file_name() == id.as_str())
+            && File::options().write(true).open(entry.path()).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    })
 }
 
 /// The text a reply gained since the last checkpoint; `end` counts the reply's bytes so far.

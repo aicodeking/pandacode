@@ -2098,6 +2098,12 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
         let _ = app.emit("sessions-changed", ());
         return Err(if saved { saved_failure(error) } else { error });
     }
+    // A person's send frees a queue held for messages given back after a crash or restore (`serve`).
+    if let Some(seq) = message_queue::release_returned_on_send(&session_id, crate::headless::active()) {
+        message_queue::emit_released(app, &session_id, seq);
+        // The run may have ended before the queue was free; a running task is skipped.
+        crate::headless::queue_changed(app, &session_id);
+    }
     let _ = app.emit("sessions-changed", ());
     Ok(json!({"queued": false}))
 }

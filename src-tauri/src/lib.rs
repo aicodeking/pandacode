@@ -14028,6 +14028,8 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         .unwrap_or_else(|| open_store(&db_file))
         .or_else(|error| recover_store(&db_file, error))?;
     boot_mark("store-open");
+    // Before anything runs: a restore by another process on this data folder must see this one.
+    live_checkpoint::claim_now(&store);
     // Decide Window glass before any window runs `appearance::setup`, so an upgrade keeps glass
     // on its first launch.
     #[cfg(target_os = "macos")]
