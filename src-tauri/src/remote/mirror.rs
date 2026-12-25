@@ -1734,8 +1734,8 @@ pub(super) fn failed_frame(device: &str, start_id: &str, error: &str, reason: Op
 
 /// Ends the window's wait for a start whose reply was lost: its mirror is linked, so the window
 /// opens it, even when the host task has already ended and sends no more events.
-fn attached(app: &tauri::AppHandle, device: &str, start_id: &str) {
-    let _ = app.emit("remote://start-progress", json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "starting", "percent": null, "detail": null, "attached": true}));
+fn attached_frame(device: &str, start_id: &str) -> Value {
+    json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "starting", "percent": null, "detail": null, "attached": true})
 }
 
 /// Links a started mirror; one the user stopped meanwhile is stopped on its host now. The
@@ -1778,23 +1778,34 @@ pub(super) async fn try_link(mut link: impl FnMut() -> Result<()>, pause: Durati
     }
 }
 
+/// Tries `link` ([`try_link`]), lets `settle` record how it went, then sends the one frame that ends
+/// the window's wait: opened, or failed with the text `settle` was given.
+pub(super) async fn finish_link(start: &PendingStart, link: impl FnMut() -> Result<()>, pause: Duration, settle: impl FnOnce(&Result<()>), send: impl FnOnce(Value)) {
+    let outcome = try_link(link, pause).await.map_err(|error| format!("The task started on {}, but this computer could not save it: {error}", super::device_label(&start.device)));
+    settle(&outcome);
+    send(match outcome {
+        Ok(()) => attached_frame(&start.device, &start.start_id),
+        Err(error) => failed_frame(&start.device, &start.start_id, &error, None),
+    });
+}
+
 /// Links a start whose reply was lost to its host task (`stop`: the user stopped it) and ends the
 /// window's wait either way. The start stays in `starts` until then, so Stop still finds it.
 async fn link_resumed(app: &tauri::AppHandle, state: &AppState, local: &str, start: &PendingStart, session: &str, stop: bool) {
-    let outcome = try_link(|| attach(state, local, session), START_POLL).await;
-    let cancelling = remote(app).lock().viewer.starts.remove(local).is_some_and(|start| start.cancelling);
-    match outcome {
-        Ok(()) => {
-            follow(app, local, stop || cancelling);
-            attached(app, &start.device, &start.start_id);
+    let settle = |outcome: &Result<()>| {
+        let cancelling = remote(app).lock().viewer.starts.remove(local).is_some_and(|start| start.cancelling);
+        match outcome {
+            Ok(()) => follow(app, local, stop || cancelling),
+            Err(error) => {
+                eprintln!("PandaCode Connect: {error}");
+                not_started(app, state, local, start.draft.as_deref(), start.created, error);
+            }
         }
-        Err(error) => {
-            let error = format!("The task started on {}, but this computer could not save it: {error}", super::device_label(&start.device));
-            eprintln!("PandaCode Connect: {error}");
-            not_started(app, state, local, start.draft.as_deref(), start.created, &error);
-            failed(app, &start.device, &start.start_id, &error, None);
-        }
-    }
+    };
+    finish_link(start, || attach(state, local, session), START_POLL, settle, |frame| {
+        let _ = app.emit("remote://start-progress", frame);
+    })
+    .await;
 }
 
 /// What a `task.cancelStart` call settled.

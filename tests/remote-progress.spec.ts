@@ -366,6 +366,8 @@ test('follow-ups go to the row a start made, not to its draft', async ({ page })
   const { entries } = await queueState(page);
   expect(entries).toHaveLength(1);
   expect(entries[0][0]).not.toBe(draft);
+  // The window never vouches for an entry it moves: without `attended` it may not use this computer's tools.
+  expect(await page.evaluate(async () => (await (await import('/src/preview.ts' as string)).invoke('queue_list', {})).map((entry: any) => entry.unattended))).toEqual([true]);
 });
 
 const startDrafts = (page: Page) => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('pandacode.draft:start:')).length);

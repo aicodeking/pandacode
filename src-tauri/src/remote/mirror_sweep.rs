@@ -346,6 +346,44 @@ mod tests {
         }
     }
 
+    /// The window waits for one last frame: it comes after the retries and the row's cleanup, and
+    /// a link that never worked sends an error, which gives the prompt back.
+    #[tokio::test]
+    async fn a_failed_link_is_retried_and_then_a_final_frame_is_sent() {
+        let start = super::super::PendingStart { device: "dev-unnamed".into(), start_id: "s1".into(), draft: None, created: true, cancel: Default::default(), busy: true, cancelling: false };
+        for (failures, tries) in [(99, super::super::LINK_TRIES), (2, 3), (0, 1)] {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let frame = std::cell::RefCell::new(None);
+            let mut tried = 0;
+            let link = || {
+                steps.borrow_mut().push("link");
+                tried += 1;
+                if tried > failures { Ok(()) } else { Err("disk full".to_string()) }
+            };
+            let settle = |outcome: &crate::Result<()>| {
+                assert_eq!(outcome.is_err(), failures == 99);
+                steps.borrow_mut().push("settle");
+            };
+            let send = |sent| {
+                steps.borrow_mut().push("send");
+                *frame.borrow_mut() = Some(sent);
+            };
+            super::super::finish_link(&start, link, std::time::Duration::ZERO, settle, send).await;
+            let mut expected = vec!["link"; tries as usize];
+            expected.extend(["settle", "send"]);
+            assert_eq!(*steps.borrow(), expected);
+            let frame = frame.into_inner().unwrap();
+            assert_eq!((frame["startId"].as_str(), frame["deviceId"].as_str()), (Some("s1"), Some("dev-unnamed")));
+            if failures == 99 {
+                assert_eq!(frame["stage"], "error");
+                assert!(frame["detail"].as_str().unwrap().ends_with("could not save it: disk full"), "{frame}");
+                assert!(frame["attached"].is_null() && frame["reason"].is_null());
+            } else {
+                assert_eq!((frame["stage"].as_str(), frame["attached"].as_bool()), (Some("starting"), Some(true)));
+            }
+        }
+    }
+
     /// The reply of a failed `task.start` carries only text; the window still learns why.
     #[test]
     fn a_failure_reply_names_its_reason() {
