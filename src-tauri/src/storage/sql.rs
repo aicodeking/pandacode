@@ -156,15 +156,18 @@ pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) 
 /// A remote start's leftover row that may be deleted, the one rule for both deleters: restart
 /// cleanup ([`DELETE_UNSTARTED_COPIES_SQL`]) and a failed start's (`remote::mirror_sweep`, through
 /// [`UNSTARTED_COPY_SQL`]). Only a row `remote::mirror::mirror_row` made fresh for a start and
-/// marked `remote_start_copy=1`, cleared when it is linked to its host task. Its prompt was never this row's: the window keeps and
-/// restores the typed text under the draft's id. The row must also hold nothing of its own: no
+/// marked with that start's `last_prompt_at` in `remote_start_copy` (cleared when it is linked to its
+/// host task; a row an older build sent from since no longer matches). Its prompt was never this
+/// row's: until the start links, the window keeps the typed text in its own draft storage
+/// (`PersistedDrafts.beginStart`, src/launch-restore.ts) and gives it back to the project's New task,
+/// after a quit too. The row must also hold nothing of its own: no
 /// messages, no queued follow-up, no description, no title the user or a parent gave it, not a
 /// machine thread, no team or architect links. A reused draft is never marked, so it may hold the
 /// only copy of a prompt and keeps the reset. Rows from builds before the marker are unmarked and
 /// keep the reset to a draft too.
 macro_rules! unstarted_copy {
     () => {
-        concat!("remote_start_copy=1 AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
+        concat!("remote_start_copy>0 AND remote_start_copy=last_prompt_at AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
     AND id NOT IN (SELECT session_id FROM machine_threads)
     AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id)
     AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)
@@ -180,6 +183,9 @@ pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessio
 pub(super) const UNSTARTED_COPY_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", unstarted_copy!(), ")");
 /// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
 pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+/// A draft with queued follow-ups (a remote start that failed or was cut off) becomes a listed task:
+/// a draft is listed nowhere and swept at launch, its queue with it. Through `sessions_draft`.
+pub(super) const PUBLISH_QUEUED_DRAFTS_SQL: &str = "UPDATE sessions SET draft=0 WHERE draft=1 AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)";
 /// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads
 /// `$.status` only from RFC 8259 text (`json_valid` without flags, as the goal code checks), so a
 /// malformed `goal_state` is skipped rather than failing the statement, whatever order SQLite

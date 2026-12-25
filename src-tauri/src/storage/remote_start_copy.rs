@@ -1,6 +1,7 @@
-//! The additive `sessions.remote_start_copy` column: 1 on a row `remote::mirror::mirror_row` made
+//! The additive `sessions.remote_start_copy` column: the start's own `last_prompt_at` on a row `remote::mirror::mirror_row` made
 //! fresh for a remote start (its prompt lives under the draft it came from), cleared once the row
-//! is linked to its host task. Restart cleanup (`sql::DELETE_UNSTARTED_COPIES_SQL`) deletes only
+//! is linked to its host task. An older build does not clear it, but any prompt it sends from that
+//! row moves `last_prompt_at`, so the marker no longer matches. Restart cleanup (`sql::DELETE_UNSTARTED_COPIES_SQL`) deletes only
 //! marked rows. Additive like `queued_messages.unattended`, so `user_version` stays 37; rows from
 //! older builds default to 0 and are never deleted by that cleanup.
 
@@ -36,6 +37,11 @@ impl super::Store {
     /// (`sql::UNSTARTED_COPY_SQL`).
     pub(crate) fn unstarted_copy(&self, id: &str) -> Result<bool> {
         self.db.query_row(super::sql::UNSTARTED_COPY_SQL, [id], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
+    /// Marks the row `id`, whose start was just stamped in `last_prompt_at`, as a fresh copy.
+    pub(crate) fn mark_start_copy(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_start_copy=last_prompt_at WHERE id=?1", [id]).map(drop).map_err(|e| e.to_string())
     }
 
     /// Whether the mirror row `id` has its host task.

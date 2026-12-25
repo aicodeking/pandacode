@@ -10,7 +10,7 @@ use tauri::Emitter;
 pub(crate) struct Shown {
     pub(crate) signed_in: Option<bool>,
     pub(crate) environment: bool,
-    /// The account's login (GitHub only).
+    /// The account's login (GitHub only); while `signed_in` is unknown, a saved one gh couldn't check.
     pub(crate) account: Option<String>,
 }
 
@@ -164,6 +164,9 @@ async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> 
         move || async move { host.after_sign_in(provider).await }
     };
     let hooks = Hooks { timeout: TIMEOUT, every: GRANT_CHECK, check: host.watch() };
+    // Again, now that the watch is taken: the status above may have waited seconds, and a device that
+    // lost Full access meanwhile is not among those watched.
+    host.admit(START)?;
     let started = begin_then(provider, hooks, || host.command(provider), verify, finish, ended).await?.map(|(run, _)| run);
     if started.is_some() {
         host.notice(started_text(name, &label, replacing));
@@ -172,10 +175,12 @@ async fn start(host: &impl Host, provider: &'static str) -> Result<Option<u64>> 
 }
 
 /// Every harness: installed, signed in (`null` when unknown), `signedInVia: "environment"` when
-/// environment credentials sign it in, GitHub's `account` (its login, nothing else of gh's status)
+/// environment credentials sign it in (with `signedIn: false`: gh couldn't sign in with them),
+/// GitHub's `account` (its login, nothing else of gh's status; with `signedIn: null`: saved, but gh
+/// couldn't check it)
 /// and the last sign-in, if any.
 async fn status_reply(host: &impl Host) -> Value {
-    let agents = futures_util::future::join_all(AGENTS.map(|(provider, name)| agent_row(host, provider, name))).await;
+    let agents = futures_util::future::join_all(PROVIDERS.iter().map(|provider| agent_row(host, provider.id, provider.name))).await;
     json!({"agents": agents})
 }
 
@@ -189,7 +194,7 @@ async fn agent_row(host: &impl Host, provider: &'static str, name: &str) -> Valu
     if shown.environment {
         agent["signedInVia"] = json!("environment");
     }
-    if let Some(account) = shown.account.filter(|_| shown.signed_in == Some(true)) {
+    if let Some(account) = shown.account.filter(|_| shown.signed_in != Some(false)) {
         agent["account"] = json!(account);
     }
     agent

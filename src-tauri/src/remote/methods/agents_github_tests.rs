@@ -17,19 +17,22 @@ fn gh_auth_status_gives_only_signed_in_and_the_active_login() {
     // Older gh.
     let older = "github.com\n  ✓ Logged in to github.com as octocat (/home/agent/.config/gh/hosts.yml)\n  ✓ Git operations for github.com configured to use https protocol.\n  ✓ Token: *******************\n";
     assert_eq!(crate::github::auth_status(true, older), (Some(true), Some("octocat".into())));
-    // Signed out, or a token GitHub no longer takes.
+    // Signed out only when gh says so. A saved account it couldn't sign in with is unknown: gh says
+    // "invalid" for a DNS failure or a 5xx too.
     assert_eq!(crate::github::auth_status(false, "You are not logged into any GitHub hosts. To log in, run: gh auth login\n"), (Some(false), None));
     let invalid = "github.com\n  X Failed to log in to github.com account octocat (default)\n  - Active account: true\n  - The token in default is invalid.\n";
-    assert_eq!(crate::github::auth_status(false, invalid), (Some(false), None));
+    assert_eq!(crate::github::auth_status(false, invalid), (None, Some("octocat".into())));
+    assert_eq!(crate::github::auth_status(false, "You are not logged into any accounts on github.com\n"), (Some(false), None));
     // Anything else (no network, say) can't be told; a success without a known line is signed in.
     assert_eq!(crate::github::auth_status(false, "error connecting to api.github.com\n"), (None, None));
     assert_eq!(crate::github::auth_status(true, "something new\n"), (Some(true), None));
     // Never anything but a login-shaped name.
     assert_eq!(crate::github::auth_status(true, "Logged in to github.com account <img src=x> (keyring)\n").1, None);
     assert_eq!(crate::github::auth_status(true, "Logged in to github.com account gho_SECRET:x (keyring)\n").1, None);
-    // gh 2.40+: an invalid active account is signed out, even beside a valid inactive one.
+    // gh 2.40+: an invalid active account is unknown, never the valid inactive one's state.
     let mixed = "github.com\n  X Failed to log in to github.com account octocat (keyring)\n  - Active account: true\n  - The token in keyring is invalid.\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n";
-    assert_eq!(crate::github::auth_status(false, mixed), (Some(false), None));
+    assert_eq!(crate::github::auth_status(false, mixed), (None, Some("octocat".into())));
+    assert_eq!(crate::github::auth_accounts(mixed), [Some("octocat".into()), Some("other".into())]);
     // The active account is the one counted, wherever it is listed.
     let second = "github.com\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n";
     assert_eq!(crate::github::auth_status(true, second), (Some(true), Some("octocat".into())));
@@ -45,16 +48,21 @@ fn gh_auth_status_gives_only_signed_in_and_the_active_login() {
     let token = |line: &str| format!("github.com\n  X {line} github.com using token (GH_TOKEN)\n  - Active account: true\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n");
     assert_eq!(crate::github::auth_status(false, &token("Failed to log in to")), (Some(false), None));
     assert_eq!(crate::github::auth_status(false, &token("Timeout trying to log in to")), (None, None));
-    // Older gh's invalid token.
-    assert_eq!(crate::github::auth_status(false, "github.com\n  X github.com: authentication failed\n  - The github.com token in /home/a/.config/gh/hosts.yml is no longer valid.\n"), (Some(false), None));
+    // Older gh's invalid token: still saved, without a name; one from the environment is not.
+    let older_invalid = |source: &str| format!("github.com\n  X github.com: authentication failed\n  - The github.com token in {source} is no longer valid.\n");
+    let saved = older_invalid("/home/a/.config/gh/hosts.yml");
+    assert_eq!((crate::github::auth_status(false, &saved), crate::github::auth_accounts(&saved)), ((None, None), vec![None]));
+    assert_eq!(crate::github::auth_status(false, &older_invalid("GH_TOKEN")), (Some(false), None));
+    // An Enterprise Managed User.
+    assert_eq!(crate::github::auth_status(true, "github.com\n  ✓ Logged in to github.com account octo_acme (keyring)\n  - Active account: true\n"), (Some(true), Some("octo_acme".into())));
 }
 
 #[test]
-fn a_github_login_is_letters_digits_and_single_inner_hyphens() {
-    for good in ["a", "octo-cat", "0x1", &"a".repeat(39)] {
+fn a_github_login_is_letters_digits_inner_underscores_and_single_inner_hyphens() {
+    for good in ["a", "octo-cat", "0x1", "a_b", "octo-cat_acme", &"a".repeat(39)] {
         assert!(crate::github::valid_github_login(good), "{good}");
     }
-    for bad in ["", "-a", "a-", "a--b", "a_b", "a b", "é", &"a".repeat(40)] {
+    for bad in ["", "-a", "a-", "a--b", "_a", "a_", "a b", "a_b\n", "<b>a_b</b>", "é", &"a".repeat(40)] {
         assert!(!crate::github::valid_github_login(bad), "{bad}");
         assert!(!known_error(&still_signed_in(Some(bad))), "{bad}");
     }
@@ -94,6 +102,9 @@ mod relay {
         slow: bool,
         /// gh's logout runs, then gh switches to another account (the sign-out errors).
         switched: bool,
+        /// The calling device loses Full access while a start waits for gh's status.
+        revoke_in_status: bool,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
         notices: Arc<Mutex<Vec<String>>>,
     }
 
@@ -126,7 +137,8 @@ mod relay {
 
     impl Host for GhHost {
         fn admit(&self, method: &str) -> Result<()> {
-            crate::remote::grants::answer_as(self.scope, "Home NAS", ME, method)
+            let scope = if self.revoked.load(std::sync::atomic::Ordering::SeqCst) { Scope::Control } else { self.scope };
+            crate::remote::grants::answer_as(scope, "Home NAS", ME, method)
         }
         fn label(&self) -> String {
             "Laptop".into()
@@ -148,6 +160,9 @@ mod relay {
         async fn shown_state(&self, provider: &'static str) -> handlers::Shown {
             if !uses_gh(provider) {
                 return handlers::Shown { signed_in: Some(false), ..Default::default() };
+            }
+            if self.revoke_in_status {
+                self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let saved = self.saved.exists() || self.env;
             if self.slow {
@@ -285,6 +300,16 @@ mod relay {
     }
 
     #[tokio::test]
+    async fn access_lost_during_a_starts_status_check_starts_nothing() {
+        let _one = one_at_a_time().await;
+        let host = GhHost { revoke_in_status: true, ..GhHost::new(Scope::Full) };
+        let refused = ask(&host, "start", None).await.unwrap_err();
+        assert!(refused.starts_with("Signing agents in on Home NAS needs Full access."), "{refused}");
+        assert!(!logins().contains_key("github"), "gh auth login never ran");
+        assert!(host.notices.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_token_in_the_environment_shows_and_refuses_sign_in_and_out() {
         let _one = one_at_a_time().await;
         let host = GhHost { env: true, ..GhHost::new(Scope::Full) };
@@ -308,8 +333,8 @@ mod relay {
     }
 
     /// A fake gh in its own directory, run in place of the real one ([`FAKE_GH`]): `state` is what
-    /// `gh auth status` shows (`modern`, `old`, `two`, `timeout` (the active of two), `unnamed`, `hang`, `other`, `out`) and `logout` how
-    /// `gh auth logout` answers (`ok`, `noflag`, `notloggedin`, `ambiguous`). Every call's args go to `log`.
+    /// `gh auth status` shows (`modern`, `old`, `two`, `timeout` (the active of two), `unnamed`, `invalid`, `oldinvalid`, `hang`, `other`, `out`) and `logout` how
+    /// `gh auth logout` answers (`ok`, `stuck` (success, but the account stays), `noflag`, `notloggedin`, `ambiguous`). Every call's args go to `log`.
     struct FakeGh(std::path::PathBuf);
 
     impl FakeGh {
@@ -332,6 +357,8 @@ if [ "$1 $2" = "auth status" ]; then
     two) printf 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n  - Active account: true\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n';;
     timeout) printf 'github.com\n  X Timeout trying to log in to github.com account octocat (keyring)\n  - Active account: true\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n' >&2; exit 1;;
     unnamed) printf 'github.com\n  X Timeout trying to log in to github.com using token (x)\n  - Active account: true\n\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: false\n' >&2; exit 1;;
+    invalid) printf 'github.com\n  X Failed to log in to github.com account octo_acme (keyring)\n  - Active account: true\n  - The token in keyring is invalid.\n' >&2; exit 1;;
+    oldinvalid) printf 'github.com\n  X github.com: authentication failed\n  - The github.com token in /x/hosts.yml is no longer valid.\n' >&2; exit 1;;
     hang) exec sleep 60;;
     other) printf 'github.com\n  ✓ Logged in to github.com account other (keyring)\n  - Active account: true\n';;
     *) echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2; exit 1;;
@@ -343,6 +370,7 @@ if [ "$1 $2" = "auth logout" ]; then
   case "$*" in *--user*) [ "$mode" = noflag ] && {{ echo 'unknown flag: --user' >&2; exit 1; }};; esac
   if [ "$mode" = notloggedin ]; then echo out > "$d/state"; echo 'not logged in to any hosts' >&2; exit 1; fi
   [ "$mode" = ambiguous ] && {{ echo 'unable to determine which account to log out of, please specify `--hostname` and `--user`' >&2; exit 1; }}
+  [ "$mode" = stuck ] && exit 0
   case "$(cat "$d/state")" in two|timeout) next=other;; *) next=out;; esac
   echo $next > "$d/state"
   exit 0
@@ -423,6 +451,31 @@ exit 1
         assert!(known_error(&error));
         assert!(!known_error("GitHub on that computer is now signed in as <b>x</b>. Press Sign out again to remove it too."));
         assert_eq!(cached_github_status().await, (Some(true), Some("other".into())));
+    }
+
+    #[tokio::test]
+    async fn sign_out_removes_an_account_gh_could_not_check() {
+        let _one = one_at_a_time().await;
+        for (state, logout) in [("invalid", "auth logout --hostname github.com --user octo_acme"), ("oldinvalid", "auth logout --hostname github.com")] {
+            let gh = FakeGh::new(state, "ok");
+            assert_eq!(github_status().await.0, None, "{state}: still saved, so not signed out");
+            assert_eq!(github_sign_out(|| Ok(())).await, Ok(()), "{state}");
+            assert_eq!(gh.logouts(), [logout]);
+        }
+        // gh says no account is logged in: nothing to do.
+        let gh = FakeGh::new("out", "ok");
+        assert_eq!(github_sign_out(|| Ok(())).await, Ok(()));
+        assert!(gh.logouts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sign_out_fails_while_gh_still_lists_the_account() {
+        let _one = one_at_a_time().await;
+        for state in ["modern", "old", "two", "invalid", "oldinvalid", "timeout"] {
+            let gh = FakeGh::new(state, "stuck");
+            assert_eq!(github_sign_out(|| Ok(())).await, Err(SIGN_OUT_FAILED.into()), "{state}");
+            assert_eq!(gh.logouts().len(), 1, "{state}");
+        }
     }
 
     #[tokio::test]

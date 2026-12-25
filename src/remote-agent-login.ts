@@ -15,7 +15,8 @@ type State = 'starting' | 'waiting' | 'needs-code' | 'done' | 'failed';
  * `settled: false`: stopped but not yet ended there (a Cancel that crossed it finishing may still end done). */
 interface SignIn { state: State; url?: string; userCode?: string; message?: string; codeRejections?: number; run?: number; settled?: boolean }
 /** `signedInVia: 'environment'`: signed in through an API key or token in its environment there, in a connection mode that uses it.
- * `account`: GitHub's login there, while signed in. */
+ * With `signedIn: false` GitHub didn't take that token. `account`: GitHub's login there, while signed in; with
+ * `signedIn: null`, one saved there that gh couldn't check. */
 export interface RemoteAgent { provider: Provider; name: string; installed: boolean; signedIn: boolean | null; signedInVia?: 'environment'; account?: string; signIn: SignIn | null }
 /** `startedNow`: only on the start call that started the CLI there (its link may open by itself); `startedRun`: that run's id. */
 interface Reply { agents: RemoteAgent[]; startedNow?: boolean; startedRun?: number }
@@ -39,6 +40,8 @@ const grant = (thisDevice: string | undefined) => thisDevice ? `\`sudo panda-con
 const none = (thisDevice: string | undefined) => `None of your other computers has remote control on. Turn it on there under Settings → Connections → Remote access to sign its agents in from here. A PandaOS server has it on by default: connect to it under Settings → Connections → PandaOS, then give this computer Full there with ${grant(thisDevice)}.`;
 /** How long "Checking code…" waits for Claude's answer before giving the field back. */
 const CODE_ANSWER_MS = 15_000;
+/** A sign-out ends there within this (agents/github.rs `SIGN_OUT_BUDGET`, 12 s, and its status reads). */
+const SIGN_OUT_MS = 20_000;
 const NO_ANSWER = 'No answer from Claude yet. Paste the code again, or Cancel.';
 /** Refusals and old hosts: asking again won't help until something changes there. */
 const STUCK = /needs Full access|blocked this device|waiting for approval|not allowed/i;
@@ -69,7 +72,17 @@ const PACKAGE: Record<Exclude<Provider, 'github'>, string> = { claude: 'claude-c
 const notInstalled = (agent: RemoteAgent, where: string) => agent.provider === 'github' ? `Not installed. Install the GitHub CLI (\`gh\`) on ${where}, then press Refresh.` : `Not installed. Install ${agent.name} on ${where} (on PandaOS: \`sudo panda-agents-install ${PACKAGE[agent.provider]}\`; on T3 boxes, add it to \`/etc/pandaos/agents.nix\` instead, see the PandaOS guide), then press Refresh.`;
 /** GitHub signed in by a `GH_TOKEN` / `GITHUB_TOKEN` set there: gh refuses `auth login` and `logout` while it's set. */
 const githubToken = (agent: RemoteAgent) => agent.provider === 'github' && agent.signedInVia === 'environment';
-const loginText = (agent: RemoteAgent, where: string) => githubToken(agent) ? `${agent.account ? `Signed in as ${agent.account}` : 'Signed in'} with a \`GH_TOKEN\` or \`GITHUB_TOKEN\` set on ${where}. Remove it there to sign in from here.`
+function tokenText(agent: RemoteAgent, where: string): string {
+  const token = `\`GH_TOKEN\` or \`GITHUB_TOKEN\` set on ${where}`;
+  // gh reports a token it couldn't check (no network) the same way as a refused one.
+  if (agent.signedIn === false) return `The ${token} isn’t accepted. Replace or remove it there. The GitHub CLI also reports this when it can’t reach GitHub.`;
+  if (agent.signedIn === null) return `Uses the ${token}, which couldn’t be checked. Remove it there to sign in from here.`;
+  return `${agent.account ? `Signed in as ${agent.account}` : 'Signed in'} with a ${token}. Remove it there to sign in from here.`;
+}
+/** The host's texts say "that computer": its name instead. */
+const named = (text: string, where: string) => text.replace(/\bthat computer\b/gi, () => where);
+const loginText = (agent: RemoteAgent, where: string) => githubToken(agent) ? tokenText(agent, where)
+  : agent.signedIn === null && agent.account ? `The saved sign-in for ${agent.account} couldn’t be checked`
   : !agent.installed ? notInstalled(agent, where) : agent.signedIn === true ? (agent.account ? `Signed in as ${agent.account}` : 'Signed in') : agent.signedIn === false ? 'Not signed in' : 'Sign-in status unknown';
 /** A GitHub row to bring into view and focus once it shows (a failed start's "Sign in to GitHub" action), by computer. */
 let wantedGithub: string | undefined, headingShown = false;
@@ -132,6 +145,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** GitHub sign-ins reached from a failed start that ended done (their status says to press Retry); computers
    * reached that way that list no GitHub row (an older host: a note says what to do instead). */
   const retryHint = new Set<string>(), noGithub = new Set<string>();
+  /** GitHub sign-outs whose reply was lost: the account then, and until when the status is read again before saying
+   * it is still signed in (the logout may still be running there). `signOutSent`: when each was sent. */
+  const lostSignOut = new Map<string, { account?: string; until: number }>(), signOutSent: Record<string, number> = {};
   /** When each code now being checked was sent. */
   const checkingSince: Record<string, number> = {};
   /** Per computer: the last call sent, and the latest start, code or cancel whose reply was applied; a status
@@ -191,6 +207,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     if (pending.get(k) === 'start') return `Starting the sign-in on ${where}…`;
     if (pending.get(k) === 'cancel') return 'Cancelling…';
     if (pending.get(k) === 'signOut') return 'Signing out…';
+    if (lostSignOut.has(k)) return `Checking whether GitHub is signed out on ${where}…`;
     if (retryHint.has(k)) return 'Signed in. Go back to the task and press Retry.';
     if (watched.has(k) && ownCancel(k, run)) return CANCELLED;
     if (!run || !watched.has(k) || !active(run)) return '';
@@ -216,7 +233,10 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** Asks before a sign-in that replaces the account the agent is signed in with there. */
   function confirmPanel(k: string, agent: RemoteAgent, where: string): string {
     const ek = escape(k), name = escape(agent.name);
-    const [text, go, keep] = agent.signedInVia === 'environment'
+    // gh keeps the earlier account; the other CLIs replace it.
+    const [text, go, keep] = agent.provider === 'github'
+      ? [agent.signedIn === true ? `The account you sign in with becomes the active GitHub account on ${where}.` : `PandaCode can’t tell whether GitHub is signed in on ${where}. If it is, the account you sign in with becomes the active one.`, 'Continue to sign in', agent.signedIn === true ? 'Keep the current account' : 'Don’t sign in']
+      : agent.signedInVia === 'environment'
       ? [`${name} on ${where} is signed in with an API key or token from its environment, which its connection mode uses. Signing in saves a ${name} login as well; while that key or token is set, it keeps taking precedence.`, 'Sign in anyway', 'Don’t sign in']
       : agent.signedIn === true ? [`This replaces the account ${name} is signed in with on ${where}.`, 'Replace and sign in', 'Keep the current account']
       : [`PandaCode can’t tell whether ${name} is signed in on ${where}. If it is, signing in replaces that account.`, 'Sign in anyway', 'Don’t sign in'];
@@ -225,18 +245,19 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   /** Asks before GitHub signs out there: remote tasks then can't clone private repos. */
   function signOutPanel(k: string, where: string): string {
     const ek = escape(k);
-    return `<div class="remote-code remote-agent-panel" role="group" aria-labelledby="${ek}:replace"><p id="${ek}:replace">Sign GitHub out on ${where}? Remote tasks on ${where} won’t be able to clone private repos until GitHub is signed in again.</p><div class="remote-code-row"><button type="button" class="primary-button" data-agent-sign-out-confirm="${ek}" data-key="${ek}:confirm">Sign out</button><button type="button" class="secondary-button" data-agent-keep="${ek}" data-key="${ek}:keep">Stay signed in</button></div></div>`;
+    return `<div class="remote-code remote-agent-panel" role="group" aria-labelledby="${ek}:replace"><p id="${ek}:replace">Sign GitHub out on ${where}? Remote tasks on ${where} won’t be able to clone private repos until GitHub is signed in again. This removes the login from ${where} but doesn’t revoke it on GitHub. To revoke it, open GitHub’s settings, then Applications.</p><div class="remote-code-row"><button type="button" class="primary-button" data-agent-sign-out-confirm="${ek}" data-key="${ek}:confirm">Sign out</button><button type="button" class="secondary-button" data-agent-keep="${ek}" data-key="${ek}:keep">Stay signed in</button></div></div>`;
   }
   function agentRow(deviceId: string, agent: RemoteAgent): string {
     const k = key(deviceId, agent.provider), ek = escape(k), where = escape(nameOf(deviceId)), label = escape(agent.name);
-    const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k) || confirmingOut.has(k);
+    const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k) || confirmingOut.has(k) || lostSignOut.has(k);
     const start = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
       : busy || githubToken(agent) ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
-    // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it.
-    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn === true && !githubToken(agent) && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign out on ${where} (${label})">Sign out</button>` : '';
+    // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it. Also
+    // while its state is unknown: gh may hold a login it couldn't check.
+    const signOut = agent.provider === 'github' && agent.installed && agent.signedIn !== false && !githubToken(agent) && !busy ? `<button type="button" class="secondary-button" data-agent-sign-out="${ek}" data-key="${ek}:sign-out" aria-label="Sign out on ${where} (${label})">Sign out</button>` : '';
     const button = signOut ? `<div class="remote-code-row">${start}${signOut}</div>` : start;
     const below = confirming.has(k) ? confirmPanel(k, agent, where) : confirmingOut.has(k) ? signOutPanel(k, where) : panel(deviceId, agent);
-    return `<div class="setting-row" data-agent-row="${ek}"><div><strong>${label} on ${where}</strong><small data-coded="${escape(loginText(agent, nameOf(deviceId)))}"></small><span data-live-status="${ek}"></span></div>${button}</div>${below}`;
+    return `<div class="setting-row" data-agent-row="${ek}"><div><strong>${label} on ${where}</strong><small class="remote-agent-login-text" data-coded="${escape(loginText(agent, nameOf(deviceId)))}" data-key="${ek}:text" tabindex="-1"></small><span data-live-status="${ek}"></span></div>${button}</div>${below}`;
   }
   /** The computer's own row above its agents, under its heading: offline, its error (the text is in its error region,
    * just below), or loading. */
@@ -287,11 +308,11 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   function alertText(k: string, agent: RemoteAgent, where: string): string {
     const run = agent.signIn;
     // The host's own GitHub texts say "that computer" and may name GitHub already.
-    const text = agent.provider === 'github' ? hostErrors[k]?.replaceAll('that computer', where) : hostErrors[k];
-    if (text) return text.startsWith(`${agent.name} on `) || (agent.provider === 'github' && text.includes('GitHub')) ? text : `${agent.name} on ${where}: ${text}`;
+    const github = agent.provider === 'github', text = github && hostErrors[k] ? named(hostErrors[k], where) : hostErrors[k];
+    if (text) return text.startsWith(`${agent.name} on `) || (github && text.includes('GitHub')) ? text : `${agent.name} on ${where}: ${text}`;
     if (!run || !watched.has(k) || ownCancel(k, run)) return '';
     const why = run.state === 'failed' ? run.message ?? 'The sign-in didn’t finish.' : run.state === 'needs-code' && !checking.has(k) ? run.message ?? '' : '';
-    return why && `${agent.name} on ${where}: ${why}`;
+    return why && `${agent.name} on ${where}: ${github ? named(why, where) : why}`;
   }
   /** Replaces `el`'s markup and moves the agents' kept status regions into their slots. */
   function fill(el: HTMLElement, html: string): void {
@@ -367,7 +388,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       if (!row) { noGithub.add(wantedGithub); const device = devices.find(item => item.id === wantedGithub); if (device) put(blocks.get(wantedGithub)!.top, deviceTop(device)); }
       const heading = shown(`[data-key="${k$(wantedGithub)}:no-github"]`) ?? shown('[data-key="heading"]');
       wantedGithub = undefined;
-      const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`].map(next => shown(`[data-key="${k$(next)}"]`)).find(Boolean) ?? heading;
+      const control = [`${k}:start`, `${k}:refresh`, `${k}:sign-out`, `${k}:status`, `${k}:text`].map(next => shown(`[data-key="${k$(next)}"]`)).find(el => el?.checkVisibility()) ?? heading;
       if (mayFocus) { (row ?? heading)?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true }); }
     } else if (wantedGithub && !headingShown) {
       const heading = shown('[data-key="heading"]');
@@ -389,7 +410,8 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     window.clearTimeout(timers[deviceId]);
     const view = views[deviceId];
     const watching = view?.agents?.some(agent => (active(agent.signIn) || agent.signIn?.settled === false) && watched.has(key(deviceId, agent.provider)));
-    if (!(watching || view?.warning || (view?.error && !view.stuck)) || !online(deviceId)) return;
+    const checkingOut = [...lostSignOut.keys()].some(k => split(k)[0] === deviceId);
+    if (!(watching || checkingOut || view?.warning || (view?.error && !view.stuck)) || !online(deviceId)) return;
     const wait = Math.min(POLL_MS * 2 ** (view?.failures ?? 0), MAX_POLL_MS);
     timers[deviceId] = window.setTimeout(() => void call(deviceId, 'status'), wait);
   }
@@ -400,6 +422,19 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     if (code) await copyToClipboard(code).then(() => { copied.set(k, code); }, () => undefined);
     await host.openUrl(url).catch(() => { openFailed.add(k); focusNext = `${k}:open`; });
     render();
+  }
+  /** A sign-out whose reply was lost, once a status read shows what it did: said, and focus on what to do next. */
+  function settleSignOut(deviceId: string, agent: RemoteAgent): void {
+    const k = key(deviceId, agent.provider), lost = lostSignOut.get(k), where = nameOf(deviceId);
+    if (!lost) return;
+    const other = agent.signedIn === true && !!agent.account && !!lost.account && agent.account !== lost.account;
+    if (agent.signedIn !== false && !other && Date.now() < lost.until) return;
+    lostSignOut.delete(k);
+    focusNext = agent.signedIn === false ? `${k}:start` : `${k}:sign-out|${k}:start|${k}:text`;
+    if (agent.signedIn === false) host.notify(`${agent.name} is signed out on ${where}`);
+    else hostErrors[k] = other ? `GitHub on ${where} is now signed in as ${agent.account}. Press Sign out again to remove it too.`
+      : agent.signedIn === true ? `GitHub is still signed in on ${where}. Press Sign out to try again.`
+      : `Couldn’t tell whether GitHub was signed out on ${where}. Press Sign out to try again.`;
   }
   function apply(deviceId: string, reply: Reply, action: Action, provider: Provider | undefined): void {
     const before = views[deviceId]?.agents ?? [], toOpen: [string, string, string | undefined][] = [];
@@ -416,6 +451,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       if (agent?.signedIn === false) host.notify(`${agent.name} is signed out on ${nameOf(deviceId)}`);
     }
     for (const agent of reply.agents) {
+      settleSignOut(deviceId, agent);
       const k = key(deviceId, agent.provider), run = agent.signIn, was = before.find(old => old.provider === agent.provider)?.signIn;
       if (active(run)) watched.add(k);
       const asks = takesCode(agent.provider, run);
@@ -468,6 +504,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     // A sign-out whose call dropped may have signed out there: read what it did at once.
     else if (k && action === 'signOut' && MAYBE_SENT.test(message) && agents) {
       views[deviceId] = { agents, failures: view?.failures ?? 0, warning: `Sign out may not have reached ${where}. Checking…` };
+      lostSignOut.set(k, { account: agents.find(agent => agent.provider === provider)?.account, until: (signOutSent[k] ?? Date.now()) + SIGN_OUT_MS });
       focusNext = `${k}:status`; render(); void call(deviceId, 'status'); return;
     }
     // A start whose call dropped may have started the sign-in there: read what it did at once.
@@ -565,7 +602,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
     else if (data.agentSignOut) { const k = data.agentSignOut; acted(k); confirmingOut.add(k); focusNext = `${k}:keep`; render(); }
     else if (data.agentSignOutConfirm) {
       const k = data.agentSignOutConfirm, [deviceId, provider] = split(k);
-      acted(k); retryHint.delete(k); pending.set(k, 'signOut'); focusNext = `${k}:status`; render();
+      acted(k); retryHint.delete(k); pending.set(k, 'signOut'); signOutSent[k] = Date.now(); focusNext = `${k}:status`; render();
       void call(deviceId, 'signOut', provider);
     }
     else if (data.agentRetry) {

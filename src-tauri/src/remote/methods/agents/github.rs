@@ -78,11 +78,19 @@ fn kept_until(state: &GithubState) -> std::time::Instant {
     std::time::Instant::now() + if state.0.is_some() { GH_CACHE } else { GH_UNKNOWN_CACHE }
 }
 
-/// `gh auth status` read within `wait`: its state, and whether gh printed the 2.40+ format
-/// (`Active account:`), whose `logout` takes `--user`. `None` when gh didn't answer.
-async fn read_github_status(wait: Duration) -> Option<(GithubState, bool)> {
+/// One `gh auth status` answer.
+struct GhStatus {
+    state: GithubState,
+    /// gh printed the 2.40+ format (`Active account:`), whose `logout` takes `--user`.
+    modern: bool,
+    /// Every github.com credential gh lists (`github::auth_accounts`).
+    accounts: Vec<Option<String>>,
+}
+
+/// `gh auth status` read within `wait`; `None` when gh didn't answer.
+async fn read_github_status(wait: Duration) -> Option<GhStatus> {
     let (ok, text) = gh_output(&["auth", "status", "--hostname", GITHUB_HOST], wait).await?;
-    Some((crate::github::auth_status(ok, &text), text.contains("Active account:")))
+    Some(GhStatus { state: crate::github::auth_status(ok, &text), modern: text.contains("Active account:"), accounts: crate::github::auth_accounts(&text) })
 }
 
 /// GitHub's sign-in here, as `github::auth_status` reads `gh auth status`, asked afresh (and kept
@@ -90,7 +98,7 @@ async fn read_github_status(wait: Duration) -> Option<(GithubState, bool)> {
 /// didn't answer within [`STATUS_WAIT`].
 pub(super) async fn github_status() -> GithubState {
     let generation = github_cache().generation;
-    let state = read_github_status(STATUS_WAIT).await.map_or((None, None), |(state, _)| state);
+    let state = read_github_status(STATUS_WAIT).await.map_or((None, None), |status| status.state);
     let mut cache = github_cache();
     if cache.generation == generation {
         cache.kept = Some((kept_until(&state), state.clone()));
@@ -185,11 +193,11 @@ pub(super) async fn setup_git(config: Option<&std::path::Path>) {
 /// shows `Active account:`) is told the account (`--user`), and refused here when that is unknown;
 /// an older gh has one account per host. Without a status, gh itself refuses to choose between
 /// several accounts ("unable to determine which account"), so none but the only one can go.
-fn logout_args(before: Option<&(GithubState, bool)>) -> Result<Vec<&str>> {
+fn logout_args(before: Option<&GhStatus>) -> Result<Vec<&str>> {
     let mut args = vec!["auth", "logout", "--hostname", GITHUB_HOST];
     match before {
-        Some(((_, Some(account)), true)) => args.extend(["--user", account.as_str()]),
-        Some(((_, None), true)) => return Err(WHICH_ACCOUNT.into()),
+        Some(GhStatus { state: (_, Some(account)), modern: true, .. }) => args.extend(["--user", account.as_str()]),
+        Some(GhStatus { state: (_, None), modern: true, .. }) => return Err(WHICH_ACCOUNT.into()),
         _ => {}
     }
     Ok(args)
@@ -210,16 +218,17 @@ async fn logout(args: &[&str], left: impl Fn() -> Duration) -> Result<()> {
 }
 
 /// Signs gh's active github.com account out here, from a fresh status (never the kept one), which
-/// may take at most [`STATUS_WAIT`] so the logout keeps its share of [`SIGN_OUT_BUDGET`]. Already
-/// signed out is done. If gh then switched to another account, says so. The status after the logout
-/// is kept for the reply. Its output stays here. `admit` checks the caller's access again right
-/// before the logout.
+/// may take at most [`STATUS_WAIT`] so the logout keeps its share of [`SIGN_OUT_BUDGET`]. Done
+/// without a logout only when gh says no account is logged in: one it couldn't check is still saved.
+/// Never done while gh still lists the account (or a nameless credential) after the logout; if gh
+/// switched to another account, says so. The status after the logout is kept for the reply. Its
+/// output stays here. `admit` checks the caller's access again right before the logout.
 pub(super) async fn github_sign_out(admit: impl Fn() -> Result<()>) -> Result<()> {
     let deadline = tokio::time::Instant::now() + SIGN_OUT_BUDGET;
     let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let before = read_github_status(STATUS_WAIT.min(left())).await;
-    if let Some(((Some(false), _), _)) = &before {
-        bump_github_status(before.map(|(state, _)| state));
+    if before.as_ref().is_some_and(|status| status.state.0 == Some(false)) {
+        bump_github_status(before.map(|status| status.state));
         return Ok(());
     }
     let args = logout_args(before.as_ref())?;
@@ -228,12 +237,17 @@ pub(super) async fn github_sign_out(admit: impl Fn() -> Result<()>) -> Result<()
         bump_github_status(None);
         return Err(error);
     }
-    let after = read_github_status(STATUS_WAIT.min(left())).await.map(|(state, _)| state);
-    bump_github_status(after.clone());
-    match after {
+    let after = read_github_status(STATUS_WAIT.min(left())).await;
+    bump_github_status(after.as_ref().map(|status| status.state.clone()));
+    let Some(after) = after else { return Ok(()) };
+    let left_account = before.as_ref().and_then(|status| status.state.1.as_ref());
+    match after.state {
+        _ if left_account.is_some_and(|account| after.accounts.iter().flatten().any(|listed| listed == account)) => Err(SIGN_OUT_FAILED.into()),
         // Signed in, or an account gh couldn't check: either way another one is active now.
-        Some((Some(true), account)) => Err(still_signed_in(account.as_deref())),
-        Some((None, Some(account))) => Err(still_signed_in(Some(&account))),
+        (Some(true), account) => Err(still_signed_in(account.as_deref())),
+        (None, Some(account)) => Err(still_signed_in(Some(&account))),
+        // Still a credential, without a name.
+        (None, None) if !after.accounts.is_empty() => Err(SIGN_OUT_FAILED.into()),
         _ => Ok(()),
     }
 }

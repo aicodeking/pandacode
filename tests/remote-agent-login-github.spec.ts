@@ -183,9 +183,15 @@ test('GitHub: a sign-out that leaves another account says so once, and focus goe
   await expect(panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' })).toBeFocused();
 });
 
-test('an older host’s failed start says to update it; Sign in to GitHub there, without a GitHub row, focuses a note saying what to do there', async ({ page }) => {
-  const strip = await failOnGh(page, OLDER, { github: false });
-  await expect(strip.getByRole('alert')).toHaveText(OLDER);
+test('an older host’s failed start says to update it and offers no Sign in to GitHub', async ({ page }) => {
+  const strip = await failOnGh(page, OLDER, { github: false, reason: 'gh_host_outdated' });
+  await expect(strip.getByRole('alert')).toContainText(OLDER);
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+});
+
+test('Sign in to GitHub on a computer without a GitHub row focuses a note saying what to do there', async ({ page }) => {
+  const strip = await failOnGh(page, KNOWN, { github: false });
   await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
   const note = page.getByRole('tabpanel', { name: 'Remote access' }).locator('[data-key="dev-studio:no-github"]');
   await expect(note).toBeFocused();
@@ -242,4 +248,105 @@ test('the host’s GitHub texts name the computer and are not prefixed twice', a
     await panel.locator('[data-agent-sign-out-confirm="dev-nas:github"]').click();
     await expect(alert).toHaveText(shown);
   }
+});
+
+test('a token set on the computer that GitHub refuses: the failed start’s action focuses the row’s text, which says so', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).__agentEnvironmentRejected = ['dev-studio:github']; });
+  const strip = await failOnGh(page, KNOWN);
+  await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
+  const row = page.getByRole('tabpanel', { name: 'Remote access' }).locator('[data-agent-row="dev-studio:github"]');
+  const text = row.locator('[data-key="dev-studio:github:text"]');
+  await expect(text).toHaveText('The GH_TOKEN or GITHUB_TOKEN set on Studio iMac isn’t accepted. Replace or remove it there. The GitHub CLI also reports this when it can’t reach GitHub.');
+  await expect(row).not.toContainText('Signed in');
+  await expect(row.getByRole('button')).toHaveCount(0);
+  await expect(text).toBeFocused();
+});
+
+test('GitHub: a saved account gh couldn’t check is not called signed out, and can be signed out', async ({ page }) => {
+  const panel = await openAgentLogin(page, () => { const w = window as any; w.__agentGithub = true; w.__agentUnverified = ['dev-nas:github']; });
+  const row = panel.locator('[data-agent-row="dev-nas:github"]');
+  await expect(row).toContainText('The saved sign-in for octocat couldn’t be checked');
+  await expect(row).not.toContainText('Not signed in');
+  await panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' }).click();
+  await expect(panel.getByText('PandaCode can’t tell whether GitHub is signed in on Home NAS. If it is, the account you sign in with becomes the active one.')).toBeVisible();
+  await panel.getByRole('button', { name: 'Don’t sign in' }).click();
+  await panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' }).click();
+  await panel.locator('[data-agent-sign-out-confirm="dev-nas:github"]').click();
+  await expect(row).toContainText('Not signed in');
+});
+
+test('GitHub: signing in again adds an active account; signing out says it doesn’t revoke the login', async ({ page }) => {
+  const panel = await openAgentLogin(page, () => { const w = window as any; w.__agentGithub = true; w.__agentSignedIn = ['dev-nas:github']; });
+  await panel.getByRole('button', { name: 'Sign in again on Home NAS (GitHub)' }).click();
+  await expect(panel.getByRole('group', { name: 'The account you sign in with becomes the active GitHub account on Home NAS.' })).toBeVisible();
+  await expect(panel.getByText('This replaces the account')).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Keep the current account' }).click();
+  await panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' }).click();
+  await expect(panel.getByText('This removes the login from Home NAS but doesn’t revoke it on GitHub. To revoke it, open GitHub’s settings, then Applications.')).toBeVisible();
+});
+
+/** Signs GitHub out on Home NAS with the call's reply lost, as `how` (see src/preview-agent-login.ts). */
+async function signOutLost(page: Page, how: string) {
+  const panel = await openAgentLogin(page, () => { const w = window as any; w.__agentGithub = true; w.__agentSignedIn = ['dev-nas:github']; });
+  await panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' }).click();
+  await page.evaluate(value => { (window as any).__agentSignOutDropped = value; }, how);
+  await panel.locator('[data-agent-sign-out-confirm="dev-nas:github"]').click();
+  return panel;
+}
+
+test('GitHub: a sign-out whose reply was lost but got there says so and focuses Sign in', async ({ page }) => {
+  const panel = await signOutLost(page, 'done');
+  await expect(page.getByText('GitHub is signed out on Home NAS', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' })).toBeFocused();
+});
+
+test('GitHub: a lost sign-out still running there is read again, with focus kept on its status', async ({ page }) => {
+  const panel = await signOutLost(page, 'late');
+  const status = panel.locator('[data-key="dev-nas:github:status"]');
+  await expect(status).toHaveText('Checking whether GitHub is signed out on Home NAS…');
+  await expect(status).toBeFocused();
+  await expect(panel.locator('[data-agent-alert="dev-nas:github"]')).toHaveText('');
+  await poll(page);
+  await expect(page.getByText('GitHub is signed out on Home NAS', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' })).toBeFocused();
+});
+
+test('GitHub: a sign-out that never got there says it is still signed in and focuses Sign out', async ({ page }) => {
+  const panel = await signOutLost(page, 'lost');
+  await expect(panel.locator('[data-key="dev-nas:github:status"]')).toBeFocused();
+  for (let at = 0; at < 11; at++) await poll(page);
+  await expect(panel.locator('[data-agent-alert="dev-nas:github"]')).toHaveText('GitHub is still signed in on Home NAS. Press Sign out to try again.');
+  await expect(panel.getByRole('button', { name: 'Sign out on Home NAS (GitHub)' })).toBeFocused();
+});
+
+test('a failed GitHub sign-in’s reason names the computer', async ({ page }) => {
+  const panel = await openAgentLogin(page, () => { (window as any).__agentGithub = true; });
+  await panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' }).click();
+  await poll(page);
+  await page.evaluate(() => { (window as any).__agentHostFail = { 'dev-nas:github': 'That computer signed out of PandaCode Connect, so the sign-in was stopped.' }; });
+  await poll(page);
+  await expect(panel.locator('[data-agent-alert="dev-nas:github"]')).toHaveText('GitHub on Home NAS: Home NAS signed out of PandaCode Connect, so the sign-in was stopped.');
+});
+
+for (const width of [360, 540, 900]) test(`GitHub’s Sign in again and Sign out stay inside the row at ${width}px with a long computer name`, async ({ page }) => {
+  // The preview's Home NAS, renamed as its module loads.
+  await page.route('**/src/preview-remote.ts*', async route => { const reply = await route.fetch(); await route.fulfill({ response: reply, body: (await reply.text()).replaceAll('Home NAS', 'Build-server-in-the-basement-rack-02.internal.example') }); });
+  const panel = await openAgentLogin(page, () => { const w = window as any; w.__agentGithub = true; w.__agentSignedIn = ['dev-nas:github']; });
+  await expect(panel.locator('[data-agent-row="dev-nas:github"]')).toContainText('GitHub on Build-server-in-the-basement-rack-02.internal.example');
+  await page.setViewportSize({ width, height: 900 });
+  const row = panel.locator('[data-agent-row="dev-nas:github"]');
+  await row.scrollIntoViewIfNeeded();
+  // Every button inside its row and wide enough for its text, and none over the row's text.
+  const bad = await panel.locator('[data-agent-device="dev-nas"]').evaluate(block => [...block.querySelectorAll('[data-agent-row]')].flatMap(el => {
+    const box = el.getBoundingClientRect(), text = el.firstElementChild!.getBoundingClientRect();
+    return [...el.querySelectorAll('button')].filter(button => {
+      const b = button.getBoundingClientRect();
+      return b.left < box.left - 1 || b.right > box.right + 1 || b.right > innerWidth || button.scrollWidth > button.clientWidth + 1 || (b.left < text.right - 1 && b.top < text.bottom - 1 && b.bottom > text.top + 1);
+    }).map(button => button.getAttribute('aria-label'));
+  }).concat([...block.querySelectorAll<HTMLElement>('strong, small')].filter(el => {
+    // The text itself, which may run past its box or be cut.
+    const range = document.createRange(); range.selectNodeContents(el);
+    return range.getBoundingClientRect().right > el.parentElement!.getBoundingClientRect().right + 1;
+  }).map(el => el.textContent!)));
+  expect(bad).toEqual([]);
 });

@@ -8,7 +8,7 @@ use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
 use super::sql::{
     COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_SESSIONS_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
-    DELETE_UNSTARTED_COPIES_SQL, RESET_REMOTE_STARTS_SQL,
+    DELETE_UNSTARTED_COPIES_SQL, PUBLISH_QUEUED_DRAFTS_SQL, RESET_REMOTE_STARTS_SQL,
 };
 use super::{Result, Store, SCHEMA_VERSION};
 
@@ -227,6 +227,7 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     // An unresolved remote start becomes a draft again. Machine threads retain their
     // starts so the viewer can query the host by request ID.
     tracked_recovery(&recovery, version, "remote starts", |db| db.execute(RESET_REMOTE_STARTS_SQL, []).map_err(|e| e.to_string()))?;
+    tracked_recovery(&recovery, version, "queued drafts", |db| db.execute(PUBLISH_QUEUED_DRAFTS_SQL, []).map_err(|e| e.to_string()))?;
     tracked_recovery(&recovery, version, "active goals", |db| db.execute(PAUSE_GOALS_SQL, []).map_err(|e| e.to_string()))?;
     tracked("interrupted teams", &|db| {
         let sql = if trackers_usable { INTERRUPT_TEAMS_SQL } else { INTERRUPT_TEAMS_FALLBACK_SQL };

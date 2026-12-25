@@ -28,7 +28,11 @@
  * cancels but fails the call as if the connection dropped.
  * `__agentPending = ['dev-nas']` answers like a host where this device waits for approval.
  * `__agentGithub = true` adds GitHub's row (gh's device flow, like Codex's): `__githubApproved = true` finishes a
- * waiting GitHub sign-in at a status read, signed in as `octocat`; `signOut` signs it out. */
+ * waiting GitHub sign-in at a status read, signed in as `octocat`; `signOut` signs it out.
+ * `__agentEnvironmentRejected = ['dev-nas:github']`: signed out by a token set there that GitHub refuses;
+ * `__agentUnverified = ['dev-nas:github']`: a saved account gh couldn't check (unknown, with its login).
+ * `__agentSignOutDropped = 'done' | 'late' | 'lost'` fails the next sign-out's call as if the connection dropped: it
+ * signed out there, does so after the next status read, or never got there. */
 import type { RemoteAgent } from './remote-agent-login';
 
 const agents = new Map<string, RemoteAgent[]>();
@@ -82,6 +86,14 @@ function advance(deviceId: string, list: RemoteAgent[]): void {
   }
 }
 
+/** Status reads that still show the old state before a dropped sign-out ends there (`__agentSignOutDropped = 'late'`). */
+const lateSignOut = new Map<string, number>();
+function signOut(agent: RemoteAgent, k: string): void {
+  const w = window as any;
+  agent.signedIn = false; delete agent.account;
+  for (const flag of ['__agentSignedIn', '__agentUnverified']) w[flag] = (w[flag] ?? []).filter((item: string) => item !== k);
+}
+
 export function previewAgentSignIn(args: Record<string, any>): unknown {
   const w = window as any;
   (w.__agentSignInCalls ??= []).push({ ...args });
@@ -101,10 +113,14 @@ export function previewAgentSignIn(args: Record<string, any>): unknown {
     if ((w.__agentSignedIn ?? []).includes(k)) { a.signedIn = true; if (a.provider === 'github') a.account = 'octocat'; }
     if ((w.__agentUnknown ?? []).includes(k)) a.signedIn = null;
     if ((w.__agentEnvironment ?? []).includes(k)) { a.signedIn = true; a.signedInVia = 'environment'; }
+    if ((w.__agentEnvironmentRejected ?? []).includes(k)) { a.signedIn = false; a.signedInVia = 'environment'; }
+    if ((w.__agentUnverified ?? []).includes(k)) { a.signedIn = null; a.account = 'octocat'; }
   }
   const agent = list.find(a => a.provider === args.provider), k = `${args.deviceId}:${args.provider}`;
   if (args.action !== 'status' && !agent) throw new Error('Sign-in from another computer is available for Claude Code and Codex.');
   if (args.action === 'status') advance(args.deviceId, list);
+  const late = lateSignOut.get(args.deviceId), github = list.find(a => a.provider === 'github');
+  if (args.action === 'status' && late !== undefined && github) { if (late > 0) lateSignOut.set(args.deviceId, late - 1); else { lateSignOut.delete(args.deviceId); signOut(github, `${args.deviceId}:github`); } }
   // Another device's start that got there first: this start then starts nothing.
   const hostStart: string[] = w.__agentHostStart ?? [];
   if (args.action === 'start' && agent && hostStart.includes(k)) { w.__agentHostStart = hostStart.filter(item => item !== k); agent.signIn = { state: 'starting', run: ++lastRun }; }
@@ -120,7 +136,11 @@ export function previewAgentSignIn(args: Record<string, any>): unknown {
   if (args.action === 'cancel' && agent && ['starting', 'waiting', 'needs-code'].includes(agent.signIn?.state ?? '')) agent.signIn = { state: 'failed', message: 'Sign-in cancelled.', run: agent.signIn?.run, settled: false };
   if (args.action === 'signOut') {
     if (agent?.provider !== 'github') throw new Error('Only GitHub can be signed out from another computer.');
-    agent.signedIn = false; delete agent.account; w.__agentSignedIn = (w.__agentSignedIn ?? []).filter((item: string) => item !== k);
+    const dropped = w.__agentSignOutDropped; w.__agentSignOutDropped = undefined;
+    if (dropped === 'late') lateSignOut.set(args.deviceId, 1);
+    if (dropped === 'late' || dropped === 'lost') throw new Error('The connection to the relay was lost.');
+    signOut(agent, k);
+    if (dropped) throw new Error('That computer did not answer in time.');
   }
   if (args.action === 'cancel' && w.__agentCancelDropped) { w.__agentCancelDropped = undefined; throw new Error('That computer did not answer in time.'); }
   if (args.action === 'code' && agent) {

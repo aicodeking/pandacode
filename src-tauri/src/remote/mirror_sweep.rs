@@ -37,6 +37,12 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str, error: &str) -> Resu
     Err(refused)
 }
 
+/// The task whose queue holds the follow-ups typed while a start ran: the draft it was sent from,
+/// which is the row itself when the start reused it. None when there was no draft.
+pub(super) fn queue_owner<'a>(local: &'a str, draft: Option<&'a str>, created: bool) -> Option<&'a str> {
+    if created { draft } else { Some(local) }
+}
+
 /// Whether a failed start's row was kept as a local task with follow-ups queued.
 pub(super) fn kept_queue(store: &Store, local: &str) -> bool {
     store.db.query_row("SELECT remote_device IS NULL AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id) FROM sessions WHERE id=?1", [local], |r| r.get(0)).unwrap_or(false)
@@ -182,7 +188,7 @@ mod tests {
         for outcome in [FAILED, crate::remote::start::CANCELLED] {
             let (state, project) = crate::concurrent_task_tests::test_state();
             let (draft, local) = started(&state, &project);
-            let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), created: true, cancel: Default::default(), busy: true, cancelling: false };
+            let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), draft: Some(draft.clone()), created: true, cancel: Default::default(), busy: true, cancelling: false };
             let mut viewer = super::super::Viewer::default();
             viewer.starts.insert(local.clone(), start);
             let lost = super::super::after_start(&mut viewer, &local, true, Err(crate::remote::client::TIMED_OUT.into()));
@@ -242,6 +248,116 @@ mod tests {
             assert_eq!(follow_up, "and then");
         }
         remove_db(&path);
+    }
+
+    /// An older build opens the database mid-start, makes the marked copy a draft again without
+    /// clearing its marker, and then reuses it for another start: it is the user's row now.
+    #[test]
+    fn a_copy_an_older_build_reused_is_not_deleted() {
+        let path = temp_db();
+        let (reused, orphan) = {
+            let (state, project) = state_at(&path);
+            let (_, reused) = started(&state, &project);
+            let (_, orphan) = started(&state, &project);
+            let store = state.store.lock().unwrap();
+            let marked = |id: &str| store.db.query_row("SELECT remote_start_copy=last_prompt_at AND remote_start_copy>0 FROM sessions WHERE id=?1", [id], |r| r.get::<_, bool>(0)).unwrap();
+            assert!(marked(&reused) && marked(&orphan));
+            // The older build's own statements: its restart reset, then its `mirror_row` and `start_turn`.
+            store.db.execute("UPDATE sessions SET remote_device=NULL,status='idle',draft=1 WHERE id=?1", [&reused]).unwrap();
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session=NULL,draft=0,status='running',last_prompt_at=last_prompt_at+1 WHERE id=?1", [&reused]).unwrap();
+            assert!(!store.unstarted_copy(&reused).unwrap() && store.unstarted_copy(&orphan).unwrap());
+            (reused, orphan)
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(row(&store, &reused), (None, None, 0, true, "idle".into()), "a draft again");
+        assert!(store.session(&orphan).is_err(), "a copy nobody reused still goes");
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// Follow-ups queued while a start ran are under its draft, whichever row the start made.
+    #[test]
+    fn a_failed_start_holds_its_drafts_queue() {
+        assert_eq!(super::queue_owner("copy", Some("draft"), true), Some("draft"));
+        assert_eq!(super::queue_owner("draft", Some("draft"), false), Some("draft"));
+        assert_eq!(super::queue_owner("copy", None, true), None);
+        let source = include_str!("mirror.rs");
+        let body = &source[source.find("\nfn not_started(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.find("hold_queue(app, draft, hold)").unwrap() < body.find("abandon(state").unwrap(), "held before the row is idle");
+    }
+
+    /// A draft is swept at the next launch, listed nowhere: one with follow-ups becomes a task.
+    #[test]
+    fn a_draft_with_queued_follow_ups_survives_a_restart_as_a_task() {
+        let path = temp_db();
+        let (worktree, reused, empty) = {
+            let (state, project) = state_at(&path);
+            let store = state.store.lock().unwrap();
+            let worktree = worktree_draft(&store, &project);
+            let reused = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.mark_draft(&reused).unwrap();
+            let launch = Launch { device: "host".into(), project_id: project.clone(), provider: "claude".into(), model: "sonnet".into(), draft: Some(reused.clone()), ..Default::default() };
+            assert!(!mirror_row(&store, &launch).unwrap().1);
+            let empty = worktree_draft(&store, &project);
+            for (id, task) in [("q1", &worktree), ("q2", &reused)] {
+                store.db.execute("INSERT INTO queued_messages(id,session_id,position,text,created_at,updated_at) VALUES(?1,?2,0,'and then',1,1)", [id, task]).unwrap();
+            }
+            (worktree, reused, empty)
+        };
+        let store = Store::open(&path).unwrap();
+        store.discard_empty_drafts_before(i64::MAX).unwrap();
+        for id in [&worktree, &reused] {
+            let task = store.session(id).unwrap();
+            assert_eq!((task.draft, task.remote_device.is_none(), task.status.as_str()), (false, true, "idle"));
+            let left: i64 = store.db.query_row("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(left, 1);
+        }
+        assert!(store.session(&empty).is_err(), "an empty draft is still swept");
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// A worktree draft's start is stored under a row the window has not heard of.
+    #[test]
+    fn a_start_is_found_by_its_start_id_or_its_row() {
+        let start = |start_id: &str| super::super::PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some("draft".into()), created: true, cancel: Default::default(), busy: true, cancelling: false };
+        let mut viewer = super::super::Viewer::default();
+        viewer.starts.insert("copy".into(), start("draft.1"));
+        viewer.starts.insert("other".into(), start("other.1"));
+        let find = |local: &str, id: Option<&str>| super::super::start_row(&viewer, local, id);
+        assert_eq!(find("draft", Some("draft.1")).as_deref(), Some("copy"));
+        assert_eq!(find("copy", None).as_deref(), Some("copy"));
+        assert_eq!(find("copy", Some("gone")).as_deref(), Some("copy"));
+        assert_eq!(find("draft", None), None);
+        assert_eq!(find("draft", Some("gone")), None);
+    }
+
+    #[tokio::test]
+    async fn linking_is_tried_again_and_then_given_up() {
+        for (failures, outcome, calls) in [(0, Ok(()), 1), (2, Ok(()), 3), (99, Err("disk full".to_string()), super::super::LINK_TRIES)] {
+            let mut tried = 0;
+            let link = || {
+                tried += 1;
+                if tried > failures { Ok(()) } else { Err("disk full".to_string()) }
+            };
+            assert_eq!(super::super::try_link(link, std::time::Duration::ZERO).await, outcome);
+            assert_eq!(tried, calls);
+        }
+    }
+
+    /// The reply of a failed `task.start` carries only text; the window still learns why.
+    #[test]
+    fn a_failure_reply_names_its_reason() {
+        let frame = |error: &str| {
+            let (text, reason) = super::super::start_error("dev-unnamed", error.into());
+            super::super::failed_frame("dev-unnamed", "s1", &text, reason)
+        };
+        let signed_out = frame("GitHub isn't signed in on AX42 for the user PandaCode runs as (agent). forged");
+        assert_eq!((signed_out["reason"].as_str(), signed_out["fromReply"].as_bool()), (Some("gh_signed_out"), Some(true)));
+        assert!(!signed_out["detail"].as_str().unwrap().contains("forged"), "never the host's text");
+        assert_eq!(frame("please run:  gh auth login")["reason"], "gh_host_outdated");
+        assert!(frame(FAILED)["reason"].is_null());
     }
 
     #[test]

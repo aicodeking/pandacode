@@ -90,7 +90,7 @@ fn every_reason_a_sign_in_can_end_with_is_on_the_known_list() {
             Failure::Outdated => 7,
         };
         assert_eq!(at, index);
-        for (provider, _) in AGENTS {
+        for provider in PROVIDERS.iter().map(|provider| provider.id) {
             assert!(known_reason(remote_reason(provider, failure)), "{provider} {failure:?}");
         }
     }
@@ -103,7 +103,7 @@ fn every_reason_a_sign_in_can_end_with_is_on_the_known_list() {
 
 #[test]
 fn every_error_the_methods_answer_with_is_known() {
-    for (_, name) in AGENTS {
+    for name in PROVIDERS.iter().map(|provider| provider.name) {
         for text in [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)] {
             assert!(known_error(&text), "{text}");
         }
@@ -134,6 +134,9 @@ fn notices_say_what_happened_and_from_where() {
     assert_eq!(started_text("Codex", "MacBook", true), "MacBook started signing Codex in again on this computer. If it finishes, it replaces the account Codex is signed in with.");
     assert_eq!(ended_text("Codex", "MacBook", &Progress::state("done"), false), "Codex was signed in from MacBook.");
     assert_eq!(ended_text("Codex", "MacBook", &Progress::state("done"), true), "Codex was signed in from MacBook, replacing the account it was signed in with.");
+    // gh keeps its earlier account.
+    assert_eq!(started_text("GitHub", "MacBook", true), "MacBook started signing GitHub in again on this computer. If it finishes, the new account becomes the active one.");
+    assert_eq!(ended_text("GitHub", "MacBook", &Progress::state("done"), true), "GitHub was signed in from MacBook. That account is now the active one.");
     assert_eq!(ended_text("Codex", "MacBook", &Progress::failed(CANCELLED), true), "MacBook cancelled signing Codex in on this computer.");
     assert_eq!(ended_text("Codex", "MacBook", &Progress::failed(ACCESS_CHANGED), false), "Device access on this computer changed, so signing Codex in from MacBook was stopped.");
     assert_eq!(ended_text("Codex", "MacBook", &Progress::failed(HOSTING_OFF), false), "Remote control was turned off on this computer, so signing Codex in from MacBook was stopped.");

@@ -1,5 +1,7 @@
 import { subscribe } from './bridge';
 import { escape, icon } from './dom';
+import { NEW_TASK_DRAFT, type PersistedDrafts } from './launch-restore';
+import type { PromptAttachment } from './attachments';
 
 /* PandaCode Connect start progress (docs/remote-access.md): while `remote_start_task`
  * waits for another computer to find or clone the project, the host reports its stages
@@ -10,8 +12,11 @@ import { escape, icon } from './dom';
 export type RemoteStartStage = 'connecting' | 'finding' | 'downloading' | 'preparing' | 'starting' | 'error';
 /** `remote://start-progress`, validated natively (`remote/start.rs` `progress_payload`). */
 export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null;
-  /** Why it failed, when native code knows (`gh_signed_out`); `detail` is then this app's own text, never the host's. */
+  /** Why it failed, when native code knows: `gh_signed_out`, or `gh_host_outdated` (that computer is also too old to be
+   * signed in from here); `detail` is then this app's own text, never the host's. */
   reason?: string | null;
+  /** Made from a reply's bare text: a host's own frame that gave a reason wins (it can name the user to sign in as). */
+  fromReply?: boolean;
   /** This computer linked a start whose reply was lost to its host task (`resume_start`). */
   attached?: boolean }
 export interface RemoteStart {
@@ -19,6 +24,33 @@ export interface RemoteStart {
   /** The start's reply was lost (`pending`): the mirror row exists, its host task may not yet. `attached`: it does now. */
   waiting?: boolean; attached?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
 }
+
+type Drafts = Pick<PersistedDrafts, 'get' | 'set' | 'delete' | 'keys' | 'attachments' | 'setAttachments' | 'flush'>;
+/** Drafts key of a prompt whose start has not linked yet: `start:<project id>:<task id>`. */
+const START_DRAFT = 'start:';
+const isStartDraft = (key: string): boolean => key.startsWith(START_DRAFT);
+/** Stores a prompt being sent to another computer, apart from what is typed meanwhile, until its start ends. */
+export function keepStartDraft(drafts: Drafts, sessionId: string, projectId: string, text: string, attachments: readonly PromptAttachment[]): void {
+  const key = `${START_DRAFT}${projectId}:${sessionId}`;
+  drafts.set(key, text); drafts.setAttachments(key, attachments); drafts.flush();
+}
+/** The start linked (the prompt was sent), or failed and the caller put the prompt back first. */
+export function dropStartDraft(drafts: Drafts, sessionId: string): void {
+  for (const key of [...drafts.keys()]) if (isStartDraft(key) && key.endsWith(`:${sessionId}`)) drafts.delete(key);
+}
+/** At launch: a prompt whose start the last launch did not see through goes before its project's New task text. */
+export function recoverStartDrafts(drafts: Drafts): void {
+  for (const id of [...drafts.keys()].filter(isStartDraft)) {
+    const key = NEW_TASK_DRAFT + id.slice(START_DRAFT.length, id.lastIndexOf(':'));
+    const text = [drafts.get(id), drafts.get(key)].filter(Boolean).join('\n'), items = [...drafts.attachments(id), ...drafts.attachments(key)];
+    drafts.set(key, text); drafts.setAttachments(key, items); drafts.flush();
+    drafts.delete(id);
+  }
+}
+/** The drafts without those prompts, for boot's check of deleted threads (a start's key names no thread). */
+export const threadDrafts = (drafts: Drafts): Pick<Map<string, string>, 'keys' | 'delete'> => ({
+  keys: () => new Map([...drafts.keys()].filter(key => !isStartDraft(key)).map(key => [key, ''])).keys(), delete: id => drafts.delete(id),
+});
 
 const EVENT = 'remote://start-progress';
 const STAGES: readonly RemoteStartStage[] = ['connecting', 'finding', 'downloading', 'preparing', 'starting', 'error'];
@@ -50,8 +82,9 @@ export function remoteStartStrip(sessionId: string): string {
   const bar = determinate ? `<progress class="remote-start-bar" max="100" value="${Math.round(start.percent!)}" aria-label="Download progress"></progress>` : '';
   // gh isn't signed in there: sign it in from Settings → Connections → Remote access → Agent sign-in (the message
   // keeps the command). Its text names the computer, so the device label isn't repeated before it.
-  const gh = failed && start.reason === 'gh_signed_out' && Boolean(start.detail);
-  const github = gh ? `<button type="button" class="remote-start-retry ds-btn" data-action="remote-github-sign-in" data-device="${escape(start.deviceId)}">${icon('github')}<span>Sign in to GitHub on ${escape(start.device)}</span></button>` : '';
+  // An older host can't be signed in from here: its text says what to do instead, with no button.
+  const gh = failed && (start.reason === 'gh_signed_out' || start.reason === 'gh_host_outdated') && Boolean(start.detail);
+  const github = gh && start.reason === 'gh_signed_out' ? `<button type="button" class="remote-start-retry ds-btn" data-action="remote-github-sign-in" data-device="${escape(start.deviceId)}">${icon('github')}<span>Sign in to GitHub on ${escape(start.device)}</span></button>` : '';
   const text = gh ? start.detail! : startStageText(start);
   const actions = failed ? `${github}<button type="button" class="remote-start-retry ds-btn" data-remote-start="retry">${icon('refresh')}<span>Retry</span></button><button type="button" class="remote-start-dismiss ds-status-row-icon" data-remote-start="dismiss" aria-label="Dismiss" title="Dismiss">${icon('close')}</button>` : '';
   return `<div class="remote-start-strip ds-status-row" data-stage="${start.stage}"${gh ? ' data-gh' : ''}><span class="remote-start-status ds-status-row-main" role="${failed ? 'alert' : 'status'}"${step}>${lead}<span class="remote-start-text ds-status-row-text"${failed ? ` title="${escape(gh ? text : `${start.device} · ${text}`)}"` : ''}>${gh ? '' : `<span class="remote-start-device">${escape(start.device)}</span> · `}${escape(text)}</span></span>${bar}${actions}</div>`;
@@ -79,11 +112,13 @@ function watch(): void {
   observer.observe(area, { childList: true });
 }
 
-/** A host's stage: matched by start id (the viewer's task id), else the computer. */
+/** A host's stage: matched by start id, or by computer when the frame has none (an older host). A frame with an
+ * unknown start id is another start's (a machine thread's, say) and changes nothing here. */
 export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (!event || !STAGES.includes(event.stage)) return;
-  const start = (event.startId && [...starts.values()].find(item => item.startId === event.startId)) || [...starts.values()].find(item => item.deviceId === event.deviceId && item.stage !== 'error');
+  const start = [...starts.values()].find(item => event.startId ? item.startId === event.startId : item.deviceId === event.deviceId && item.stage !== 'error');
   if (!start || start.deviceId !== event.deviceId) return;
+  if (event.fromReply && start.stage === 'error' && start.reason) return;
   // A frame that arrives late never moves a start backwards, except into an error.
   if (event.stage !== 'error' && STAGES.indexOf(event.stage) < STAGES.indexOf(start.stage)) return;
   Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null, reason: event.stage === 'error' ? event.reason ?? null : null });

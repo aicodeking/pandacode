@@ -140,26 +140,38 @@ fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
     command.args(args);
     Ok(command)
 }
-/// A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one.
+/// A GitHub login: 1 to 39 letters, digits, single hyphens or underscores, starting and ending with
+/// a letter or digit. Underscores are Enterprise Managed Users' (`octo_acme`).
 pub(crate) fn valid_github_login(text: &str) -> bool {
-    (1..=39).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !text.starts_with('-') && !text.ends_with('-') && !text.contains("--")
+    (1..=39).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) && !text.starts_with(['-', '_']) && !text.ends_with(['-', '_']) && !text.contains("--")
 }
 
-/// What `gh auth status` printed (`ok`: it exited 0): signed in (`None` when that can't be told,
-/// a network error say) and the active account's login. gh 2.40 and later list every account
-/// signed in to github.com, each with `Active account: true|false`; only the active one counts, so
-/// an invalid active account is signed out even when another one is valid, and one gh couldn't
-/// check (`Timeout trying to log in…`) is unknown, never another account's state. Nothing else is
-/// kept: gh shows a masked token and its scopes.
+/// The line that opens an account in `gh auth status`, with its login when gh names it. The last
+/// two are how gh before 2.40 shows a credential it couldn't use.
+static AUTH_HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?:Logged in to|Failed to log in to|Timeout trying to log in to) github\.com (?:(?:account|as) (\S+)|using token)|(?:^|\s)github\.com: (?:authentication|api call) failed").unwrap()
+});
+
+/// Every github.com credential `gh auth status` lists, active or not, valid or not: its login, or
+/// `None` for one without a (login-shaped) name. Empty: gh holds none, or said nothing about them.
+pub(crate) fn auth_accounts(text: &str) -> Vec<Option<String>> {
+    text.lines().filter_map(|line| AUTH_HEADER.captures(line)).map(|found| found.get(1).map(|login| login.as_str().to_owned()).filter(|login| valid_github_login(login))).collect()
+}
+
+/// What `gh auth status` printed (`ok`: it exited 0): signed in (`None` when that can't be told)
+/// and the active account's login. Signed out only when gh says no account is logged in, or that
+/// the token in its environment doesn't work. gh prints `Failed to log in… The token in … is
+/// invalid` for any error but a timeout, a DNS failure or a 5xx too, so an account saved there that
+/// it couldn't check is unknown, with its login. gh 2.40 and later list every account signed in to
+/// github.com, each with `Active account: true|false`; only the active one counts, never another
+/// account's state. Nothing else is kept: gh shows a masked token and its scopes.
 pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>) {
-    static HEADER: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?:Logged in to|Failed to log in to|Timeout trying to log in to) github\.com (?:(?:account|as) (\S+)|using token)").unwrap());
     // One block per account: its header line and the lines up to the next header, or to the next
     // unindented line (another host's section, `mycorp.ghe.com` say, whose lines are not github.com's).
     let mut blocks: Vec<String> = Vec::new();
     let mut open = false;
     for line in text.lines() {
-        if HEADER.is_match(line) {
+        if AUTH_HEADER.is_match(line) {
             blocks.push(line.to_owned());
             open = true;
         } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
@@ -172,14 +184,17 @@ pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>
     // gh 2.40+ marks the active account: only that one. An older gh lists one account per host.
     let modern = blocks.iter().any(|block| block.contains("Active account:"));
     let active = if modern { blocks.iter().find(|block| block.contains("Active account: true")) } else { blocks.first() };
-    let login = |block: &str| HEADER.captures(block.lines().next()?).and_then(|found| found.get(1)).map(|login| login.as_str().to_owned()).filter(|login| valid_github_login(login));
+    let login = |block: &str| auth_accounts(block).into_iter().next().flatten();
+    let unchecked = |block: &str| ["Failed to log in", "is invalid", "no longer valid", "authentication failed", "api call failed"].iter().any(|sign| block.contains(sign));
     match active {
         Some(block) if block.contains("Timeout trying to log in") => (None, login(block)),
-        Some(block) if block.contains("Failed to log in") || block.contains("is invalid") || block.contains("no longer valid") => (Some(false), None),
+        // A token from the environment (gh gives no name): not a saved login a sign-out could remove.
+        Some(block) if unchecked(block) && ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| block.contains(name)) => (Some(false), None),
+        Some(block) if unchecked(block) => (None, login(block)),
         Some(block) => (Some(true), login(block)),
         // Accounts listed, none of them active: can't be told.
         None if modern => (None, None),
-        None if text.contains("not logged in") || text.contains("authentication failed") || text.contains("is invalid") => (Some(false), None),
+        None if text.contains("not logged in") => (Some(false), None),
         None if ok => (Some(true), None),
         None => (None, None),
     }

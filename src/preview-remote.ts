@@ -117,16 +117,20 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
  * Tests steer it: `__remoteStartStep` (ms per step, default 250), `__remoteStartManual` (each
  * step waits for `__remoteStartNext()`), `__remoteStartFail` (an error text sent at preparing). */
 const activeStarts = new Map<string, () => void>();
+/** Start id → the row it is starting. */
+const startRows = new Map<string, string>();
 /** A start whose reply was lost waits here until cancelled (or `undefined` once it attached). */
 export function holdPreviewRemoteStart(sessionId: string, cancel: (() => void) | undefined): void {
   if (cancel) activeStarts.set(sessionId, () => { activeStarts.delete(sessionId); cancel(); }); else activeStarts.delete(sessionId);
 }
-export function cancelPreviewRemoteStart(sessionId: string): boolean {
-  const cancel = activeStarts.get(sessionId); if (!cancel) return false;
+/** By row id or, like native code, by start id. */
+export function cancelPreviewRemoteStart(sessionId: string, startId?: string): boolean {
+  const cancel = activeStarts.get(startRows.get(startId ?? '') ?? sessionId) ?? activeStarts.get(sessionId); if (!cancel) return false;
   cancel(); return true;
 }
 export async function previewRemoteStart(args: Record<string, any>, emit: (name: string, payload: unknown) => void): Promise<void> {
   const w = window as any, repo = args.repo ?? 'orbit-labs/orbit', key = String(args.sessionId ?? args.startId ?? '');
+  if (args.startId) startRows.set(args.startId, key);
   const step = () => new Promise<void>((resolve, reject) => {
     const cancel = () => { activeStarts.delete(key); if (w.__remoteStartManual) w.__remoteStartNext = undefined; reject(new Error('Remote start cancelled.')); };
     const next = () => { if (activeStarts.get(key) === cancel) activeStarts.delete(key); resolve(); };

@@ -47,8 +47,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-/// Harnesses that can be signed in from another computer, with their names.
-const AGENTS: [(&str, &str); 3] = [(PROVIDERS[0].id, PROVIDERS[0].name), (PROVIDERS[1].id, PROVIDERS[1].name), (PROVIDERS[2].id, PROVIDERS[2].name)];
 /// How long one harness's status check may take in a reply (`gh auth status` asks GitHub's API):
 /// the checks run at once, so a reply waits at most this, well under `client::TIMEOUT`.
 pub(super) const STATUS_WAIT: Duration = Duration::from_secs(5);
@@ -216,7 +214,7 @@ fn saved_after(reason: &'static str) -> &'static str {
 /// (`agent_login.rs`) passes on only these, so a host can't put words of its own on screen there.
 pub(crate) fn known_reason(text: &str) -> bool {
     [PASTE_AGAIN, ACCESS_CHANGED, HOSTING_OFF, SIGNED_OUT, ACCESS_CHANGED_SAVED, HOSTING_OFF_SAVED, SIGNED_OUT_SAVED, NO_SAVED_LOGIN].contains(&text)
-        || AGENTS.iter().any(|(provider, _)| FAILURES.iter().any(|failure| remote_reason(provider, *failure) == text))
+        || PROVIDERS.iter().any(|provider| FAILURES.iter().any(|failure| remote_reason(provider.id, *failure) == text))
 }
 
 fn not_installed(name: &str) -> String {
@@ -240,7 +238,7 @@ fn not_signing_in(name: &str) -> String {
 pub(crate) fn known_error(text: &str) -> bool {
     [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, GITHUB_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, GITHUB_ENV, WHICH_ACCOUNT, SIGNING_IN, SIGNING_OUT, crate::account_sign_in::BAD_CODE].contains(&text)
         || still_signed_in_login(text).is_some()
-        || AGENTS.iter().any(|(_, name)| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
+        || PROVIDERS.iter().map(|provider| provider.name).any(|name| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
 }
 
 /// A device name from the relay as the log and notices show it: one line, without control or
@@ -320,9 +318,16 @@ fn set(provider: &'static str, run: u64, progress: Progress) {
     CHANGED.send_modify(|n| *n += 1);
 }
 
+/// Whether `name` is the harness that keeps its earlier accounts (gh 2.40 and later).
+fn keeps_accounts(name: &str) -> bool {
+    PROVIDERS.iter().any(|provider| provider.name == name && uses_gh(provider.id))
+}
+
 /// The notice when `device` starts a sign-in here; `replacing` when the harness was signed in.
 fn started_text(name: &str, device: &str, replacing: bool) -> String {
-    if replacing {
+    if replacing && keeps_accounts(name) {
+        format!("{device} started signing {name} in again on this computer. If it finishes, the new account becomes the active one.")
+    } else if replacing {
         format!("{device} started signing {name} in again on this computer. If it finishes, it replaces the account {name} is signed in with.")
     } else {
         format!("{device} started signing {name} in on this computer.")
@@ -337,6 +342,7 @@ fn saved_text(name: &str, device: &str, because: &str) -> String {
 /// What ended a sign-in, as the notice on this computer says it.
 fn ended_text(name: &str, device: &str, progress: &Progress, replacing: bool) -> String {
     match progress.state {
+        "done" if replacing && keeps_accounts(name) => format!("{name} was signed in from {device}. That account is now the active one."),
         "done" if replacing => format!("{name} was signed in from {device}, replacing the account it was signed in with."),
         "done" => format!("{name} was signed in from {device}."),
         _ if progress.message == Some(CANCELLED) => format!("{device} cancelled signing {name} in on this computer."),
@@ -439,8 +445,8 @@ fn check_now(provider: &str) {
 
 /// [`check_now`] for every harness.
 fn check_all_now() {
-    for (provider, _) in AGENTS {
-        check_now(provider);
+    for provider in &PROVIDERS {
+        check_now(provider.id);
     }
 }
 

@@ -104,8 +104,8 @@ fn clean_reply(reply: &Value) -> Value {
             if agent["signedInVia"] == "environment" {
                 out["signedInVia"] = json!("environment");
             }
-            // GitHub's account: a login-shaped name, only while signed in.
-            if let Some(account) = agent["account"].as_str().filter(|_| provider.can_sign_out && out["signedIn"] == true).filter(|login| crate::github::valid_github_login(login)) {
+            // GitHub's account: a login-shaped name, while signed in or saved there but not checked.
+            if let Some(account) = agent["account"].as_str().filter(|_| provider.can_sign_out && out["signedIn"] != false).filter(|login| crate::github::valid_github_login(login)) {
                 out["account"] = json!(account);
             }
             Some(out)
@@ -380,6 +380,8 @@ mod tests {
         }
         assert_eq!(account(json!(false), json!("octocat")), None);
         assert_eq!(account(json!(true), json!("octocat")), Some(json!("octocat")));
+        assert_eq!(account(json!(true), json!("octo_acme")), Some(json!("octo_acme")), "an Enterprise Managed User");
+        assert_eq!(account(Value::Null, json!("octocat")), Some(json!("octocat")), "saved there, not checked");
         // Claude Code and Codex never carry an account.
         assert!(clean_reply(&json!({"agents": [{"provider": "codex", "installed": true, "signedIn": true, "account": "octocat"}]}))["agents"][0].get("account").is_none());
     }
