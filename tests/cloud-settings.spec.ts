@@ -278,6 +278,7 @@ test('cloud sandboxes: Google Colab signs in with one click and saves its defaul
 
   // Saved natively, so a reopened Settings shows the same choices.
   await reopenSettings(page);
+  await card.locator('summary').click();
   await expect(hardware).toHaveValue('L4');
   await expect(highMem).not.toBeChecked();
   await expect(highMem).toBeDisabled();
@@ -291,7 +292,7 @@ test('cloud sandboxes: Google Colab signs in with one click and saves its defaul
 
   await disconnect.click();
   await expect(signIn).toBeVisible();
-  await expect(card.locator('.cloud-detail')).toHaveText('');
+  await expect(card.locator('.cloud-detail')).toHaveText('Cloud GPU/TPU runtimes for cloud agents, native Python execution, and browser notebooks.');
   await expect(card.locator('.cloud-colab-config')).toBeHidden();
   expect(errors).toEqual([]);
 });
@@ -431,6 +432,8 @@ test('cloud sandboxes: reopened Settings picks up a running Google Colab sign-in
 test('cloud sandboxes: Colab shows the uv prerequisite and pinned CLI setup before sign-in', async ({ page }) => {
   await openCloud(page, '/?uv=missing');
   const colab = page.locator('[data-provider="colab"]');
+  // Provider cards fold shut until opened, and the uv hints sit inside the Colab card.
+  await colab.evaluate(node => { (node as HTMLDetailsElement).open = true; });
   await expect(colab.getByRole('button', { name: SIGN_IN })).toBeVisible();
   await expect(colab.getByText('brew install uv', { exact: true })).toBeVisible();
   await expect(colab.getByText('uv tool install google-colab-cli==0.8.0', { exact: true })).toBeVisible();
@@ -516,4 +519,23 @@ test('the container engine picker preselects the saved engine', async ({ page })
   await card.getByRole('button', { name: 'Connect Docker', exact: true }).click();
   await expect(picker(page).locator('input[value="podman"]')).toBeChecked();
   await expect(card.locator('[data-field="endpoint"] span')).toHaveText('Podman host');
+});
+
+test('the cloud test button reports an unconnected provider, then a working and a failing one', async ({ page }) => {
+  const settings = await openDockerForm(page);
+  const docker = settings.locator('.cloud-provider[data-provider="docker"]');
+  const status = docker.locator('.cloud-test [role="status"]');
+  await expect(docker.getByRole('button', { name: 'Test Docker', exact: true })).toBeVisible();
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Connect Docker first');
+  // Connected, the same button passes; the failure hook flips the next run.
+  await docker.locator('form').getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(docker.getByRole('button', { name: 'Disconnect Docker', exact: true })).toBeVisible();
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Working');
+  await page.evaluate(() => { (globalThis as any).__cloudTestFail = true; });
+  await docker.getByRole('button', { name: 'Test Docker', exact: true }).click();
+  await expect(status).toContainText('Failed');
+  const ran = await page.evaluate(() => (window as any).__cloudTests);
+  expect(ran).toEqual(['docker', 'docker', 'docker']);
 });
