@@ -43,11 +43,15 @@ for every new IPC command.
 
 Never point a development build at your real data with risky changes: pass a
 different identifier, for example
-`npx tauri dev --config '{"identifier":"ai.pandacode.dev"}'`.
+`npm run tauri -- dev --config '{"identifier":"ai.pandacode.dev"}'`.
 
 To build an installer for your OS: `npm run tauri build`, or
 `npm run release:build` for the same packaging the release workflow uses (see
 [docs/releasing.md](docs/releasing.md)).
+
+To pass Cargo flags to both the app and its helpers, use
+`npm run tauri -- build -- --offline` or `npm run tauri -- build -- --frozen`.
+The first `--` ends npm options and the second ends Tauri options.
 
 ## Checks
 
@@ -58,9 +62,14 @@ npx tsc --noEmit                                     # typecheck
 npm run build                                        # typecheck + bundle; tests read dist/
 npm test                                             # Node unit tests (tests/*.test.mjs)
 npm run test:release                                 # release script tests
-cargo test --manifest-path src-tauri/Cargo.toml      # Rust tests
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run test:rust                                    # build native helpers and run Rust app tests
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 ```
+
+Some Rust tests start the same helpers as the desktop app. If you run
+`cargo test` directly, first run `npm run engines:build` from the repository
+root to build `pandacode-speech` and, on arm64, `pandacode-profiler`. For
+`cargo test --release`, use `npm run engines:build -- release` instead.
 
 For UI changes, also run the relevant Playwright tests in Chrome and WebKit
 (the app runs in WKWebView on macOS):

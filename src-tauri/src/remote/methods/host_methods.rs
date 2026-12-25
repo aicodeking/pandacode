@@ -16,8 +16,8 @@
 //! - `host.updateStatus` is a read of the shared state only: no network, no store.
 //! - `host.checkUpdate` coalesces: a second caller while a check runs waits for it and shares the
 //!   answer, so two phones never make two requests at once.
-//! - `host.updateAndRestart` refuses a copy that cannot install over itself (a Linux run outside an
-//!   AppImage) instead of downloading something it could never apply.
+//! - `host.updateAndRestart` refuses a copy that cannot install over itself (Linux outside its own
+//!   AppImage, macOS outside an app bundle) instead of downloading something it could never apply.
 use super::{full_access_off, Access, Ctx, Method, Reply, Run};
 use crate::app_updates;
 use crate::Result;
@@ -37,7 +37,7 @@ pub(crate) const RESTARTING_EVENT: &str = "host-restarting";
 /// reply never waits on the restart itself.
 const RESTART_DELAY_MS: u64 = 750;
 
-const NOT_INSTALLABLE: &str = "This copy of PandaCode cannot install updates itself. Update it with its package or a new AppImage.";
+const NOT_INSTALLABLE: &str = "This copy of PandaCode cannot install updates itself. Install the latest version manually.";
 const NOTHING: &str = "PandaCode is up to date.";
 const DESKTOP_BUSY: &str = "PandaCode is already updating on this computer. It restarts on its own when the update is installed.";
 
@@ -47,31 +47,40 @@ const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The gate both writes pass before the network or the machine is touched: a Full grant and the
 /// host's switch, because installing swaps the program the user runs.
-fn allow_write(full_access: bool) -> Result<()> {
+fn allow_write(full_access: bool, headless: bool) -> Result<()> {
     if !full_access {
         return Err(full_access_off());
+    }
+    // The serve runtime has no updater plugin. UpdaterExt panics on missing state.
+    if headless {
+        return Err("Updates are not available on this host.".into());
     }
     Ok(())
 }
 
-/// The real check: Tauri's updater reads the release manifest (`tauri.conf.json` `plugins.updater`).
-/// The plugin sets no request timeout, so the check imposes one: it is the call a phone waits on,
-/// and it must never hold its lane for ever.
-async fn real_check(app: &tauri::AppHandle) -> std::result::Result<Option<String>, String> {
+/// Both the status check and the fresh manifest fetched under the install claim are bounded.
+/// Updater 2.14.1 creates the resulting Update with timeout: None, so this limits only the check.
+async fn manifest(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater_builder().timeout(CHECK_TIMEOUT).build().map_err(|error| error.to_string())?;
-    let update = updater.check().await.map_err(|error| error.to_string())?;
-    Ok(update.map(|update| update.version))
+    updater.check().await.map_err(|error| error.to_string())
 }
 
-/// The real install: the update's own download (and its signature check) with no extra timeout, so a
-/// big file on a slow link still finishes.
-async fn real_install(app: &tauri::AppHandle) -> std::result::Result<(), String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|error| error.to_string())?;
-    let Some(update) = updater.check().await.map_err(|error| error.to_string())? else { return Err(NOTHING.into()) };
-    // Progress is ignored: the phone watched `host.updateStatus` already.
-    update.download_and_install(|_, _| {}, || {}).await.map_err(|error| error.to_string())
+async fn real_check(app: &tauri::AppHandle) -> Result<Option<String>> {
+    Ok(manifest(app).await?.map(|update| update.version))
+}
+
+async fn download(app: &tauri::AppHandle) -> Result<(tauri_plugin_updater::Update, Vec<u8>)> {
+    let Some(update) = manifest(app).await? else { return Err(NOTHING.into()) };
+    let progress = tokio::sync::Notify::new();
+    let bytes = app_updates::phone_download(&progress, async {
+        update.download(|size, _| {
+            if size > 0 {
+                progress.notify_one();
+            }
+        }, || {}).await.map_err(|error| error.to_string())
+    }).await?;
+    Ok((update, bytes))
 }
 
 /// Runs one check through the shared gate, records the outcome, and answers the status. `check` is
@@ -105,7 +114,7 @@ struct CheckUpdate;
 impl Run for CheckUpdate {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            allow_write(ctx.full_access)?;
+            allow_write(ctx.full_access, crate::headless::active())?;
             let version = ctx.app.package_info().version.to_string();
             run_check(&version, || Box::pin(async move { real_check(ctx.app).await })).await
         })
@@ -124,7 +133,8 @@ enum Plan {
     DesktopBusy,
     /// Nothing to install: up to date (or the last check failed; its error says which).
     Nothing,
-    /// This copy cannot install over itself (a Linux run outside an AppImage).
+    /// This copy cannot install over itself (Linux outside its own AppImage, macOS outside an app
+    /// bundle).
     NotInstallable,
     /// Download, install and restart into this version.
     Install(String),
@@ -158,37 +168,23 @@ fn tell_viewers(app: &tauri::AppHandle, version: &str) {
     }
 }
 
-/// Installs the pending update, re-checking for the file the way the page does. Waits out the local
-/// signing pass so it never touches the bundle mid-install.
-async fn install(app: &tauri::AppHandle) -> std::result::Result<(), String> {
-    let _ = crate::blocking(crate::local_signing::sign_running_app).await;
-    real_install(app).await?;
-    let _ = crate::blocking(crate::local_signing::sign_running_app).await;
-    Ok(())
-}
-
 /// Starts the install-and-restart if one is not already under way: claims the restart atomically, so
 /// two phones (or a retried call, or the desktop's own updater) cannot both start one; tells the page
 /// and the viewers; then installs and restarts in the background so the caller's reply is never held
 /// behind the download. `false` when the claim was refused.
 fn begin_restart(app: &tauri::AppHandle, version: &str) -> bool {
-    if !app_updates::claim_restart() {
-        return false;
-    }
+    let Some(guard) = app_updates::claim(app_updates::Owner::Phone) else { return false };
     let _ = app.emit(RESTARTING_EVENT, json!({"version": version}));
     tell_viewers(app, version);
     let handle = app.clone();
     tauri::async_runtime::spawn(crate::disclaim::carried(async move {
         tokio::time::sleep(std::time::Duration::from_millis(RESTART_DELAY_MS)).await;
-        match install(&handle).await {
-            // ExitRequested with the restart code, so the clean shutdown (agents stopped, the page
-            // told) runs and crash recovery does not treat this as a crash.
-            Ok(()) => handle.restart(),
-            // The release was withdrawn between the check and the download: not a failure, just no
-            // update after all, so the phone's next status does not show a bogus error.
-            Err(error) if error == NOTHING => app_updates::update(app_updates::apply_up_to_date),
-            // No restart then: the phone sees the reason on its next `host.updateStatus`.
-            Err(error) => app_updates::update(|state| app_updates::apply_failure(state, &error)),
+        match download(&handle).await {
+            Ok((update, bytes)) => {
+                let _ = crate::blocking(move || guard.install(handle, &update, &bytes)).await;
+            }
+            Err(error) if error == NOTHING => guard.withdrawn(),
+            Err(error) => guard.fail(&error),
         }
     }));
     true
@@ -200,10 +196,10 @@ struct UpdateAndRestart;
 impl Run for UpdateAndRestart {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         Box::pin(async move {
-            allow_write(ctx.full_access)?;
+            allow_write(ctx.full_access, crate::headless::active())?;
             let version = ctx.app.package_info().version.to_string();
             let decide = || {
-                let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting, state.desktop_busy, state.pending.clone()));
+                let (restarting, desktop_busy, pending) = app_updates::read(|state| (state.restarting(), state.desktop_busy, state.pending.clone()));
                 restart_plan(restarting, desktop_busy, app_updates::installable_now(), pending)
             };
             let mut decided = decide();
@@ -219,7 +215,7 @@ impl Run for UpdateAndRestart {
                 Plan::Install(found) => {
                     // A refused claim lost to another phone (a restart is coming) or to the desktop's
                     // own updater, which started between the plan and the claim.
-                    if !begin_restart(ctx.app, &found) && app_updates::read(|state| state.desktop_busy && !state.restarting) {
+                    if !begin_restart(ctx.app, &found) && app_updates::read(|state| !state.restarting()) {
                         return Err(DESKTOP_BUSY.into());
                     }
                     Ok(json!({"restarting": true}))
@@ -276,7 +272,7 @@ mod tests {
             let start = source.find(run).unwrap_or_else(|| panic!("{run}"));
             let body = &source[start..];
             let body = &body[..body.find("\n    }\n").unwrap()];
-            let gate = body.find("allow_write(ctx.full_access)?").unwrap_or_else(|| panic!("{run} checks the switch"));
+            let gate = body.find("allow_write(ctx.full_access, crate::headless::active())?").unwrap_or_else(|| panic!("{run} checks the switch"));
             let effect = body[gate..].find(before).map(|at| gate + at).unwrap_or_else(|| panic!("{run} reaches {before}"));
             assert!(gate < effect, "{run} gates before it acts");
         }
@@ -352,5 +348,12 @@ mod tests {
             assert!(!body.contains(forbidden), "host.updateStatus must not {forbidden}");
         }
         assert!(body.contains("status_json"));
+    }
+
+    #[test]
+    fn headless_refuses_updates() {
+        assert_eq!(allow_write(true, true), Err("Updates are not available on this host.".into()));
+        assert_eq!(allow_write(false, true), Err(full_access_off()));
+        assert_eq!(allow_write(true, false), Ok(()));
     }
 }

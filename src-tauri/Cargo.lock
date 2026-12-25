@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "pandacode"
-version = "0.3.198"
+version = "0.3.199"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3679,7 +3679,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-web-kit",
- "ort",
+ "pandacode-engine-protocol",
  "portable-pty",
  "regex",
  "reqwest",
@@ -3701,11 +3701,9 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
- "tokenizers",
  "tokio",
  "tokio-tungstenite",
  "toml 0.9.12+spec-1.1.0",
- "transcribe-cpp",
  "uuid",
  "webkit2gtk",
  "webpki-roots 0.26.11",
@@ -3713,6 +3711,38 @@ dependencies = [
  "windows",
  "x25519-dalek",
  "zip",
+]
+
+[[package]]
+name = "pandacode-engine-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "pandacode-profiler"
+version = "0.1.0"
+dependencies = [
+ "filedescriptor",
+ "ort",
+ "pandacode-engine-protocol",
+ "serde",
+ "serde_json",
+ "static_vcruntime",
+ "tokenizers",
+]
+
+[[package]]
+name = "pandacode-speech"
+version = "0.1.0"
+dependencies = [
+ "filedescriptor",
+ "pandacode-engine-protocol",
+ "static_vcruntime",
+ "transcribe-cpp",
 ]
 
 [[package]]

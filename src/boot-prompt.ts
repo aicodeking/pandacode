@@ -14,6 +14,7 @@
  *
  * A boot that draws no composer drops the field (drop) but keeps what was typed: the next composer drawn takes it as
  * its draft, after any saved one, and a queued Enter is not sent into a thread the reader never saw. */
+import type { PersistedDrafts } from './launch-restore.ts';
 import { isImeKey } from './ime-key.ts';
 import { BOOT_SEND_QUEUED, ensureBootQueuedStatus, launchComposition, releaseLaunchComposition, removeBootQueuedStatus, setBootSendQueuedStatus } from './startup/launch-input.ts';
 
@@ -26,7 +27,7 @@ export interface BootPromptHost {
   /** The freshly drawn composer prompt. */
   prompt(): HTMLTextAreaElement | null;
   /** Saves a thread's draft. */
-  saveDraft(sessionId: string, text: string): void;
+  saveDraft(sessionId: string, text: string): PersistedDrafts;
   /** A New task or New chat pressed during launch, or a task being created: boot waits for it before dropping. */
   pending(): Promise<unknown> | undefined;
   /** Sends the adopted prompt's text as Enter would. */
@@ -99,6 +100,7 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   let reserved = false;
   let destination: string | undefined;
   let redrawAfterComposition = false;
+  const token = (window as Window & { __pandacodeBootToken?: string }).__pandacodeBootToken;
   /** Both the AppKit handoff and entry.ts can stage an Enter before the workspace owns the field. */
   let sendQueued = field?.hasAttribute(BOOT_SEND_QUEUED) ?? false;
   (window as BootEnterWindow).__bootEnter?.detach();
@@ -136,6 +138,8 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
   };
   field?.addEventListener('keydown', onKeydown);
   const release = (element: HTMLTextAreaElement): void => {
+    window.__stopLaunchReports?.();
+    delete window.__stopLaunchReports;
     element.removeEventListener('keydown', onKeydown);
     releaseLaunchComposition();
   };
@@ -165,12 +169,26 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     }
     return true;
   }
+  function finishLaunch(): void {
+    if (token) void import('./bridge').then(({ call }) => call('native_boot_saved', { token }))
+      .catch(error => {
+        console.warn('Could not release the launch draft', error);
+        document.addEventListener('visibilitychange', finishLaunch, { once: true });
+      });
+  }
+  function saveLaunch(sessionId: string, text: string): void {
+    const drafts = host.saveDraft(sessionId, text);
+    if (!token) return;
+    // set() normally coalesces typing. A window close can quit before its timer fires.
+    drafts.flush();
+    finishLaunch();
+  }
   /** A dropped field's text becomes the fresh prompt's draft; the caret goes to its end, focus untouched. */
   function handOver(fresh: HTMLTextAreaElement, sessionId: string, draft: string): string {
     const text = joined(draft, carried!);
     carried = undefined;
     fresh.value = text;
-    host.saveDraft(sessionId, text);
+    saveLaunch(sessionId, text);
     fresh.setSelectionRange(text.length, text.length);
     return text;
   }
@@ -188,7 +206,8 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     fresh.replaceWith(boot);
     const typed = boot.value, text = joined(draft, typed);
     if (boot.value !== text) boot.value = text;
-    if (typed) host.saveDraft(sessionId, text);
+    if (typed) saveLaunch(sessionId, text);
+    else finishLaunch();
     restoreCaret(boot, caret, text.length - typed.length);
     // Queued for a thread that is not a fresh, empty new task: the text stays as its draft, the field editable again
     // (the read-only and aria-busy attributes went with the boot field's own above).
@@ -256,6 +275,7 @@ export function createBootPrompt(host: BootPromptHost, root: ParentNode = docume
     if (activeBootPrompt === api) activeBootPrompt = undefined;
     release(boot);
     if (boot.value) carried = boot.value;
+    else finishLaunch();
     sendQueued = false;
     setBootSendQueuedStatus(boot, false);
     removeBootQueuedStatus(boot.ownerDocument);

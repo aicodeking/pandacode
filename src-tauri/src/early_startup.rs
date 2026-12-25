@@ -122,37 +122,203 @@ pub(crate) fn background_startup(name: &str, work: impl FnOnce() + Send + 'stati
     }
 }
 
-/// macOS: builds the workspace window before the run loop starts, so WebKit launches its web
-/// content process and loads the page while AppKit finishes launching, instead of after it
-/// (Tauri builds config windows on `Ready`). The single-instance plugin has already handed a
-/// second launch to the running app by now. The app menu (Tauri's default with our Quit) waits
-/// for the first frame (`app_menu::install`), so AppKit does not customize it in `finishLaunching`.
-#[cfg(target_os = "macos")]
-pub(crate) fn open_main_window_early(app: &tauri::App) {
-    if let Some(config) = app.config().app.windows.iter().find(|window| window.label == "main") {
-        let config = tauri::utils::config::WindowConfig { create: true, ..config.clone() };
-        let built = tauri::WebviewWindowBuilder::from_config(app.handle(), &config).and_then(|builder| {
-            // Hide the NSWindow until its overlay owns the keyboard. Keep the WKWebView
-            // attached and navigating, with Wry's initial first-responder assignment off.
-            let builder = builder.visible(false).focused(false)
-                .initialization_script("window.__pandacodeNativeBoot = true;");
-            match local_webview_configuration() {
-                Some(configuration) => builder.with_webview_configuration(configuration).build(),
-                None => builder.build(),
-            }
-        });
-        match built {
-            Ok(window) => {
-                if let Err(error) = boot_composer::install_and_show(&window) {
-                    eprintln!("Native launch composer unavailable: {error}");
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
-            Err(error) => crash_guard::desktop_startup_failed(&format!("The PandaCode window could not be opened: {error}")),
+/// Desktop only, managed before the single-instance plugin can call Show.
+/// One atomic keeps registration, pending Show, retry and shutdown indivisible.
+pub(crate) struct StartupMain {
+    phase: AtomicU8,
+    menus_started: AtomicBool,
+}
+
+impl StartupMain {
+    const LAUNCHING: u8 = 0;
+    const SHOW_PENDING: u8 = 1;
+    const READY: u8 = 2;
+    const KEEP_EDITING: u8 = 3;
+    const SHUTDOWN: u8 = 4;
+
+    pub(crate) fn launching() -> Self {
+        Self { phase: AtomicU8::new(Self::LAUNCHING), menus_started: AtomicBool::new(false) }
+    }
+
+    /// Only a ready desktop may look up or rebuild the workspace.
+    pub(crate) fn request_show(&self) -> bool {
+        matches!(self.phase.fetch_max(Self::SHOW_PENDING, Ordering::AcqRel), Self::READY | Self::KEEP_EDITING)
+    }
+
+    /// Returns true once if one or more launches asked to focus the window.
+    pub(crate) fn registered(&self) -> bool {
+        self.phase.fetch_max(Self::READY, Ordering::AcqRel) == Self::SHOW_PENDING
+    }
+
+    pub(crate) fn can_attach(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == Self::READY
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn keep_editing(&self, install: impl FnOnce()) {
+        if self.phase.compare_exchange(Self::READY, Self::KEEP_EDITING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            install();
         }
     }
-    boot_mark("window");
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn retry_workspace_on_show(&self, schedule: impl FnOnce(Attach)) {
+        if self.phase.compare_exchange(Self::KEEP_EDITING, Self::READY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            schedule(Attach::Default);
+        }
+    }
+
+    /// Claim installation only on the main thread. A fallback queued while the
+    /// dialog is open must not preempt Keep Editing's synchronous installation.
+    pub(crate) fn install_menus_once(&self, menu: impl FnOnce(), tray: impl FnOnce()) {
+        if !self.menus_started.swap(true, Ordering::AcqRel) {
+            menu();
+            tray();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn protects_native_editor(&self, has_webview: bool, draft: &boot_composer::LaunchDraft) -> bool {
+        // The editor accepts text from first paint, before the menus exist, and
+        // attaching WebKit only starts the handoff: protect it until the page saves it.
+        // The Dock can reopen a kept editor even when tray setup failed.
+        draft.pending() || (!has_webview && self.menus_started.load(Ordering::Acquire))
+    }
+
+    fn shutdown(&self) {
+        self.phase.store(Self::SHUTDOWN, Ordering::Release);
+    }
+}
+
+pub(crate) fn stop_main_window(app: &tauri::AppHandle) {
+    if let Some(main) = app.try_state::<StartupMain>() {
+        main.shutdown();
+        workspace_page_gone(app);
+    }
+}
+
+/// Tao keeps its own content view and applies the configured overlay title bar
+/// and maintains its traffic-light inset after launch. Wry adds
+/// a child to that view later, without replacing the window or its responder.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_main_window_early(app: &tauri::App) {
+    let Some(config) = app.config().app.windows.iter().find(|window| window.label == "main") else {
+        crash_guard::desktop_startup_failed(&"Missing workspace window configuration.");
+    };
+    let window = tauri::window::WindowBuilder::from_config(app.handle(), config)
+        .and_then(|builder| builder.visible(false).focused(false).build())
+        .unwrap_or_else(|error| crash_guard::desktop_startup_failed(&format!("The PandaCode window could not be opened: {error}")));
+    install_workspace_events(app.handle(), &window);
+    if let Err(error) = boot_composer::install_and_show(&window) {
+        eprintln!("Native launch composer unavailable: {error}");
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    boot_mark("window_shown");
+    tray::main_window_ready(app.handle());
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attach {
+    Configured,
+    Default,
+    Ask,
+    Stop,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Attach {
+    fn next(self, attached: bool, shutting_down: bool) -> Self {
+        if attached || shutting_down {
+            return Self::Stop;
+        }
+        match self {
+            Self::Configured => Self::Default,
+            Self::Default => Self::Ask,
+            Self::Ask | Self::Stop => Self::Stop,
+        }
+    }
+}
+
+/// The run loop can now dispatch input. Wry must still construct WKWebView on
+/// the main thread, so give AppKit one display frame to present the editor
+/// and service pending input first. Never run this inline in Tauri setup.
+#[cfg(target_os = "macos")]
+pub(crate) fn schedule_workspace(app: &tauri::AppHandle, attempt: Attach) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let delay = if attempt == Attach::Configured { 16 } else { 250 };
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        if !app.state::<StartupMain>().can_attach() {
+            return;
+        }
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || attach_workspace(&handle, attempt)) {
+            eprintln!("Could not schedule the workspace: {error}");
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn attach_workspace(app: &tauri::AppHandle, attempt: Attach) {
+    // Exit can also arrive while the callback waits in the main queue.
+    let stopping = || !app.state::<StartupMain>().can_attach() || app.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0;
+    if stopping() || app.get_webview("main").is_some() {
+        return;
+    }
+    let Some(window) = app.get_window("main") else { return };
+    let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") else { return };
+    boot_mark("wk_attach_start");
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut builder = tauri::webview::WebviewBuilder::from_config(config)
+        .focused(false)
+        .auto_resize()
+        .initialization_script(format!("window.__pandacodeNativeBoot = true; window.__pandacodeBootToken = '{token}';"));
+    if attempt == Attach::Configured {
+        if let Some(configuration) = local_webview_configuration() {
+            builder = builder.with_webview_configuration(configuration);
+        }
+    }
+    // Sample size on the main thread immediately before adding the child. The
+    // user may already have resized the window. A sole same-label child is a
+    // WebviewWindow for Tauri IPC, capabilities and get_webview_window.
+    let result = window.inner_size().and_then(|size| {
+        window.add_child(builder, tauri::LogicalPosition::new(0, 0), size)
+    });
+    match result {
+        Ok(webview) => {
+            let handle = app.clone();
+            if let Err(error) = webview.with_webview(move |platform| boot_composer::attach(platform, handle, token)) {
+                eprintln!("Could not connect the launch editor: {error}");
+            }
+            if let Some(main) = app.get_webview_window("main") {
+                setup_workspace_appearance(&main);
+            }
+            boot_mark("wk_attach_done");
+        }
+        Err(error) => {
+            eprintln!("Could not attach the workspace: {error}");
+            match attempt.next(app.get_webview("main").is_some(), stopping()) {
+                Attach::Default => schedule_workspace(app, Attach::Default),
+                Attach::Ask => {
+                    // The NSWindow still owns the editable draft. Do not tear it
+                    // down or start its handoff timeout until WebKit exists.
+                    let result = rfd::MessageDialog::new()
+                        .set_title("PandaCode could not open the workspace")
+                        .set_description("Your draft is still in the window. Retry now, or keep editing and click PandaCode in the Dock to retry later.")
+                        .set_buttons(rfd::MessageButtons::OkCancelCustom("Retry".into(), "Keep Editing".into()))
+                        .show();
+                    if matches!(result, rfd::MessageDialogResult::Custom(ref label) if label == "Retry") || result == rfd::MessageDialogResult::Ok {
+                        schedule_workspace(app, Attach::Default);
+                    } else {
+                        app.state::<StartupMain>().keep_editing(|| install_desktop_menus(app));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// WebKit's shared process pool (`+[WKProcessPool _sharedProcessPool]`, SPI), when this WebKit has it.
@@ -235,17 +401,101 @@ pub(crate) fn local_webview_configuration() -> Option<objc2::rc::Retained<objc2_
     }
 }
 
-/// Launch timing, only with `PANDACODE_BOOT_TRACE` set: wall-clock marks (ms since the Unix
-/// epoch) to stderr, so a launch can be broken down from `open` to the first usable frame.
+/// The first mark comes from main.rs before desktop dispatch. Keep epoch ms
+/// for correlation with JS, and use Instant for elapsed time across clock changes.
+fn boot_origin() -> Option<std::time::Instant> {
+    static ORIGIN: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(|| {
+        (std::env::var_os("PANDACODE_BOOT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")))
+            .then(std::time::Instant::now)
+    })
+}
+
 pub(crate) fn boot_trace_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PANDACODE_BOOT_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+    boot_origin().is_some()
+}
+
+fn boot_line(name: &str, epoch_ms: f64, elapsed: std::time::Duration) -> String {
+    format!("[boot] {epoch_ms:.1} rust:{name} +{:.3}ms", elapsed.as_secs_f64() * 1000.0)
 }
 
 pub fn boot_mark(name: &str) {
-    if boot_trace_on() {
+    if let Some(origin) = boot_origin() {
+        let elapsed = origin.elapsed();
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
-        eprintln!("[boot] {ms:.1} rust:{name}");
+        eprintln!("{}", boot_line(name, ms, elapsed));
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_cancels_queued_attachment_and_cannot_be_undone_by_a_late_registration() {
+        let main = StartupMain::launching();
+        assert!(!main.can_attach());
+        assert!(!main.registered());
+        assert!(main.can_attach());
+        main.shutdown();
+        let mut attempts = 0;
+        for _ in [Attach::Configured, Attach::Default] {
+            if main.can_attach() {
+                attempts += 1;
+            }
+        }
+        assert_eq!(attempts, 0);
+        assert!(!main.request_show());
+
+        let pending = StartupMain::launching();
+        assert!(!pending.request_show());
+        pending.shutdown();
+        assert!(!pending.registered());
+        assert!(!pending.can_attach());
+        assert!(!pending.request_show());
+    }
+
+    #[test]
+    fn keep_editing_retries_the_default_once_on_show_unless_stopped() {
+        let main = StartupMain::launching();
+        assert!(!main.registered());
+        let mut scheduled = Vec::new();
+        main.keep_editing(|| {});
+        assert!(!main.can_attach(), "wait for Show");
+        assert!(main.request_show());
+        main.retry_workspace_on_show(|attempt| scheduled.push(attempt));
+        assert_eq!(scheduled, [Attach::Default]);
+        assert!(main.can_attach());
+        assert!(main.request_show());
+        main.retry_workspace_on_show(|_| panic!("duplicate retry"));
+
+        // Another failed attempt can offer Keep Editing again. Shutdown
+        // wins even over a Show that already looked up the window.
+        main.keep_editing(|| {});
+        assert!(main.request_show());
+        main.shutdown();
+        assert!(!main.request_show());
+        main.retry_workspace_on_show(|_| panic!("retry after shutdown"));
+        main.keep_editing(|| panic!("late dialog resurrected the editor"));
+        assert!(!main.can_attach());
+    }
+
+    #[test]
+    fn elapsed_time_survives_a_backward_wall_clock_jump() {
+        use std::time::Duration;
+        assert_eq!(boot_line("main", 1000.0, Duration::ZERO), "[boot] 1000.0 rust:main +0.000ms");
+        assert_eq!(boot_line("window_shown", 700.0, Duration::from_micros(123456)), "[boot] 700.0 rust:window_shown +123.456ms");
+    }
+
+    #[test]
+    fn attach_falls_back_once_then_asks_and_never_duplicates_or_reopens_on_exit() {
+        use Attach::*;
+        assert_eq!(Configured.next(false, false), Default);
+        assert_eq!(Default.next(false, false), Ask);
+        for step in [Configured, Default, Ask, Stop] {
+            assert_eq!(step.next(true, false), Stop);
+            assert_eq!(step.next(false, true), Stop);
+        }
     }
 }
 
@@ -259,7 +509,5 @@ pub(crate) fn boot_painted(app: tauri::AppHandle, marks: Vec<(String, f64)>) {
             eprintln!("[boot] {ms:.1} js:{}", name.chars().take(64).collect::<String>());
         }
     }
-    #[cfg(target_os = "macos")]
-    app_menu::install(&app);
-    start_tray(&app);
+    install_desktop_menus(&app);
 }

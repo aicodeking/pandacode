@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -44,3 +45,56 @@ test('release-smoke.yml restores the rust-platforms cache read-only', () => {
   assert.match(smoke, /^\s+shared-key: rust-platforms$/m);
   assert.match(smoke, /^\s+save-if: false$/m);
 });
+
+const guide = readFileSync(join(WORKFLOWS, '../../docs/releasing.md'), 'utf8').replaceAll('\r\n', '\n');
+const sha = 'a'.repeat(40);
+const snippet = guide.split('```sh\n').find(block => block.includes('gh workflow run release-smoke.yml'))
+  .split('```')[0].replace('<full 40-character commit to tag>', sha);
+
+for (const shell of ['bash', 'zsh']) {
+  const missing = spawnSync(shell, ['--version']).error?.code === 'ENOENT';
+  const hasJq = spawnSync(shell, ['-f', '-c', 'command -v jq']).status === 0;
+  for (const outcome of ['success', 'failure', 'missing', 'different SHA']) {
+    const differentSha = outcome === 'different SHA';
+    const noMatch = outcome === 'missing' || differentSha;
+    test(`release smoke example in ${shell}: ${outcome}`, { skip: missing || (differentSha && !hasJq) }, () => {
+      const script = `
+        jq_path=$(command -v jq)
+        PATH=/nonexistent
+        git() { echo "git $*"; }
+        sleep() { :; }
+        gh() {
+          echo "gh $*" >&2
+          case "$1 $2" in
+            "workflow run") return 0 ;;
+            "run list")
+              if [ "${outcome}" = "different SHA" ]; then
+                while [ "$#" -gt 0 ] && [ "$1" != --jq ]; do shift; done
+                echo '[{"databaseId":42,"headSha":"${'b'.repeat(40)}"}]' | "$jq_path" -r "$2"
+              elif [ "${outcome}" != missing ]; then
+                echo 42
+              fi ;;
+            "run watch") [ "${outcome}" = success ] ;;
+            *) return 2 ;;
+          esac
+        }
+        ${snippet}
+        echo "returned $?"
+      `;
+      const run = spawnSync(shell, ['-f', '-c', script], { encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stderr || run.error?.message);
+      const branch = `release-smoke-${sha}`;
+      assert.deepEqual(run.stdout.trim().split('\n'), [
+        `git push origin ${sha}:refs/heads/${branch}`,
+        ...(noMatch ? [] : [`git push origin --delete ${branch}`]),
+        `returned ${outcome === 'success' ? 0 : 1}`,
+      ]);
+      assert.ok(run.stderr.includes(`.headSha == "${sha}"`));
+      if (differentSha) {
+        assert.ok(run.stderr.includes(`no release-smoke run for ${sha} yet`), run.stderr);
+        assert.ok(!run.stderr.includes('gh run watch '));
+      }
+      assert.equal(run.stderr.includes('gh run watch 42 --exit-status'), !noMatch);
+    });
+  }
+}

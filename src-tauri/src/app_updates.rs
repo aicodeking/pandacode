@@ -1,8 +1,8 @@
 //! PandaCode's own updates.
 //!
-//! Two owners share one state, deliberately. The updater itself runs in the webview
+//! The webview schedules updates and Rust owns installs for both desktop and phone. The page
 //! (`src/app-updates.ts`): it checks GitHub Releases at launch and every six hours, downloads a
-//! newer version in the background and installs it with a restart once nothing is running. Rust
+//! newer version in the background and requests an install once nothing is running. Rust
 //! owns the half a paired phone needs (docs/remote-access.md, "Updates"): whether an update is
 //! waiting, whether this copy can install over itself, a restart in flight, and the last check's
 //! failure. `host.updateStatus`, `host.checkUpdate` and `host.updateAndRestart`
@@ -11,12 +11,33 @@
 //! check keeps working unchanged. Whichever side checked last wins; that is deliberate.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use tauri::Manager;
+
+pub(crate) mod targets;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
 const MAX_VERSION: usize = 64;
 const MAX_ERROR: usize = 300;
+
+/// Limit gaps between chunks, never the total time for a large signed update.
+const DOWNLOAD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub(crate) async fn phone_download<T>(
+    progress: &tokio::sync::Notify,
+    transfer: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut transfer => return result,
+            _ = progress.notified() => continue,
+            _ = tokio::time::sleep(DOWNLOAD_IDLE) => return Err("Update download stalled.".into()),
+        }
+    }
+}
 
 /// What is known about this computer's update, shared by the webview's updater and the remote
 /// `host.*` methods.
@@ -27,7 +48,7 @@ pub(crate) struct HostUpdateState {
     /// The version an update would install, when one was found.
     pub(crate) pending: Option<String>,
     /// An install-and-restart is under way.
-    pub(crate) restarting: bool,
+    install: Option<u64>,
     /// The desktop's own updater is downloading or installing an update, as the page last said:
     /// a phone must not start a second install over it.
     pub(crate) desktop_busy: bool,
@@ -36,6 +57,63 @@ pub(crate) struct HostUpdateState {
     /// Whether the webview (or a remote check) has published anything yet. Until it has, the status
     /// answers the running version and how this copy was installed instead of blank values.
     pub(crate) published: bool,
+}
+
+/// Set while an update replaces the app's files: no speech or profiler helper may start.
+/// Windows cannot overwrite a running executable.
+static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
+/// Set from quitting on and never cleared: a late update status or failed install, which lift
+/// `ENGINES_HELD`, must not let a helper start that would outlive the app.
+static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn engines_held() -> bool {
+    let held = ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) || ENGINES_HELD.load(Ordering::SeqCst);
+    // Tests share this process: a test's hold must not refuse the helpers of tests beside it.
+    #[cfg(test)]
+    let held = held && tests::HOLDS_ENGINES.get();
+    held
+}
+
+/// On exit: keep the hold even if a helper cannot be stopped.
+pub(crate) fn hold_engines_for_shutdown(app: &tauri::AppHandle) {
+    ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    if let Err(error) = stop_engines(app) {
+        eprintln!("{error}");
+    }
+}
+
+fn stop_engines(app: &tauri::AppHandle) -> Result<(), String> {
+    let speech = app.try_state::<crate::voice::Voice>().is_none_or(|voice| voice.stop_engine());
+    let profiler = crate::panda_router::stop_profilers();
+    match (speech, profiler) {
+        (true, true) => Ok(()),
+        (false, _) => Err("Could not stop the speech helper. Try again.".into()),
+        (_, false) => Err("Could not stop the task profiler. Try again.".into()),
+    }
+}
+
+/// A failed kill may race a normal exit. Only a confirmed exit frees the registration.
+pub(crate) fn stop_child(
+    child: &mut std::process::Child,
+    kill: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let killed = kill(child);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if killed.is_ok() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Lifts an install's hold, never the one for shutdown.
+fn release_engines() {
+    ENGINES_HELD.store(false, Ordering::SeqCst);
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -58,6 +136,11 @@ pub(crate) fn update<R>(f: impl FnOnce(&mut HostUpdateState) -> R) -> R {
 }
 
 impl HostUpdateState {
+    pub(crate) fn restarting(&self) -> bool {
+        self.install.is_some()
+    }
+
+
     /// The wire shape `host.updateStatus` and `host.checkUpdate` answer, with `fallback_version`
     /// (this build's own) standing in for a state nothing published. `installable` is how this
     /// copy was installed ([`install_supported`]): Rust's answer alone, never a publisher's.
@@ -66,7 +149,7 @@ impl HostUpdateState {
             "currentVersion": if self.current.is_empty() { fallback_version } else { &self.current },
             "update": self.pending.as_ref().map(|version| json!({"version": version})),
             "installable": installable,
-            "restarting": self.restarting,
+            "restarting": self.restarting(),
             "error": self.error,
         })
     }
@@ -83,6 +166,7 @@ fn bounded(text: &str, max: usize) -> String {
 /// Records one check's outcome: a version found, nothing new, or why it failed. A failure clears
 /// the pending version (it may no longer be there) and never leaves a restart promised.
 pub(crate) fn apply_check(state: &mut HostUpdateState, current: &str, outcome: Result<Option<String>, String>) {
+    if state.restarting() { return; }
     state.published = true;
     if !current.is_empty() {
         state.current = bounded(current, MAX_VERSION);
@@ -99,35 +183,143 @@ pub(crate) fn apply_check(state: &mut HostUpdateState, current: &str, outcome: R
     }
 }
 
-/// Records a failed install: no restart is coming, and the phone sees why.
-pub(crate) fn apply_failure(state: &mut HostUpdateState, error: &str) {
-    state.published = true;
-    state.restarting = false;
-    state.error = Some(bounded(error, MAX_ERROR));
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Owner {
+    Desktop,
+    Phone,
 }
 
-/// Records that a restart it had promised is not coming because nothing was left to install (the
-/// release was withdrawn between the check and the download): no error, no pending version.
-pub(crate) fn apply_up_to_date(state: &mut HostUpdateState) {
-    state.published = true;
-    state.restarting = false;
-    state.pending = None;
-    state.error = None;
+/// The guard belongs to the native job, never the page. Dropping a failed or
+/// cancelled job frees only its own slot. A successful restart keeps it until exit.
+pub(crate) struct InstallClaim {
+    id: Option<u64>,
+    owner: Owner,
 }
 
-/// Atomically takes the restart: `true` for the one caller that got it, `false` when a restart is
-/// already under way or the desktop's own updater is downloading or installing. Two callers (two
-/// phones, a retried call, or a phone and the desktop) cannot both start an install.
-pub(crate) fn claim_restart() -> bool {
+pub(crate) fn claim(owner: Owner) -> Option<InstallClaim> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     update(|state| {
-        if state.restarting || state.desktop_busy {
-            return false;
+        if state.restarting() || (owner == Owner::Phone && state.desktop_busy) {
+            return None;
         }
         state.published = true;
-        state.restarting = true;
+        state.install = Some(NEXT.fetch_add(1, Ordering::Relaxed));
         state.error = None;
-        true
+        Some(InstallClaim { id: state.install, owner })
     })
+}
+
+impl InstallClaim {
+    fn hold(&self, version: &str) {
+        update(|state| {
+            assert!(self.id.is_some() && self.id == state.install);
+            state.pending = Some(bounded(version, MAX_VERSION));
+            ENGINES_HELD.store(true, Ordering::SeqCst);
+        });
+    }
+
+    fn finish(&mut self, record: impl FnOnce(&mut HostUpdateState)) {
+        let Some(id) = self.id.take() else { return };
+        update(|state| {
+            if state.install == Some(id) {
+                state.install = None;
+                release_engines();
+                record(state);
+            }
+        });
+    }
+
+    pub(crate) fn fail(mut self, error: &str) {
+        self.finish(|state| state.error = Some(bounded(error, MAX_ERROR)));
+    }
+
+    pub(crate) fn withdrawn(mut self) {
+        self.finish(|state| {
+            state.pending = None;
+            state.error = None;
+        });
+    }
+
+    /// Run on the blocking pool, with the guard inside the job so losing the
+    /// requesting webview cannot lift the hold while files are being replaced.
+    pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
+        let _ = crate::local_signing::sign_running_app();
+        self.replace(&update.version, || stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
+        let _ = crate::local_signing::sign_running_app();
+        match self.owner {
+            Owner::Desktop => crate::app_restart::restart_app(app),
+            Owner::Phone => app.restart(),
+        }
+        self.id = None;
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        version: &str,
+        stop: impl FnOnce() -> Result<(), String>,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.hold(version);
+        if let Err(message) = stop().and_then(|()| install()) {
+            self.finish(|state| state.error = Some(bounded(&message, MAX_ERROR)));
+            return Err(message);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for InstallClaim {
+    fn drop(&mut self) {
+        self.finish(|_| {});
+    }
+}
+
+/// Keep the verified bytes paired with their original updater resource. The
+/// plugin's JS download stores private bytes that only its JS install can use.
+struct Download {
+    update: Arc<tauri_plugin_updater::Update>,
+    bytes: Vec<u8>,
+}
+impl tauri::Resource for Download {}
+
+#[tauri::command]
+pub async fn app_update_download(webview: tauri::Webview, rid: u32, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
+    download(&webview, rid, |percent| { let _ = progress.send(percent); }).await
+}
+
+async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut progress: impl FnMut(u8)) -> Result<u32, String> {
+    let update = webview.resources_table().get::<tauri_plugin_updater::Update>(rid).map_err(|e| e.to_string())?;
+    let mut received = 0u64;
+    let mut last = None;
+    let bytes = update.download(|chunk, total| {
+        received += chunk as u64;
+        if let Some(total) = total.filter(|n| *n > 0) {
+            let percent = ((received * 100 + total / 2) / total).min(100) as u8;
+            if last != Some(percent) {
+                last = Some(percent);
+                progress(percent);
+            }
+        }
+    }, || {}).await.map_err(|e| e.to_string())?;
+    Ok(webview.resources_table().add(Download { update, bytes }))
+}
+
+fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
+    let Some(guard) = claim(Owner::Desktop) else { return Ok(None) };
+    let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
+    Ok(Some((guard, download)))
+}
+
+#[tauri::command]
+pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
+    if !install_supported_now() {
+        return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
+    }
+    let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
+    let app = webview.app_handle().clone();
+    crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
+    Ok(true)
 }
 
 /// The wire shape a phone reads, seeding this build's version when nothing has been published yet,
@@ -151,11 +343,13 @@ pub fn app_update_install_supported() -> bool {
 }
 
 fn install_supported_now() -> bool {
-    install_supported(cfg!(target_os = "linux"), std::env::var_os("APPIMAGE").is_some_and(|path| !path.is_empty()))
-}
-
-fn install_supported(linux: bool, appimage: bool) -> bool {
-    !linux || appimage
+    targets::install_supported(
+        std::env::consts::OS,
+        tauri::utils::platform::current_exe().ok().as_deref(),
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPDIR").as_deref(),
+        &std::env::temp_dir(),
+    )
 }
 
 /// What the webview's updater knows, from `src/app-updates.ts`: called after every state change so
@@ -167,12 +361,15 @@ fn install_supported(linux: bool, appimage: bool) -> bool {
 #[tauri::command]
 pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
+        state.desktop_busy = desktop_busy(phase.as_deref());
+        if state.restarting() {
+            return;
+        }
         state.published = true;
         if !current.trim().is_empty() {
             state.current = bounded(current.trim(), MAX_VERSION);
         }
         state.pending = pending.filter(|version| !version.trim().is_empty()).map(|version| bounded(version.trim(), MAX_VERSION));
-        state.desktop_busy = desktop_busy(phase.as_deref());
         state.error = error.filter(|message| !message.trim().is_empty()).map(|message| bounded(message.trim(), MAX_ERROR));
     });
 }
@@ -222,14 +419,115 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+#[allow(unexpected_cfgs)] // updater_loopback requires Tauri's optional mock runtime.
 mod tests {
+    #[cfg(all(target_os = "macos", updater_loopback))]
+    mod loopback;
+
     use super::*;
+    use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};
+    use pandacode_engine_protocol::speech::Failure;
+
+    thread_local! {
+        /// Whether this thread's test owns the hold (see `engines_held`).
+        pub(super) static HOLDS_ENGINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Opt into the process-wide hold for one test, serializing with other update tests.
+    struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl EngineHold {
+        fn new() -> Self {
+            let hold = Self(test_lock());
+            HOLDS_ENGINES.set(true);
+            hold
+        }
+    }
+
+    impl Drop for EngineHold {
+        fn drop(&mut self) {
+            release_engines();
+            ENGINES_SHUTTING_DOWN.store(false, Ordering::SeqCst);
+            HOLDS_ENGINES.set(false);
+        }
+    }
 
     #[test]
-    fn linux_installs_only_over_an_appimage() {
-        assert!(install_supported(false, false));
-        assert!(install_supported(true, true));
-        assert!(!install_supported(true, false));
+    fn update_hold_blocks_helpers_until_install_fails() {
+        // Without model files a helper that starts answers with its own error.
+        let dir = std::env::temp_dir().join(format!("pandacode-engine-hold-{}", uuid::Uuid::new_v4()));
+        let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
+        let profiler = || Router::load(&dir).err().unwrap();
+        let _hold = EngineHold::new();
+        let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
+
+        let guard = claim(Owner::Desktop).unwrap();
+        guard.hold("2");
+        publish("installing");
+        assert!(engines_held());
+        assert_eq!(speech(), Failure::Died);
+        if ONNX_AVAILABLE {
+            let error = profiler();
+            assert_eq!(error.kind, ErrorKind::EngineFailure);
+            assert!(error.message.contains("installing an update"), "{error}");
+        }
+
+        guard.fail("failed");
+        publish("error");
+        assert!(!engines_held());
+        assert!(matches!(speech(), Failure::Engine(_)), "the speech helper runs again");
+        if ONNX_AVAILABLE {
+            assert_eq!(profiler().kind, ErrorKind::CorruptAsset, "the profiler runs again and misses its files");
+        }
+    }
+
+    #[test]
+    fn late_update_publish_and_failed_install_cannot_release_shutdown_hold() {
+        let dir = std::env::temp_dir().join(format!("pandacode-shutdown-hold-{}", uuid::Uuid::new_v4()));
+        let refused = |after: &str| {
+            assert!(engines_held(), "{after}");
+            assert_eq!(crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err(), Failure::Died, "{after}");
+            if ONNX_AVAILABLE {
+                // A profiler that started would report its missing files as corrupt.
+                assert_eq!(Router::load(&dir).err().unwrap().kind, ErrorKind::EngineFailure, "{after}");
+            }
+        };
+        let _hold = EngineHold::new();
+        ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        for phase in ["downloading", "ready", "current", "error"] {
+            let guard = claim(Owner::Desktop).unwrap();
+            guard.hold("2");
+            app_update_publish(String::new(), None, None, Some(phase.into()));
+            drop(guard);
+            assert!(!ENGINES_HELD.load(Ordering::SeqCst), "{phase}");
+            refused(phase);
+        }
+        let guard = claim(Owner::Desktop).unwrap();
+        guard.hold("2");
+        guard.fail("failed");
+        refused("failed install");
+    }
+
+    #[test]
+    fn failed_helper_stop_aborts_install_and_releases_claim() {
+        let _test = EngineHold::new();
+        let mut guard = claim(Owner::Desktop).unwrap();
+        let error = guard.replace("2", || {
+            assert!(engines_held());
+            Err("Could not stop the speech helper.".into())
+        }, || panic!("install must not run")).unwrap_err();
+        assert_eq!(status_json("1")["error"], error);
+        assert!(!engines_held());
+        assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[test]
+    fn capabilities_allow_only_updater_check() {
+        let config: Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let updater: Vec<_> = config["permissions"].as_array().unwrap().iter()
+            .filter_map(|p| p.as_str().or_else(|| p["identifier"].as_str()))
+            .filter(|name| name.starts_with("updater:")).collect();
+        assert_eq!(updater, ["updater:allow-check"]);
     }
 
     #[test]
@@ -245,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_pending_update_is_a_version_object_and_other_fields_survive() {
-        let state = HostUpdateState { current: "0.3.161".into(), pending: Some("0.3.162".into()), restarting: true, desktop_busy: false, error: None, published: true };
+        let state = HostUpdateState { current: "0.3.161".into(), pending: Some("0.3.162".into()), install: Some(1), desktop_busy: false, error: None, published: true };
         let status = state.to_json("9.9.9", true);
         assert_eq!(status["currentVersion"], "0.3.161", "the published version, not the fallback");
         assert_eq!(status["update"], json!({"version": "0.3.162"}));
@@ -256,7 +554,7 @@ mod tests {
 
     #[test]
     fn an_error_status_carries_the_sentence_and_no_update() {
-        let state = HostUpdateState { current: "0.3.161".into(), pending: None, restarting: false, desktop_busy: false, error: Some("Couldn’t check: offline.".into()), published: true };
+        let state = HostUpdateState { current: "0.3.161".into(), pending: None, install: None, desktop_busy: false, error: Some("Couldn’t check: offline.".into()), published: true };
         let status = state.to_json("0.3.161", true);
         assert_eq!(status["update"], Value::Null);
         assert_eq!(status["error"], "Couldn’t check: offline.");
@@ -285,10 +583,10 @@ mod tests {
 
     #[test]
     fn a_failed_install_stops_the_restart_and_records_why() {
-        let mut state = HostUpdateState { restarting: true, ..Default::default() };
-        apply_failure(&mut state, "Couldn’t install PandaCode: disk full.");
-        assert!(!state.restarting);
-        assert_eq!(state.error.as_deref(), Some("Couldn’t install PandaCode: disk full."));
+        let _test = test_lock();
+        claim(Owner::Desktop).unwrap().fail("Couldn’t install PandaCode: disk full.");
+        assert!(!read(HostUpdateState::restarting));
+        assert_eq!(status_json("1")["error"], "Couldn’t install PandaCode: disk full.");
     }
 
     #[test]
@@ -321,15 +619,74 @@ mod tests {
     }
 
     #[test]
+    fn phone_download_excludes_desktop_without_holding_helpers() {
+        let _test = EngineHold::new();
+        app_update_publish("1".into(), Some("2".into()), None, Some("ready".into()));
+        let phone = claim(Owner::Phone).unwrap();
+        assert!(claim(Owner::Desktop).is_none());
+        assert!(!engines_held());
+        phone.fail("offline");
+        assert_eq!(status_json("1")["error"], "offline");
+        let desktop = claim(Owner::Desktop).unwrap();
+        desktop.hold("2");
+        assert!(engines_held());
+        assert!(claim(Owner::Phone).is_none());
+        app_update_publish("1".into(), None, None, Some("idle".into()));
+        assert!(engines_held(), "native install survives page reload");
+        assert_eq!(status_json("1")["update"]["version"], "2");
+        assert_eq!(status_json("1")["restarting"], true);
+        drop(desktop);
+        assert!(!engines_held());
+        assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[test]
+    fn desktop_claim_precedes_hold_and_cancellation_hands_back_to_phone() {
+        let _test = EngineHold::new();
+        let desktop = claim(Owner::Desktop).unwrap();
+        assert!(!engines_held());
+        assert!(claim(Owner::Phone).is_none());
+        drop(desktop);
+        app_update_publish("1".into(), None, None, Some("idle".into()));
+        let phone = claim(Owner::Phone).unwrap();
+        phone.hold("2");
+        assert!(engines_held());
+        assert!(claim(Owner::Desktop).is_none());
+        phone.withdrawn();
+        assert!(!engines_held());
+        assert_eq!(status_json("1")["update"], Value::Null);
+        assert_eq!(status_json("1")["restarting"], false);
+    }
+
+    #[test]
+    fn a_reload_or_stale_release_cannot_end_the_next_install() {
+        let _test = EngineHold::new();
+        app_update_publish("1".into(), Some("2".into()), None, Some("installing".into()));
+        app_update_publish("1".into(), None, None, Some("idle".into()));
+        let first = claim(Owner::Phone).unwrap();
+        let stale = InstallClaim { id: first.id, owner: first.owner };
+        drop(first);
+        let phone = claim(Owner::Phone).unwrap();
+        phone.hold("2");
+        app_update_publish("1".into(), None, None, Some("idle".into()));
+        stale.fail("old failure");
+        assert!(engines_held());
+        assert!(claim(Owner::Desktop).is_none());
+        assert_eq!(status_json("1")["error"], Value::Null);
+        drop(phone);
+        assert!(!engines_held());
+    }
+
+    #[test]
     fn only_one_caller_can_claim_the_restart() {
         let _tests = test_lock();
-        assert!(claim_restart(), "the first caller takes it");
-        assert!(read(|state| state.restarting));
-        assert!(!claim_restart(), "a second caller must not start another install");
+        let first = claim(Owner::Phone).unwrap();
+        assert!(read(HostUpdateState::restarting));
+        assert!(claim(Owner::Phone).is_none(), "a second caller must not start another install");
         // A failed install hands it back, so a phone can ask again.
-        update(|state| apply_failure(state, "Couldn’t install PandaCode."));
-        assert!(!read(|state| state.restarting));
-        assert!(claim_restart());
+        first.fail("Couldn’t install PandaCode.");
+        assert!(!read(HostUpdateState::restarting));
+        assert!(claim(Owner::Phone).is_some());
     }
 
     #[test]
@@ -378,13 +735,44 @@ mod tests {
         for phase in ["downloading", "installing"] {
             app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
             assert!(read(|state| state.desktop_busy), "{phase}");
-            assert!(!claim_restart(), "{phase}: the desktop owns the install");
-            assert!(!read(|state| state.restarting), "{phase}");
+            assert!(claim(Owner::Phone).is_none(), "{phase}: the desktop owns the install");
+            assert!(!read(HostUpdateState::restarting), "{phase}");
         }
         for phase in [None, Some("ready"), Some("error"), Some("available"), Some("current")] {
             app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
             assert!(!read(|state| state.desktop_busy), "{phase:?}");
         }
-        assert!(claim_restart());
+        assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::await_holding_lock)]
+    async fn stalled_phone_download_releases_the_claim() {
+        let _test = EngineHold::new();
+        let phone = claim(Owner::Phone).unwrap();
+        let progress = tokio::sync::Notify::new();
+        let transfer = async {
+            progress.notify_one();
+            tokio::time::sleep(DOWNLOAD_IDLE * 2).await;
+            Ok(())
+        };
+        let error = phone_download(&progress, transfer).await.unwrap_err();
+        phone.fail(&error);
+        assert_eq!(status_json("1")["error"], "Update download stalled.");
+        assert!(!engines_held());
+        assert!(claim(Owner::Desktop).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn moving_phone_download_has_no_total_limit() {
+        let progress = tokio::sync::Notify::new();
+        let transfer = async {
+            for _ in 0..5 {
+                tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+                progress.notify_one();
+            }
+            Ok(5)
+        };
+        assert_eq!(phone_download(&progress, transfer).await, Ok(5));
     }
 }

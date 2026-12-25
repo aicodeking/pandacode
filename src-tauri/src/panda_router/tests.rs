@@ -101,7 +101,7 @@ fn card_model(id: &str) -> PoolModel {
     PoolModel { provider: "test".into(), model: id.into(), name: id.into() }
 }
 
-fn assets() -> Option<PathBuf> {
+pub(super) fn assets() -> Option<PathBuf> {
     if !crate::panda_router::ONNX_AVAILABLE {
         eprintln!("note: this target builds without ONNX Runtime; skipping ONNX parity tests");
         return None;
@@ -369,7 +369,7 @@ fn load_rejects_wrong_checksum() {
     std::fs::write(dir.join("tokenizer.json"), b"{}").unwrap();
     let err = Router::load(&dir).err().unwrap();
     // Builds without ONNX Runtime refuse every load before reading files.
-    assert!(err.contains("sha256") || !crate::panda_router::ONNX_AVAILABLE, "{err}");
+    assert!(err.message.contains("sha256") && err.kind == crate::panda_router::ErrorKind::CorruptAsset || !crate::panda_router::ONNX_AVAILABLE, "{err}");
     std::fs::remove_dir_all(&dir).ok();
     assert!(Router::load(&dir).is_err());
 }

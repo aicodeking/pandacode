@@ -131,10 +131,10 @@ jobs:
           node --test tests/panda-relay/drift.test.mjs
       # One worker keeps the Vite dev server and the browser preview store free of cross-test contention.
       # One retry: a spec that fails twice fails the job, and one that passes on retry is reported as flaky.
-      - name: PandaOS specs (${{ matrix.browser }})
+      - name: PandaOS and sky-idle specs (${{ matrix.browser }})
         env:
           PW_CONFIG: ${{ matrix.browser == 'webkit' && 'playwright.webkit.config.ts' || 'playwright.config.ts' }}
-        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts --trace=off --retries=1
+        run: PW_WORKERS=1 npx playwright test -c "$PW_CONFIG" tests/pandaos-settings.spec.ts tests/pandaos-wizard.spec.ts tests/pandaos-a11y.spec.ts tests/pandaos-connect-relay.spec.ts tests/pandaos-host-key.spec.ts tests/pandaos-relay-approval.spec.ts tests/pandaos-server-setup.spec.ts tests/sky-idle/idle-animations.spec.ts tests/sky-idle/deferred-quiet.spec.ts --trace=off --retries=1
 
   relay:
     name: Connect relay typecheck and tests
@@ -247,11 +247,14 @@ jobs:
         run: |
           npm ci
           npm run build:selfhost
+      # Unit-test harness binaries in deps/ cannot serve as the app's sibling engines.
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
         env:
           PANDACODE_REQUIRE_RELAY_TEST: '1'
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # libasound2-plugins (installed above) defines `jack`, which lists with no JACK server, so the
@@ -268,16 +271,17 @@ jobs:
         # and require the jack/oss fallback line, which the test skips silently if jack is missing.
         # `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
+          npm run engines:build -- release
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"
           grep -q 'fell back to the default input' "$RUNNER_TEMP/real-audio.log"
 
   router:
-    # x86_64 Linux builds without ONNX Runtime (see `panda_onnx` in src-tauri/build.rs), so Panda Router's
-    # ONNX parity tests run here, on a target that links it.
+    # The arm64 profiler links ONNX Runtime. Exercise it through the same sibling
+    # executable the desktop app launches, with the pinned assets below.
     name: Panda Router ONNX parity (macOS)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -309,6 +313,7 @@ jobs:
           ca870c678352403d107496dc78899fa666ed0f56fef63e88ae398fafe5d78c45 tokenizer.json
           EOF
           echo "PANDA_ROUTER_ASSETS=$PWD/.panda-router" >> "$GITHUB_ENV"
+      - run: npm run engines:build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- panda_router model_routing
 
   computer:
@@ -331,14 +336,16 @@ jobs:
       # Tauri embeds the built frontend, so dist/ must exist before cargo runs.
       - run: npm ci
       - run: npm run build
-      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian::'
+      - run: npm run engines:build
+      - run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- computer:: turn_origin disclaim providers::launch message_queue run_script mcp_host jj:: workspace::tests:: providers::warm cloud_agents:: web_server architect checks:: terminal:: loom:: crash_guard:: storage::strata_guardian:: app_menu::tests::keep_editing_leaves_a_native_only_main_eligible_for_close tray::tests::deep_links_reopen_the_hidden_kept_editor_and_retry_only_once tray::tests::closing_before_first_frame_preserves_pending_native_draft deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload'
 
   rust-platforms:
     # Builds the Rust library (and transcribe-cpp, the native speech engine) on the release targets the
     # Linux job does not cover, so a platform-only break shows up in CI instead of first at release time.
     # Each row copies its release.yml build row: same runner and TRANSCRIBE_CMAKE_ARGS (see the comment
-    # there; an empty value adds no CMake arguments). Clippy covers the same targets as the Linux job;
-    # tests stay on Linux, except a fast platform-specific unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
+    # there; an empty value adds no CMake arguments). All rows lint the workspace and test the engine
+    # crates, including the x86_64 profiler stub. App tests stay on Linux, except a platform-specific
+    # unit subset and the release-profile real-audio smoke (as in the Linux job) on macOS,
     # Windows x64 and Linux arm64. The Linux arm64 row installs the same native packages as the Linux job.
     name: Rust clippy (${{ matrix.target }})
     strategy:
@@ -357,8 +364,9 @@ jobs:
           # Linux arm64 pinned to plain ARMv8-A, never the runner's CPU.
           - { os: ubuntu-24.04-arm, target: linux-aarch64, transcribe_cmake: '-DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8-a' }
     runs-on: ${{ matrix.os }}
-    # Leave time for Clippy before the longer macOS release smoke; cold-cache Intel Mac took 134 of 150 minutes.
-    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 210 || (matrix.target == 'darwin-aarch64' && 150 || 120) }}
+    # Leave time for Clippy before the longer macOS release smoke; Intel Mac needs
+    # about 18 minutes of setup, Clippy and engine tests on top of its 300-minute smoke limit.
+    timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 330 || (matrix.target == 'darwin-aarch64' && 180 || 120) }}
     env:
       TRANSCRIBE_CMAKE_ARGS: ${{ matrix.transcribe_cmake }}
     steps:
@@ -499,10 +507,12 @@ jobs:
         if: matrix.target == 'windows-aarch64'
         run: node --test scripts/release/ci-startup-smoke.test.mjs
       - run: npm run build
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+      - run: npm run engines:build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
       # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
       # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C.
-      # Skipped on Intel Mac, whose 210-min budget
+      # Skipped on Intel Mac, whose job budget
       # is already tight on a cold cache: macOS runs them on computer + darwin-aarch64, x86_64 on rust
       # (ubuntu-latest) + windows-x86_64.
       - if: matrix.target != 'darwin-x86_64'
@@ -532,8 +542,9 @@ jobs:
       # arm64 is split too; linux-x86_64 still runs the unmodified profile in the rust job above.
       - name: Real audio smoke (release profile)
         if: runner.os == 'macOS' || matrix.target == 'windows-x86_64' || matrix.target == 'linux-aarch64'
-        # Cold macOS runners can exceed 75 minutes compiling the release test binary; Intel Mac is the slowest.
-        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 180 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
+        # Cold macOS runners can exceed 75 minutes compiling the release test binary; on Intel Mac
+        # 180 was not enough (still compiling when it timed out).
+        timeout-minutes: ${{ matrix.target == 'darwin-x86_64' && 300 || (matrix.target == 'darwin-aarch64' && 120 || 75) }}
         # macOS runners have virtual inputs (Null Audio Device, Apple Virtual Sound Device) and Linux
         # has the null default above, so a runner with no input must fail instead of passing.
         env:
@@ -545,6 +556,7 @@ jobs:
         # on Linux also require the jack/oss fallback line, which the test skips silently if jack is
         # missing. `shell: bash` runs with `-eo pipefail`, so a cargo failure still fails through `tee`.
         run: |
+          npm run engines:build -- release
           # shellcheck disable=SC2086 # CGU_OVERRIDE must split into its two arguments
           cargo test --locked --release $CGU_OVERRIDE --manifest-path src-tauri/Cargo.toml --lib voice::tests::real_audio::real_audio_lists_opens_and_records -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/real-audio.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/real-audio.log"

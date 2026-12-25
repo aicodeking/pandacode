@@ -1,5 +1,6 @@
 //! The model test owns its model until it finishes, its transcription can be cancelled (even
 //! while it waits for the engine), and hiding the window stops recordings but not downloads.
+//! Tests that need the helper's `--echo` answers run in debug builds only (see `worker_child`).
 use super::*;
 use super::super::super::capture;
 
@@ -27,6 +28,7 @@ fn delete(voice: &super::super::Voice) -> crate::Result<()> {
 }
 
 /// Holds the worker's lock with a request that never answers, until `release` is set.
+#[cfg(debug_assertions)]
 fn occupy(local: &Arc<super::super::Local>, release: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     let worker = local.clone();
     let handle = std::thread::spawn(move || {
@@ -62,6 +64,7 @@ async fn delete_refuses_the_selected_model_a_test_without_a_model_uses() {
     delete(&voice).unwrap();
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_refuses_while_the_test_transcribes_and_cancel_stops_the_wait_for_the_engine() {
     let (_temp, voice) = voice_with_one();
@@ -86,6 +89,7 @@ async fn delete_refuses_while_the_test_transcribes_and_cancel_stops_the_wait_for
     delete(&voice).unwrap();
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_model_test_releases_its_model() {
     let (_temp, voice) = voice_with_one();
@@ -95,6 +99,8 @@ async fn a_finished_model_test_releases_its_model() {
     delete(&voice).unwrap();
 }
 
+// Ignored rather than compiled out: `Worker::is_busy` stays used in every profile.
+#[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's `--echo`")]
 #[test]
 fn a_cancelled_waiting_request_returns_without_the_engine() {
     let worker = Worker::with_timeouts(echo_command(), Duration::from_secs(30), Duration::from_secs(60));
@@ -120,6 +126,8 @@ fn a_cancelled_waiting_request_returns_without_the_engine() {
     });
 }
 
+// Ignored rather than compiled out, like the test above: `alive`, `status` and `child_pid` stay used.
+#[cfg_attr(not(debug_assertions), ignore = "needs the debug helper's `--echo`")]
 #[test]
 fn a_cancelled_queued_request_never_unloads_the_loaded_model() {
     let worker = Worker::new(echo_command());
@@ -167,6 +175,7 @@ async fn hiding_the_window_stops_recordings_but_keeps_downloads() {
     assert_eq!(error, super::super::super::CANCELLED);
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_without_a_recording_leaves_a_running_test_transcription_alone() {
     let (_temp, voice) = voice_with_one();

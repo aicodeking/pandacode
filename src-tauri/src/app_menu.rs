@@ -18,7 +18,7 @@
 //! because macOS shows an accelerator once.
 //! Every other item stays as Tauri makes it.
 //!
-//! The menu is installed once the window has drawn its first frame (`install`), never before the
+//! The menu normally follows the first frame (earlier for Keep Editing), never before the
 //! run loop: a main menu set before `finishLaunching` makes AppKit customize it there
 //! (`_customizeMainMenu` → `_addTextInputMenuItems`), which loads WritingToolsUI on the main thread
 //! (≈300 ms on a cold launch) while the web content process waits on that run loop. Set after
@@ -26,7 +26,6 @@
 //! Dictation and Emoji & Symbols, and every key equivalent works from that point.
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, Submenu};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
@@ -95,21 +94,9 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     Ok(menu)
 }
 
-/// Builds and sets the app menu once, on the main thread. Called at the first frame
-/// (`boot_painted`) and, if the window never reports one, from the startup fallback.
+/// Called once on the main thread by `install_desktop_menus`.
 pub(crate) fn install(app: &AppHandle) {
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let handle = app.clone();
-    let scheduled = app.run_on_main_thread(move || {
-        let result = build(&handle).and_then(|menu| handle.set_menu(menu).map(|_| ()));
-        if let Err(error) = result {
-            eprintln!("The app menu is unavailable: {error}");
-        }
-    });
-    if let Err(error) = scheduled {
+    if let Err(error) = build(app).and_then(|menu| app.set_menu(menu)) {
         eprintln!("The app menu is unavailable: {error}");
     }
 }
@@ -181,18 +168,19 @@ enum CloseTarget<'a> {
     Nothing,
 }
 
-fn close_target<'a>(focused: impl IntoIterator<Item = (&'a str, bool)>) -> CloseTarget<'a> {
-    match focused.into_iter().find(|(_, focused)| *focused) {
-        Some(("main", _)) => CloseTarget::Main,
-        Some((label, _)) => CloseTarget::Other(label),
+fn close_target<'a, W>(windows: impl IntoIterator<Item = (&'a str, W)>, focused: impl Fn(W) -> bool) -> CloseTarget<'a> {
+    match windows.into_iter().find_map(|(label, window)| focused(window).then_some(label)) {
+        Some("main") => CloseTarget::Main,
+        Some(label) => CloseTarget::Other(label),
         None => CloseTarget::Nothing,
     }
 }
 
+// Keep Editing can leave the focused launch editor without a webview.
 fn close_focused(app: &AppHandle) {
-    let windows = app.webview_windows();
-    let focused = windows.iter().map(|(label, window)| (label.as_str(), window.is_focused().unwrap_or(false)));
-    match close_target(focused) {
+    let windows = app.windows();
+    let candidates = windows.iter().map(|(label, window)| (label.as_str(), window));
+    match close_target(candidates, |window| window.is_focused().unwrap_or(false)) {
         CloseTarget::Main => crate::tray::close_main(app),
         CloseTarget::Other(label) => {
             if let Some(window) = windows.get(label) {
@@ -348,9 +336,17 @@ mod tests {
 
     #[test]
     fn close_window_hides_the_main_window_only_when_it_has_focus() {
-        assert_eq!(close_target([("main", true), ("local-monitor", false)]), CloseTarget::Main);
-        assert_eq!(close_target([("main", false), ("local-monitor", true)]), CloseTarget::Other("local-monitor"));
-        assert_eq!(close_target([("main", false), ("local-monitor", false)]), CloseTarget::Nothing);
-        assert_eq!(close_target(std::iter::empty()), CloseTarget::Nothing);
+        let focused = |value: bool| value;
+        assert_eq!(close_target([("main", true), ("local-monitor", false)], focused), CloseTarget::Main);
+        assert_eq!(close_target([("main", false), ("local-monitor", true)], focused), CloseTarget::Other("local-monitor"));
+        assert_eq!(close_target([("main", false), ("local-monitor", false)], focused), CloseTarget::Nothing);
+        assert_eq!(close_target(std::iter::empty(), focused), CloseTarget::Nothing);
+    }
+
+    #[test]
+    fn keep_editing_leaves_a_native_only_main_eligible_for_close() {
+        let windows = [("launcher", 1), ("main", 0)];
+        assert_eq!(close_target(windows, |webview_count| webview_count == 0), CloseTarget::Main);
+        assert_eq!(close_target(windows, |webview_count| webview_count == 1), CloseTarget::Other("launcher"));
     }
 }

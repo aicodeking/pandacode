@@ -10,7 +10,7 @@ const nativeBootWindow = nativeDesktop && (window as Window & { __pandacodeNativ
 // Keep the launcher and menu bar popover isolated: importing main loads the full workspace and its listeners.
 const view = new URLSearchParams(location.search).get('view');
 let nativeHandoff: Promise<void> | undefined;
-let newTaskQueued = false;
+let newTaskQueued = 0;
 // index.html's launch composer (main.ts `bootPrompt`) belongs to the main window only; these windows start hidden.
 if (view === 'launcher' || view === 'tray') {
   document.getElementById('boot-composer')?.remove();
@@ -135,7 +135,7 @@ function nativeBootPreferences() {
 function queueNewTask(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.altKey || !(event.metaKey || event.ctrlKey) || event.code !== 'KeyN' || isImeKey(event)) return;
   event.preventDefault();
-  newTaskQueued = true;
+  newTaskQueued = Date.now();
 }
 
 function watchLaunchNewTask(): void {
@@ -143,10 +143,10 @@ function watchLaunchNewTask(): void {
 }
 
 /** main.ts calls this immediately after setting bootPending, before any restore can adopt the draft. */
-function takeLaunchNewTask(): boolean {
+function takeLaunchNewTask(): number {
   document.removeEventListener('keydown', queueNewTask, true);
   const queued = newTaskQueued;
-  newTaskQueued = false;
+  newTaskQueued = 0;
   return queued;
 }
 
@@ -164,19 +164,34 @@ interface NativeSnapshot {
   detached: boolean;
 }
 
-type NativeCommit = true | { committed: boolean; snapshot: NativeSnapshot | null };
+type NativeCommit = true | { committed: boolean; launch_new_task_at?: number | null; snapshot: NativeSnapshot | null };
 
 function painted(): Promise<void> {
   return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 }
 
 async function handOffNativeBoot(field: HTMLTextAreaElement): Promise<void> {
+  const token = (window as Window & { __pandacodeBootToken?: string }).__pandacodeBootToken;
+  // A change can race the commit IPC. Order both, and stop watching when this
+  // same textarea becomes the ordinary composer.
+  let unsent = false, order = 0;
+  const report = (): void => {
+    const value = Boolean(field.value.trim());
+    if (!token || value === unsent) return;
+    unsent = value;
+    void call('native_boot_saved', { token, unsent, order: ++order })
+      .catch(error => console.warn('Could not update the launch draft status', error));
+  };
+  if (token) {
+    field.addEventListener('input', report);
+    window.__stopLaunchReports = () => field.removeEventListener('input', report);
+    report();
+  }
   const current = nativeBootPreferences();
   let snapshot = await call<NativeSnapshot | null>('native_boot_read', { preferences: current });
   savedAppearance = JSON.stringify(current);
   let staged: NativeSnapshot | undefined;
   while (snapshot) {
-    newTaskQueued ||= snapshot.newTaskQueued;
     if (snapshot.composing && !snapshot.detached) {
       // AppKit still owns the marked text. Ask for a fresh snapshot once it has had time to settle.
       await painted();
@@ -205,10 +220,17 @@ async function handOffNativeBoot(field: HTMLTextAreaElement): Promise<void> {
       else if (document.activeElement === field) field.blur();
       field.setSelectionRange(snapshot.start, snapshot.end, snapshot.direction);
     }
+    if (snapshot.detached) report();
+    else unsent = Boolean(field.value.trim());
     staged = snapshot;
     await painted();
-    const reply: NativeCommit = await call('native_boot_commit', { token: snapshot.token, revision: snapshot.revision });
-    if (reply === true || reply.committed) return;
+    unsent = Boolean(field.value.trim());
+    const reply: NativeCommit = await call('native_boot_commit', { token: snapshot.token, revision: snapshot.revision, unsent, order: ++order });
+    if (reply === true || reply.committed) {
+      // A tray click can cancel the native shortcut even after the last snapshot.
+      newTaskQueued ||= reply === true ? (snapshot.newTaskQueued ? Date.now() : 0) : reply.launch_new_task_at ?? 0;
+      return;
+    }
     snapshot = reply.snapshot;
   }
 }

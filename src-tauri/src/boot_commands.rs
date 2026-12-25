@@ -157,17 +157,18 @@ pub(crate) async fn bootstrap_state(
 
 /// Reads the editor without transferring ownership. Only the desktop main window
 /// can call this; web_server excludes these commands before replaying any IPC.
+/// These take `Webview`: `WebviewWindow` fails to extract while the in-app browser shares the window.
 #[cfg(target_os = "macos")]
 #[tauri::command]
 pub(crate) async fn native_boot_read(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     preferences: Option<boot_composer::Preferences>,
 ) -> Result<Option<boot_composer::Snapshot>> {
-    if window.label() != "main" {
+    if !crate::is_main_webview(webview.label()) {
         return Ok(None);
     }
     let (send, receive) = tokio::sync::oneshot::channel();
-    window.with_webview(move |platform| {
+    webview.with_webview(move |platform| {
         let _ = send.send(boot_composer::read(platform, preferences));
     }).map_err(|error| error.to_string())?;
     receive.await.map_err(|error| error.to_string())
@@ -181,16 +182,18 @@ pub(crate) fn native_boot_read() -> Option<()> { None }
 #[cfg(target_os = "macos")]
 #[tauri::command]
 pub(crate) async fn native_boot_commit(
-    window: tauri::WebviewWindow,
+    webview: tauri::Webview,
     token: String,
     revision: u64,
+    order: u64,
+    unsent: bool,
 ) -> Result<boot_composer::Commit> {
-    if window.label() != "main" {
+    if !crate::is_main_webview(webview.label()) {
         return Err("The launch composer belongs to the main window.".into());
     }
     let (send, receive) = tokio::sync::oneshot::channel();
-    window.with_webview(move |platform| {
-        let _ = send.send(boot_composer::commit(platform, &token, revision));
+    webview.with_webview(move |platform| {
+        let _ = send.send(boot_composer::commit(platform, &token, revision, order, unsent));
     }).map_err(|error| error.to_string())?;
     receive.await.map_err(|error| error.to_string())
 }
@@ -198,6 +201,25 @@ pub(crate) async fn native_boot_commit(
 #[cfg(not(target_os = "macos"))]
 #[tauri::command]
 pub(crate) fn native_boot_commit() -> bool { true }
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) fn native_boot_saved(webview: tauri::Webview, token: String, unsent: Option<bool>, order: Option<u64>) -> Result<()> {
+    if !crate::is_main_webview(webview.label()) {
+        return Err("The launch composer belongs to the main window.".into());
+    }
+    let key = webview.window().ns_window().map_err(|error| error.to_string())? as usize;
+    if let Some(value) = unsent {
+        boot_composer::LAUNCH_DRAFT.report(key, &token, order.unwrap_or_default(), value);
+    } else {
+        boot_composer::LAUNCH_DRAFT.acknowledge(key, &token);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub(crate) fn native_boot_saved() {}
 
 #[cfg(test)]
 mod tests;

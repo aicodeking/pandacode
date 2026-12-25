@@ -1,16 +1,51 @@
 // CI startup check only: survival is not proof of rendering or feature behavior.
 // Never launch a developer's installed app or run against a self-hosted runner.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { root, targetConfig, isMain } from './common.mjs';
+import { root, targetConfig, targets, isMain } from './common.mjs';
+import { sidecars } from './sidecars.mjs';
 
 export function assertHostedRunner(env, target, platform = process.platform) {
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || !env.RUNNER_TEMP || !isAbsolute(env.RUNNER_TEMP)) {
     throw new Error('Startup smoke is restricted to disposable GitHub-hosted runners.');
   }
-  if (!['windows-x86_64', 'windows-aarch64', 'linux-x86_64', 'linux-aarch64'].includes(target) || targetConfig(target).platform !== platform) {
-    throw new Error('Startup smoke requires the matching Windows or Linux host.');
+  if (targetConfig(target).platform !== platform) {
+    throw new Error('Startup smoke requires the matching host platform.');
+  }
+}
+
+const windowsHelpers = new Set(Object.keys(targets)
+  .filter(key => targets[key].platform === 'win32')
+  .flatMap(key => sidecars(key).map(engine => engine.filename)));
+
+export function installedWindowsApp(entries, target) {
+  if (entries.length > 100) throw new Error('Too many NSIS installation entries.');
+  const expected = ['pandacode.exe', ...sidecars(target).map(engine => engine.filename)];
+  for (const entry of entries) {
+    const filename = entry.name.toLowerCase();
+    if (windowsHelpers.has(filename) && !expected.includes(filename)) {
+      throw new Error(`NSIS must not install ${filename} on ${target}.`);
+    }
+  }
+  for (const filename of expected) {
+    const matches = entries.filter(entry => entry.name.toLowerCase() === filename);
+    if (matches.length !== 1 || !matches[0].isFile()) throw new Error(`NSIS must install exactly one ${filename}.`);
+  }
+  return entries.find(entry => entry.name.toLowerCase() === 'pandacode.exe').name;
+}
+
+// Each engine writes its protocol greeting and exits on EOF. This exercises the
+// packaged executable and its runtime dependencies without loading any models.
+export function smokeSidecars(directory, target, env, execute = execFileSync) {
+  for (const { name, filename } of sidecars(target)) {
+    const hello = execute(join(directory, filename), [], {
+      env, cwd: directory, windowsHide: true, input: '', encoding: 'utf8',
+      timeout: 15_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+    });
+    if (hello !== (name === 'pandacode-speech' ? 'PCSPEECH' : 'PCPROF1')) {
+      throw new Error(`Unexpected startup greeting from ${filename}.`);
+    }
   }
 }
 
@@ -135,34 +170,51 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
   }
 }
 
+/** Runs the signed app's helpers, then the app itself, from the .app beside the DMG directory. */
+export async function smokeMacApp(bundle, target, env, { cwd, durationMs = 30_000 }) {
+  // build.mjs already compared both downloads to this signed app.
+  const executables = join(dirname(bundle), 'macos/PandaCode.app/Contents/MacOS');
+  smokeSidecars(executables, target, env);
+  // Not through `open`: the app must be our child, with this environment, to see it exit.
+  await observeProcess(join(executables, 'pandacode'), [], { env, cwd, durationMs });
+}
+
 async function main() {
   const target = process.env.RELEASE_TARGET;
   assertHostedRunner(process.env, target);
-  const config = targetConfig(target);
   const { version } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   const bundle = bundleDirectory(target);
-  const installer = join(bundle, selectPackage(await readdir(bundle), version, target));
-  const size = (await stat(installer)).size;
-  console.log(`Packaged installer: ${size} bytes (${(size / 1024 / 1024).toFixed(1)} MiB; release limit 200 MiB).`);
-  validatePackageSize(size);
   const directory = await mkdtemp(join(process.env.RUNNER_TEMP, 'pandacode-startup-'));
   const env = smokeEnvironment(process.env, directory);
   try {
     for (const name of ['home', 'roaming', 'local', 'config', 'data', 'cache', 'runtime']) await mkdir(join(directory, name), { mode: 0o700 });
+    if (target.startsWith('darwin-')) {
+      await smokeMacApp(bundle, target, env, { cwd: directory });
+      console.log(`${target}: signed app helpers returned their protocol greetings and the app stayed alive (no GUI or agent behavior asserted).`);
+      return;
+    }
+    const installer = join(bundle, selectPackage(await readdir(bundle), version, target));
+    const size = (await stat(installer)).size;
+    console.log(`Packaged installer: ${size} bytes (${(size / 1024 / 1024).toFixed(1)} MiB; release limit 200 MiB).`);
+    validatePackageSize(size);
     if (target.startsWith('linux-')) {
       await chmod(installer, 0o755);
+      const { APPIMAGE_EXTRACT_AND_RUN, ...extractEnv } = env;
+      await observeProcess(installer, ['--appimage-extract', 'usr/bin/*'], {
+        env: extractEnv, cwd: directory, durationMs: 30_000, expectExit: true, stdio: 'ignore',
+      });
+      smokeSidecars(join(directory, 'squashfs-root/usr/bin'), target, env);
       const { command, args } = linuxStartupCommand(installer);
       await observeProcess(command, args, { env, cwd: directory, durationMs: 15_000 });
     } else {
       const destination = join(directory, 'installed');
       // WebView2 bootstrap may download its runtime on a clean runner.
       await observeProcess(installer, installArguments(destination), { env, cwd: directory, durationMs: 120_000, expectExit: true, windowsVerbatimArguments: true });
-      const names = await readdir(destination);
-      const binaries = names.filter(name => name.toLowerCase() === 'pandacode.exe');
-      if (names.length > 100 || binaries.length !== 1) throw new Error('NSIS did not install the expected app executable.');
-      await observeProcess(join(destination, binaries[0]), [], { env, cwd: directory, durationMs: 30_000 });
+      const app = installedWindowsApp(await readdir(destination, { withFileTypes: true }), target);
+      smokeSidecars(destination, target, env);
+      await observeProcess(join(destination, app), [], { env, cwd: directory, durationMs: 30_000 });
     }
-    console.log(`${target}: packaged app stayed alive during the startup check (no GUI or agent behavior asserted).`);
+    console.log(`${target}: packaged helpers returned their protocol greetings and the app stayed alive (no GUI or agent behavior asserted).`);
   } finally {
     await cleanupSmokeDirectory(directory);
   }

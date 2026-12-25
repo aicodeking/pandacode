@@ -2,6 +2,13 @@
 mod linux_fonts;
 
 fn main() {
+    boot()
+}
+
+/// A stable symbol on macOS for macos-startup.order.
+#[cfg_attr(target_os = "macos", export_name = "pandacode_boot_main")]
+#[inline(never)]
+fn boot() {
     // An agent CLI started disclaimed (disclaim.rs): becomes that program, never the app.
     if pandacode_lib::handle_disclaim_exec() {
         return;
@@ -9,10 +16,6 @@ fn main() {
     pandacode_lib::boot_mark("main");
     // The crash guard (crash_guard.rs): no GUI, watches the app and relaunches it after a crash.
     if pandacode_lib::handle_crash_guard() {
-        return;
-    }
-    // A speech worker child (voice/local): engine only, no app, exits when its pipe closes.
-    if pandacode_lib::handle_speech_worker() {
         return;
     }
     // Before anything spawns: Finder starts apps with room for only about 45 workers.

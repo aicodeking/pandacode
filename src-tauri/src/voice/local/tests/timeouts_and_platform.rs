@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(debug_assertions)]
 fn sleepy(ms: u64, seconds_per30s: Option<f64>) -> TranscribeRequest {
     TranscribeRequest { language: Some(format!("__sleep_ms={ms}")), seconds_per30s, ..Default::default() }
 }
@@ -18,6 +19,7 @@ fn transcription_timeout_scales_with_model_speed_backend_and_unknowns() {
     assert!(worker::transcribe_timeout(floor, audio, None, true) > worker::transcribe_timeout(floor, audio, None, false));
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn slow_models_and_cpu_fallback_get_longer_to_transcribe() {
     // 0.1 s of audio, a 200 ms floor; the echo child answers after 600 ms.

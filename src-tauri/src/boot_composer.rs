@@ -1,6 +1,105 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+
+/// Only the early NSWindow owns a launch draft. Commit transfers the keyboard,
+/// but a nonempty draft still needs protection while the page loads its thread.
+#[derive(Default)]
+pub(crate) struct LaunchDraft(Mutex<DraftOwner>);
+
+#[derive(Default)]
+enum DraftOwner {
+    #[default]
+    None,
+    Editor(usize),
+    Detached(usize, String, Option<(u64, bool)>),
+    Page(usize, String, u64, bool),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(Mutex::new(DraftOwner::None));
+
+impl LaunchDraft {
+    pub(crate) fn install(&self, key: usize) {
+        *self.0.lock().unwrap() = DraftOwner::Editor(key);
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        !matches!(*self.0.lock().unwrap(), DraftOwner::None | DraftOwner::Page(_, _, _, false))
+    }
+
+    fn detach(&self, key: usize, token: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) if k == key) {
+            *owner = DraftOwner::Detached(key, token.into(), None);
+        }
+    }
+
+    pub(crate) fn commit(&self, key: usize, token: &str, order: u64, unsent: bool) {
+        let mut owner = self.0.lock().unwrap();
+        match &*owner {
+            DraftOwner::Editor(k) if *k == key => {}
+            DraftOwner::Detached(k, t, Some((last, value))) if *k == key && t == token && *last > order => {
+                *owner = DraftOwner::Page(key, token.into(), *last, *value);
+                return;
+            }
+            DraftOwner::Detached(k, t, _) if *k == key && t == token => {}
+            _ => return,
+        }
+        *owner = DraftOwner::Page(key, token.into(), order, unsent);
+    }
+
+    pub(crate) fn report(&self, key: usize, token: &str, order: u64, unsent: bool) {
+        let mut owner = self.0.lock().unwrap();
+        match &mut *owner {
+            DraftOwner::Detached(k, t, status) if *k == key && t == token => {
+                if status.is_none_or(|(last, _)| order > last) {
+                    *status = Some((order, unsent));
+                }
+            }
+            DraftOwner::Page(k, t, last, value) if *k == key && t == token && order > *last => {
+                *last = order;
+                *value = unsent;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn acknowledge(&self, key: usize, token: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(&*owner, DraftOwner::Page(k, t, ..) if *k == key && t == token) {
+            *owner = DraftOwner::None;
+        }
+    }
+
+    pub(crate) fn page_gone(&self) {
+        let mut owner = self.0.lock().unwrap();
+        match &mut *owner {
+            DraftOwner::Page(..) => *owner = DraftOwner::None,
+            DraftOwner::Detached(_, _, status) => *status = None,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn unsent(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> bool {
+        let key = match *self.0.lock().unwrap() {
+            DraftOwner::None => return false,
+            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => return unsent,
+            DraftOwner::Editor(key) | DraftOwner::Detached(key, _, None) => key,
+        };
+        // Do not hold the ownership lock while calling AppKit.
+        kept_text(key).is_some_and(|text| !text.trim().is_empty())
+    }
+
+    pub(crate) fn release(&self, key: usize) {
+        // Appearance teardown runs for other windows too.
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) | DraftOwner::Detached(k, ..) | DraftOwner::Page(k, ..) if k == key) {
+            *owner = DraftOwner::None;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -227,6 +326,7 @@ impl Snapshot {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Commit {
     committed: bool,
+    launch_new_task_at: Option<i64>,
     snapshot: Option<Snapshot>,
 }
 
@@ -256,7 +356,7 @@ fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) ->
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{commit, destroy, install_and_show, keep_below, read};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -279,7 +379,7 @@ mod macos {
         cell::{Cell, OnceCell, RefCell},
         time::Duration,
     };
-    use tauri::{webview::PlatformWebview, AppHandle, Manager, WebviewWindow};
+    use tauri::{webview::PlatformWebview, AppHandle, Manager, Window};
 
     const WIDTH_SIZABLE: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions::ViewWidthSizable;
     const SAFETY_TIMEOUT: Duration = Duration::from_secs(8);
@@ -340,7 +440,16 @@ mod macos {
                     }
                 }
                 // AppKit handles marked text, pointer and keyboard selection, and normal edits.
-                unsafe { msg_send![super(self), keyDown: event] }
+                let revision = self.ivars().get().revision;
+                let was_marked = self.hasMarkedText();
+                unsafe { let _: () = msg_send![super(self), keyDown: event]; }
+                if !was_marked && !self.hasMarkedText() && self.ivars().get().revision > revision
+                    && self.window().is_some_and(|window| window.isKeyWindow()
+                        && window.firstResponder().is_some_and(|responder|
+                            std::ptr::eq(Retained::as_ptr(&responder).cast::<Editor>(), self)))
+                {
+                    self.prepare_edit_presentation();
+                }
             }
 
             #[unsafe(method(didChangeText))]
@@ -417,6 +526,34 @@ mod macos {
             editor
         }
 
+        // As in the live composer, resolve glyph and caret geometry and commit
+        // this layer without waiting for the next potentially busy WebKit frame.
+        fn prepare_edit_presentation(&self) {
+            // SAFETY: Both objects belong to this main-thread NSTextView.
+            if let (Some(layout), Some(container)) = unsafe { (self.layoutManager(), self.textContainer()) } {
+                layout.ensureLayoutForTextContainer(&container);
+            }
+            self.updateInsertionPointStateAndRestartTimer(true);
+            if let Some(layer) = self.layer() {
+                // SAFETY: AppKit owns this CALayer. Both selectors take no arguments.
+                unsafe {
+                    let _: () = msg_send![&*layer, setNeedsDisplay];
+                    let _: () = msg_send![&*layer, displayIfNeeded];
+                }
+            } else {
+                self.setNeedsDisplay(true);
+                self.displayIfNeeded();
+            }
+            if let Some(transaction) = AnyClass::get(c"CATransaction") {
+                // SAFETY: +flush is a public, no-argument class method.
+                unsafe { let _: () = msg_send![transaction, flush]; }
+            }
+            if crate::boot_trace_on() {
+                static FIRST_DRAW: std::sync::Once = std::sync::Once::new();
+                FIRST_DRAW.call_once(|| crate::boot_mark("first_key_draw"));
+            }
+        }
+
         fn handle_command(&self, event: &NSEvent) -> bool {
             let modifiers = event.modifierFlags();
             if !modifiers.contains(NSEventModifierFlags::Command)
@@ -426,9 +563,8 @@ mod macos {
                 return false;
             }
             if event.keyCode() == KEY_N {
-                if !self.ivars().get().new_task_queued {
-                    self.update(|edit| edit.new_task_queued = true);
-                }
+                crate::tray::launch_new_task();
+                self.update(|edit| edit.new_task_queued = true);
                 return true;
             }
             let Some(key) = event.charactersIgnoringModifiers() else {
@@ -847,6 +983,7 @@ mod macos {
         } else {
             forget(key);
         }
+        LAUNCH_DRAFT.release(key);
     }
 
     fn without_animation<T>(work: impl FnOnce() -> T) -> T {
@@ -885,52 +1022,119 @@ mod macos {
         }
     }
 
-    pub(crate) fn install_and_show(window: &WebviewWindow) -> tauri::Result<()> {
-        let handle = window.app_handle().clone();
-        let key = window.ns_window()? as usize;
-        window.with_webview(move |platform| {
-            let Some(mtm) = MainThreadMarker::new() else {
-                return;
-            };
-            // SAFETY: Tauri provides these borrowed AppKit and WebKit objects only on this thread.
-            let Some(window) =
-                (unsafe { Retained::retain(platform.ns_window().cast::<NSWindow>()) })
-            else {
-                return;
-            };
-            let Some(webview) = (unsafe { Retained::retain(platform.inner().cast::<WKWebView>()) })
-            else {
-                show(&window, mtm);
-                return;
-            };
-            // SAFETY: Wry attached WKWebView to this root before the with_webview callback.
-            if let Some(root) = unsafe { webview.superview() } {
-                let token = uuid::Uuid::new_v4().to_string();
-                let preferences = saved_preferences();
-                let overlay =
-                    Overlay::new(mtm, webview.frame(), webview.bounds().size, preferences);
-                root.addSubview(&overlay);
-                let active = Active {
-                    token: token.clone(),
-                    overlay,
-                    window: window.clone(),
-                    webview: webview.clone(),
-                };
-                window.setInitialFirstResponder(Some(active.overlay.editor()));
-                if window.makeFirstResponder(Some(active.overlay.editor())) {
-                    active.refresh(preferences);
-                    BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Active(active))));
-                    schedule_expiry(handle, key, token, SAFETY_TIMEOUT);
-                    show(&window, mtm);
-                    return;
-                }
-                active.remove(true);
-                finish_removal(key, active);
+    /// Tao queues set_size and set_position even on the main thread. Fit the
+    /// outer frame in AppKit points synchronously, before sizing the editor.
+    fn fit_before_show(window: &NSWindow, mtm: MainThreadMarker) {
+        let Some(screen) = window.screen().or_else(|| objc2_app_kit::NSScreen::mainScreen(mtm)) else { return };
+        let work = screen.visibleFrame();
+        let frame = window.frame();
+        let width = frame.size.width.min(work.size.width);
+        let height = frame.size.height.min(work.size.height);
+        if width != frame.size.width || height != frame.size.height {
+            let origin = NSPoint::new(
+                work.origin.x + ((work.size.width - width) / 2.0).floor(),
+                work.origin.y + ((work.size.height - height) / 2.0).floor(),
+            );
+            window.setFrame_display(NSRect::new(origin, NSSize::new(width, height)), false);
+        }
+    }
+
+    pub(crate) fn install_and_show(window: &Window) -> tauri::Result<()> {
+        let mtm = MainThreadMarker::new().ok_or(tauri::Error::InvalidWindowHandle)?;
+        let app = window.app_handle();
+        let native = window.ns_window()?;
+        let key = native as usize;
+        // A native-only window may be destroyed before appearance::setup
+        // installs the webview's teardown handler.
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                LAUNCH_DRAFT.release(key);
             }
+        });
+        // SAFETY: Tauri owns this NSWindow throughout this main-thread call.
+        let window = unsafe { native.cast::<NSWindow>().as_ref() }
+            .ok_or(tauri::Error::InvalidWindowHandle)?;
+        fit_before_show(window, mtm);
+        let root = window.contentView().ok_or(tauri::Error::InvalidWindowHandle)?;
+        let bounds = root.bounds();
+        let overlay = Overlay::new(mtm, bounds, bounds.size, saved_preferences());
+        root.addSubview(&overlay);
+        window.setInitialFirstResponder(Some(overlay.editor()));
+        if window.makeFirstResponder(Some(overlay.editor())) {
+            LAUNCH_DRAFT.install(key);
+            crate::boot_mark("boot_composer_ready");
+        } else {
+            window.setInitialFirstResponder(None);
+            overlay.tear_down();
+        }
+        // The content view alone owns the overlay until attachment. No retained
+        // window, timeout or editable copy of the draft can outlive a failed build.
+        inset_titlebar(window, app);
+        show(window, mtm);
+        window.displayIfNeeded();
+        Ok(())
+    }
+
+    // Tao reapplies the inset on later draws and fullscreen exits, but
+    // AppKit can reset it in finishLaunching before Tao's first draw.
+    fn inset_titlebar(window: &NSWindow, app: &AppHandle) {
+        use objc2_app_kit::NSWindowButton;
+        let Some(position) = app.config().app.windows.iter().find(|w| w.label == "main")
+            .and_then(|w| w.traffic_light_position.as_ref()) else { return };
+        let (Some(close), Some(minimize)) = (
+            window.standardWindowButton(NSWindowButton::CloseButton),
+            window.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ) else { return };
+        // SAFETY: AppKit owns the standard button hierarchy on the main thread.
+        let Some(bar) = (unsafe { close.superview().and_then(|parent| parent.superview()) }) else { return };
+        let mut frame = bar.frame();
+        frame.size.height = close.frame().size.height + position.y;
+        frame.origin.y = window.frame().size.height - frame.size.height;
+        bar.setFrame(frame);
+        let spacing = minimize.frame().origin.x - close.frame().origin.x;
+        let zoom = window.standardWindowButton(NSWindowButton::ZoomButton);
+        for (index, button) in [Some(close), Some(minimize), zoom].into_iter().flatten().enumerate() {
+            let mut origin = button.frame().origin;
+            origin.x = position.x + spacing * index as f64;
+            button.setFrameOrigin(origin);
+        }
+    }
+
+    /// Wry appends its child on top. Reorder only that new child, never the
+    /// first responder, so the original text system and marked range stay live.
+    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle, token: String) {
+        let key = platform.ns_window() as usize;
+        // SAFETY: Tauri supplies both live objects on the main thread.
+        let (Some(window), Some(webview)) = (unsafe {
+            (Retained::retain(platform.ns_window().cast::<NSWindow>()),
+             Retained::retain(platform.inner().cast::<WKWebView>()))
+        }) else { return };
+        let Some(root) = window.contentView() else { return };
+        inset_titlebar(&window, &handle);
+        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok());
+        let Some(overlay) = overlay else {
+            LAUNCH_DRAFT.release(key);
             window.setInitialFirstResponder(Some(&webview));
             window.makeFirstResponder(Some(&webview));
-            show(&window, mtm);
-        })
+            return;
+        };
+        without_animation(|| {
+            // SAFETY: Wry's view hierarchy is live on the AppKit main thread.
+            // Only reorder siblings, leaving Wry's parent and sizing intact.
+            if unsafe { webview.superview() }.is_some_and(|parent| std::ptr::eq(&*parent, &*root)) {
+                root.addSubview_positioned_relativeTo(
+                    &webview,
+                    NSWindowOrderingMode::Below,
+                    Some(&overlay),
+                );
+            }
+        });
+        let active = Active { token: token.clone(), overlay, window, webview };
+        if !active.overlay.editor().hasMarkedText() {
+            active.refresh(saved_preferences());
+        }
+        BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Active(active))));
+        schedule_expiry(handle, key, token, SAFETY_TIMEOUT);
     }
 
     fn show(window: &NSWindow, mtm: MainThreadMarker) {
@@ -947,7 +1151,9 @@ mod macos {
     /// Material changes may replace the webview's parent. Insert its new backing
     /// below the overlay sibling, so it cannot take the launch editor's clicks.
     pub(crate) fn keep_below(key: usize, root: &NSView, view: &NSView) {
-        if let Some(Boot::Active(active)) = get(key) {
+        if let Some(Boot::Active(active)) = get(key).filter(|boot| {
+            matches!(boot, Boot::Active(active) if active.overlay.isDescendantOf(root))
+        }) {
             root.addSubview_positioned_relativeTo(
                 view,
                 NSWindowOrderingMode::Below,
@@ -981,9 +1187,48 @@ mod macos {
         };
         let mut snapshot = active.snapshot();
         snapshot.detached = true;
+        LAUNCH_DRAFT.detach(key, &snapshot.token);
         active.remove(true);
         finish_removal(key, active);
         BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Detached(snapshot))));
+    }
+
+    #[test]
+    fn detached_draft_warns_without_consulting_the_overlay() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        let snapshot = Snapshot {
+            token: "launch".into(),
+            revision: 1,
+            text: "typed".into(),
+            selection: Selection::default(),
+            focused: true,
+            send_queued: false,
+            new_task_queued: false,
+            composing: false,
+            detached: true,
+        };
+        BOOT.with_borrow_mut(|boot| *boot = Some((7, Boot::Detached(snapshot))));
+        assert!(draft.unsent(|key| kept_text(key, || panic!("overlay already removed"))));
+        assert!(matches!(get(7), Some(Boot::Detached(_))));
+        forget(7);
+    }
+
+    pub(crate) fn kept_text(key: usize, window: impl FnOnce() -> Option<Window>) -> Option<String> {
+        if let Some(Boot::Detached(snapshot)) = get(key) {
+            return Some(snapshot.text);
+        }
+        let _mtm = MainThreadMarker::new()?;
+        let window = window()?;
+        let native = window.ns_window().ok()?;
+        if native as usize != key {
+            return None;
+        }
+        // The overlay is in the content view both before and after attachment.
+        // SAFETY: The main window is live for this main-thread exit request.
+        let root = unsafe { native.cast::<NSWindow>().as_ref() }?.contentView()?;
+        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())?;
+        Some(overlay.editor().string().to_string())
     }
 
     pub(crate) fn read(
@@ -1008,10 +1253,11 @@ mod macos {
         }
     }
 
-    pub(crate) fn commit(platform: PlatformWebview, token: &str, revision: u64) -> Commit {
+    pub(crate) fn commit(platform: PlatformWebview, token: &str, revision: u64, order: u64, unsent: bool) -> Commit {
         let key = platform.ns_window() as usize;
         let rejected = |snapshot| Commit {
             committed: false,
+            launch_new_task_at: None,
             snapshot: Some(snapshot),
         };
         match get(key) {
@@ -1040,10 +1286,15 @@ mod macos {
                 }
                 forget(key);
             }
-            None => {}
-        }
+            None => return Commit { committed: true, snapshot: None, launch_new_task_at: None },
+        };
+        // Expiry only parks a snapshot. Both the live and detached paths
+        // reach this point only after the page accepted the latest revision.
+        LAUNCH_DRAFT.commit(key, token, order, unsent);
+        crate::boot_mark("handoff_done");
         Commit {
             committed: true,
+            launch_new_task_at: crate::tray::take_launch_new_task(),
             snapshot: None,
         }
     }
@@ -1052,6 +1303,63 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_launch_edits_before_commit_override_only_the_matching_detached_snapshot() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        draft.detach(7, "current");
+        draft.report(7, "current", 1, true);
+        assert!(draft.unsent(|_| None));
+        draft.report(7, "current", 2, false);
+        assert!(!draft.unsent(|_| Some("old".into())));
+        draft.page_gone();
+        assert!(draft.unsent(|_| Some("old".into())));
+    }
+
+    #[test]
+    fn empty_handoff_tracks_html_edits_until_receipt() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        draft.commit(7, "current", 0, false);
+        draft.report(7, "stale", 1, true);
+        assert!(!draft.pending());
+        draft.report(7, "current", 1, true);
+        assert!(draft.pending() && draft.unsent(|_| None));
+        draft.report(7, "current", 3, false);
+        draft.report(7, "current", 2, true);
+        assert!(!draft.pending() && !draft.unsent(|_| None));
+        draft.report(7, "current", 4, true);
+        draft.acknowledge(7, "current");
+        draft.report(7, "current", 5, true);
+        assert!(!draft.pending());
+    }
+
+    #[test]
+    fn quit_protects_the_editor_until_handoff_and_the_page_until_receipt_or_loss() {
+        let draft = LaunchDraft::default();
+        let no_editor = |_| panic!("only the editor reads AppKit");
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.page_gone();
+        assert!(draft.unsent(|key| {
+            assert_eq!(key, 7);
+            Some("typed".into())
+        }));
+        assert!(!draft.unsent(|_| Some(" \t\n".into())));
+        draft.commit(7, "first", 0, true);
+        draft.acknowledge(7, "stale");
+        assert!(draft.unsent(no_editor));
+        draft.acknowledge(7, "first");
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "second", 0, true);
+        draft.page_gone();
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "third", 0, false);
+        assert!(!draft.unsent(no_editor));
+    }
 
     #[test]
     fn boot_editor_matches_the_html_at_both_wide_breakpoints() {

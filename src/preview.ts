@@ -1351,6 +1351,7 @@ function installMachineChildren(): void {
 /** Menu bar popover data; `window.__trayCalls` records what it asked for. */
 function trayCommand(command: string, args: Record<string, any>): unknown {
   ((window as any).__trayCalls ??= []).push({ command, args });
+  // `tray_listener_ready` (and any other tray_ command) is a no-op here: the preview queues no tray selections.
   if (command !== 'tray_snapshot') return undefined;
   const project = (id: string, fallback: string) => projectTitle(projects.find(project => project.id === id && project.displayName)) || fallback;
   const now = Date.now(), minutes = (m: number) => now - m * 60_000, hours = (h: number) => new Date(now + h * 3_600_000).toISOString();
@@ -2698,6 +2699,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'open_external_url': { const url = new URL(args.url); if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Use an HTTP or HTTPS URL.'); window.open(url.href, '_blank', 'noopener,noreferrer'); break; }
     case 'open_support': window.open('https://github.com/aicodeking/pandacode/issues', '_blank', 'noopener,noreferrer'); break;
     case 'local_sign_app': break;
+    case 'app_update_download': result = 1; break;
+    case 'app_update_install':
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
     case 'browser_inspect':
@@ -2879,6 +2882,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'native_boot_read': result = null; break;
     case 'native_boot_commit': result = true; break;
+    case 'native_boot_saved': result = undefined; break;
     // Everything the first paint needs in one read (lib.rs bootstrap_state): the lists, every queue and, for the thread
     // asked for (or, when it is gone, the newest unarchived thread of a listed project), open_thread. Built from the reads
     // it replaces, so a spec that holds one of them holds this read too; each runs at once (up to a spec's own hold), so

@@ -70,7 +70,7 @@ SOFTWARE.
 
 - Source: https://github.com/handy-computer/transcribe.cpp (tag `v0.4.1`), through the Rust crates `transcribe-cpp` and `transcribe-cpp-sys` 0.4.1
 - Licence: MIT, Copyright (c) 2026 The transcribe.cpp authors
-- Used in: the `__speech-worker` process (`src-tauri/src/voice/local`), compiled from source and linked statically
+- PandaCode builds transcribe.cpp from source and links it statically into `pandacode-speech` (`src-tauri/engines/speech`), the on-demand helper installed beside the app executable on every desktop target.
 
 transcribe.cpp vendors and statically links the components below, each MIT-licensed. Their full texts ship in the crate source (`ggml/LICENSE`, `src/third_party/miniz/LICENSE`, `src/third_party/silero_vad/LICENSE`) and in transcribe.cpp's `THIRD-PARTY-LICENSES.md`.
 
@@ -100,9 +100,21 @@ They also pull in these transitive crates: alsa 0.9.1 (Apache-2.0/MIT), alsa-sys
 
 The models in the built-in catalog are not bundled; each is downloaded from its Hugging Face repository only when you choose it and is covered by its own licence, shown with a link on its card in Settings → Voice. `scripts/speech-catalog.mjs` leaves out models whose licences restrict commercial use or impose use restrictions unsuited to a general-purpose app: non-commercial (CC BY-NC) models, the Moonshine Community License models and Google's MedASR (Health AI Developer Foundations terms).
 
+## Panda Router profiler
+
+On arm64 macOS, Linux and Windows, PandaCode ships `pandacode-profiler` (`src-tauri/engines/profiler`) beside the app executable. This helper runs on demand and uses the libraries below. PandaCode downloads the [profiler model and tokenizer data](docs/model-routing.md#privacy) separately.
+
+| Component | Licence | Attribution |
+|-----------|---------|-------------|
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime/blob/main/LICENSE) 1.31.0 | MIT | Copyright (c) Microsoft Corporation |
+| [`ort` and `ort-sys`](https://github.com/pykeio/ort/blob/main/LICENSE-MIT) 2.0.0-rc.15 | MIT OR Apache-2.0 (used under MIT) | Copyright (c) 2023-2026 pyke.io and Copyright (c) 2020 Nicolas Bigaouette |
+| [`tokenizers`](https://github.com/huggingface/tokenizers/blob/v0.22.2/LICENSE) 0.22.2 | Apache-2.0 | Hugging Face and contributors |
+
+The MIT text above applies to ONNX Runtime and its Rust bindings with the copyright notices shown.
+
 ## Apache License 2.0
 
-cpal is licensed only under the Apache License 2.0, and several crates listed above offer it as an option; its full text follows (cpal ships no NOTICE file).
+`cpal` and `tokenizers` use the Apache License 2.0. Neither crate ships a NOTICE file. Several crates listed above also offer this licence as an option. The full text follows.
 
 ```text
                                  Apache License

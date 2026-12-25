@@ -45,9 +45,12 @@ so a root installed there is trusted.
 
 Settings → About → Updates is Automatic (install when idle and no agent works), Notify
 me (check, then ask with Install and restart / Later in the header) or Off; the old
-`on`/`off` preference maps to Automatic/Off. On Linux a run without `APPIMAGE` (an
-unpacked AppImage or a package) is never installed over: `app_update_install_supported`
-returns false and the app only reports new versions.
+`on`/`off` preference maps to Automatic/Off. On Linux only a run from its own
+AppImage (mounted, or `--appimage-extract-and-run`) is installed over, not an unpacked
+AppImage, a package or an `APPIMAGE` inherited from another app; on macOS only a run
+from an app bundle. Otherwise `app_update_install_supported` returns false and the app
+only reports new versions. An install is also refused while a speech or profiler helper
+cannot be stopped.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
@@ -162,8 +165,10 @@ npm run build          # typecheck + frontend bundle (tests read dist/)
 npm test
 npm run test:release
 npm ci --prefix website && npm run site:build   # the website build CI runs
-cargo test --manifest-path src-tauri/Cargo.toml --locked --lib   # the Rust tests CI runs
-cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+npm run engines:build  # put native debug helpers beside the app before testing
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings
 npx playwright test    # or a focused subset; see AGENTS.md
 ```
 
@@ -178,30 +183,40 @@ commit, if it moves) in one commit, then let CI pass on it;
 step floats on `stable` or differs from the others. The Release
 workflow refuses a tag whose commit has not passed CI.
 
-`ci.yml`'s real-audio smoke builds pandacode with 16 codegen units on the darwin-aarch64
-row only (slow Apple silicon runners took over 120 minutes for one unit), so that row does
-not test cpal's callback code as shipped; Intel Mac, Windows x64 and both Linux rows use
-the exact shipped profile. `release-smoke.yml` runs the same smoke on the unmodified
+`ci.yml`'s real-audio smoke builds the pandacode test crate with 16 codegen units on
+both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
+took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
+cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
+the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
+step limit is 300. Each smoke builds the native helpers in release mode first.
+`release-smoke.yml` runs the same smoke on the unmodified
 release profile on macOS arm64 every week, with dependencies restored from the
-darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+darwin-aarch64 row's cache. The hosted run can take over three hours and has a
+350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
 release commit, run it on that exact commit before tagging. `main` can move while you
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
-SHA=<full 40-character commit to tag>
-git push origin "$SHA:refs/heads/release-smoke-$SHA"
-gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
-# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
-RUN=
-for _ in $(seq 24); do
-  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
-    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
-  [ -n "$RUN" ] && break
-  sleep 5
-done
-if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
-else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
-git push origin --delete "release-smoke-$SHA"   # after the run finishes
+(
+  SHA='<full 40-character commit to tag>'
+  BRANCH="release-smoke-${SHA}"
+  git push origin "${SHA}:refs/heads/${BRANCH}" || exit 1
+  gh workflow run release-smoke.yml --ref "${BRANCH}" || exit 1
+  for attempt in {1..24}; do
+    RUN=$(gh run list --workflow release-smoke.yml --branch "${BRANCH}" --event workflow_dispatch \
+      --json databaseId,headSha --jq "map(select(.headSha == \"${SHA}\"))[0].databaseId // empty") || exit 1
+    [ -n "${RUN}" ] && break
+    sleep 5
+  done
+  if [ -z "${RUN}" ]; then
+    echo "no release-smoke run for ${SHA} yet; check the Actions tab" >&2
+    exit 1
+  fi
+  result=0
+  gh run watch "${RUN}" --exit-status || result=$?
+  git push origin --delete "${BRANCH}" || exit 1
+  exit "${result}"
+)
 ```
 
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
@@ -311,9 +326,15 @@ After publishing, validate the release's versioned download URLs and the
 files and signatures, plus `latest.json`. Require the expected version, complete
 six-platform manifest, matching checksums and valid updater signatures again.
 
-The Windows and Linux jobs install or launch the packaged app on the runner and
-check that it stays alive (`scripts/release/ci-startup-smoke.mjs`). That proves
-only that it did not exit; it does not prove the window rendered. Before calling
+All six jobs start each packaged helper and check its protocol greeting without
+loading a model (`scripts/release/ci-startup-smoke.mjs`). macOS uses the signed
+`PandaCode.app` that the build compared with the DMG and updater archive, Windows
+checks the NSIS install directory and Linux extracts the executables from the final
+AppImage. Each job then starts the desktop app and fails if it exits within 30
+seconds (15 on Linux). Staying alive is not proof of rendering: window rendering and
+model inference remain untested by the startup check, and macOS starts the
+executable directly, not through Finder or Gatekeeper. On macOS and Windows a setup
+error waits in an alert, so the process stays alive and the check passes. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 
@@ -337,11 +358,25 @@ npm run release:build            # builds the host's target
 # or: node scripts/release/build.mjs darwin-aarch64|darwin-x86_64|windows-x86_64|windows-aarch64|linux-x86_64|linux-aarch64
 ```
 
-The script checks that all version files agree, runs `tauri build` for the
-target, verifies the macOS signature and disk image, and copies the installer to
+The script checks that all version files agree and builds `pandacode-speech` for
+every target plus `pandacode-profiler` on arm64. It stages the helpers under
+`src-tauri/target/sidecars/release/` with the Rust target triple and a final
+`.exe` on Windows. It passes the unsuffixed paths relative to `src-tauri/` as
+[`bundle.externalBin`](https://v2.tauri.app/develop/sidecar/) in `tauri build --config`.
+This keeps clean Cargo builds independent of staged files. The helpers ship
+beside the app executable inside the installers and updates.
+
+On macOS Tauri signs the helpers before signing the app. The script checks each
+helper's architecture, signature and bytes against the signed app in both the
+disk image and any updater archive. The helpers are built for
+`bundle.macOS.minimumSystemVersion`; the script fails if one needs a newer macOS
+or binds a known newer symbol strongly. It copies the installer to
 `release/X.Y.Z/<asset>` with its `.sha256`. It uploads nothing. On macOS, set
 `CI=true` to skip the DMG Finder styling step, which needs Automation access.
-For a quick unpackaged build, `npm run tauri build` is enough.
+For local development, `npm run desktop` and `npm run tauri dev` build the debug
+helpers first. `npm run tauri build`, `npm run package` and `npm run package:fast`
+also stage the matching helpers. Invoking the upstream `tauri` binary directly
+skips this step. Use `npm run release:build` for the release checks and output names.
 
 On Linux it also needs `mksquashfs` (`squashfs-tools`). The script rebuilds the
 finished AppImage without the Wayland libraries linuxdeploy copied from the
@@ -350,7 +385,8 @@ loading and leave WebKit's web process with a blank window (Tauri issue #15665).
 It also rewrites `export GDK_BACKEND=x11` in `apprun-hooks/linuxdeploy-plugin-gtk.sh`
 to `export GDK_BACKEND="${GDK_BACKEND:-x11}"`, so users can choose Wayland, and fails
 the build if that hook or line is missing.
-The image keeps its runtime and is signed again after the rebuild when update
+The script checks the helpers in `usr/bin/` and restores executable permissions
+when needed. The image keeps its runtime and is signed again after the rebuild when update
 signing is configured, so publish the asset `build.mjs` produces rather than the
 raw `tauri build` output.
 

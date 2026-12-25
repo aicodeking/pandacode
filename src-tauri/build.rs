@@ -24,12 +24,15 @@ fn main() {
     }
 
     panda_onnx();
-    link_compiler_rt();
+    macos_startup_order();
     tauri_build::build()
 }
 
-/// `cfg(panda_onnx)`: targets that link Panda Router's ONNX profiler; the same predicate gates `ort` and
-/// `tokenizers` in Cargo.toml.
+/// `cfg(panda_onnx)`: targets whose `pandacode-profiler` helper can run Panda Router's ONNX profiler.
+/// No prebuilt ONNX Runtime links and runs on baseline x86_64 hardware: there is none for Intel macOS,
+/// the Linux one needs glibc 2.38 (releases build on Ubuntu 22.04), and the Windows one is built with
+/// /arch:AVX2 (its static initializers crash with 0xc000001d on older CPUs). Other targets route with
+/// the keyword heuristic. Keep in step with engines/profiler (build.rs and Cargo.toml).
 fn panda_onnx() {
     println!("cargo:rustc-check-cfg=cfg(panda_onnx)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -42,24 +45,19 @@ fn panda_onnx() {
     }
 }
 
-/// ONNX Runtime's prebuilt CoreML objects call `__isPlatformVersionAtLeast` (`@available`), which
-/// lives in clang's compiler-rt; rustc links with `-nodefaultlibs`, so release builds fail without it.
-fn link_compiler_rt() {
+/// Places the cold-launch functions together at the start of `__text`, so a launch pages in one
+/// run of the binary instead of scattered pages. Release only: debug builds link incrementally.
+fn macos_startup_order() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
-        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64")
+        || std::env::var("PROFILE").as_deref() != Ok("release")
     {
         return;
     }
-    let Ok(output) = std::process::Command::new("xcrun")
-        .args(["clang", "--print-resource-dir"])
-        .output()
-    else {
-        return;
-    };
-    let dir =
-        std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("lib/darwin");
-    if dir.join("libclang_rt.osx.a").is_file() {
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:rustc-link-lib=static=clang_rt.osx");
+    println!("cargo:rerun-if-changed=macos-startup.order");
+    let order = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("macos-startup.order");
+    // `-Xlinker` passes each argument whole; `-Wl,` would split a checkout path at its commas.
+    for argument in ["-order_file".into(), order.display().to_string()] {
+        println!("cargo:rustc-link-arg-bin=pandacode=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=pandacode={argument}");
     }
 }

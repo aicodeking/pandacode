@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
-import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize } from './ci-startup-smoke.mjs';
+import { assertHostedRunner, bundleDirectory, selectPackage, smokeEnvironment, installArguments, observeProcess, linuxStartupCommand, cleanupSmokeDirectory, validatePackageSize, installedWindowsApp, smokeSidecars, smokeMacApp } from './ci-startup-smoke.mjs';
 
 test('Linux starts Xvfb before the bus so portal services inherit the display', () => {
   assert.deepEqual(linuxStartupCommand('/tmp/build with spaces/PandaCode.AppImage'), { command: 'xvfb-run', args: ['--auto-servernum', '--server-args=-screen 0 1440x940x24', 'dbus-run-session', '--', '/tmp/build with spaces/PandaCode.AppImage'] });
@@ -51,7 +51,44 @@ test('startup smoke refuses local, self-hosted, and mismatched systems', () => {
   assert.doesNotThrow(() => assertHostedRunner(env, 'linux-aarch64', 'linux'));
   for (const invalid of [{}, { ...env, RUNNER_ENVIRONMENT: 'self-hosted' }, { ...env, RUNNER_TEMP: 'relative' }]) assert.throws(() => assertHostedRunner(invalid, 'linux-x86_64', 'linux'), /disposable/);
   assert.throws(() => assertHostedRunner(env, 'linux-x86_64', 'win32'), /matching/);
-  assert.throws(() => assertHostedRunner(env, 'darwin-aarch64', 'darwin'), /matching/);
+  assert.doesNotThrow(() => assertHostedRunner(env, 'darwin-aarch64', 'darwin'));
+  assert.throws(() => assertHostedRunner(env, 'darwin-aarch64', 'linux'), /matching/);
+  assert.throws(() => assertHostedRunner({}, 'darwin-aarch64', 'darwin'), /disposable/);
+});
+
+test('NSIS installs one regular app and its target-specific helper files within 100 entries', () => {
+  const file = name => ({ name, isFile: () => true });
+  const app = file('PandaCode.EXE'), speech = file('pandacode-speech.exe'), profiler = file('pandacode-profiler.exe');
+  const extras = Array.from({ length: 98 }, (_, i) => file(`other${i}`));
+  assert.equal(installedWindowsApp([app, speech, ...extras], 'windows-x86_64'), app.name);
+  assert.equal(installedWindowsApp([app, speech, profiler], 'windows-aarch64'), app.name);
+  assert.throws(() => installedWindowsApp([app, speech, profiler], 'windows-x86_64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app, speech, file('PandaCode-Profiler.EXE')], 'windows-x86_64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app, speech, profiler, ...extras], 'windows-aarch64'), /Too many/);
+  assert.throws(() => installedWindowsApp([app, speech], 'windows-aarch64'), /pandacode-profiler/);
+  assert.throws(() => installedWindowsApp([app], 'windows-x86_64'), /pandacode-speech/);
+  assert.throws(() => installedWindowsApp([app, { ...speech, isFile: () => false }], 'windows-x86_64'), /pandacode-speech/);
+  assert.throws(() => installedWindowsApp([app, file('pandacode.exe'), speech], 'windows-x86_64'), /pandacode.exe/);
+  assert.throws(() => installedWindowsApp([app, speech, speech], 'windows-x86_64'), /pandacode-speech/);
+});
+
+test('engine smoke checks the packaged siblings with bounded output, EOF and a timeout', () => {
+  const directory = join(tmpdir(), 'app with spaces');
+  const calls = [];
+  const env = { PATH: 'test-path' };
+  smokeSidecars(directory, 'windows-aarch64', env, (command, args, options) => {
+    calls.push(command);
+    assert.deepEqual(args, []);
+    assert.equal(options.cwd, directory);
+    assert.equal(options.env, env);
+    assert.equal(options.input, '');
+    assert.equal(options.timeout, 15_000);
+    assert.equal(options.maxBuffer, 64 * 1024);
+    return command.endsWith('speech.exe') ? 'PCSPEECH' : 'PCPROF1';
+  });
+  assert.deepEqual(calls, ['pandacode-speech.exe', 'pandacode-profiler.exe'].map(name => join(directory, name)));
+  assert.throws(() => smokeSidecars(directory, 'darwin-x86_64', env, () => 'wrong'), /pandacode-speech/);
+  assert.throws(() => smokeSidecars(directory, 'linux-aarch64', env, () => 'PCSPEECH'), /pandacode-profiler/);
 });
 
 test('only the exact target/version package is launched', () => {
@@ -109,6 +146,57 @@ test('startup observation stops a surviving fixture and bounds installer executi
   }
   await observeProcess(process.execPath, ['-e', 'process.exit(0)'], { ...options, durationMs: EXIT_WINDOW_MS, expectExit: true });
   await assert.rejects(observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...options, expectExit: true }), /timeout/);
+});
+
+// Shell scripts stand in for the signed app's executables, so these need a Unix host.
+const unixOnly = { skip: process.platform === 'win32' && 'the fake app executables are shell scripts' };
+
+async function withFakeMacApp(app, check, speech = 'printf PCSPEECH') {
+  const directory = await mkdtemp(join(tmpdir(), 'pandacode smoke test '));
+  try {
+    const bundle = bundleDirectory('darwin-aarch64', directory);
+    const executables = join(bundle, '../macos/PandaCode.app/Contents/MacOS');
+    await mkdir(executables, { recursive: true });
+    const log = join(directory, 'log');
+    for (const [name, body] of [['pandacode-speech', speech], ['pandacode-profiler', 'printf PCPROF1'], ['pandacode', app]]) {
+      await writeFile(join(executables, name), `#!/bin/sh\necho "${name} $$" >> "$SMOKE_LOG"\n${body}\n`, { mode: 0o755 });
+    }
+    const started = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => line.split(' '));
+    const run = durationMs => smokeMacApp(bundle, 'darwin-aarch64', { ...process.env, SMOKE_LOG: log }, { cwd: directory, durationMs });
+    await check({ run, started, log });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('the macOS check fails when the app exits early, even cleanly', unixOnly, async () => {
+  for (const code of [0, 42]) {
+    await withFakeMacApp(`exit ${code}`, async ({ run, started }) => {
+      await assert.rejects(run(EXIT_WINDOW_MS), new RegExp(`App exited during the startup check \\(${code}\\)`));
+      assert.deepEqual((await started()).map(([name]) => name), ['pandacode-speech', 'pandacode-profiler', 'pandacode']);
+    });
+  }
+});
+
+test('the macOS check runs the helpers, then passes and stops an app that stays alive', unixOnly, async () => {
+  await withFakeMacApp('exec sleep 600', async ({ run, started, log }) => {
+    // A busy host can outlast a short window before the app logs its pid; widen and retry.
+    let runs;
+    for (let durationMs = 500; runs?.length !== 3 && durationMs <= 16_000; durationMs *= 2) {
+      await rm(log, { force: true });
+      await run(durationMs);
+      runs = await started();
+    }
+    assert.deepEqual(runs.map(([name]) => name), ['pandacode-speech', 'pandacode-profiler', 'pandacode']);
+    assert.throws(() => process.kill(Number(runs[2][1]), 0), { code: 'ESRCH' }, 'the app must be gone before returning');
+  });
+});
+
+test('the macOS check never starts the app after a bad helper greeting', unixOnly, async () => {
+  await withFakeMacApp('exec sleep 600', async ({ run, started }) => {
+    await assert.rejects(run(EXIT_WINDOW_MS), /pandacode-speech/);
+    assert.deepEqual((await started()).map(([name]) => name), ['pandacode-speech']);
+  }, 'printf wrong');
 });
 
 test('the startup check looks for the installer where the build leaves it', () => {
