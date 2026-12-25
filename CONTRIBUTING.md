@@ -32,7 +32,7 @@ not in public issues.
 ```sh
 git clone https://github.com/aicodeking/pandacode.git
 cd pandacode
-npm ci
+npm ci                 # on npm 12+: npm ci --allow-remote=root
 npm run tauri dev      # or: npm run desktop
 ```
 
