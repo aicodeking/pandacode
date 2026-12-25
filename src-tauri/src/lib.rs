@@ -14562,6 +14562,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         bambooed::bambooed_sign_out,
         agent_usage::agent_usage,
         agent_usage::agent_usage_asking_claude,
+        agent_usage::agent_usage_use_reset,
         tray::tray_seen,
         tray::tray_listener_ready,
         usage_ledger::usage_ledger,

@@ -25,6 +25,10 @@ pub(crate) struct Usage {
     pub provider: String,
     pub status: String,
     pub windows: Vec<UsageWindow>,
+    /// Banked resets the account may spend, matched to windows by label.
+    /// Always present (empty when the provider carries none or the inventory
+    /// read failed); never a credential.
+    pub resets: Vec<UsageReset>,
     pub plan: Option<String>,
     pub email: Option<String>,
     pub message: Option<String>,
@@ -65,6 +69,7 @@ impl Usage {
             provider: provider.into(),
             status: status.into(),
             windows: Vec::new(),
+            resets: Vec::new(),
             plan: None,
             email: None,
             message: (!message.is_empty()).then(|| message.into()),
@@ -94,6 +99,19 @@ impl Usage {
         self.cause = failed.cause;
         self
     }
+}
+
+/// One banked usage reset beside the quota windows: how many the account
+/// holds for `window`, when the earliest one expires, and the opaque id a
+/// later spend consumes (`agent_usage_use_reset`). Ids come from this
+/// inventory alone; they carry no credential.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UsageReset {
+    pub window: String,
+    pub available: u32,
+    pub expires_at: Option<String>,
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -211,6 +229,55 @@ fn codex_usage(account: &Value, limits: &Value) -> Usage {
         }
     } else {
         add(&limits["rateLimits"]);
+    }
+    // The reset credits behind those windows: one entry carrying the banked
+    // count and the earliest expiry, whose id names the credit a spend
+    // consumes. A missing, null or unreadable field (older servers, or
+    // details the server withheld) is simply no reset — never an error.
+    if let Some(credits) = limits["rateLimitResetCredits"].as_object() {
+        let available = credits["availableCount"]
+            .as_u64()
+            .or_else(|| {
+                credits["availableCount"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| n as u64)
+            })
+            .unwrap_or(0);
+        let mut earliest: Option<(Option<i64>, String)> = None;
+        for entry in credits["credits"].as_array().into_iter().flatten().take(64) {
+            let Some(id) = text_field(&entry["id"], 128) else {
+                continue;
+            };
+            let expires = entry["expiresAt"]
+                .as_i64()
+                .or_else(|| entry["expiresAt"].as_f64().filter(|n| n.is_finite()).map(|n| n as i64));
+            // An undated expiry loses to any dated one and never displaces
+            // another (the first credit stands), as the GLM reader orders.
+            let best = earliest.as_ref().and_then(|(expires, _)| *expires);
+            let better = match (expires, best) {
+                (Some(_), None) => true,
+                (Some(new), Some(best)) => new < best,
+                (None, _) => false,
+            };
+            if better {
+                earliest = Some((expires, id));
+            }
+        }
+        if available > 0 {
+            if let Some((expires, id)) = earliest {
+                result.resets.push(UsageReset {
+                    window: result
+                        .windows
+                        .first()
+                        .map(|window| window.label.clone())
+                        .unwrap_or_else(|| "Codex".into()),
+                    available: available.min(u32::MAX as u64) as u32,
+                    expires_at: expires.and_then(crate::agent_usage_providers::epoch_iso),
+                    id,
+                });
+            }
+        }
     }
     if !result.windows.is_empty() {
         result.status = "ready".into();
@@ -696,6 +763,91 @@ pub(crate) async fn agent_usage(
     }
 }
 
+/// Whether spending one banked reset succeeded, in plain English. The
+/// message never carries a credential or a record id.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResetOutcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Spend one banked usage reset (a GLM Coding Plan reset or a Codex reset
+/// credit), identified by the opaque id the usage card's inventory named. A
+/// spend action: the main window only — never a browser tab — and an unknown
+/// provider fails closed. On success the provider's cached reading is
+/// dropped, so the card's next refresh reports the new limits.
+#[tauri::command]
+pub(crate) async fn agent_usage_use_reset(
+    webview: tauri::Webview,
+    provider: String,
+    window: String,
+    reset_id: String,
+) -> crate::Result<ResetOutcome> {
+    if !crate::is_main_webview(webview.label()) {
+        return Err("Usage limits are available only in the main application window.".into());
+    }
+    let reset_id = reset_id.trim();
+    let outcome = if reset_id.is_empty() || reset_id.len() > 128 {
+        Err("That reset could not be identified. Refresh the usage panel and try again.".into())
+    } else {
+        match provider.as_str() {
+            "glm" => crate::agent_usage_providers::use_glm_reset(&window, reset_id).await,
+            "codex" => use_codex_reset(reset_id).await,
+            _ => Err("Usage resets are not available for this agent.".into()),
+        }
+    };
+    if outcome.is_ok() {
+        invalidate(&provider);
+    }
+    Ok(match outcome {
+        Ok(message) => ResetOutcome { ok: true, message },
+        Err(message) => ResetOutcome { ok: false, message },
+    })
+}
+
+/// Spend one Codex reset credit on its app-server connection. The idempotency
+/// key is fresh per click, so a genuine retry upstream stays single-spend;
+/// the outcome is mapped to plain English and anything unreadable fails
+/// closed — a refresh shows the truth. The reset is not window-specific.
+async fn use_codex_reset(reset_id: &str) -> Result<String, String> {
+    let cwd = crate::account_config::home(&[]).unwrap_or_else(std::env::temp_dir);
+    let Ok(mut client) = crate::integrations::ControlClient::start_with_env(&cwd, &[]).await else {
+        return Err(
+            "Codex usage is unavailable. Check that its CLI is installed and signed in, then refresh."
+                .into(),
+        );
+    };
+    let outcome = client
+        .request(
+            "account/rateLimitResetCredit/consume",
+            json!({"creditId": reset_id, "idempotencyKey": uuid::Uuid::new_v4().to_string()}),
+        )
+        .await;
+    client.finish().await;
+    match outcome {
+        Ok(reply) => match reply["outcome"]
+            .as_str()
+            .or_else(|| reply["type"].as_str())
+            .or_else(|| reply["status"].as_str())
+        {
+            Some("reset") => Ok("Reset applied. Refresh the usage panel to see the new limits.".into()),
+            Some("nothingToReset") => Err(
+                "There was no exhausted window to reset; try again when a limit runs out.".into(),
+            ),
+            Some("noCredit") => {
+                Err("That reset credit is no longer available. Refresh the usage panel.".into())
+            }
+            Some("alreadyRedeemed") => {
+                Err("That reset was already used. Refresh the usage panel.".into())
+            }
+            _ => Err("Codex did not report a readable reset outcome. Refresh the usage panel to check.".into()),
+        },
+        // ControlClient's errors are already plain English and carry no account detail.
+        Err(message) => Err(message),
+    }
+}
+
 pub(crate) async fn query_usage(provider: String, refresh: bool) -> crate::Result<Usage> {
     let slot = cache().get(provider.as_str()).ok_or("Unknown agent.")?;
     let owner = owner_now(&provider, &[]).await;
@@ -868,7 +1020,7 @@ async fn fetch_codex(env: &[(String, String)]) -> Usage {
         Ok(account) if account["account"]["type"] == "chatgpt" => {
             // New Codex versions can omit reset-credit details, which this view
             // does not use. Older versions ignore this additional optional key.
-            codex_limits(&account, client.request("account/rateLimits/read", json!({"excludeResetCreditDetails":true})).await)
+            codex_limits(&account, client.request("account/rateLimits/read", json!({})).await)
         }
         Ok(account) => codex_usage(&account, &Value::Null),
         Err(_) => Usage::empty(

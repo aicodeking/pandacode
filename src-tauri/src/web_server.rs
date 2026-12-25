@@ -2158,6 +2158,8 @@ fn web_blocked_command(command: &str) -> bool {
         "native_composer_sync",
         "native_composer_hide",
         "save_debug_bundle",
+        // Spends a banked account reset: a spend action belongs to the desktop window only.
+        "agent_usage_use_reset",
         "take_pending_deep_link",
         // Host CLI installation belongs to the desktop. The gh installer probe also
         // returns the host executable path; tabs can use github_status for the integration.
