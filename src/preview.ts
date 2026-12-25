@@ -2360,6 +2360,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     // As architect_start: a board Start (`fromTask`) is unattended; otherwise as send_origin.
     case 'architect_start': previewRunOrigins.set(String(args.sessionId), args.fromTask === true || previewSendUnattended(String(args.sessionId), args)); architect.start(args.sessionId, args.text, args.imageIds); break;
     case 'architect_control': result = architect.control(args.sessionId, args.action); break;
+    case 'architect_worker_set_model': result = architect.setWorkerModel(args.sessionId, args.workerId, args.provider, args.model); break;
     case 'architect_worker_messages': result = architect.workerMessages(args.sessionId, args.workerId, args.beforeId); break;
     case 'architect_team_messages': result = architect.teamMessages(args.sessionId, args.afterId, args.limit); break;
     case 'task_goal': {

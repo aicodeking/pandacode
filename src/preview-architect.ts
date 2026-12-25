@@ -23,6 +23,7 @@ function hasVerifiedTokens(system: PreviewDesignSystem): boolean {
     return false;
   }
 }
+import { canOverrideModel, WORKER_MODEL_OVERRIDE_NOTE } from './architect-types.ts';
 
 interface PreviewHost {
   parent(id: unknown): Session;
@@ -163,7 +164,7 @@ export function createPreviewArchitect(host: PreviewHost) {
     if (config.rosterOnly && (!config.auto || !workers.length)) throw new Error('A named agent team needs at least one model.');
     if (config.name != null && (typeof config.name !== 'string' || !config.name.trim() || config.name.length > 80)) throw new Error('Team names must be 1–80 characters.');
     const guidance = typeof config.leadGuidance === 'string' ? config.leadGuidance.trim() : '';
-    return { ...(config.auto ? { auto: true } : {}), ...(config.rosterOnly ? { rosterOnly: true } : {}), ...(config.name != null ? { name: config.name } : {}), ...(guidance ? { leadGuidance: guidance } : {}), workers, ...(Array.isArray(config.catalog) && config.catalog.length ? { catalog: config.catalog.slice(0, 1000).map(p => ({ ...p })) } : {}), maxParallel: integer(config.maxParallel, 0, Number.MAX_SAFE_INTEGER, 'Parallel workers'), maxRounds: config.maxRounds, maxAssignments: config.maxAssignments, workspace: 'shared', summaryLimit: config.summaryLimit };
+    return { ...(config.auto ? { auto: true } : {}), ...(config.rosterOnly ? { rosterOnly: true } : {}), ...(config.name != null ? { name: config.name } : {}), ...(guidance ? { leadGuidance: guidance } : {}), workers, ...(Array.isArray(config.catalog) && config.catalog.length ? { catalog: config.catalog.slice(0, 1000).map(p => ({ ...p })) } : {}), maxParallel: integer(config.maxParallel, 0, Number.MAX_SAFE_INTEGER, 'Parallel workers'), maxRounds: config.maxRounds, maxAssignments: config.maxAssignments, workspace: 'shared', summaryLimit: config.summaryLimit, allowWorkerModelOverride: config.allowWorkerModelOverride !== false };
   }
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
@@ -243,7 +244,7 @@ export function createPreviewArchitect(host: PreviewHost) {
       { id: 'reviewer', name: 'Reviewer', provider: 'claude', model: 'sonnet', reasoningEffort: 'medium' },
       { id: 'scout', name: 'Scout', provider: 'claude', model: 'haiku', reasoningEffort: null },
     ];
-    const config: TeamConfig = { auto: true, workers: profiles, maxParallel: 3, maxRounds: 4, maxAssignments: 8, workspace: 'shared', summaryLimit: 1800 };
+    const config: TeamConfig = { auto: true, workers: profiles, maxParallel: 3, maxRounds: 4, maxAssignments: 8, workspace: 'shared', summaryLimit: 1800, allowWorkerModelOverride: true };
     const sample = (id: string, profile: number, name: string, changes: Partial<TeamWorker>): TeamWorker => ({
       ...profiles[profile], id, name, sessionId: `${parent.id}-showcase-${id}`, profileId: profiles[profile].id, status: 'running',
       assignment: `${name}: sample assignment. Explore the relevant files, make one focused change and report back with a concise summary.\n\n${sampleNotice}`,
@@ -517,6 +518,23 @@ export function createPreviewArchitect(host: PreviewHost) {
     host.finishTiming(parent.id); host.agent({ sessionId: parent.id, kind: 'done', text: action === 'pause' ? 'Paused' : 'Stopped' });
     return publish(team);
   }
+  function setWorkerModel(sessionId: unknown, workerId: unknown, provider: unknown, model: unknown): TeamSnapshot {
+    if (typeof provider !== 'string' || typeof model !== 'string' || !model.trim() || new TextEncoder().encode(model).length > 200 || model.includes('\0')) {
+      throw new Error('Choose a supported harness and a model ID of 1–200 bytes.');
+    }
+    const selection = validateSelection({ provider: provider as ProviderId, model });
+    const parent = host.parent(sessionId); get(parent.id);
+    const team = teams.get(parent.id);
+    if (!team) throw new Error('Team is unavailable.');
+    if (team.snapshot.config.allowWorkerModelOverride === false) throw new Error("Changing a queued worker's model is off for this team. Turn it on in the team setup.");
+    const worker = team.snapshot.workers.find(worker => worker.id === workerId);
+    if (!worker) throw new Error('Worker does not belong to this team.');
+    if (!canOverrideModel(worker)) throw new Error('Only queued workers that have not launched can change models.');
+    // Preview workers have no session row; native also checks the session's last prompt, resume ID and active status.
+    if (worker.provider === selection.provider && worker.model === selection.model) return structuredClone(team.snapshot);
+    Object.assign(worker, { provider: selection.provider, model: selection.model, profileId: 'auto', note: WORKER_MODEL_OVERRIDE_NOTE, updatedAt: Date.now() });
+    return publish(team);
+  }
   function workerMessages(sessionId: unknown, workerId: unknown, beforeId?: unknown): MessagePage {
     const parent = host.parent(sessionId);
     const run = teams.get(parent.id)?.runs.find(run => run.worker.id === workerId);
@@ -626,7 +644,7 @@ export function createPreviewArchitect(host: PreviewHost) {
       ...(kind === 'fixing' ? { wroteAt: base + 1_500_000 } : {}) });
     const workers = [...seats, writer].sort((a, b) => a.createdAt - b.createdAt);
     const running = kind === 'fixing' || !rounds[kind];
-    const config: TeamConfig = { auto: true, workers: [], maxParallel: 0, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072, council };
+    const config: TeamConfig = { auto: true, workers: [], maxParallel: 0, maxRounds: 8, maxAssignments: 24, workspace: 'shared', summaryLimit: 3072, allowWorkerModelOverride: true, council };
     parent.status = running ? 'running' : 'idle';
     configs.set(parent.id, config);
     // `cycle`: round 1 belongs to an earlier objective, so it shows as plain rows beside round 2's scorecard.
@@ -914,5 +932,5 @@ export function createPreviewArchitect(host: PreviewHost) {
     }
     persist();
   }
-  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, inherit, start, control, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
+  return { get, configure, setCouncil, seedCouncil, councilSeat, councilAsk, councilAccept, setDesignMode, designModeAdvance, designModeAccept, seedDesignMode, profiles, setLeadGuidance, saveProfile, deleteProfile, inherit, start, control, setWorkerModel, workerMessages, teamMessages, remove, isActive: (sessionId: string) => active(teams.get(sessionId)) };
 }

@@ -1404,6 +1404,7 @@ mod protocol_tests {
                     rounds: 1,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             };
             let mut team = crate::architect::new_team(sid.to_owned(), cfg);
             team.status = "running".into();
