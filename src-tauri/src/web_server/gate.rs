@@ -96,7 +96,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
     "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
-    "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
+    "bots_list", "bots_import_preview", "bots_export", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
     "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
     "bot_task_brief", "bot_task_links", "bot_update", "bot_channel_configure", "bot_channel_remove",
     "bot_channel_test", "bot_pairing_decide", "bot_failover_pending", "bot_model_switches", "bot_rule_add",
@@ -179,7 +179,7 @@ pub(super) const WEB_REFUSED_WHILE_COMPUTER_USE: &[&str] = &[
     "orchestration_set_enabled", "remote_reconnect", "remote_agent_sign_in", "cloud_agent_start",
     "cloud_agent_action", "account_sign_in_start", "account_sign_in_code", "account_sign_in_cancel",
     "agent_usage", "agent_usage_asking_claude", "capabilities_inventory", "cache_alignment",
-    "bot_channel_add", "bot_channel_set_enabled", "bot_web_link", "bot_web_new_link", "bot_tunnel_candidates",
+    "bot_channel_add", "bot_channel_set_enabled", "bot_web_link", "bot_web_new_link", "bot_tunnel_candidates", "bots_import",
     "list_importable_conversations", "import_conversations", "provider_claude_status",
     "list_opencode_models", "set_task_preference", "relink_project", "prewarm_claude", "cancel_prewarm",
     "set_visible_session", "list_agent_integrations", "list_providers", "simulator_status",
