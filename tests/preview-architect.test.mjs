@@ -251,13 +251,25 @@ test('team profiles save templates separately from applying and inheriting the d
   assert.equal(saved.enabled, false);
   assert.equal(saved.lastSetup, null);
   assert.equal(api.get('parent'), null);
+  // Saving never applies: the thread has no team and no default exists.
+  const library = api.profiles();
   api.configure('parent', profile.setup.config, profile.setup.architect, profile.id);
   assert.equal(parents.get('parent').provider, 'claude');
   assert.equal(parents.get('parent').reasoningEffort, 'high');
+  // Regression: configuring one thread never writes the app-wide default.
+  assert.deepEqual(api.profiles(), library, 'a plain configure leaves enabled, lastSetup and activeProfileId untouched');
+  // The default is only set explicitly, mirroring `architect_set_team_default`.
+  const withModes = { architect: profile.setup.architect, config: { ...profile.setup.config, council: { target: 9, maxRounds: 3, reviewers: 2 }, designMode: { variations: 3, rounds: 2, implement: true } } };
+  const defaulted = api.setTeamDefault(withModes, profile.id);
+  assert.equal(defaulted.enabled, true);
+  assert.equal(defaulted.activeProfileId, profile.id);
+  assert.deepEqual(defaulted.lastSetup, profile.setup);
+  assert.equal('council' in defaulted.lastSetup.config, false, 'council is per task, never the default');
+  assert.equal('designMode' in defaulted.lastSetup.config, false, 'designMode is per task, never the default');
+  assert.throws(() => api.setTeamDefault(setup(3), profile.id), /match/);
+  assert.throws(() => api.setTeamDefault(setup(), 'unknown'), /no longer exists/);
   const remembered = api.profiles();
-  assert.equal(remembered.enabled, true);
-  assert.equal(remembered.activeProfileId, profile.id);
-  assert.deepEqual(remembered.lastSetup, profile.setup);
+  assert.deepEqual(remembered, defaulted);
   const reloaded = createPreviewArchitect(host);
   assert.deepEqual(reloaded.profiles(), remembered);
   reloaded.inherit('other');
@@ -269,14 +281,23 @@ test('team profiles save templates separately from applying and inheriting the d
   assert.equal(events.filter(event => event.kind !== 'snapshot').length, 0);
   remembered.profiles[0].setup.config.workers.length = 0;
   assert.equal(api.profiles().profiles[0].setup.config.workers.length, 2);
+  // Removing one thread's team leaves the default alone, and disabling it is explicit.
   api.configure('parent', null);
-  assert.equal(api.profiles().activeProfileId, profile.id, 'disabled default remembers its named association');
+  const untouched = api.profiles();
+  assert.equal(untouched.enabled, true, 'turning a thread off never disables the default');
+  assert.equal(untouched.activeProfileId, profile.id);
+  assert.deepEqual(untouched.lastSetup, profile.setup);
+  const disabled = api.setTeamDefault(null);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.activeProfileId, profile.id, 'disabled default remembers its named association');
+  assert.deepEqual(disabled.lastSetup, profile.setup, 'disabled default keeps its stored setup');
 });
 
 test('team profile update rename delete and single-agent choice preserve applied snapshots', t => {
   const { api, host } = fixture(t);
   const profile = api.saveProfile(undefined, 'Fast team', setup()).profiles[0];
   api.configure('parent', profile.setup.config, profile.setup.architect, profile.id);
+  api.setTeamDefault(profile.setup, profile.id);
   const applied = api.profiles().lastSetup;
   api.saveProfile(profile.id, 'Renamed team', setup(3));
   assert.deepEqual(api.profiles().lastSetup, applied);
@@ -287,7 +308,10 @@ test('team profile update rename delete and single-agent choice preserve applied
   assert.equal(api.profiles().activeProfileId, null);
   assert.deepEqual(api.profiles().lastSetup, applied);
   api.saveProfile(undefined, 'Retained template', setup(1));
+  // Removing the thread's team is not a disable; the default is turned off explicitly.
   api.configure('parent', null);
+  assert.equal(createPreviewArchitect(host).profiles().enabled, true);
+  api.setTeamDefault(null);
   const disabled = createPreviewArchitect(host);
   assert.equal(disabled.profiles().enabled, false);
   assert.deepEqual(disabled.profiles().lastSetup, applied);
@@ -330,7 +354,10 @@ test('team defaults migrate the latest owned legacy config once and never overwr
   assert.equal(migrated.profiles().enabled, true);
   assert.equal(migrated.profiles().lastSetup.architect.provider, 'kimi');
   assert.equal(migrated.profiles().lastSetup.config.workers.length, 2);
+  // Removing this thread's team is not a disable; the default stays until set explicitly.
   migrated.configure('other', null);
+  assert.equal(createPreviewArchitect(host).profiles().enabled, true);
+  migrated.setTeamDefault(null);
   assert.equal(createPreviewArchitect(host).profiles().enabled, false);
 });
 
@@ -357,8 +384,8 @@ test('used teams apply valid profile changes without losing history and reject i
   assert.equal(parents.get('parent').provider, 'claude');
   assert.equal(parents.get('parent').resumeId, null);
   assert.equal(parents.get('parent').contextUsage, null);
-  assert.deepEqual(api.profiles().lastSetup.architect, setup().architect);
-  assert.equal(api.profiles().lastSetup.config.maxRounds, 4);
+  // Applying a different setup to a running thread never writes the app-wide default.
+  assert.deepEqual(api.profiles(), library, 'the default stays exactly as it was');
   parents.get('other').resumeId = 'already-started';
   assert.throws(() => api.configure('other', config(1), setup().architect), /harness/);
   assert.equal(api.get('other'), null);
@@ -368,6 +395,8 @@ test('active team profile changes keep the latest pending setup and can cancel i
   const { api, parents, history, timers, tick } = fixture(t);
   api.configure('parent', config(2));
   const effective = { architect: { provider: 'codex', model: 'sample-model', reasoningEffort: null }, config: api.get('parent').config };
+  // The app-wide default is set explicitly, never by the per-thread configures below.
+  api.setTeamDefault(effective, null);
   const first = api.saveProfile(undefined, 'First choice', setup(3)).profiles[0];
   const latestSetup = setup(1);
   latestSetup.architect.provider = 'kimi';
@@ -389,7 +418,8 @@ test('active team profile changes keep the latest pending setup and can cancel i
   assert.deepEqual(history, parentHistory);
   assert.deepEqual(before.workers.map(worker => api.workerMessages('parent', worker.id)), workerLogs);
   assert.deepEqual([...timers.keys()], activeTimers);
-  assert.equal(api.profiles().activeProfileId, latest.id);
+  assert.equal(api.profiles().activeProfileId, null, 'a per-thread profile pick never becomes the default profile');
+  assert.deepEqual(api.profiles().lastSetup, effective, 'a per-thread change never rewrites the default setup');
   replaced.pendingSetup.config.workers.length = 0;
   assert.deepEqual(api.get('parent').pendingSetup, latest.setup, 'pending snapshots do not expose scheduler state');
   assert.deepEqual(api.get('parent').pendingSetup, latest.setup);
