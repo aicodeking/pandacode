@@ -258,6 +258,7 @@ pub(crate) mod model_audit;
 mod pandaos_lock;
 mod project_icons;
 mod queued_unattended;
+mod schedule_columns;
 mod schema_v38;
 mod sessions;
 mod sql;
@@ -563,6 +564,7 @@ impl Store {
         if version <= SCHEMA_VERSION {
             crate::schedules::ensure_agent_columns(&mut db)?;
         }
+        schedule_columns::ensure_schedule_columns(&mut db)?;
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
         let has_sessions: bool = db.query_row(
