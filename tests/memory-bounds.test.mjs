@@ -116,9 +116,12 @@ test('reopening an evicted text tab after undo reloads it cleanly', async () => 
       },
     },
     './error-text': { errorText: error => { throw error; } },
+    // This scenario drives the editor (a prose tab would open the reader instead), so the tab is code-named
+    // and the stub answers kindOf's real question the way the classifier does for it.
+    './document-viewer': { kindOf: () => 'code' },
   });
   const context = { projectId: 'project' };
-  const path = 'large.txt', original = 'x'.repeat(32 * 1024 * 1024 + 1);
+  const path = 'large.js', original = 'x'.repeat(32 * 1024 * 1024 + 1);
   let reads = 0;
   const files = createFileTabs({
     async call(command) {

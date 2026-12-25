@@ -130,6 +130,33 @@ html .turn-changes.turn-card-foot{display:flex;flex-direction:row;align-items:ce
 .turn-card-foot>.turn-changes-run{flex:none;min-height:32px;margin-right:2px;border-radius:var(--ds-control-radius);background:transparent;color:var(--ds-success)}
 .turn-card-foot>.turn-changes-run:hover{background:var(--ds-row-hover)}
 
+/* ---------- Deliverables: documents the turn created, one compact row each under the changes foot
+   (turn-changes.ts deliverablesStrip). The same row rhythm as the foot, without a card of its own. ---------- */
+.turn-deliverables{display:flex;flex-direction:column;gap:1px;min-height:0;margin:0;padding:0 0 2px;font-size:var(--type-body);line-height:var(--type-body-leading)}
+.turn-deliverables-head{display:flex;align-items:center;gap:6px;min-height:30px;padding-left:var(--ds-row-pad-x);color:var(--muted)}
+/* The dismiss stays beside the label, not at the row's end: the action dock floats over the card's right edge. */
+.turn-deliverables-label{flex:none;font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading);letter-spacing:var(--tracking-none)}
+.turn-deliverables-dismiss{flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:26px;min-height:26px;border:0;border-radius:var(--ds-control-radius);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+.turn-deliverables-dismiss>.icon{--icon-size:14px;--icon-stroke:var(--icon-stroke-sm)}
+.turn-deliverables-dismiss:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
+.turn-deliverables-dismiss:focus-visible{outline:2px solid var(--focus);outline-offset:0}
+.turn-deliverable{display:flex;align-items:center;gap:8px;min-width:0;min-height:30px;padding:0 var(--ds-row-pad-x);border-radius:var(--ds-control-radius)}
+.turn-deliverable>.icon{--icon-size:15px;flex:none;color:var(--muted)}
+.turn-deliverable .change-path{flex:1;color:var(--muted)}
+.turn-deliverable>.change-counts{flex:none;gap:0}
+/* An edited document says so in a caption (the change list's own M language, spelled out), not a second count. */
+.turn-deliverable-updated{flex:none;font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading);color:var(--muted)}
+.turn-deliverable-chip{flex:none;min-height:28px;padding:0 10px;border:1px solid var(--ds-border);border-radius:var(--radius-full);background:transparent;color:var(--muted);font-size:var(--type-body);font-weight:var(--weight-medium);line-height:1;cursor:pointer;transition:background-color var(--ds-ease-out) ease-out,color var(--ds-ease-out) ease-out}
+.turn-deliverable-chip:hover{background:var(--ds-row-hover);color:var(--text);transition-duration:var(--ds-ease-in)}
+.turn-deliverable-chip:active{background:var(--ds-row-press)}
+.turn-deliverable-chip:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+/* The preview's body, one inset panel under its row: clipped at the cap, no fade (no gradients);
+ * Read is the way to the rest. Its content is the replies' own markdown (.markdown, deliverables.ts). */
+.turn-deliverable-excerpt{max-height:220px;overflow:hidden;margin:0 var(--ds-row-pad-x) 4px;padding:6px 10px;border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
+.turn-deliverable-excerpt-note{margin:0;color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading)}
+@media(prefers-reduced-motion:reduce){.turn-deliverables-dismiss,.turn-deliverable-chip{transition:none}}
+@media(forced-colors:active){.turn-deliverables-dismiss{color:ButtonText}.turn-deliverable-chip{border-color:ButtonText}}
+
 /* ---------- Over a scene (sky or wallpaper): the card itself is a dense glass, not the text behind it ----------
  * Over the sky the glass is a plain fill, never a backdrop blur: the sky is a canvas painting every frame (and moving under
  * the card on every scroll step), so a blur here re-blurs its backdrop on each one. 92% `--bg` is dense enough to carry the

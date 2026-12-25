@@ -58,6 +58,7 @@ import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-cata
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
 import { renderCoordination } from './coordination-message';
 import { renderTurnChanges, turnChangesFoot, changeRequest, captureChangeCards, restoreChangeCards, isCombined, mountCombinedReview } from './turn-changes';
+import { autoOpenTarget, deliverableExcerpt, deliverableFiles, deliverablesStrip } from './deliverables';
 import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReplyOpen, onReplyCollapse, openReply, measureReplies, replyHtml, replyOpen, syncReplyClamp, timeHtml, watchReplies } from './turn-card';
 import { mountWallpapers } from './wallpapers';
 import { mountThreadTiles, paintTileReply, releaseTileReply } from './thread-tiles';
@@ -3587,10 +3588,167 @@ function turnLeadHtml(turn: TranscriptTurn, thread = shownThread()): string {
 const notesHtml = (turn: TranscriptTurn, thread: Thread): string => turn.notes.map(message => messageHtml(message, false, true, thread)).join('');
 const cardErrorsHtml = (turn: TranscriptTurn, sessionId: string): string => savedErrorsHtml(turn.errors, turn.key, sessionId, 'turn-card-errors');
 const earlierChangeSets = (turn: TranscriptTurn): TurnChanges[] => [...(turn.earlierChanges ?? []), ...(turn.changes ? [turn.changes] : [])];
-/** A card's one footer: a single run's snapshot as it is, several runs of a merged exchange combined (combineChanges). */
-function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
+/** The one change set a card's footer draws: a single run's snapshot as it is, several runs of a
+ * merged exchange combined (combineChanges). */
+function footChangeSet(changes: TurnChanges[]): TurnChanges | undefined {
   const shown = changes.filter(set => set.attributed && set.files.length);
-  return shown.length > 1 ? changesFoot(sessionId, combineChanges(shown)) : shown[0] ? changesFoot(sessionId, shown[0]) : '';
+  return shown.length > 1 ? combineChanges(shown) : shown[0];
+}
+/** Documents the turn created (deliverables.ts), by session and change-set id: the reader's dismissals
+ * (dismissDeliverables), kept for the app session like the open replies above, so redraws keep a strip hidden. */
+const deliverablesDismissed = new Set<string>();
+/** Which previews the reader expanded, keyed like the dismissals plus the path: kept so a redraw draws the
+ * row open (deliverablesFootMark) and hydrateDeliverableExcerpts fills its region again. */
+const deliverablesPreviewOpen = new Set<string>();
+/** Each opened preview's excerpt text, keyed like deliverablesPreviewOpen: read and rendered once, then
+ * reused by re-expands and redraws, so collapsing never re-reads and neither does showing it again. */
+const deliverablesExcerpts = new Map<string, string>();
+/** Previews whose read failed since their last expand: redraws show the note again without re-reading;
+ * expanding the row once more clears the mark and tries the file anew. */
+const deliverablesPreviewFailed = new Set<string>();
+/** Reads already in flight, keyed like deliverablesPreviewOpen: a redraw's hydrate joins the load
+ * instead of starting a second one. */
+const deliverablesPreviewLoading = new Map<string, Promise<void>>();
+const deliverablesKey = (sessionId: string, changesId: string): string => `${sessionId}:${changesId}`;
+const deliverablesPreviewKey = (sessionId: string, changesId: string, path: string): string => `${deliverablesKey(sessionId, changesId)}:${path}`;
+/** A preview region's plain-text states while it has no excerpt (the markup only carries the open flag). */
+const DELIVERABLE_PREVIEW_LOADING = '<p class="turn-deliverable-excerpt-note">Loading preview…</p>';
+const DELIVERABLE_PREVIEW_FAILED = '<p class="turn-deliverable-excerpt-note">Could not load preview</p>';
+/** A card's one footer: the changes row, then the turn's new documents (deliverablesFoot). */
+function cardFootHtml(sessionId: string, changes: TurnChanges[]): string {
+  const set = footChangeSet(changes);
+  return set ? changesFoot(sessionId, set) + deliverablesFoot(sessionId, set) : '';
+}
+/** The deliverables strip beside the foot: only the open thread's cards act (Read and Preview read files
+ * in this workspace, like the changes cards), and a remote task's documents live on its computer. */
+function deliverablesFoot(sessionId: string, changes: TurnChanges): string {
+  return sessionId === state.sessionId && !state.sessions.find(task => task.id === sessionId)?.remoteDevice
+    ? deliverablesStrip(sessionId, changes, deliverablesDismissed.has(deliverablesKey(sessionId, changes.id)),
+      path => deliverablesPreviewOpen.has(deliverablesPreviewKey(sessionId, changes.id, path))) : '';
+}
+/** Whether the turn draws a deliverables strip, whether it was dismissed, and which of its previews are
+ * open: what its cached markup reads besides the change sets already in `parts` (savedTurnHtml). */
+function deliverablesFootMark(turn: TranscriptTurn, sessionId: string): string {
+  const set = footChangeSet(earlierChangeSets(turn));
+  if (!set) return '';
+  const open = deliverableFiles(set).filter(file => deliverablesPreviewOpen.has(deliverablesPreviewKey(sessionId, set.id, file.path)));
+  return `${set.id}:${deliverablesDismissed.has(deliverablesKey(sessionId, set.id)) ? '1' : '0'}:${open.map(file => file.path).join('|')}`;
+}
+/** Dismisses a strip in place and records it by session and change-set id, so redraws keep it hidden. */
+function dismissDeliverables(element: HTMLElement): void {
+  const strip = element.closest<HTMLElement>('.turn-deliverables');
+  const sessionId = strip?.dataset.sessionId, id = strip?.dataset.changesId;
+  if (!strip || !sessionId || !id || sessionId !== state.sessionId) return;
+  deliverablesDismissed.add(deliverablesKey(sessionId, id));
+  strip.remove();
+}
+/** Change sets seen so far this run, by session (completeTurnChanges records each turn's snapshot,
+ * turn_start drops the previous turn's, the done-time auto-open reads and drops the last one): a
+ * finished run's entry is always its own final turn's changes, never an older run's leftovers. */
+const runTurnChanges = new Map<string, TurnChanges>();
+/** Change sets already auto-opened, keyed like the dismissals: one open per change set, so a repeated
+ * done or a re-sent snapshot never shoves the document back after the reader closed it. */
+const deliverablesAutoOpened = new Set<string>();
+const AUTO_OPEN_DELIVERABLES_KEY = 'pandacode.autoOpenDeliverables';
+/** Settings › General's 'Open a document the agent creates for you' switch, off until turned on
+ * (default), kept in localStorage like its neighbours. */
+function autoOpenDeliverablesEnabled(): boolean {
+  try { return localStorage.getItem(AUTO_OPEN_DELIVERABLES_KEY) === 'true'; } catch { return false; }
+}
+/** O3, opt-in: when a run finishes cleanly for the open thread and its final turn produced exactly
+ * one document, open it in the reader (openFile, so prose renders first). Skips: the setting off,
+ * another thread's or a remote task's documents (the same gate as deliverablesFoot — a remote task's
+ * documents live on its computer), no or several deliverables, the file already the active tab, a
+ * change set already opened or dismissed once (the reader said no), and a modal dialog being up
+ * (openFile would fight it for the surface). Runs that ended stopped, limited or failed keep their
+ * documents closed, like the turn-end checks. */
+function autoOpenDeliverable(sessionId: string): void {
+  const changes = runTurnChanges.get(sessionId);
+  runTurnChanges.delete(sessionId);
+  if (!changes || !autoOpenDeliverablesEnabled()) return;
+  if (sessionId !== state.sessionId || state.sessions.find(task => task.id === sessionId)?.remoteDevice) return;
+  if (deliverablesDismissed.has(deliverablesKey(sessionId, changes.id)) || deliverablesAutoOpened.has(deliverablesKey(sessionId, changes.id))) return;
+  const target = autoOpenTarget(deliverableFiles(changes));
+  if (!target || fileTabs.active === target.path) return;
+  if (document.querySelector<HTMLDialogElement>('#dialog')?.open) return;
+  deliverablesAutoOpened.add(deliverablesKey(sessionId, changes.id));
+  void openFile(target.path, 'file', false, workspaceContext(), false, false);
+}
+/** Paints a preview region from the cached excerpt through the replies' own markdown pipeline
+ * (markdown, which decorates file links too); the cache hit makes the paint one anchored write. */
+function paintDeliverableExcerpt(region: HTMLElement, key: string): void {
+  const text = deliverablesExcerpts.get(key);
+  if (text === undefined) return;
+  void markdown(region, text, undefined, { deferRaw: true }).catch(error => console.warn('Deliverable preview:', error));
+}
+/** Reads a deliverable and keeps its excerpt (deliverableExcerpt, rendered on paint through the replies'
+ * pipeline) in the cache, then paints the region that asked. Concurrent callers of one key join the read
+ * in flight; a failed read leaves the cache unset (deliverablesPreviewFailed), so expanding again tries once. */
+function loadDeliverableExcerpt(sessionId: string, changesId: string, path: string, region: HTMLElement): Promise<void> {
+  const key = deliverablesPreviewKey(sessionId, changesId, path);
+  let pending = deliverablesPreviewLoading.get(key);
+  pending ??= (async () => {
+    try {
+      const task = state.sessions.find(item => item.id === sessionId);
+      if (!task) throw new Error('The task is gone');
+      const content = await call<string>('read_file', { ...workspaceContext(task), path });
+      deliverablesExcerpts.set(key, deliverableExcerpt(content));
+    } catch {
+      deliverablesPreviewFailed.add(key);
+    } finally {
+      deliverablesPreviewLoading.delete(key);
+    }
+  })();
+  deliverablesPreviewLoading.set(key, pending);
+  return pending.then(() => {
+    // A redraw may have replaced this region with its own hydrated one; painting a detached leftover is harmless.
+    if (!region.hidden && deliverablesPreviewOpen.has(key)) {
+      if (deliverablesExcerpts.has(key)) paintDeliverableExcerpt(region, key);
+      else region.innerHTML = DELIVERABLE_PREVIEW_FAILED;
+    }
+  });
+}
+/** Expands or collapses a deliverable's inline preview. The first expand shows a loading note and reads
+ * the file through the same backend call the file tabs use (loadDeliverableExcerpt); collapse only hides,
+ * so showing it again — here or after a redraw (hydrateDeliverableExcerpts) — never re-reads the file. */
+function previewDeliverable(element: HTMLElement): void {
+  const strip = element.closest<HTMLElement>('.turn-deliverables');
+  const sessionId = strip?.dataset.sessionId, changesId = strip?.dataset.changesId, path = element.dataset.path;
+  const region = document.getElementById(element.getAttribute('aria-controls') ?? '');
+  if (!strip || !sessionId || !changesId || !path || !region || sessionId !== state.sessionId) return;
+  const key = deliverablesPreviewKey(sessionId, changesId, path);
+  if (deliverablesPreviewOpen.delete(key)) {
+    element.setAttribute('aria-expanded', 'false');
+    region.hidden = true;
+    return;
+  }
+  deliverablesPreviewOpen.add(key);
+  deliverablesPreviewFailed.delete(key);
+  element.setAttribute('aria-expanded', 'true');
+  region.hidden = false;
+  if (deliverablesExcerpts.has(key)) return paintDeliverableExcerpt(region, key);
+  if (deliverablesPreviewFailed.has(key)) { region.innerHTML = DELIVERABLE_PREVIEW_FAILED; return; }
+  region.innerHTML = DELIVERABLE_PREVIEW_LOADING;
+  void loadDeliverableExcerpt(sessionId, changesId, path, region);
+}
+/** Fills an open preview's region after a redraw: cached markup carries only the open flag and an empty
+ * region (previewDeliverable paints the live one in place), so each draw pass re-paints open previews —
+ * from the cache, joining a read in flight, or showing the failed note without re-reading. Called
+ * wherever saved rows' markdown is painted (paintSavedMarkdown's call sites); strips only draw in the
+ * open thread, so the root always belongs to it. */
+function hydrateDeliverableExcerpts(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>('.turn-deliverable-excerpt').forEach(region => {
+    if (region.hidden) return;
+    const strip = region.closest<HTMLElement>('.turn-deliverables');
+    const sessionId = strip?.dataset.sessionId, changesId = strip?.dataset.changesId, path = region.dataset.path;
+    if (!sessionId || !changesId || !path) return;
+    const key = deliverablesPreviewKey(sessionId, changesId, path);
+    if (!deliverablesPreviewOpen.has(key)) { region.hidden = true; return; }
+    if (deliverablesExcerpts.has(key)) return paintDeliverableExcerpt(region, key);
+    if (deliverablesPreviewFailed.has(key)) { region.innerHTML = DELIVERABLE_PREVIEW_FAILED; return; }
+    region.innerHTML = DELIVERABLE_PREVIEW_LOADING;
+    void loadDeliverableExcerpt(sessionId, changesId, path, region);
+  });
 }
 /** Each saved turn's markup in the open thread, kept while nothing it is drawn from changed, so a redraw compares
  *  strings rather than rebuilding every drawn card. Keyed by the turn's first message: the turn is the same while it
@@ -3614,7 +3772,7 @@ function savedTurnHtml(turn: CardTurn, sessionId: string, chatRows: boolean, env
   const messages = turnMessages(turn);
   const head = messages.find(Boolean);
   if (!head || (!thread && sessionId !== state.sessionId) || messages.some(message => message && message.id <= 0)) return turnHtml(turn, sessionId, chatRows, thread);
-  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages)];
+  const parts = [...messages, ...(turn.timeline ?? []), turn.changes, ...(turn.earlierChanges ?? []), turn.key, turn.durationMs, turn.estimated, turn.workerStart, state.providers, replyOpen(turn.key), turn.workersOnly, turn.dismissedErrors, turn.errorsDismissed, errorsOpenKey(turn, sessionId), computerRedrawn(messages), deliverablesFootMark(turn, sessionId)];
   return turnMarkup(head, parts, env, () => turnHtml(turn, sessionId, chatRows, thread));
 }
 /** Computer rows drawn before their wording loaded are generic: once it loads, only the turns holding a computer call
@@ -3722,6 +3880,7 @@ const transcriptView = mountTranscriptView<TranscriptTurn, RowViews>({
     // Only this slice can own Markdown in the fragment. Indexing the entire
     // loaded history here multiplies the cost by the number of scroll steps.
     paintSavedMarkdown(fragment, turns.flatMap(turnMessages), new Map(), workspaceContext(), followTranscript, transcriptScroller);
+    hydrateDeliverableExcerpts(fragment);
     return swaps;
   },
   redrawRow,
@@ -4072,6 +4231,7 @@ function drawTranscript(preservePosition: boolean): void {
   const trimmed = intact ? rowsView.trimmed : left ? leftViews(left, drawn, key => (lastIds!.get(key) ?? from) < from, captureRowViews) : new Map<string, RowViews>();
   transcriptView.view = { sessionId: s.id, first: windowAnchor(ids, from), ids, turns: saved, rows: state.messagesLoading ? [] : drawn, trimmed };
   paintSavedMarkdown(transcript, state.messages, previousMarkdown, workspaceContext(), followTranscript);
+  hydrateDeliverableExcerpts(transcript);
   watchReplies(added);
   reusableMarkdown = previousMarkdown;
   try { renderStream(); } finally { reusableMarkdown = undefined; }
@@ -6577,6 +6737,7 @@ function redrawRow(row: DrawnRow, html: string, turn: TranscriptTurn): DrawnRow 
   inserted.append(...fresh.nodes);
   tagTranscriptRows(fresh.nodes, session());
   paintSavedMarkdown(inserted, turnMessages(turn), previous, workspaceContext(), followTranscript, transcript);
+  hydrateDeliverableExcerpts(inserted);
   transcript.insertBefore(inserted, row.nodes[0]);
   row.nodes.forEach(node => node.remove());
   if (views) restoreRowViews(fresh, views);
@@ -8571,6 +8732,7 @@ let handoffRect: DOMRect | undefined;
 function completeTurnChanges(event: AgentEvent): void {
   const data = event.data as { messageId?: number; turnChanges?: TurnChanges } | undefined;
   if (!data?.turnChanges) return;
+  runTurnChanges.set(event.sessionId, data.turnChanges);
   const current = state.streams.get(event.sessionId);
   if (current) current.pendingChanges = data.turnChanges;
   else materializeTurn(event.sessionId, data.turnChanges);
@@ -8718,7 +8880,7 @@ function onAgent(event: AgentEvent): void {
   // Keep the final response intact until its persisted changes boundary arrives.
   if (kind === 'turn_complete') return;
   if (kind === 'turn_changes') { if (sessionId === state.sessionId) void projectRunner.refresh(); completeTurnChanges(event); return; }
-  if (kind === 'turn_start') { pendingTeamEnds.delete(sessionId); return; }
+  if (kind === 'turn_start') { pendingTeamEnds.delete(sessionId); runTurnChanges.delete(sessionId); return; }
   if (kind === 'commands_changed') { if (sessionId === state.sessionId) slashPicker?.refresh(true); return; }
   if (kind === 'subagent') { subagents.receive(sessionId, event.data); return; }
   // Hosts send `team` (a changed worker row) only for mirrors; it is not a local event kind.
@@ -8774,6 +8936,7 @@ function onAgent(event: AgentEvent): void {
       else if (!ending) failedBotProjects.delete(s.projectId);
     }
     if (!ending) void maybeTurnChecks(sessionId);
+    if (kind === 'done') autoOpenDeliverable(sessionId);
     if (sessionId === state.sessionId) {
       presentStreamEnd();
       if (ending !== 'limited') prewarmWhenIdle('stream-end');
@@ -10867,6 +11030,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
       projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
       turnChecks: turnChecksEnabled(),
+      autoOpenDeliverable: autoOpenDeliverablesEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
       cloud: { call, listen: (name, callback) => (subscribe as (name: string, callback: (event: any) => void) => Promise<() => void>)(name, callback) },
@@ -12173,6 +12337,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'open-turn-diff': await showTurnDiff(element); break;
+    case 'dismiss-deliverables': dismissDeliverables(element); break;
+    case 'preview-deliverable': previewDeliverable(element); break;
     case 'select-task': await selectSession(element.dataset.id!); break;
     case 'sidebar-complete': sidebarTaskAction('complete', element.dataset.task!); break;
     case 'sidebar-reopen': sidebarTaskAction('reopen', element.dataset.task!); break;
@@ -12520,6 +12686,7 @@ document.addEventListener('change', event => {
   const input = event.target as HTMLInputElement;
   if (input.id === 'daily-wallpapers') { wallpapers.setEnabled(input.checked); document.querySelector('.settings-wallpapers')?.toggleAttribute('hidden', !input.checked); }
   if (input.id === 'turn-checks') turnChecksSetEnabled(input.checked);
+  if (input.id === 'auto-open-deliverable') { try { localStorage.setItem(AUTO_OPEN_DELIVERABLES_KEY, String(input.checked)); } catch { /* Kept for this window only. */ } }
   // A switch toggles natively (the data-action click path cancels the default), then saves.
   if (input.classList.contains('limit-resume-switch')) run(limitAction('limit-resume-at-reset', input));
   if (input.id === 'compact-mode') { document.body.classList.toggle('compact', input.checked); localStorage.setItem('pandacode.compact', String(input.checked)); }

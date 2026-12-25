@@ -427,7 +427,8 @@ test.describe('subagents', () => {
       await expect(response(page)).toContainText('Found the issue.');
       await expect(response(page).locator('strong')).toHaveText('Found the issue.');
       await expect(panel(page).locator('.subagent-tools')).toContainText('Read');
-      await panel(page).locator('.subagent-tools details.tool-activity > summary').click();
+      // Unfold the row at its left edge: its centre sits on the file chip, which now opens the file instead of folding.
+      await panel(page).locator('.subagent-tools details.tool-activity > summary').click({ position: { x: 2, y: 2 } });
       // The card names the file by basename; its chip carries the full path.
       await expect(panel(page).locator('.subagent-tools')).toContainText('search.ts');
       await expect(panel(page).locator('.subagent-tools .tool-trace-chip').first()).toHaveAttribute('title', 'src/search.ts');

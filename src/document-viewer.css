@@ -25,3 +25,20 @@
 .document-viewer[data-wrap] .doc-raw{white-space:pre-wrap;overflow-wrap:anywhere}
 .document-viewer[data-wrap] .code-line{min-width:0}
 .document-viewer[data-wrap] .code-line code{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}
+/* Contents card for rendered Markdown with 3+ headings (document-viewer.ts buildToc): a hairline
+   card below the toolbar, entries indented by their level, started open up to eight entries. */
+.doc-toc{flex:none;margin:0 12px}
+.doc-toc details{border:1px solid var(--ds-border);border-radius:var(--ds-inner-radius);background:var(--ds-card-inner)}
+.doc-toc summary{display:flex;align-items:center;gap:7px;min-height:30px;padding:3px 10px;border-radius:var(--ds-inner-radius);cursor:pointer;list-style:none;font-size:var(--type-caption);font-weight:var(--weight-medium);line-height:var(--type-caption-leading);color:var(--muted)}
+.doc-toc summary::-webkit-details-marker{display:none}
+.doc-toc summary .icon{width:11px;height:11px;rotate:-90deg;transition:rotate var(--ds-ease-out) 150ms}
+.doc-toc details[open] summary .icon{rotate:0deg}
+.doc-toc-list{margin:0;padding:1px 5px 5px;list-style:none}
+.doc-toc-2{padding-inline-start:14px}
+.doc-toc-3{padding-inline-start:28px}
+.doc-toc-link{display:block;width:100%;min-height:24px;padding:2px 8px;border-radius:var(--ds-control-radius);text-align:start;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--type-meta);font-weight:var(--type-meta-weight);line-height:var(--type-meta-leading);color:var(--text);transition:background-color var(--ds-ease-out) ease-out}
+.doc-toc-link:hover{background:var(--ds-row-hover)}
+/* A document's own `#anchor` link, rebuilt as a control that scrolls; prose links read accent-ink. */
+.doc-anchor-link{display:inline;color:var(--accent-ink);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
+/* Headings land a breath below the top edge when jumped to from the contents card or an anchor. */
+.doc-reader :is(h1,h2,h3){scroll-margin-top:12px}

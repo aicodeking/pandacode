@@ -7,9 +7,19 @@ import type { Trace, TraceChip } from './tool-trace.ts';
  * Pure and escaped, except guardTraceBadges, which keeps a focusable badge inside a row's <summary> from toggling it. */
 
 const BADGE = '[data-trace-badge]';
+/** A chip that opens its file: the Files tree's own action (main.ts), so no new wiring. */
+const FILE_CHIP = 'button.tool-trace-chip[data-action="open-file"]';
 
+/** A chip of a workspace file is a real button that opens it; every other chip (a command, a folder, a URL) stays text.
+ *  The tooltip keeps the full path, the label reads `Open path` to assistive technology. */
 function chipHtml(chip: TraceChip): string {
-  return `<span class="tool-trace-chip" title="${escape(chip.title)}">${chip.svg ?? ''}<b>${escape(chip.label)}</b></span>`;
+  if (!chip.path) return `<span class="tool-trace-chip" title="${escape(chip.title)}">${chip.svg ?? ''}<b>${escape(chip.label)}</b></span>`;
+  return `<button type="button" class="tool-trace-chip is-file" title="${escape(chip.title)}" aria-label="${escape(`Open ${chip.path}`)}" data-action="open-file" data-path="${escape(chip.path)}">${chip.svg ?? ''}<b>${escape(chip.label)}</b></button>`;
+}
+
+/** The clickable chip for a file path, shared with the result cards' file heads (tool-trace-cards.ts). */
+export function fileChipHtml(path: string): string {
+  return chipHtml({ icon: 'file', label: basename(path), title: path, path });
 }
 
 /** Free text a row carries (a summary, a prompt, a message): after a separator, quoted and muted, never run into the verb. */
@@ -168,6 +178,16 @@ function keepRowClosed(event: Event): void {
   event.preventDefault();
 }
 
+/** A click on a file chip opens the file (the document-level `open-file` action), so it must not fold or unfold the row
+ *  around it too. Its Enter and Space are left alone: they make the very click this guard sees, and a button's keys
+ *  would stop working if the keydown took the badge's preventDefault. */
+function keepFileChipRowClosed(event: Event): void {
+  if (event.type !== 'click') return;
+  const target = event.target as { closest?: (selector: string) => unknown } | null;
+  if (!target?.closest?.(FILE_CHIP)) return;
+  event.preventDefault();
+}
+
 // --- The badge's tooltip: one glass bubble in the document's top layer of stacking, so no row or pane paints over it -----
 
 const TIP_GAP = 6;
@@ -253,6 +273,7 @@ function tipEvent(event: Event): void {
 export function guardTraceBadges(root: Pick<Document, 'addEventListener'>): void {
   root.addEventListener('click', keepRowClosed, true);
   root.addEventListener('keydown', keepRowClosed, true);
+  root.addEventListener('click', keepFileChipRowClosed, true);
   for (const type of ['mouseover', 'mouseout', 'focusin', 'focusout', 'keydown', 'scroll']) root.addEventListener(type, tipEvent, true);
 }
 

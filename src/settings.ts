@@ -61,6 +61,8 @@ interface SettingsOptions {
   preview: boolean;
   /** Runs the checkout's fast check after a clean turn and queues one repair on failure. */
   turnChecks: boolean;
+  /** Opens the one document a finished turn created in the reader (opt-in, deliverables.ts). */
+  autoOpenDeliverable: boolean;
   section?: SettingsSection;
   discover(): Promise<Provider[]>;
   /** True while this harness's version is still being probed: installed with no version, it says "Checking…". */
@@ -207,7 +209,7 @@ function sectionHtml(id: SettingsPage, options: SettingsOptions): string {
   switch (id) {
     case 'recommended': return '<div id="recommended-settings"></div>';
     case 'voice': return '<div id="voice-settings"></div>';
-    case 'general': return `<div class="settings-group">${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}</div>
+    case 'general': return `<div class="settings-group">${uiSizeControls()}${switchRow('compact-mode', 'Compact conversation', '', options.compact)}${switchRow('expand-tool-activity', 'Expand tool activity', '', options.activityExpanded)}${switchRow('auto-open-deliverable', 'Open a document the agent creates for you', 'When a turn produces exactly one document, open it in the reader.', options.autoOpenDeliverable)}</div>
       <h3 class="settings-heading">Quick launcher</h3><div id="launcher-settings"></div><h3 class="settings-heading">Running agents widget</h3><div id="agents-dock-settings"></div><h3 class="settings-heading">Crash recovery</h3>${crashRestartSettingsHtml()}${options.projects ? '<h3 class="settings-heading">Projects</h3><div id="projects-settings" class="settings-group"></div>' : ''}`;
     case 'notifications': return notificationsSettingsHtml();
     case 'appearance': return `<div class="settings-group">
