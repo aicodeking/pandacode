@@ -174,6 +174,7 @@ npm run engines:build  # put native debug helpers beside the app before testing
 cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo check --locked --release --manifest-path src-tauri/Cargo.toml --lib --features tauri/custom-protocol   # release-only code; needs dist/
 npx playwright test    # or a focused subset; see AGENTS.md
 ```
 

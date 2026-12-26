@@ -244,6 +244,7 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
         }
     }
     if sent + queued > 0 {
+        crate::message_queue::person_sent(ctx.app, &session_id);
         let _ = ctx.app.emit("queue-changed", json!({"sessionId": session_id}));
         let _ = ctx.app.emit("sessions-changed", ());
     }

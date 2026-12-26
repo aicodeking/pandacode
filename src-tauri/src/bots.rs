@@ -1416,6 +1416,18 @@ pub async fn bot_message(
     moodboard_ids: Option<Vec<String>>,
     force_queue: Option<bool>,
 ) -> Result<String> {
+    person_bot_message(app, bot_id, text, image_ids, moodboard_ids, force_queue).await.map(|(session_id, _)| session_id)
+}
+
+/// [`bot_message`], and whether it was a message for the agent (`gateway::deliver_with_queue`).
+pub(crate) async fn person_bot_message(
+    app: tauri::AppHandle,
+    bot_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
+    force_queue: Option<bool>,
+) -> Result<(String, bool)> {
     gateway::deliver_with_queue(
         &app,
         gateway::Inbound {

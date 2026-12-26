@@ -191,6 +191,11 @@ test('CI lints and tests every engine crate, builds siblings before app tests an
     'tray::tests::closing_before_first_frame_preserves_pending_native_draft',
     'deep_link::tests::deep_link_reaches_a_ready_main_with_a_browser_guest_and_requeues_after_reload',
   ]) assert.ok(filters.includes(name), name);
+  // The platform-specific tests: database copies and restore, crash-safe replies and memory readings.
+  const platformFilters = job(ci, 'rust-platforms').split('--lib -- ')[1].split("'")[0].split(' ');
+  for (const name of ['storage::backup::', 'live_checkpoint::', 'early_startup::recover_tests::', 'local_models::hardware::memory_reading']) {
+    assert.ok(platformFilters.includes(name), name);
+  }
 });
 
 test('all six release rows use the CI speech CPU flags and gate the upload on packaged startup', async () => {

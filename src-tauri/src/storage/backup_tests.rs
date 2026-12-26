@@ -342,6 +342,71 @@ fn an_interrupted_restore_is_finished_by_the_next_launch() {
     }
 }
 
+thread_local! {
+    /// Ends the next `finish_locked` after its next rename, as a kill there would.
+    static KILL_AFTER_A_MOVE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn killed_after_a_move() -> io::Result<()> {
+    if KILL_AFTER_A_MOVE.with(Cell::take) { Err(io::Error::other("killed")) } else { Ok(()) }
+}
+
+/// The times in the names of the files set aside, each once.
+fn damaged_times(dir: &Path) -> Vec<String> {
+    let mut times: Vec<String> = names(dir).into_iter().filter_map(|name| name.split_once(".damaged-").map(|(_, rest)| rest[..15].to_owned())).collect();
+    times.sort();
+    times.dedup();
+    times
+}
+
+#[test]
+fn a_retry_after_an_interrupted_move_names_every_damaged_file_after_one_time() {
+    let temp = Temp::new();
+    let (store, ids) = store(&temp);
+    let db = temp.db();
+    // The check lists it in `restored_queue`, so it writes to the copy.
+    crate::message_queue::add(&store.lock().unwrap(), &ids[0], "queued", &serde_json::json!([])).unwrap();
+    let copy = make_at(&store, &db, NOW);
+    let before = rows(&db);
+    drop(store);
+    fs::write(&db, b"damaged").unwrap();
+    fs::write(beside(&db, "-wal"), b"old wal").unwrap();
+    fs::copy(&copy, staged(&db)).unwrap();
+    // Chosen an hour ago, so that the time the check writes it differs.
+    let chosen = SystemTime::now() - std::time::Duration::from_secs(3600);
+    File::options().write(true).open(staged(&db)).unwrap().set_modified(chosen).unwrap();
+    KILL_AFTER_A_MOVE.with(|kill| kill.set(true));
+    assert!(finish_restore(&db).unwrap_err().contains("killed"));
+    assert!(staged(&db).exists() && db.exists(), "the WAL alone moved");
+    finish_restore(&db).unwrap();
+    let after = rows(&db);
+    assert_eq!(after.iter().filter(|row| row.starts_with("restored_queue ")).count(), 1);
+    assert_eq!(after.into_iter().filter(|row| !row.starts_with("restored_queue ")).collect::<Vec<_>>(), before);
+    let at: chrono::DateTime<chrono::Utc> = chosen.into();
+    assert_eq!(damaged_times(&temp.0), [at.format("%Y%m%d-%H%M%S").to_string()]);
+}
+
+/// Windows cannot rename a file another connection keeps open: nothing is lost, and once it is
+/// closed the next attempt finishes, every damaged file under one time.
+#[cfg(windows)]
+#[test]
+fn an_open_database_keeps_both_files_until_it_is_closed() {
+    let temp = Temp::new();
+    let (live, _) = store(&temp);
+    let db = temp.db();
+    let copy = make_at(&live, &db, NOW);
+    fs::copy(&copy, staged(&db)).unwrap();
+    let error = finish_restore(&db).unwrap_err();
+    assert!(error.contains(NOT_IN_PLACE), "{error}");
+    assert!(db.exists() && staged(&db).exists());
+    let before = rows(&copy);
+    drop(live);
+    finish_restore(&db).unwrap();
+    assert!(!staged(&db).exists());
+    assert_eq!(rows(&db), before);
+    assert_eq!(damaged_times(&temp.0).len(), 1, "{:?}", names(&temp.0));
+}
+
 #[test]
 fn a_restore_never_replaces_files_set_aside_earlier() {
     let temp = Temp::new();

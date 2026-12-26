@@ -326,3 +326,49 @@ async fn start_or_queue_does_not_steer_during_shutdown() {
     assert!(res.is_ok());
     assert_eq!((steered, queue_emits, launched), (2, 1, 0), "normal busy turn still steers when not shutting down");
 }
+
+/// A phone's message queued behind a bot's run frees a queue held for given-back messages only
+/// after the queueing: a run that ended in between found the queue held and sent nothing.
+#[test]
+fn a_queue_freed_after_the_run_ended_is_sent_by_the_gateway() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let root = std::env::temp_dir().join(format!("pandacode-bot-released-{}", crate::storage::id()));
+    let (bot, session, plain) = {
+        let store = state.store.lock().unwrap();
+        let input = super::super::BotInput { name: "Scout".into(), role: "Assistant".into(), instructions: "Be brief.".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let bot = super::super::create(&store, &input, &root).unwrap();
+        let session = super::super::thread_session(&store, &bot, super::super::DESKTOP, super::super::DESKTOP, "Scout · You").unwrap().0;
+        let returned = message_queue::add(&store, &session, "given back", &json!([])).unwrap();
+        message_queue::mark_returned(&store, &returned.id).unwrap();
+        crate::storage::backup::hold_restored(&store);
+        (bot, session, store.create_session(&project, "codex", "default", "ask").unwrap().id)
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.agents.lock().unwrap().insert(session.clone(), crate::RunningAgent::new(tx, Default::default()));
+    message_queue::add(&state.store.lock().unwrap(), &session, "from the phone", &json!([])).unwrap();
+    assert!(left_behind(&state, &session).is_none(), "a working thread sends at its run's end");
+    // The run ends before the message frees the queue: its end sends nothing.
+    state.agents.lock().unwrap().remove(&session);
+    assert_eq!(next_queued(&state.store.lock().unwrap(), &bot, &session), Ok(None));
+    message_queue::set_queue_hold_state(&session, false, None);
+    let (owner, thread) = left_behind(&state, &session).expect("so the release does");
+    assert_eq!((owner.id.as_str(), thread.session_id.as_str()), (bot.id.as_str(), session.as_str()));
+    assert_eq!(next_queued(&state.store.lock().unwrap(), &owner, &session).unwrap().unwrap().text, "given back");
+    assert!(left_behind(&state, &plain).is_none(), "an ordinary task's queue is not the gateway's");
+    // As at a run's end, a stopped or failed run keeps its queue. So does a paused bot.
+    for status in ["interrupted", "error"] {
+        state.store.lock().unwrap().db.execute("UPDATE sessions SET status=?2 WHERE id=?1", [&session, status]).unwrap();
+        assert!(left_behind(&state, &session).is_none(), "{status}");
+    }
+    state.store.lock().unwrap().db.execute("UPDATE sessions SET status='idle' WHERE id=?1", [&session]).unwrap();
+    super::super::set_paused(&state.store.lock().unwrap(), &bot.id, true).unwrap();
+    assert!(left_behind(&state, &session).is_none());
+    // Only a message frees it: a command or an approval says that it was none.
+    let source = include_str!("gateway.rs");
+    let deliver = &source[source.find("pub(crate) async fn deliver_with_queue(").unwrap()..];
+    let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
+    let message = deliver.find("Command::Message => {}").unwrap();
+    assert_eq!((deliver[..message].matches("Ok((session_id, false))").count(), deliver.matches("Ok((session_id, ").count()), (4, 5));
+    assert!(deliver[message..].contains("Ok((session_id, true))"));
+    let _ = std::fs::remove_dir_all(&root);
+}

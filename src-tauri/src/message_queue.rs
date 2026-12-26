@@ -102,14 +102,31 @@ pub fn queue_holds_snapshot() -> HashMap<String, String> {
 static RETURNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 /// Holds the queue of an entry a killed process or a restored copy left (`restored_queue`).
-pub(crate) fn hold_returned(id: &str, session_id: &str) {
+/// The hold's seq when the queue was not held before.
+pub(crate) fn hold_returned(id: &str, session_id: &str) -> Option<u64> {
     RETURNED.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
     let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
     // A queue held for another reason (the user stopped it) stays theirs to resume.
-    if state.holds.insert(session_id.to_owned(), "stopped".to_owned()).is_none() {
+    let fresh = state.holds.insert(session_id.to_owned(), "stopped".to_owned()).is_none();
+    if fresh {
         state.returned.insert(session_id.to_owned());
     }
     state.seq += 1;
+    fresh.then_some(state.seq)
+}
+
+/// Whether `id` is listed in `restored_queue`. Ask before removing it, which takes the row along.
+pub(crate) fn is_returned(store: &Store, id: &str) -> bool {
+    store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM restored_queue WHERE id=?1)")
+        .and_then(|mut query| query.query_row([id], |row| row.get(0)))
+        .unwrap_or(false)
+}
+
+/// Lists a given-back entry that a phone's Undo put back as given back again. The caller holds
+/// its queue again on `serve` ([`hold_returned`]); on the desktop the page keeps the hold it has.
+pub(crate) fn mark_returned(store: &Store, id: &str) -> Result<()> {
+    store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).map_err(|e| e.to_string())?;
+    store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [id]).map(drop).map_err(|e| e.to_string())
 }
 
 /// `serve` only, which has no page to resume a queue (the desktop's page decides itself): frees a
@@ -137,6 +154,19 @@ fn release_returned(session_id: &str) -> Option<u64> {
     state.holds.remove(session_id);
     state.seq += 1;
     Some(state.seq)
+}
+
+/// A person's own message on `serve` (a phone's `task.send`, `recipes.run` or `bot.message`, sent
+/// or queued): frees a queue held only for given-back entries, which then follow, as on the
+/// desktop page.
+pub(crate) fn person_sent(app: &tauri::AppHandle, session_id: &str) {
+    if let Some(seq) = release_returned_on_send(session_id, crate::headless::active()) {
+        emit_released(app, session_id, seq);
+        // The run may have ended before the queue was free; a running task is skipped. Each
+        // leaves the other's threads alone: a bot's drains only through its gateway.
+        crate::headless::queue_changed(app, session_id);
+        crate::bots::gateway::queue_released(app, session_id);
+    }
 }
 
 /// Tells windows and web tabs that a queue is no longer held.
@@ -822,7 +852,9 @@ mod returned_hold_tests {
         assert_eq!(release_returned_on_send(&task, false), None, "the desktop page decides there");
         assert!(release_returned_on_send(&task, true).is_some());
         assert!(!is_queue_held(&task));
-        // Only a person's send from a phone calls it.
+        // Only a person's message from a phone frees it: `person_sent` in `remote/host.rs`, for a
+        // task's send (queued behind a run or sent) and for a message to a bot, and for a recipe's
+        // in `remote/methods/tools.rs`. Channels, schedules, check-ins and wakes never do.
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut callers = Vec::new();
         let mut dirs = vec![src.clone()];
@@ -832,19 +864,34 @@ mod returned_hold_tests {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "message_queue.rs") {
                     let source = std::fs::read_to_string(&path).unwrap();
-                    if source.contains("release_returned_on_send(") {
+                    if source.contains("release_returned_on_send(") || source.contains("person_sent(") {
                         callers.push((path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), source));
                     }
                 }
             }
         }
-        assert_eq!(callers.len(), 1, "{:?}", callers.iter().map(|(path, _)| path).collect::<Vec<_>>());
-        let (path, source) = &callers[0];
-        assert_eq!(path, "remote/host.rs");
-        let deliver = &source[source.find("async fn deliver_prompt(").unwrap()..];
-        let deliver = &deliver[..deliver.find("\n}\n").unwrap()];
-        assert_eq!(source.matches("release_returned_on_send(").count(), 1);
-        assert!(deliver.contains("release_returned_on_send(&session_id, crate::headless::active())"));
+        callers.sort();
+        assert_eq!(callers.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["remote/host.rs", "remote/methods/tools.rs"]);
+        assert!(callers.iter().all(|(_, source)| !source.contains("release_returned_on_send(")));
+        let recipe = &callers[1].1[callers[1].1.find("async fn run_recipe(").unwrap()..];
+        let recipe = &recipe[..recipe.find("\n}\n").unwrap()];
+        assert_eq!((callers[1].1.matches("person_sent(").count(), recipe.matches("person_sent(").count()), (1, 1));
+        assert!(recipe.find("if sent + queued > 0 {").unwrap() < recipe.find("person_sent(").unwrap(), "only when a step went");
+        let source = &callers[0].1;
+        let body = |start: &str, end: &str| { let at = &source[source.find(start).unwrap()..]; at[..at.find(end).unwrap()].to_owned() };
+        let deliver = body("async fn deliver_prompt(", "\n}\n");
+        let queued = body("    if busy()? {\n", "\n    }\n");
+        let bot = body("Call::BotMessage { bot_id, text, send_id } => {", "\n        Call::");
+        assert_eq!((source.matches("person_sent(").count(), deliver.matches("person_sent(").count(), bot.matches("person_sent(").count()), (3, 2, 1));
+        assert!(deliver.contains(&queued) && queued.find("message_queue::person_sent(app, &session_id);").unwrap() < queued.find("return Ok(json!({\"queued\": true}));").unwrap(), "a message queued behind the run");
+        assert!(deliver.find("crate::send_prompt(").unwrap() < deliver.rfind("message_queue::person_sent(app, &session_id);").unwrap(), "after a send that started");
+        // Stop, help, a fresh conversation or an approval is no message to the agent.
+        assert!(bot.find("crate::bots::person_bot_message(").unwrap() < bot.find("if message {\n                    message_queue::person_sent(app, &session_id);").unwrap(), "after the bot took it");
+        // A run that ended before the release left the queue: each host drain looks again.
+        let queue = include_str!("message_queue.rs");
+        let sent = &queue[queue.find("pub(crate) fn person_sent(").unwrap()..];
+        let sent = &sent[..sent.find("\n}\n").unwrap()];
+        assert!(sent.contains("crate::headless::queue_changed(app, session_id);") && sent.contains("crate::bots::gateway::queue_released(app, session_id);"));
     }
 
     #[test]

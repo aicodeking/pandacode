@@ -555,9 +555,11 @@ seconds after startup, unless their task is archived or still inside a usage lim
 limit-resume send ends a run, which then delivers the queue). A message that was on its way
 to its agent when the server died, or one in a restored database copy, is given back to its
 queue and holds it instead: nothing sends it by itself. Remove it from a phone or the web
-page (removing the last one frees the queue), or send a message in that thread from a
-phone, after which the queue follows that run. Schedules, bots and wakes never free such a
-queue ([docs/crash-recovery.md](crash-recovery.md#replies-and-queued-messages)). Cloud runs
+page (removing the last one frees the queue, and putting one back with Undo holds it again),
+or send a message from a phone to that thread or its bot, also while a run is going on,
+after which the queue follows that run. Channel messages, schedules, bot check-ins and wakes
+never free such a queue, and a run that fails, is stopped or hits a usage limit (except a
+bot's) replaces the hold with its own ([docs/crash-recovery.md](crash-recovery.md#replies-and-queued-messages)). Cloud runs
 keep going on their machines through server restarts and are attached again at startup.
 
 Unless systemd runs it as a service, `serve` starts the crash guard (once the app is built,

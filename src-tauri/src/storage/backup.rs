@@ -609,12 +609,17 @@ fn finish_locked(db: &Path) -> Result<()> {
         return Err(format!("{NOT_IN_PLACE}: {error}"));
     }
     let finish = || -> io::Result<()> {
-        let at: chrono::DateTime<chrono::Utc> = meta.modified()?.into();
+        let modified = meta.modified()?;
+        // `settle_copy` wrote to it: a retry after an interrupted move must find the same time.
+        File::options().write(true).open(&ready)?.set_modified(modified)?;
+        let at: chrono::DateTime<chrono::Utc> = modified.into();
         let aside = beside(db, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
         for suffix in FILE_SUFFIXES {
             let from = beside(db, suffix);
             if fs::symlink_metadata(&from).is_ok() {
                 fs::rename(&from, unused(beside(&aside, suffix)))?;
+                #[cfg(test)]
+                tests::killed_after_a_move()?;
             }
         }
         fs::rename(&ready, db)?;
@@ -750,7 +755,9 @@ pub(crate) fn hold_restored(store: &Store) {
     let Ok(mut query) = store.db.prepare("SELECT q.id,q.session_id FROM restored_queue r JOIN queued_messages q ON q.id=r.id") else { return };
     let held = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(String, String)>>>());
     match held {
-        Ok(entries) => entries.iter().for_each(|(id, session)| crate::message_queue::hold_returned(id, session)),
+        Ok(entries) => entries.iter().for_each(|(id, session)| {
+            crate::message_queue::hold_returned(id, session);
+        }),
         Err(error) => eprintln!("PandaCode: could not hold the restored queues: {error}"),
     }
 }

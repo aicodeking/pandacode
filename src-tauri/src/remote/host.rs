@@ -2037,7 +2037,10 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
                 }))
                 .await
                     .map_err(|e| e.to_string())??;
-                let session_id = crate::bots::bot_message(app.clone(), bot_id, text, None, None, None).await?;
+                let (session_id, message) = crate::bots::person_bot_message(app.clone(), bot_id, text, None, None, None).await?;
+                if message {
+                    message_queue::person_sent(app, &session_id);
+                }
                 Ok(json!({"sessionId": session_id}))
             })
             .await
@@ -2088,6 +2091,7 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
         // entry: take it back (unless a run end already did) and send it now.
         if busy()? || message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
             let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
+            message_queue::person_sent(app, &session_id);
             return Ok(json!({"queued": true}));
         }
     }
@@ -2099,11 +2103,7 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
         return Err(if saved { saved_failure(error) } else { error });
     }
     // A person's send frees a queue held for messages given back after a crash or restore (`serve`).
-    if let Some(seq) = message_queue::release_returned_on_send(&session_id, crate::headless::active()) {
-        message_queue::emit_released(app, &session_id, seq);
-        // The run may have ended before the queue was free; a running task is skipped.
-        crate::headless::queue_changed(app, &session_id);
-    }
+    message_queue::person_sent(app, &session_id);
     let _ = app.emit("sessions-changed", ());
     Ok(json!({"queued": false}))
 }

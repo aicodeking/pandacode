@@ -223,9 +223,11 @@ impl Host for Desktop {
         }).await
     }
 
+    /// Elsewhere the boot prompt's text cannot be read without the page: it may hold some, so the
+    /// offer warns that it goes, once, and the install still goes ahead when accepted.
     #[cfg(not(target_os = "macos"))]
     async fn unsent(&self) -> bool {
-        false
+        true
     }
 
     fn quitting(&self) -> bool {
@@ -656,5 +658,15 @@ mod tests {
         let body = |name: &str| { let at = &desktop[desktop.find(name).unwrap()..]; at[..at.find("\n    }\n").unwrap()].to_owned() };
         assert!(body("async fn in_view(").contains("from_main_thread(false,"), "a window that does not answer is not in view");
         assert!(body("#[cfg(target_os = \"macos\")]\n    async fn unsent(").contains("from_main_thread(true,"), "nor does its text count as sent");
+    }
+
+    /// Off macOS the text cannot be read, so it counts as unsent: the offer warns once
+    /// (`an_update_offer_warns_about_unsent_launch_text` shows that this still installs).
+    #[test]
+    fn text_that_cannot_be_read_counts_as_unsent() {
+        let source = include_str!("page_fallback.rs");
+        let desktop = &source[source.find("impl Host for Desktop").unwrap()..];
+        let other = &desktop[desktop.find("#[cfg(not(target_os = \"macos\"))]\n    async fn unsent(").unwrap()..];
+        assert!(other[..other.find("\n    }\n").unwrap()].ends_with("{\n        true"), "{other}");
     }
 }

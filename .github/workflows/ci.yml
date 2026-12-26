@@ -518,12 +518,12 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
       # Fast platform-specific unit tests: journal rotation, hardlink/reparse handling (Strata, cold
       # storage, tool images), Windows file ownership (checkout::), NEON/AVX2 scanners, CRC32C, and the
-      # database copies, their restore and the crash-safe replies (renames and locks differ on Windows).
-      # Skipped on Intel Mac, whose job budget
+      # database copies, their restore and the crash-safe replies (renames and locks differ on Windows),
+      # and the system memory reading Local Models uses. Skipped on Intel Mac, whose job budget
       # is already tight on a cold cache: macOS runs them on computer + darwin-aarch64, x86_64 on rust
       # (ubuntu-latest) + windows-x86_64.
       - if: matrix.target != 'darwin-x86_64'
-        run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- checkout:: crash_guard::journal:: crash_guard::files:: loom::stream_pages:: loom::cold_strata:: storage::strata_guardian:: tool_images::loom_tests:: storage::backup:: live_checkpoint:: early_startup::recover_tests:: tool_progress:: app_updates::page_fallback::'
+        run: 'cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- checkout:: crash_guard::journal:: crash_guard::files:: loom::stream_pages:: loom::cold_strata:: storage::strata_guardian:: tool_images::loom_tests:: storage::backup:: live_checkpoint:: early_startup::recover_tests:: tool_progress:: app_updates::page_fallback:: local_models::hardware::memory_reading'
       # CI runners have no sound card, so ALSA's default can't capture and the smoke would skip. A
       # null default captures silence, and its hint makes cpal list `default` as the default input.
       # libasound2-plugins (installed above) defines `jack`, which lists with no JACK server, so the
