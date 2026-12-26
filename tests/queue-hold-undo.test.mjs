@@ -8,7 +8,8 @@ const mount = new Function('call', 'webMode', 'onQueueReorder', 'limitActive', '
   source.replace(/^import .*$/gm, '').replace('export function createQueueOps', 'function createQueueOps')
 ) + '\nreturn createQueueOps;');
 
-for (const result of ['released', 'kept', 'failed', 'send now', 'event first', 'new hold', 'hold again', 'read failed', 'two releases', 'nothing asked']) test(`queue change during restart release: ${result}`, async () => {
+for (const result of ['undo during take', 'released', 'kept', 'failed', 'send now', 'event first', 'new hold', 'hold again', 'read failed', 'two releases', 'nothing asked']) test(`queue change during restart release: ${result}`, async () => {
+  const taking = Promise.withResolvers(), undo = Promise.withResolvers();
   const release = Promise.withResolvers(), second = Promise.withResolvers(), taken = [], jobs = [];
   const changes = [], errors = [], sent = [];
   const newHold = result === 'new hold' ? 'limited' : result === 'hold again' ? 'stopped' : undefined;
@@ -24,10 +25,19 @@ for (const result of ['released', 'kept', 'failed', 'send now', 'event first', '
     }
     if (name === 'queue_holds') {
       if (result === 'read failed') throw new Error('hold snapshot unavailable');
-      return result === 'kept' ? { t: 'stopped' } : {};
+      return result === 'kept' || (result === 'undo during take' && taken.length) ? { t: 'stopped' } : {};
     }
-    if (name === 'queue_list') return [fresh];
-    if (name === 'queue_take') { taken.push(args.id); return fresh; }
+    if (name === 'queue_list') return result === 'undo during take' ? [fresh, { ...fresh, id: 'later' }] : [fresh];
+    if (name === 'queue_take') {
+      if (result === 'send now') assert.equal(args.automatic, false);
+      taken.push(args.id);
+      if (result === 'undo during take') {
+        taking.resolve();
+        await undo.promise;
+        if (args.automatic) return null;
+      }
+      return fresh;
+    }
     assert.equal(name, 'send_message'); sent.push(args.queueEntryId);
   }, false, () => {}, () => false, String);
   const ops = create({
@@ -65,6 +75,17 @@ for (const result of ['released', 'kept', 'failed', 'send now', 'event first', '
     await jobs[0];
     assert.deepEqual(taken, [], 'the older release cannot dispatch');
     second.resolve();
+  }
+  if (result === 'undo during take') {
+    await taking.promise;
+    undo.resolve();
+    for (const job of jobs) await job;
+    assert.deepEqual(sent, []);
+    assert.deepEqual(state.queues.get('t').map(entry => entry.id), ['new', 'later']);
+    assert.equal(state.queueHolds.get('t'), 'stopped', 'Resume stays available');
+    assert.deepEqual(errors, []);
+    assert.ok(!changes.some(change => change.reason === 'failed'));
+    return;
   }
   for (const job of jobs) await job;
   if (result === 'read failed') {

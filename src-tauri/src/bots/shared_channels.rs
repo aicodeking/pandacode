@@ -279,7 +279,21 @@ pub(crate) fn settle_posts(store: &Store, message_ids: &[String]) -> Result<()> 
 /// old assignments permanently marked as active.
 pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
     let direct = store.in_transaction_immediate(|| {
-        store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())
+        store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())?;
+        // Legacy queues may use unrelated ids. Only check a direct message's own row.
+        let rollback = RollbackGuard::new(&store.db);
+        let mut errors = Vec::new();
+        let mut statement = store.db.prepare(
+            "SELECT m.id,m.text,q.text FROM bot_messages m JOIN queued_messages q
+             ON q.id=m.id AND q.session_id=m.target_session_id WHERE m.status='queued'"
+        ).map_err(|e| e.to_string())?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
+        for (id, body, prompt) in collect_recovery_rows(rows, &rollback, &mut errors)? {
+            if !entry_matches(&prompt, true, &body) {
+                fail_edited_message(store, &id).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(errors)
     });
     // Commit interrupted deliveries and their posts before decoding any queued messages.
     let interrupted = store.in_transaction_immediate(|| reconcile_interrupted_deliveries(store));
@@ -290,7 +304,7 @@ pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
         Err(error) => Some(error),
     };
     let errors: Vec<_> = [
-        ("direct bot messages", direct.err()),
+        ("direct bot messages", recovery_error(direct)),
         ("interrupted shared-channel deliveries", recovery_error(interrupted)),
         ("queued shared-channel deliveries", recovery_error(queued)),
     ].into_iter().filter_map(|(phase, error)| error.map(|error| (phase, error))).collect();
@@ -601,17 +615,17 @@ pub(crate) fn ended_request(store: &Store, session_id: &str, turn: i64, over: bo
     };
     let mut ended = None;
     let mut superseded = Vec::new();
-    for mut claim in list.into_iter().rev() {
+    for mut claim in list.claims.into_iter().rev() {
         let (table, id) = match &claim.request {
             Running::Message(id) => ("bot_messages", id),
             Running::Delivery(id) => ("bot_shared_channel_deliveries", id),
         };
         if store.db.query_row(&format!("SELECT 1 FROM {table} WHERE id=?1 AND status='in_progress'"), [id], |_| Ok(())).is_err() { continue; }
-        if ended.is_none() && prompt.as_deref().map(str::trim) == Some(claim.prompt.as_str()) {
+        if !list.private_edit && ended.is_none() && prompt.as_deref().map(str::trim) == Some(claim.prompt.as_str()) {
             ended = Some(claim.request.clone());
             if !over {
                 claim.held = true;
-                map.insert(session_id.to_owned(), vec![claim]);
+                map.insert(session_id.to_owned(), SessionClaims { claims: vec![claim], private_edit: false });
             }
         } else {
             superseded.push(claim.request);
@@ -684,8 +698,8 @@ pub(super) fn promote_current(store: &Store, session_id: &str) {
     // Only a window launch needs attribution here. Native launches already own their prompt.
     let current: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [session_id], |r| r.get(0)).ok();
     let Some(current) = current else { return };
-    if running().lock().is_ok_and(|map| map.get(session_id).is_some_and(|claims| {
-        claims.iter().any(|claim| !claim.held || claim.prompt == current.trim())
+    if running().lock().is_ok_and(|map| map.get(session_id).is_some_and(|session| {
+        session.private_edit || session.claims.iter().any(|claim| !claim.held || claim.prompt == current.trim())
     })) { return; }
     promote_taken(store, session_id, &current);
 }
@@ -807,7 +821,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
                 let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
                 let matches = latest.as_deref().is_some_and(|content| {
                     let map = self::running().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let claim = map.get(&session_id).and_then(|claims| claims.iter().rev().find(|claim| claim.prompt == content.trim()));
+                    let claim = map.get(&session_id).and_then(|session| session.claims.iter().rev().find(|claim| claim.prompt == content.trim()));
                     claim.map_or_else(|| prompt_matches(content, &assignment_prefix, &text), |claim| claim.request == Running::Delivery(delivery_id.clone()))
                 });
                 if matches {
@@ -846,12 +860,16 @@ pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Opti
 
 pub(crate) fn promote_entry(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {
     let prompt = text.trim();
-    if running().lock().ok()?.get(session_id).is_some_and(|claims| claims.iter().any(|claim| !claim.held && claim.prompt == prompt)) {
+    if running().lock().ok()?.get(session_id).is_some_and(|session| session.claims.iter().any(|claim| !claim.held && claim.prompt == prompt)) {
         return None;
     }
     let promoted = promote(store, session_id, text, entry)?;
     let claim = Claim { request: promoted.clone(), prompt: prompt.to_owned(), held: false };
-    if let Ok(mut map) = running().lock() { map.entry(session_id.to_owned()).or_default().push(claim); }
+    if let Ok(mut map) = running().lock() {
+        let session = map.entry(session_id.to_owned()).or_default();
+        session.private_edit = false;
+        session.claims.push(claim);
+    }
     Some(promoted)
 }
 
@@ -866,14 +884,25 @@ struct Claim {
 }
 
 /// Requests promoted per session, oldest first; a finished run settles the one its prompt carries.
-fn running() -> &'static Mutex<HashMap<String, Vec<Claim>>> {
-    static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, Vec<Claim>>>> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct SessionClaims {
+    claims: Vec<Claim>,
+    // Keep the native launch's decision through promote_current and ended_request,
+    // even when the edit looks exactly like another request or a held turn's resume.
+    private_edit: bool,
+}
+
+fn running() -> &'static Mutex<HashMap<String, SessionClaims>> {
+    static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, SessionClaims>>> = std::sync::OnceLock::new();
     RUNNING.get_or_init(Default::default)
 }
 
 fn forget(session_id: &str, request: &Running) {
     if let Ok(mut map) = running().lock() {
-        if let Some(list) = map.get_mut(session_id) { list.retain(|item| &item.request != request); if list.is_empty() { map.remove(session_id); } }
+        if let Some(session) = map.get_mut(session_id) {
+            session.claims.retain(|item| &item.request != request);
+            if session.claims.is_empty() && !session.private_edit { map.remove(session_id); }
+        }
     }
 }
 
@@ -902,19 +931,34 @@ pub(crate) fn requeue_taken(store: &Store, session_id: &str, entry: &str, text: 
     }
 }
 
-// The gateway queues under the request id. A rename changes only the current header.
-fn entry_request(store: &Store, session_id: &str, entry: &str) -> Result<Option<(Running, String)>> {
+// A rename changes the name in the header, never its kind or the request body.
+fn entry_matches(prompt: &str, direct: bool, body: &str) -> bool {
+    let Some((header, _)) = prompt.split_once("\n\n") else { return false };
+    let prefix = if direct { "Message from " } else { "Work requested in #" };
+    header.strip_prefix(prefix).and_then(|name| name.strip_suffix(':'))
+        .is_some_and(|name| !name.trim().is_empty() && !name.contains(['\r', '\n']))
+        && prompt_matches(prompt, header, body)
+}
+
+fn fail_edited_message(store: &Store, id: &str) -> rusqlite::Result<usize> {
+    store.db.execute("UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1 AND status='queued'", params![id,crate::storage::now()])
+}
+
+fn entry_request(store: &Store, session_id: &str, entry: &str) -> Result<Option<(Running, String, String)>> {
     store.db.prepare_cached(
-        "SELECT 1,status FROM bot_messages WHERE id=?1 AND target_session_id=?2
-         UNION ALL SELECT 0,status FROM bot_shared_channel_deliveries WHERE id=?1 AND session_id=?2"
+        "SELECT 1,status,text FROM bot_messages WHERE id=?1 AND target_session_id=?2
+         UNION ALL SELECT 0,d.status,m.text FROM bot_shared_channel_deliveries d
+         JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.id=?1 AND d.session_id=?2"
     ).and_then(|mut query| query.query_row([entry, session_id], |row| {
         let request = if row.get::<_, bool>(0)? { Running::Message(entry.into()) } else { Running::Delivery(entry.into()) };
-        Ok((request, row.get(1)?))
+        Ok((request, row.get(1)?, row.get(2)?))
     }).optional()).map_err(|e| e.to_string())
 }
 
 fn queued_assignment<'a>(store: &Store, queue: &'a [message_queue::QueuedMessage], id: &str, prefix: &str, text: &str) -> Result<Option<&'a message_queue::QueuedMessage>> {
-    if let Some(item) = queue.iter().find(|item| item.id == id) { return Ok(Some(item)); }
+    if let Some(item) = queue.iter().find(|item| item.id == id) {
+        return Ok(entry_matches(&item.text, false, text).then_some(item));
+    }
     for item in queue {
         if prompt_matches(&item.text, prefix, text) && entry_request(store, &item.session_id, &item.id)?.is_none() {
             return Ok(Some(item));
@@ -923,11 +967,29 @@ fn queued_assignment<'a>(store: &Store, queue: &'a [message_queue::QueuedMessage
     Ok(None)
 }
 
-/// Only entries without their own request use the sender and body.
+/// Only entries without their own request may fall back to another id by text.
 fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>, status: &str, order: &str) -> Option<Running> {
     if let Some(entry) = entry {
-        if let Some((request, current)) = entry_request(store, session_id, entry).ok()? {
-            return (current == status).then_some(request);
+        if let Some((request, current, body)) = entry_request(store, session_id, entry).ok()? {
+            if entry_matches(text, matches!(request, Running::Message(_)), &body) {
+                return (current == status).then_some(request);
+            }
+            // A rewritten entry runs privately. Interrupted work is failed by startup.
+            if status == "queued" {
+                running().lock().ok()?.entry(session_id.to_owned()).or_default().private_edit = true;
+                if current != status { return None; }
+                match request {
+                    Running::Message(id) => { fail_edited_message(store, &id).ok()?; }
+                    Running::Delivery(id) => {
+                        let post: String = store.db.query_row(
+                            "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status='queued' RETURNING message_id",
+                            params![id,crate::storage::now()], |r| r.get(0),
+                        ).ok()?;
+                        update_message_status(store, &post).ok()?;
+                    }
+                }
+            }
+            return None;
         }
     }
     let (sql, direct) = if text.starts_with("Message from ") {

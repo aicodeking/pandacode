@@ -748,6 +748,74 @@ fn deleting_content_for_good_takes_it_out_of_every_copy() {
 }
 
 #[test]
+fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
+    let temp = Temp::new();
+    let (store, [a, b]) = store(&temp);
+    let db = temp.db();
+    let target = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        let target = live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap().id;
+        live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_by_session,created_at,updated_at) VALUES
+            ('moved',?1,'t','p','once',NULL,'agent',?1,1,1),
+            ('watch',?3,'t','p','after',?1,'user',NULL,1,1),
+            ('stayed',?1,'t','p','once',NULL,'user',NULL,1,1),
+            ('deleted',?2,'t','p','once',NULL,'user',NULL,1,1)", (&a, &b, &target)).unwrap();
+        target
+    };
+    let copy = make_at(&store, &db, NOW);
+    {
+        let live = store.lock().unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1 WHERE id='moved'", [&b]).unwrap();
+        live.db.execute("UPDATE task_schedules SET watch_session_id=?1 WHERE id='watch'", [&b]).unwrap();
+    }
+    delete(&store, "task_schedules", "deleted");
+    delete(&store, "sessions", &a);
+    settle(&store, &db);
+    let saved = open_copy(&copy).unwrap();
+    assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='moved' AND session_id=?1 AND created_by_session IS NULL").unwrap().exists([&b]).unwrap());
+    assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='watch' AND session_id=?1 AND watch_session_id=?2").unwrap().exists((&target, &b)).unwrap());
+    assert!(!has(&copy, "task_schedules", "stayed"));
+    assert!(!has(&copy, "task_schedules", "deleted"));
+    assert!(!has(&copy, "sessions", &a));
+    assert!(!fs::read(copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
+    assert_eq!(waiting(&db), 0);
+}
+
+#[test]
+fn a_schedule_moved_to_a_new_thread_requests_a_fresh_copy() {
+    let temp = Temp::new();
+    let (store, [a, _]) = store(&temp);
+    let db = temp.db();
+    record_deletions(&store.lock().unwrap()).unwrap();
+    store.lock().unwrap().db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,created_by,created_at,updated_at)
+        VALUES('moved',?1,'t','p','once','user',1,1)", [&a]).unwrap();
+    let copy = make_at(&store, &db, NOW);
+    {
+        let live = store.lock().unwrap();
+        let new = live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap().id;
+        live.message(&new, "user", "new thread").unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1", [new]).unwrap();
+    }
+    delete(&store, "sessions", &a);
+    settle(&store, &db);
+    assert!(!has(&copy, "task_schedules", "moved"));
+    assert!(!has(&copy, "sessions", &a));
+    assert!(!fs::read(copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
+    drop(store);
+    let reopened = Mutex::new(Store::open(&db).unwrap());
+    record_deletions(&reopened.lock().unwrap()).unwrap();
+    settle(&reopened, &db);
+    assert!(refresh_requested(&reopened.lock().unwrap()).unwrap());
+    assert!(!due(&copies(&db).unwrap(), NOW));
+    assert_eq!(make(&reopened, &db, &Host { free: &|_| Ok(0), ..ROOMY }, true).unwrap(), Outcome::LowSpace);
+    assert!(refresh_requested(&reopened.lock().unwrap()).unwrap());
+    let fresh = make_at(&reopened, &db, NOW + 1);
+    assert!(has(&fresh, "task_schedules", "moved"));
+    assert_eq!(waiting(&db), 0);
+}
+
+#[test]
 fn every_deletion_a_user_makes_is_taken_out_too() {
     for table in ["sessions", "moodboards", "moodboard_images", "bots", "bot_memories", "bot_schedules", "task_schedules"] {
         let temp = Temp::new();

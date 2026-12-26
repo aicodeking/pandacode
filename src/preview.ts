@@ -2571,6 +2571,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'queue_take': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
+      if (args.automatic && previewQueueHolds.has(entry.sessionId)) { result = null; break; }
       (entry.unattended ? previewTakenUnattended : previewTakenAttended).add(entry.id);
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       emit('queue-changed', { sessionId: entry.sessionId });

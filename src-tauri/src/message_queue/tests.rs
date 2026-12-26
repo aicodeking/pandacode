@@ -67,6 +67,17 @@ fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
 }
 
 #[test]
+fn held_queue_refuses_automatic_take_but_allows_send_now() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "pending", &json!([])).unwrap();
+    set_queue_held(&task, true);
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert_eq!(take_for_delivery(&store, &entry.id, false).unwrap().unwrap().id, entry.id);
+    assert!(is_queue_held(&task));
+    set_queue_held(&task, false);
+}
+
+#[test]
 fn queue_hold_reasons_are_normalized_and_cleared() {
     let session_id = crate::storage::id();
     for reason in ["failed", "limited", "restart", "reset", "stopped"] {

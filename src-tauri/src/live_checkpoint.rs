@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn given_back_bot_work_waits_again_and_that_of_a_copy_fails() {
         use crate::bots::shared_channels::{self, Running};
-        for (copy, rename) in [(false, false), (true, false), (false, true)] {
+        for (copy, rename, edited) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
             let (data, store, sid) = Data::new();
             let project = store.session(&sid).unwrap().project_id;
             let from = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
@@ -1181,7 +1181,11 @@ mod tests {
             for (text, request) in &work {
                 let id = match request { Running::Delivery(id) | Running::Message(id) => id.as_str() };
                 let entry = message_queue::add_as(&store, rename.then_some(id), &sid, text, &json!([])).unwrap();
+                if edited {
+                    message_queue::update(&store, &entry.id, "private", &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+                }
                 message_queue::take(&store, &entry.id).unwrap();
+                // Simulate an older build that promoted even a rewritten entry.
                 assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), Some(request));
             }
             if rename {
@@ -1195,15 +1199,16 @@ mod tests {
             let store = data.open();
             crate::bots::recover_at_startup(&store).unwrap();
             let status = |table: &str, id: &str| store.db.query_row(&format!("SELECT status FROM {table} WHERE id=?1"), [id], |row| row.get::<_, String>(0)).unwrap();
-            let expected = if copy { "failed" } else { "queued" };
+            let expected = if copy || edited { "failed" } else { "queued" };
             assert_eq!([status("bot_shared_channel_deliveries", "new"), status("bot_messages", "direct"), status("bot_shared_channel_messages", "post")], [expected; 3], "copy: {copy}");
             assert_eq!(status("bot_shared_channel_deliveries", "old"), "failed");
             assert!(message_queue::is_queue_held(&sid));
             // Resumed, each takes its request along again.
             message_queue::set_queue_held(&sid, false);
             for ((text, request), entry) in work.iter().zip(message_queue::list(&store, Some(&sid)).unwrap()) {
-                assert_eq!(&message_queue::take(&store, &entry.id).unwrap().text, text);
-                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(&entry.id)).as_ref(), (!copy).then_some(request));
+                let text = if edited { "private" } else { *text };
+                assert_eq!(message_queue::take(&store, &entry.id).unwrap().text, text);
+                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(&entry.id)).as_ref(), (!copy && !edited).then_some(request));
             }
         }
     }

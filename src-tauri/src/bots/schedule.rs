@@ -406,6 +406,9 @@ where
                 continue;
             }
             let _claim_cleanup = claim_cleanup.enter().await;
+            if crate::app_updates::installing() {
+                break 'pages;
+            }
             let claimed_next = {
                 let Ok(store) = store.lock() else { break 'pages };
                 if shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
@@ -445,6 +448,9 @@ where
             break;
         }
         let _claim_cleanup = claim_cleanup.enter().await;
+        if crate::app_updates::installing() {
+            break;
+        }
         let claimed_next = {
             let Ok(store) = store.lock() else { break };
             if shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {

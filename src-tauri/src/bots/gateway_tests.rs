@@ -782,8 +782,66 @@ fn queued_requests_survive_sender_and_channel_renames() {
     for (id, prompt, destination) in [("d", CHANNEL_WORK, REPLIES), ("m", BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
         let entry = message_queue::take(&store, id).unwrap();
         shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-        clean_end(&store, &session, prompt, "done", None);
+        let updates = clean_end(&store, &session, prompt, "done", None);
+        assert_eq!(updates.len(), usize::from(id == "m"));
         assert_eq!(text_of(&store, destination), "done");
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn rewritten_request(id: &str, prompt: &str, status: &str) {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+    message_queue::update(&store, id, PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+    let entry = message_queue::take(&store, id).unwrap();
+    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
+    let updates = clean_end(&store, &session, &entry.text, "private answer", None);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(updates.is_empty());
+    assert_eq!(text_of(&store, REPLIES), "");
+    assert_eq!(text_of(&store, status), "failed");
+    if id == "d" {
+        assert_eq!(text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed");
+    }
+}
+
+#[test]
+fn rewritten_channel_request_is_private() {
+    rewritten_request("d", CHANNEL_WORK, DELIVERY);
+}
+
+#[test]
+fn rewritten_direct_request_is_private() {
+    rewritten_request("m", BOT_WORK, MESSAGE);
+}
+
+#[test]
+fn rewritten_requests_fail_on_restart_without_losing_the_edits() {
+    let (store, session, root) = collaboration();
+    for (id, prompt) in [("d", CHANNEL_WORK), ("m", BOT_WORK)] {
+        message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+        let edited = format!("{prompt}\n\nprivate instructions");
+        message_queue::update(&store, id, &edited, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+    }
+    shared_channels::reconcile_in_progress(&store).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!([text_of(&store, DELIVERY), text_of(&store, MESSAGE)], ["failed", "failed"]);
+    assert_eq!(message_queue::list(&store, Some(&session)).unwrap().len(), 2);
+}
+
+#[test]
+fn rewritten_assignment_cannot_claim_another_waiting_request_by_text() {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some("d"), &session, CHANNEL_WORK, &json!([])).unwrap();
+    message_queue::update(&store, "d", BOT_WORK, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+    let entry = message_queue::take(&store, "d").unwrap();
+    assert_eq!(shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)), None);
+    let turn = store.start_turn_message(&session, &entry.text).unwrap();
+    // Settling the previous run checks the current prompt again without its queue id.
+    shared_channels::promote_current(&store, &session);
+    let ended = shared_channels::ended_request(&store, &session, turn, true);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(ended, (None, vec![]));
+    assert_eq!(text_of(&store, MESSAGE), "queued");
+    assert_eq!(text_of(&store, DELIVERY), "failed");
 }

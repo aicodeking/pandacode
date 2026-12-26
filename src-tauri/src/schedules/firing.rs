@@ -27,6 +27,11 @@ impl ClaimCleanup {
         self.0.read().await
     }
 
+    /// An installer holds the agents lock, which delivery may need. Never wait here.
+    pub(crate) fn idle(&self) -> bool {
+        self.0.try_write().is_ok()
+    }
+
     pub(crate) async fn wait(&self, deadline: Instant) {
         if tokio::time::timeout_at(deadline, self.0.write()).await.is_err() {
             eprintln!("Timed out waiting for schedule claim cleanup.");
@@ -452,6 +457,9 @@ async fn tick_with<F: Future<Output = DeliverStatus>>(
             continue;
         }
         let _claim_cleanup = claim_cleanup.enter().await;
+        if crate::app_updates::installing() {
+            return;
+        }
         let claimed = {
             let Ok(store) = state.store.lock() else { return };
             if state.shutdown.load(Ordering::SeqCst) != 0 {
@@ -911,13 +919,28 @@ mod tests {
                 run_at: Some(due), ..Default::default()
             }, "user", None, now).unwrap()
         };
+        let _updates = crate::app_updates::test_install_lock();
         {
             use futures_util::FutureExt;
-            let _install = crate::app_updates::test_install(&state).unwrap();
+            let _install = crate::app_updates::test_begin_install(&state).unwrap();
+            tick_with(&state, &CLAIM_CLEANUP, due, |_| false, |_| async { panic!("automatic claim during install") }).await;
             let manual = claim_manual(&state, &schedule.id).now_or_never().unwrap();
             let saved = get(&state.store.lock().unwrap(), &schedule.id).unwrap();
             assert_eq!((saved.run_count, saved.enabled, saved.next_run_at), (0, true, Some(due)));
             assert_eq!(manual.err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        }
+        {
+            let mut refused = false;
+            tick_with(&state, &CLAIM_CLEANUP, due, |_| false, |s| {
+                assert_eq!(get(&state.store.lock().unwrap(), &s.id).unwrap().run_count, 1);
+                assert!(crate::app_updates::test_begin_install(&state).is_err());
+                refused = true;
+                std::future::ready(DeliverStatus::Deferred)
+            }).await;
+            assert!(refused);
+            let saved = get(&state.store.lock().unwrap(), &schedule.id).unwrap();
+            assert_eq!((saved.run_count, saved.enabled, saved.next_run_at), (0, true, Some(due)));
+            drop(crate::app_updates::test_begin_install(&state).unwrap());
         }
         let mut attempts = Vec::new();
         for tick in due..=due + 2 {
@@ -1092,6 +1115,7 @@ mod tests {
     #[tokio::test]
     async fn quit_between_claim_and_admission_waits_for_one_shot_restoration() {
         let _serial = GLOBAL_CLAIM_CLEANUP_TEST_LOCK.lock().await;
+        let _updates = crate::app_updates::test_install_lock();
         let (state, project) = crate::concurrent_task_tests::test_state();
         let now = crate::storage::now();
         let due_at = now + 1_000;

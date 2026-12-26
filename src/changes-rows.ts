@@ -240,10 +240,13 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
   if (windowed) ready = new Promise(resolve => {
     settle = resolve;
     observer = new IntersectionObserver(records => {
-      if (records.some(({ target, isIntersecting }) => !isIntersecting && blocks.get(target)?.codes)) hold();
+      // A block can cross the margin more than once before delivery.
+      const latest = new Map<Element, boolean>();
+      for (const record of records) latest.set(record.target, record.isIntersecting);
+      if (records.some(({ target }) => !latest.get(target) && blocks.get(target)?.codes)) hold();
       // Rows that leave first: they give back their highlight ranges.
-      for (const { target, isIntersecting } of records) if (!isIntersecting) hide(target);
-      for (const { target, isIntersecting } of records) if (isIntersecting) show(target);
+      for (const [target, isIntersecting] of latest) if (!isIntersecting) hide(target);
+      for (const [target, isIntersecting] of latest) if (isIntersecting) show(target);
       resolve();
     }, { root: scroller, rootMargin: OVERSCROLL });
     for (const el of blocks.keys()) observer.observe(el);

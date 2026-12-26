@@ -455,6 +455,11 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// Until the prompt is saved (or [`restore`] undoes the take) `live_checkpoint` keeps the entry,
 /// so a kill in between gives it back.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
+    take_for_delivery(store, id, false)?.ok_or_else(|| "The queue is held.".into())
+}
+
+/// A held automatic take leaves the entry in place. Send now can still take it.
+fn take_for_delivery(store: &Store, id: &str, automatic: bool) -> Result<Option<QueuedMessage>> {
     let entry = store.in_transaction_immediate(|| {
         if newly_returned(&store.db, id) {
             return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
@@ -463,12 +468,16 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
         if newly_stranded(&store.db, &entry.session_id)? {
             return Err("PandaCode stopped before an earlier message of this queue was sent. Check the thread, then resume the queue.".into());
         }
-        withdraw(store, id)
+        if automatic && is_queue_held(&entry.session_id) {
+            return Ok(None);
+        }
+        withdraw(store, id).map(Some)
     })?;
+    let Some(entry) = entry else { return Ok(None) };
     record_deliveries(&entry.session_id, 1);
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
-    Ok(entry)
+    Ok(Some(entry))
 }
 
 /// `queue_restore`'s entry from the webview with its origin as native code recorded it: an
@@ -774,12 +783,14 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
 }
 
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String, automatic: Option<bool>) -> Result<Option<QueuedMessage>> {
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        take(&store, &id)?
+        take_for_delivery(&store, &id, automatic.unwrap_or(false))?
     };
-    let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
+    if let Some(entry) = &entry {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
+    }
     Ok(entry)
 }
 

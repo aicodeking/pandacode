@@ -8,7 +8,7 @@
 
 use super::helpers::ImmediateTxError;
 use super::{schema_v38, Result, Store};
-use rusqlite::{ffi, types::Value, Connection, ErrorCode, OpenFlags};
+use rusqlite::{ffi, types::Value, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -322,6 +322,8 @@ fn make(store: &Mutex<Store>, db: &Path, host: &Host, idle: bool) -> Result<Outc
     let made = fill(store, db, &partial, host, idle);
     if !matches!(made, Ok(Outcome::Made(_))) {
         sweep(&partial).map_err(text)?;
+    } else if store.lock().map_err(text)?.db.table_exists(None, "deleted_content").map_err(text)? {
+        store.lock().map_err(text)?.db.execute("DELETE FROM deleted_content WHERE seq=0 AND kind='refresh'", []).map_err(text)?;
     }
     made
 }
@@ -428,7 +430,7 @@ fn deleted_rows(db: &Connection) -> rusqlite::Result<Vec<Deleted>> {
 /// copy is done. Rows missing from the live database for any other reason are never looked at.
 fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     let newest = || -> Result<Option<i64>> {
-        store.lock().map_err(text)?.db.query_row("SELECT MAX(seq) FROM deleted_content", [], |row| row.get(0)).map_err(text)
+        store.lock().map_err(text)?.db.query_row("SELECT MAX(seq) FROM deleted_content WHERE seq>0", [], |row| row.get(0)).map_err(text)
     };
     if newest()?.is_none() {
         return Ok(());
@@ -440,7 +442,7 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     let _background = crate::crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
     let (mut clean, mut failed, mut replaced) = (Vec::new(), None, false);
     for copy in copies(db).map_err(text)? {
-        let Err(error) = take_out(&copy.path, &deleted, host) else {
+        let Err(error) = take_out(store, &copy.path, &deleted, host) else {
             clean.push(copy);
             continue;
         };
@@ -455,7 +457,7 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     if let Some(error) = failed {
         return Err(error);
     }
-    store.lock().map_err(text)?.db.execute("DELETE FROM deleted_content WHERE seq<=?1", [last]).map(drop).map_err(text)
+    store.lock().map_err(text)?.db.execute("DELETE FROM deleted_content WHERE seq BETWEEN 1 AND ?1", [last]).map(drop).map_err(text)
 }
 
 /// Reads the tables themselves: an index of the copy may miss a row (see [`check`]).
@@ -473,20 +475,51 @@ fn holds(copy: &Connection, deleted: &[Deleted]) -> Result<bool> {
 
 /// Deletes the rows, and what cascades from them, from a second copy that then takes `copy`'s
 /// name in one rename, so there is a whole checked copy at every moment.
-fn take_out(copy: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
+fn take_out(store: &Mutex<Store>, copy: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
     if !holds(&open_copy(copy).map_err(text)?, deleted)? {
         return Ok(());
     }
     let partial = copy.with_file_name(PARTIAL);
     sweep(&partial).map_err(text)?;
-    let done = rewrite(copy, &partial, deleted, host);
+    let done = rewrite(store, copy, &partial, deleted, host);
     if done.is_err() {
         sweep(&partial).map_err(text)?;
     }
     done
 }
 
-fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
+// Both links cascade. The creator already uses SET NULL. Only consult the live store for
+// schedules the deletion would remove, and leave the rest of the snapshot alone.
+fn relink_schedules(store: &Mutex<Store>, copy: &Connection, thread: &Value) -> Result<()> {
+    let mut affected = copy.prepare("SELECT id FROM task_schedules NOT INDEXED WHERE session_id=?1 OR watch_session_id=?1").map_err(text)?;
+    let ids = affected.query_map([thread], |row| row.get::<_, Value>(0)).and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()).map_err(text)?;
+    for id in ids {
+        let links = store.lock().map_err(text)?.db.query_row(
+            "SELECT session_id,watch_session_id FROM task_schedules WHERE id=?1", [&id],
+            |row| Ok((row.get::<_, Value>(0)?, row.get::<_, Value>(1)?)),
+        ).optional().map_err(text)?;
+        let Some((target, watch)) = links else { continue };
+        let changed = copy.execute(
+            "UPDATE task_schedules SET session_id=?2,watch_session_id=?3 WHERE id=?1
+             AND EXISTS(SELECT 1 FROM sessions WHERE id=?2)
+             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=?3))",
+            (&id, target, watch),
+        ).map_err(text)?;
+        if changed == 0 {
+            // A newer thread cannot be linked here. Persist the request before publishing
+            // this rewrite. Automatic deletion sequence numbers start at one.
+            store.lock().map_err(text)?.db.execute("INSERT OR IGNORE INTO deleted_content(seq,kind) VALUES(0,'refresh')", []).map_err(text)?;
+            eprintln!("PandaCode: a moved schedule needs a newer thread, requesting a fresh database backup");
+        }
+    }
+    Ok(())
+}
+
+fn refresh_requested(store: &Store) -> Result<bool> {
+    store.db.query_row("SELECT EXISTS(SELECT 1 FROM deleted_content WHERE seq=0 AND kind='refresh')", [], |row| row.get(0)).map_err(text)
+}
+
+fn rewrite(store: &Mutex<Store>, copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
     let need = |bytes: u64| match (host.free)(copy.parent().unwrap_or(copy)) {
         Ok(free) if free < bytes => Err("too little free disk space".to_string()),
         result => result.map(drop).map_err(text),
@@ -512,8 +545,12 @@ fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Res
         // No journal from here on. `secure_delete` blanks the text.
         db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON").map_err(text)?;
         for ((table, _), ids) in deleted {
+            let relink = *table == "sessions" && !ids.is_empty() && has(&db, "task_schedules", "watch_session_id")?;
             let mut delete = db.prepare(&format!("DELETE FROM main.{table} WHERE id=?1")).map_err(text)?;
             for id in ids {
+                if relink {
+                    relink_schedules(store, &db, id)?;
+                }
                 delete.execute([id]).map_err(text)?;
             }
         }
@@ -563,6 +600,7 @@ pub(crate) fn start(store: std::sync::Arc<Mutex<Store>>, activity: impl Fn() -> 
     let run = move || {
         let mut quiet = Quiet::default();
         let mut not_before = 0;
+        let mut retrying = false;
         let mut skip = 0;
         loop {
             if skip > 0 {
@@ -576,15 +614,20 @@ pub(crate) fn start(store: std::sync::Arc<Mutex<Store>>, activity: impl Fn() -> 
             if activity == Activity::Stopped {
                 return;
             }
-            let Some(changes) = store.try_lock().ok().map(|store| store.db.total_changes()) else { continue };
+            let Some((changes, refresh)) = store.try_lock().ok().map(|store| (store.db.total_changes(), refresh_requested(&store))) else { continue };
+            let refresh = refresh.unwrap_or_else(|error| {
+                eprintln!("PandaCode: could not check for a pending database backup: {error}");
+                false
+            });
             let now = super::now();
             let idle = quiet.tick(activity, changes);
             // The lower bound frees a wait set before the clock was moved back.
-            if (not_before - DAY_MS..not_before).contains(&now) {
+            if (retrying || !refresh) && (not_before - DAY_MS..not_before).contains(&now) {
                 continue;
             }
             let made = match copies(&db) {
-                Ok(copies) if !(idle && due(&copies, now) || overdue(&copies, now)) => continue,
+                // A missing schedule is as urgent as an overdue copy. Only clones run while busy.
+                Ok(copies) if !(refresh || idle && due(&copies, now) || overdue(&copies, now)) => continue,
                 Ok(_) => make(&store, &db, &SYSTEM, idle),
                 Err(error) => Err(text(error)),
             };
@@ -601,6 +644,7 @@ pub(crate) fn start(store: std::sync::Arc<Mutex<Store>>, activity: impl Fn() -> 
                 }
             };
             not_before = now + wait;
+            retrying = wait == RETRY_MS;
         }
     };
     std::thread::Builder::new().name("database-backup".into()).spawn(run).map(drop).map_err(text)

@@ -1659,7 +1659,7 @@ async function instruction(task: Session, text: string, asked = overlayOpenReque
     // So does a text whose thread gained or lost attachments since: only those it was given with go along.
     if (prompt.value || asked !== overlayOpenRequest || (intent && (attachments.hasPending(task.id) || !intentHolds({ ...intent, draft: '' })))) { restoreComposerDraft(task, text); return; }
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
-    prompt.value = text; state.drafts.set(task.id, text); await send();
+    prompt.value = text; state.drafts.set(task.id, text); await send(intent?.draft);
   // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
   } else if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
 }
@@ -8031,7 +8031,7 @@ const explicitHarnessSaves = new Map<string, Promise<void>>();
 /** What Enter submitted: the thread, its text and its attachments as they were when pressed. A send that waits (harness
  *  save, provisional correction, Council) goes only if all three are unchanged after the wait; an edit meanwhile cancels
  *  it and leaves the edited draft and attachments alone, and a later Enter submits the edit instead. */
-type SendIntent = { opening?: number; sessionId: string; draft: string; items: unknown[]; promptItems: ReturnType<typeof attachments.list>; imports?: ReturnType<typeof attachments.capturePending> };
+type SendIntent = { opening?: number; sessionId: string; draft: string; restoreAs?: string; items: unknown[]; promptItems: ReturnType<typeof attachments.list>; imports?: ReturnType<typeof attachments.capturePending> };
 /** Threads with a send waiting on a harness save; a second Enter replaces the intent it will check. */
 const harnessWaitingSends = new Map<string, SendIntent>();
 /** `fallbacks`: names from imports this Enter awaited, sent with it; `later`: names from imports started after it, which
@@ -8083,24 +8083,27 @@ function saveExplicitHarness(id: string, save: () => Promise<void>): Promise<voi
   void pending.finally(() => { if (explicitHarnessSaves.get(id) === pending) explicitHarnessSaves.delete(id); }).catch(() => undefined);
   return pending;
 }
-async function send(): Promise<void> {
+async function send(restoreAs?: string): Promise<void> {
   if (!voiceDictation.prepareSubmit()) return;
   endTypingBurst();
-  const sending = sendDraft();
+  const sending = sendDraft(restoreAs);
   state.drafts.flush();
-  await sending;
+  // A slash instruction owns its rejected send. Letting it throw back to the command
+  // would restore both the expanded instruction and the command that produced it.
+  if (restoreAs) await sending.catch(report);
+  else await sending;
 }
-async function sendDraft(): Promise<void> {
+async function sendDraft(restoreAs?: string): Promise<void> {
   finishPendingDraftOpen();
   const id = state.sessionId, placeholder = isPendingDraft(id);
   const creating = placeholder || threadLoading() || pendingDrafts.pendingDraftPaintActive(id) ? taskCreation : undefined;
   if (creating) pendingDrafts.flushPendingDraftPaint(id);
   const previous = draftWaitingSends.get(id);
   if (!placeholder && !creating && !previous && !attachments.hasPending(id)) {
-    await dispatchDraft();
+    await dispatchDraft(restoreAs ? { ...sendIntent(id), restoreAs } : undefined);
     return;
   }
-  const waiting: DraftSendWait = { sessionId: id, intent: sendIntent(id, true), ...inheritedFallbacks(previous) };
+  const waiting: DraftSendWait = { sessionId: id, intent: { ...sendIntent(id, true), restoreAs }, ...inheritedFallbacks(previous) };
   draftWaitingSends.set(id, waiting);
   // Opening the saved draft advances the generation once. Any other switch invalidates this Enter.
   const expectedGeneration = state.generation + Number(placeholder);
@@ -8197,7 +8200,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   const commandGeneration = state.generation;
   try {
     if (screenshots.length + attachments.imageIds(promptItems).length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-    if (isSlashDraft(text)) {
+    if (!intent?.restoreAs && isSlashDraft(text)) {
       const resolved = await call<{ action: string | null; arguments: string; acceptsAttachments?: boolean }>('resolve_slash_command', { attended: true, sessionId: s.id, text });
       if (state.sessionId !== s.id || state.generation !== commandGeneration || promptField()?.value !== draft) throw new Error('Your task or message changed while commands were loading. Send it again.');
       if (!resolved.action && resolved.acceptsAttachments === false && (filePaths.length || browserItems.length || moodboardItems.length || promptItems.length)) throw new Error('This command does not accept attachments. Remove them before running it.');
@@ -8285,7 +8288,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       listed.draft = true; state.drafts.reclaim(s.id);
       void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; state.drafts.reclaim(s.id); renderNavigation(); }).catch(() => undefined);
     }
-    if (submissionId !== undefined) restoreComposerDraft(s, draft, submissionId);
+    if (submissionId !== undefined) restoreComposerDraft(s, intent?.restoreAs ?? draft, submissionId);
     if (promptItemsConsumed) attachments.restore(s.id, promptItems);
     if (moodboardItemsConsumed && moodboardItems.length) {
       const sent = new Set(moodboardItems.map(item => item.id));
@@ -10072,7 +10075,8 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
     if (input.request !== undefined) refuseOpen(input.request);
     return Promise.resolve(false);
   }
-  const press: CreationPress = { ...input, request: input.request ?? beginOpen() };
+  // Keep a queued press's identity so callers awaiting it see the thread its work opens.
+  const press: CreationPress = Object.assign(input, { request: input.request ?? beginOpen() });
   if (reuse) renewTurn(reuse, press.request);
   if (pressInFlight) {
     if (pressQueued) { holdPress(pressQueued.press); pressQueued.done(false); }
@@ -10721,9 +10725,28 @@ async function showSidebarSort(anchor: HTMLElement): Promise<void> {
 function visibleSidebarRows(): HTMLElement[] {
   return [...$('#navigation').querySelectorAll<HTMLElement>('.task-item')].filter(row => !row.closest('[hidden]'));
 }
+/** Before New task draws its placeholder, the old prompt still owns the text. Move it only
+ * once that press opens its own empty composer, leaving edits and cancelled sends in place. */
+async function submitAfterCreation({ press, settled }: NonNullable<typeof pressInFlight>): Promise<void> {
+  const request = press.request, id = state.sessionId, draft = promptField()?.value;
+  const hasItems = (task: string) => composerItems(task).length || attachments.list(task).length || attachments.hasPending(task);
+  if (!draft?.trim() || hasItems(id)) return;
+  if (!await settled.catch(() => false) || request !== overlayOpenRequest || press.request !== request
+    || press.thread !== state.sessionId || state.drafts.get(id) !== draft) return;
+  const prompt = shownPrompt(press.thread);
+  if (!prompt || prompt.value || hasItems(press.thread)) return;
+  state.drafts.clearText(id);
+  prompt.value = draft; state.drafts.set(press.thread, draft); resizePrompt();
+  await send();
+}
 /** The prompt's Enter: runs local commands or queues a message while a turn runs (`steer`, ⌘/Ctrl Enter, steers it). */
 function submitPrompt(steer: boolean): void {
   wakeIdleShed();
+  const creating = pressQueued ?? pressInFlight;
+  if (taskCreation && creating?.press.key.startsWith('task:') && creating.press.request === overlayOpenRequest
+    && !creating.press.thread && !isPendingDraft(state.sessionId)) {
+    run(submitAfterCreation(creating)); return;
+  }
   if (composerRetryReason()) return;
   if (isRunning()) run(steer ? steerFromComposer() : queueOrRunLocalCommand());
   else if (finishingStreams.has(state.sessionId)) run(enqueueFromComposer()); else run(send());

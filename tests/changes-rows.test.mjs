@@ -127,6 +127,8 @@ test('queued highlights never touch hidden rows and paint a remounted row once',
     paint(code) { painted.push(code); },
   });
   const toggle = (target, isIntersecting) => observe([{ target, isIntersecting }]);
+  observe([{ target: blocks[0], isIntersecting: true }, { target: blocks[0], isIntersecting: false }]);
+  assert.equal(blocks[0].children.length, 0);
   toggle(blocks[0], true);
   toggle(blocks[1], true);
   await Promise.resolve();

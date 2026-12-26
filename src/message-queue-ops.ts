@@ -150,6 +150,12 @@ export function createQueueOps(d: QueueDeps) {
   }
   // An event can clear the visible hold before the release call returns. `asked`: a dispatch came meanwhile and waits for it.
   const releasing = new Map<string, { asked: boolean }>();
+  function applyHoldSnapshot(id: string, version: number | undefined, holds: Record<string, HoldReason>): void {
+    if (deletedSessions.has(id) || version !== d.queueHoldVersion?.(id)) return;
+    d.noteQueueHold?.(id);
+    if (Object.hasOwn(holds, id)) state.queueHolds.set(id, holds[id]);
+    else state.queueHolds.delete(id);
+  }
   async function releaseQueue(id: string, previous: HoldReason, settled: boolean): Promise<void> {
     const key = { asked: releasing.get(id)?.asked ?? false };
     releasing.set(id, key);
@@ -160,11 +166,7 @@ export function createQueueOps(d: QueueDeps) {
       const version = d.queueHoldVersion?.(id);
       const holds = await call<Record<string, HoldReason>>('queue_holds');
       if (releasing.get(id) !== key || deletedSessions.has(id)) return;
-      if (version === d.queueHoldVersion?.(id)) {
-        d.noteQueueHold?.(id);
-        if (Object.hasOwn(holds, id)) state.queueHolds.set(id, holds[id]);
-        else state.queueHolds.delete(id);
-      }
+      applyHoldSnapshot(id, version, holds);
     } catch (error) {
       if (releasing.get(id) !== key || deletedSessions.has(id)) return;
       d.noteQueueHold?.(id);
@@ -396,8 +398,16 @@ export function createQueueOps(d: QueueDeps) {
     state.queueBusy.add(id);
     try {
       if (next.id === first?.id) sendFirst.delete(id);
-      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id }),
-        claimed => queueOf(id).filter(item => item.id !== claimed.id));
+      const token = queueReadTokens.get(id);
+      const entry = await call<QueuedMessage | null>('queue_take', { id: next.id, automatic: next.id !== first?.id });
+      if (!entry) {
+        // Undo held the queue before the native take. A newer hold event wins over the snapshot.
+        const version = d.queueHoldVersion?.(id);
+        const holds = await call<Record<string, HoldReason>>('queue_holds').catch(() => ({ [id]: 'stopped' as const }));
+        applyHoldSnapshot(id, version, holds);
+        return;
+      }
+      applyQueueUpdate(id, token, () => queueOf(id).filter(item => item.id !== entry.id));
       if (id === state.sessionId) d.resetPrewarm();
       await deliverQueued(task, entry);
     } catch (error) {

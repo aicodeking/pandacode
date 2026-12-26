@@ -133,7 +133,11 @@ pub(crate) fn stop_child(
 
 /// Lifts an install's hold, never the one for shutdown.
 fn release_engines() {
-    ENGINES_HELD.store(false, Ordering::SeqCst);
+    if ENGINES_HELD.swap(false, Ordering::SeqCst) {
+        // notify_one retains a wake even if a skipped tick has yet to start waiting.
+        crate::schedules::notify_changed();
+        crate::bots::schedule::notify();
+    }
     INSTALL_ENDED.notify_waiters();
 }
 
@@ -230,6 +234,8 @@ pub(crate) fn claim(owner: Owner) -> Option<InstallClaim> {
     })
 }
 
+const CLAIM_BUSY: &str = "Scheduled work is starting. Try the update again when it finishes.";
+
 impl InstallClaim {
     fn begin_install(&self, state: &crate::AppState, version: &str) -> Result<(), String> {
         // Admission takes agents first too. Team reservations cover the gap between
@@ -246,6 +252,12 @@ impl InstallClaim {
             return Err("Agents are still running. Try the update again when they finish.".into());
         }
         self.hold(version);
+        // Windows can exit inside the installer, bypassing quit's cleanup wait. A tick
+        // enters before checking the hold, so it either skips or prevents this install.
+        if !crate::schedules::claim_cleanup().idle() {
+            release_engines();
+            return Err(CLAIM_BUSY.into());
+        }
         Ok(())
     }
 
@@ -281,11 +293,15 @@ impl InstallClaim {
 
     /// Run on the blocking pool, with the guard inside the job so losing the
     /// requesting webview cannot lift the hold while files are being replaced.
-    pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn install(self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         if let Err(error) = self.begin_install(&app.state::<crate::AppState>(), &update.version) {
             self.fail(&error);
             return Err(error);
         }
+        self.install_held(app, update, bytes)
+    }
+
+    fn install_held(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         let _ = crate::local_signing::sign_running_app();
         self.replace_held(|| stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
         let _ = crate::local_signing::sign_running_app();
@@ -361,9 +377,18 @@ async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut 
     Ok(webview.resources_table().add(Download { update, bytes }))
 }
 
-fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
+fn claim_download<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>, rid: u32, state: &crate::AppState, version: &str,
+) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
     let Some(guard) = claim(Owner::Desktop) else { return Ok(None) };
+    let admission = guard.begin_install(state, version);
+    // Only a false reply keeps the page's resource ID alive for its next attempt.
+    if matches!(&admission, Err(error) if error == CLAIM_BUSY) { return Ok(None); }
     let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
+    if let Err(error) = admission {
+        guard.fail(&error);
+        return Err(error);
+    }
     Ok(Some((guard, download)))
 }
 
@@ -373,13 +398,15 @@ pub async fn app_update_install(webview: tauri::Webview, rid: u32, automatic: bo
     if !install_supported_now() {
         return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
-    // The page keeps its download and tries again.
-    let version = webview.resources_table().get::<Download>(rid).map_err(|e| e.to_string())?.update.version.clone();
-    if question::held_back(&version, automatic) { return Ok(false); }
-    let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
-    let app = webview.app_handle().clone();
-    crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
-    Ok(true)
+    crate::blocking(move || {
+        // The page keeps its download and tries again.
+        let version = webview.resources_table().get::<Download>(rid).map_err(|e| e.to_string())?.update.version.clone();
+        if question::held_back(&version, automatic) { return Ok(false); }
+        let app = webview.app_handle().clone();
+        let Some((guard, download)) = claim_download(&webview, rid, &app.state::<crate::AppState>(), &version)? else { return Ok(false) };
+        guard.install_held(app, &download.update, &download.bytes)?;
+        Ok(true)
+    }).await
 }
 
 /// The wire shape a phone reads, seeding this build's version when nothing has been published yet,
@@ -493,9 +520,24 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 pub(crate) fn test_install(state: &crate::AppState) -> Result<impl Sized, String> {
     let lock = tests::EngineHold::new();
+    Ok((test_begin_install(state)?, lock))
+}
+
+/// Serialize the shared claim barrier with installs while driving a tick in a test.
+#[cfg(test)]
+pub(crate) fn test_install_lock() -> impl Sized {
+    tests::EngineHold::new()
+}
+
+/// Caller already owns the update test lock while driving an in-flight claim.
+#[cfg(test)]
+pub(crate) fn test_begin_install(state: &crate::AppState) -> Result<InstallClaim, String> {
     let guard = claim(Owner::Desktop).unwrap();
-    guard.begin_install(state, "2")?;
-    Ok((guard, lock))
+    if let Err(error) = guard.begin_install(state, "2") {
+        assert!(!installing(), "refusal must release the hold before the guard drops");
+        return Err(error);
+    }
+    Ok(guard)
 }
 
 #[cfg(test)]

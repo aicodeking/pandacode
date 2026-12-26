@@ -18,18 +18,26 @@ const SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IGZpeHR1cmUKUlVSc2IyOXdZbUZqYTN
 
 #[tokio::test]
 async fn verified_download_survives_refusal_and_installs_only_in_a_fixture() {
+    run_fixture("2.0.0").await;
+}
+
+#[tokio::test]
+async fn a_manifest_cannot_relabel_a_signed_package() {
+    run_fixture("2.0.1").await;
+}
+
+async fn run_fixture(version: &str) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let package = STANDARD.decode(PACKAGE).unwrap();
     let mut corrupt = package.clone();
     corrupt[0] ^= 1;
-    let manifest = json!({"version":"2.0.0","url":format!("{url}/package"),"signature":SIGNATURE});
-    let bodies = [
-        manifest.to_string().into_bytes(),
-        corrupt,
-        package.clone(),
-        package.clone(),
-    ];
+    let manifest = json!({"version":version,"url":format!("{url}/package"),"signature":SIGNATURE});
+    let mut bodies = vec![manifest.to_string().into_bytes()];
+    if version == "2.0.0" {
+        bodies.extend([corrupt, package.clone()]);
+    }
+    bodies.push(package.clone());
     let server = tokio::spawn(async move {
         for body in bodies {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -80,6 +88,19 @@ async fn verified_download_survives_refusal_and_installs_only_in_a_fixture() {
         .build()
         .unwrap();
     let update = updater.check().await.unwrap().unwrap();
+    assert_eq!(update.version, version);
+    if version != "2.0.0" {
+        let rid = view.resources_table().add(update);
+        let expected = tauri_plugin_updater::Error::SignedVersionMismatch {
+            signed: "2.0.0".into(), announced: version.into(),
+        };
+        assert_eq!(download(&view, rid, |_| {}).await.unwrap_err(), expected.to_string());
+        server.await.unwrap();
+        assert_eq!(view.resources_table().names().count(), 1, "no installable download");
+        assert!(!bundle.exists());
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
     let expected = update.verify(&[0]).unwrap_err().to_string();
     let rid = view.resources_table().add(update);
     assert_eq!(download(&view, rid, |_| {}).await.unwrap_err(), expected);
@@ -94,22 +115,29 @@ async fn verified_download_survives_refusal_and_installs_only_in_a_fixture() {
     view.resources_table().close(rid).unwrap();
 
     let _test = EngineHold::new();
+    let (state, _) = crate::concurrent_task_tests::test_state();
     let held = || { assert!(engines_held()); Ok(()) };
-    let (mut guard, file) = claim_download(&view, failed).unwrap().unwrap();
+    let (mut guard, file) = claim_download(&view, failed, &state, version).unwrap().unwrap();
     // The target does not yet exist, so the real installer fails before swapping.
-    let error = guard.replace(&file.update.version, held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap_err();
+    let error = guard.replace_held(held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap_err();
     assert_eq!(status_json("1")["error"], error);
     assert!(!engines_held());
     let phone = claim(Owner::Phone).unwrap();
-    assert!(claim_download(&view, ready).unwrap().is_none());
+    assert!(claim_download(&view, ready, &state, version).unwrap().is_none());
     drop(phone);
+    {
+        let _claim = crate::schedules::claim_cleanup().enter().await;
+        assert!(claim_download(&view, ready, &state, version).unwrap().is_none());
+        assert!(view.resources_table().has(ready));
+        assert!(!engines_held());
+    }
 
     fs::create_dir(&bundle).unwrap();
     fs::write(bundle.join("old"), b"old").unwrap();
-    let (mut guard, file) = claim_download(&view, ready).unwrap().unwrap();
+    let (mut guard, file) = claim_download(&view, ready, &state, version).unwrap().unwrap();
     assert!(!view.resources_table().has(ready));
     assert_eq!(file.bytes, package);
-    guard.replace(&file.update.version, held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap();
+    guard.replace_held(held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap();
     assert!(!bundle.join("old").exists());
     assert_eq!(fs::read(bundle.join("Contents/version")).unwrap(), b"new");
     fs::remove_dir_all(root).unwrap();
