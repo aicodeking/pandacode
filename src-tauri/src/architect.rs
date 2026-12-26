@@ -910,6 +910,24 @@ pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections:
     };
     tracker_or_snapshot(store, ACTIVE_TEAMS, ACTIVE_TEAMS_FALLBACK, read)
 }
+
+/// A waiting team may just be between turns. Only a local launch already
+/// reserved under the agents lock needs protection before its agent registers.
+pub(crate) fn has_launch_reservation(store: &Store) -> Result<bool> {
+    for sid in active_team_session_ids(store)? {
+        if crate::remote::mirror::of(store, &sid)?.is_some() {
+            continue;
+        }
+        let Some(team) = load(store, &sid)? else { continue };
+        if team.pending_turn.is_some_and(|turn| turn.reserved)
+            || team.workers.iter().any(|worker| worker.status == "running")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The teams the watchdog may run: see [`runnable_team_rows`]. Its query plan is checked in
 /// `architect::watchdog::query_tests`.
 #[cfg(test)]
@@ -2382,6 +2400,9 @@ pub(crate) fn start_state(
     let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(crate::SHUTDOWN_ERROR.into());
+    }
+    if crate::app_updates::installing() {
+        return Err(crate::APP_INSTALL_ERROR.into());
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_install_team(&store, session_id)?;
@@ -4077,6 +4098,9 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
                             }
                         }
                     }
+                    Err(error) if error == crate::APP_INSTALL_ERROR => {
+                        crate::app_updates::wait_for_install().await;
+                    }
                     Err(error) => {
                         eprintln!("Architect scheduler: {error}");
                         idle = true;
@@ -4803,6 +4827,10 @@ fn reserve_runnable_wave(
         let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
         if state.shutdown.load(Ordering::SeqCst) != 0 {
             return Ok(Vec::new());
+        }
+        // Wait before reservation so the watchdog never sees a worker without an agent.
+        if crate::app_updates::installing() {
+            return Err(crate::APP_INSTALL_ERROR.into());
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let teams = SchedulerRead::Snapshots.read(&store)?
@@ -6444,6 +6472,43 @@ mod wave_tests {
 
     fn reasons(team: &TeamSnapshot) -> Vec<Option<&str>> {
         team.workers.iter().map(|w| w.queue_reason.as_deref()).collect()
+    }
+
+    #[test]
+    fn install_allows_an_idle_team_but_waits_for_a_reserved_lead() {
+        let (state, project) = test_state();
+        let mut t = team(&state.store.lock().unwrap(), &project, &[]);
+        save(&state.store.lock().unwrap(), &mut t).unwrap();
+        drop(crate::app_updates::test_install(&state).unwrap());
+        t.pending_turn = Some(PendingTurn {
+            prompt: "review".into(), images: None, reserved: true,
+            reserved_at: storage::now(), kind: None, unattended: false,
+        });
+        save(&state.store.lock().unwrap(), &mut t).unwrap();
+        assert!(crate::app_updates::test_install(&state).is_err());
+    }
+
+    #[test]
+    fn install_leaves_workers_queued_until_reservation_is_safe() {
+        use futures_util::FutureExt;
+        let (state, project) = test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["a"]);
+            save(&store, &mut t).unwrap();
+            t.session_id
+        };
+        let install = crate::app_updates::test_install(&state).unwrap();
+        let wave = reserve_runnable_wave(&state, MAX_WAVE, false, read_scheduler_workspace_roots, &mut |_| {});
+        assert_eq!(wave.err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        assert_eq!(saved(&state, &sid).workers[0].status, "queued");
+        let mut waiter = std::pin::pin!(crate::app_updates::wait_for_install());
+        assert!(waiter.as_mut().now_or_never().is_none());
+        drop(install);
+        assert!(waiter.now_or_never().is_some());
+        assert_eq!(reserve(&state).len(), 1);
+        assert!(crate::app_updates::test_install(&state).is_err(), "reservation protects the worker until admission");
+        assert_eq!(saved(&state, &sid).workers[0].status, "running");
     }
 
     #[test]

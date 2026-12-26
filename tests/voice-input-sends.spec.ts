@@ -422,6 +422,32 @@ test.describe('command drafts with attachments', () => {
     await reloaded(page, '/plan map it out');
   });
 
+  test('bare /btw keeps a pending /plan and its image across reload', async ({ page }) => {
+    await openWithImage(page); await plan(page);
+    await prompt(page).fill('/btw '); await prompt(page).press('Enter');
+    await expect(page.locator('.btw-panel')).toBeVisible();
+    expect(await page.evaluate(() => (window as any).__planSent ?? [])).toEqual([]);
+    await reloaded(page, '/plan map it out');
+  });
+
+  test('a late /wake keeps newer text and its image across reload', async ({ page }) => {
+    await page.route('**/src/preview-schedules.ts*', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: (await response.text()).replace(/switch\s*\(command\)\s*\{/, `
+        if (command === 'schedule_create') await new Promise(resolve => window.__wakeRelease = resolve);
+        switch (command) {
+      `) });
+    });
+    await openWithImage(page);
+    await prompt(page).fill('/wake 30m check CI'); await prompt(page).press('Enter');
+    await page.waitForFunction(() => typeof (window as any).__wakeRelease === 'function');
+    await prompt(page).fill('later');
+    await page.evaluate(() => (window as any).__wakeRelease());
+    await expect(page.locator('.wake-toggle .wake-count')).toHaveText('2 scheduled');
+    await expect(prompt(page)).toHaveValue('later');
+    await reloaded(page, 'later');
+  });
+
   test('a /plan that sends its text and image leaves no draft behind', async ({ page }) => {
     await openWithImage(page); await plan(page);
     await page.evaluate(() => (window as any).__planRelease());

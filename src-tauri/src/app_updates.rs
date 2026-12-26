@@ -62,12 +62,29 @@ pub(crate) struct HostUpdateState {
     pub(crate) published: bool,
 }
 
-/// Set while an update replaces the app's files: no speech or profiler helper may start.
+/// Set under the agents lock once an install commits to replacing files.
+/// No agent, speech helper or profiler may start until the claim is released.
 /// Windows cannot overwrite a running executable.
 static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
 /// Set from quitting on and never cleared: a late update status or failed install, which lift
 /// `ENGINES_HELD`, must not let a helper start that would outlive the app.
 static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+static INSTALL_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn installing() -> bool {
+    #[cfg(test)]
+    if !tests::HOLDS_ENGINES.get() { return false; }
+    ENGINES_HELD.load(Ordering::SeqCst)
+}
+
+pub(crate) async fn wait_for_install() {
+    loop {
+        let ended = INSTALL_ENDED.notified();
+        if !installing() { return; }
+        ended.await;
+    }
+}
 
 pub(crate) fn engines_held() -> bool {
     let held = ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) || ENGINES_HELD.load(Ordering::SeqCst);
@@ -117,6 +134,7 @@ pub(crate) fn stop_child(
 /// Lifts an install's hold, never the one for shutdown.
 fn release_engines() {
     ENGINES_HELD.store(false, Ordering::SeqCst);
+    INSTALL_ENDED.notify_waiters();
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -213,6 +231,24 @@ pub(crate) fn claim(owner: Owner) -> Option<InstallClaim> {
 }
 
 impl InstallClaim {
+    fn begin_install(&self, state: &crate::AppState, version: &str) -> Result<(), String> {
+        // Admission takes agents first too. Team reservations cover the gap between
+        // reserving a worker or lead and registering its agent.
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
+        if state.shutdown.load(Ordering::SeqCst) != 0 {
+            return Err(crate::SHUTDOWN_ERROR.into());
+        }
+        let launching = || {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            crate::architect::has_launch_reservation(&store)
+        };
+        if !agents.is_empty() || launching()? {
+            return Err("Agents are still running. Try the update again when they finish.".into());
+        }
+        self.hold(version);
+        Ok(())
+    }
+
     fn hold(&self, version: &str) {
         update(|state| {
             assert!(self.id.is_some() && self.id == state.install);
@@ -246,8 +282,12 @@ impl InstallClaim {
     /// Run on the blocking pool, with the guard inside the job so losing the
     /// requesting webview cannot lift the hold while files are being replaced.
     pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
+        if let Err(error) = self.begin_install(&app.state::<crate::AppState>(), &update.version) {
+            self.fail(&error);
+            return Err(error);
+        }
         let _ = crate::local_signing::sign_running_app();
-        self.replace(&update.version, || stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
+        self.replace_held(|| stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
         let _ = crate::local_signing::sign_running_app();
         match self.owner {
             Owner::Desktop => crate::app_restart::restart_app(app),
@@ -257,6 +297,7 @@ impl InstallClaim {
         Ok(())
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         version: &str,
@@ -264,6 +305,14 @@ impl InstallClaim {
         install: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         self.hold(version);
+        self.replace_held(stop, install)
+    }
+
+    fn replace_held(
+        &mut self,
+        stop: impl FnOnce() -> Result<(), String>,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if let Err(message) = stop().and_then(|()| install()) {
             self.finish(|state| state.error = Some(bounded(&message, MAX_ERROR)));
             return Err(message);
@@ -442,6 +491,14 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_install(state: &crate::AppState) -> Result<impl Sized, String> {
+    let lock = tests::EngineHold::new();
+    let guard = claim(Owner::Desktop).unwrap();
+    guard.begin_install(state, "2")?;
+    Ok((guard, lock))
+}
+
+#[cfg(test)]
 #[allow(unexpected_cfgs)] // updater_loopback requires Tauri's optional mock runtime.
 mod tests {
     #[cfg(all(target_os = "macos", updater_loopback))]
@@ -458,10 +515,10 @@ mod tests {
     }
 
     /// Opt into the process-wide hold for one test, serializing with other update tests.
-    struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+    pub(super) struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
 
     impl EngineHold {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let hold = Self(test_lock());
             HOLDS_ENGINES.set(true);
             hold
@@ -530,6 +587,57 @@ mod tests {
         guard.hold("2");
         guard.fail("failed");
         refused("failed install");
+    }
+
+    #[test]
+    fn install_refuses_a_taken_message_until_failure_then_admits_it_once() {
+        use crate::message_queue::{add, list, restore, take};
+        let _test = EngineHold::new();
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (sid, entry) = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+            let entry = add(&store, &sid, "queued", &json!([])).unwrap();
+            (sid, take(&store, &entry.id).unwrap())
+        };
+        let send = || {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::prepare_task_run(&state, sid.clone(), Some(entry.text.clone()), vec![], tx, Default::default())
+        };
+        let guard = claim(Owner::Phone).unwrap();
+        // A phone owns the download, but it has not decided to install yet.
+        crate::check_run_available(&state, &crate::run_requests::lock_agents(&state.agents).unwrap(), &sid).unwrap();
+        guard.begin_install(&state, "2").unwrap();
+        assert_eq!(send().err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        restore(&state.store.lock().unwrap(), &entry).unwrap();
+        guard.fail("disk full");
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(list(&store, Some(&sid)).unwrap().len(), 1);
+            take(&store, &entry.id).unwrap();
+            assert!(take(&store, &entry.id).is_err());
+        }
+        send().unwrap();
+        assert_eq!(send().err().as_deref(), Some(crate::ALREADY_RUNNING_ERROR));
+    }
+
+    #[test]
+    fn active_run_prevents_install_and_unwind_reopens_admission() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert("live".into(), crate::RunningAgent::new(tx, Default::default()));
+        let guard = claim(Owner::Desktop).unwrap();
+        assert!(guard.begin_install(&state, "2").is_err());
+        assert!(!engines_held());
+        crate::run_requests::lock_agents(&state.agents).unwrap().clear();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let claim = guard;
+            claim.begin_install(&state, "2").unwrap();
+            panic!("interrupted");
+        })).is_err());
+        crate::check_run_available(&state, &crate::run_requests::lock_agents(&state.agents).unwrap(), "next").unwrap();
+        assert!(!engines_held());
     }
 
     #[test]

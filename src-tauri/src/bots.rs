@@ -1891,6 +1891,7 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, turn: i64, 
             (ended, reply)
         })
         .unwrap_or_default();
+    crate::message_queue::clear_steer_boundaries(&session_id);
     // Their hold's card could only send the newer prompt now.
     if !superseded.is_empty() { failover::superseded(&session_id); }
     let outcome = if stopped { "stopped" } else if successful { "completed" } else { "failed" };

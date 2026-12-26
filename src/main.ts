@@ -7968,12 +7968,15 @@ const isWake = (text: string) => WAKE_TEXT.test(text.trim());
 /** Runs a typed `/wake …` and clears the prompt; false when the text is something else. */
 async function wakeFromComposer(s: Session, text: string): Promise<boolean> {
   const match = WAKE_TEXT.exec(text.trim()); if (!match) return false;
-  const prompt = promptField();
+  const submitted = shownPrompt(s.id)?.value ?? text;
   const wakeups = await loadWakeups();
   void startWakeups(wakeups);
   await wakeups.wakeCommand(s.id, match[1] ?? '', document.querySelector<HTMLElement>('#composer') ?? $('#composer-area'));
-  if (prompt?.isConnected && prompt.value.trim() === text.trim()) { prompt.value = ''; resizePrompt(); }
-  state.drafts.clearText(s.id);
+  const prompt = shownPrompt(s.id);
+  if (submitted.trim() === text.trim() && (prompt?.value ?? state.drafts.get(s.id)) === submitted) {
+    if (prompt) { prompt.value = ''; resizePrompt(); }
+    state.drafts.clearText(s.id);
+  }
   return true;
 }
 const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferences', 'imports', 'conversations', 'plugins', 'jobs', 'fork', 'archive', 'delete', 'export', 'worktree', 'cd', 'plan', 'fast', 'diff', 'integrations', 'pwd']);
@@ -8434,7 +8437,7 @@ function btwFromComposer(promptItems?: ReturnType<typeof attachments.list>): boo
   }
   const draft = prompt.value;
   voiceDictation.draftCleared(s.id);
-  prompt.value = ''; state.drafts.delete(s.id); resizePrompt(); openBtw();
+  prompt.value = ''; state.drafts.clearText(s.id); resizePrompt(); openBtw();
   if (!text) { btwPanel.focus(); return true; }
   const submissionId = committedDrafts.note(s.id, draft);
   run(voiceDictation.submit(async () => {
@@ -9877,7 +9880,18 @@ async function configureComposerModel(
 async function showModel(anchor: HTMLElement, target = session()): Promise<void> {
   // Pressed while New task still waits for the harness list: the picker opens on the task it makes. A pending draft
   // waits below, where a switch to another thread cancels the click.
-  if (taskCreation && target?.id === state.sessionId && !isPendingDraft(state.sessionId) && !anchor.closest('.btw-panel')) { await taskCreation; anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor; target = session(); }
+  if (taskCreation && target?.id === state.sessionId && !isPendingDraft(state.sessionId) && !anchor.closest('.btw-panel')) {
+    const request = overlayOpenRequest, generation = state.generation;
+    const press = pressQueued?.press ?? pressInFlight?.press;
+    await taskCreation;
+    // A failed creation gives its turn back. Only the unchanged composer can use that click.
+    const created = press?.request === request && request === overlayOpenRequest && press.thread === state.sessionId;
+    const unchanged = generation === state.generation && target.id === state.sessionId
+      && (request === overlayOpenRequest || openTurns.at(-1)?.refused?.includes(request));
+    if (!created && !unchanged) return;
+    anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor;
+    target = session();
+  }
   if ((isPendingDraft(state.sessionId) || pendingDrafts.pendingDraftPaintActive(state.sessionId)) && !anchor.closest('.btw-panel')) {
     const generation = state.generation + Number(isPendingDraft(state.sessionId));
     if (!await awaitHydratedDraft(target?.id) || state.generation !== generation) return;
@@ -10989,7 +11003,7 @@ async function sendPandaOsPrompt(task: Session, text: string): Promise<void> {
     await instruction(task, text);
     // Sent, or left before it went out (see `instruction`): then it goes out below.
     if (shownPrompt(task.id) || state.drafts.get(task.id) !== text) return;
-    state.drafts.delete(task.id);
+    state.drafts.clearText(task.id);
   }
   if (deletedSessions.has(task.id)) return;
   // No `attended` flag, so native code runs this turn without host computer tools (tests/origin-scan.test.mjs).

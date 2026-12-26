@@ -340,7 +340,7 @@ fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
             Err(error) => return Err(error),
         };
         let prefix = format!("Work requested in #{name}:");
-        if !queue.iter().any(|item| item.id == id || prompt_matches(&item.text, &prefix, &text)) {
+        if queued_assignment(store, &queue, &id, &prefix, &text)?.is_none() {
             store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }
@@ -568,12 +568,12 @@ pub(crate) fn markers(store: &Store, session_id: &str) -> Result<Vec<BotMessageM
 pub(crate) fn latest_reply(store: &Store, session_id: &str, turn: i64) -> Result<String> {
     // A steer is another user row, even while the same agent is running.
     let mut statement = store.db.prepare(
-        "SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>?2
+        "SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>?2 AND id<=?5
          AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.role='user'
                          AND u.id>?2 AND u.id<messages.id AND u.content<>?3 AND u.content NOT LIKE ?4)
          ORDER BY id"
     ).map_err(|e|e.to_string())?;
-    let rows = statement.query_map(params![session_id,turn,RESUME,MOVED],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+    let rows = statement.query_map(params![session_id,turn,RESUME,MOVED,message_queue::public_reply_end(session_id)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?.join("\n\n").trim().to_owned())
 }
 
@@ -797,13 +797,20 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
         let mut stopped_messages=HashSet::new();
         for (delivery_id,message_id,session_id,status,text,bot_id) in deliveries {
             if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
-            let queued = if status == "queued" { message_queue::list(&store,Some(&session_id))?.into_iter().filter(|item| item.id == delivery_id || prompt_matches(&item.text,&assignment_prefix,&text)).min_by_key(|item| item.id != delivery_id) } else { None };
-            if let Some(queued) = queued {
-                let _=message_queue::remove_delivered(&store,&queued.id);
-                changed_queues.insert(session_id.clone());
+            if status == "queued" {
+                let queue = message_queue::list(&store, Some(&session_id))?;
+                if let Some(queued) = queued_assignment(&store, &queue, &delivery_id, &assignment_prefix, &text)? {
+                    let _=message_queue::remove_delivered(&store,&queued.id);
+                    changed_queues.insert(session_id.clone());
+                }
             } else if status == "in_progress" {
                 let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
-                if latest.as_deref().is_some_and(|content| prompt_matches(content,&assignment_prefix,&text)) {
+                let matches = latest.as_deref().is_some_and(|content| {
+                    let map = self::running().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let claim = map.get(&session_id).and_then(|claims| claims.iter().rev().find(|claim| claim.prompt == content.trim()));
+                    claim.map_or_else(|| prompt_matches(content, &assignment_prefix, &text), |claim| claim.request == Running::Delivery(delivery_id.clone()))
+                });
+                if matches {
                     if running.contains(&session_id) {
                         stop_sessions.insert(session_id.clone());
                     } else {
@@ -837,7 +844,7 @@ pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Opti
     promote_entry(store, session_id, text, None)
 }
 
-pub(super) fn promote_entry(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {
+pub(crate) fn promote_entry(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {
     let prompt = text.trim();
     if running().lock().ok()?.get(session_id).is_some_and(|claims| claims.iter().any(|claim| !claim.held && claim.prompt == prompt)) {
         return None;
@@ -887,17 +894,42 @@ pub(crate) fn launch_failed(store: &Store, session_id: &str, request: &Running) 
 
 /// A queue entry taken by a process that was killed before its turn started is back in its queue
 /// (`live_checkpoint`): the request [`promote_taken`] marked for it waits again too, or startup
-/// would fail it and the resumed entry's reply would not reach its channel or sender. Recovery
-/// only supplies the prompt, so match the most recently promoted request with those words.
+/// would fail it and the resumed entry's reply would not reach its channel or sender.
 /// Call it in the transaction that gives the entry back, before [`reconcile_in_progress`].
-pub(crate) fn requeue_taken(store: &Store, session_id: &str, text: &str) {
-    if let Some(request) = find_request(store, session_id, text, None, "in_progress", "updated_at DESC,created_at DESC,id DESC") {
+pub(crate) fn requeue_taken(store: &Store, session_id: &str, entry: &str, text: &str) {
+    if let Some(request) = find_request(store, session_id, text, Some(entry), "in_progress", "updated_at DESC,created_at DESC,id DESC") {
         launch_failed(store, session_id, &request);
     }
 }
 
-/// The bot message or channel delivery with this status whose words `text` carries.
+// The gateway queues under the request id. A rename changes only the current header.
+fn entry_request(store: &Store, session_id: &str, entry: &str) -> Result<Option<(Running, String)>> {
+    store.db.prepare_cached(
+        "SELECT 1,status FROM bot_messages WHERE id=?1 AND target_session_id=?2
+         UNION ALL SELECT 0,status FROM bot_shared_channel_deliveries WHERE id=?1 AND session_id=?2"
+    ).and_then(|mut query| query.query_row([entry, session_id], |row| {
+        let request = if row.get::<_, bool>(0)? { Running::Message(entry.into()) } else { Running::Delivery(entry.into()) };
+        Ok((request, row.get(1)?))
+    }).optional()).map_err(|e| e.to_string())
+}
+
+fn queued_assignment<'a>(store: &Store, queue: &'a [message_queue::QueuedMessage], id: &str, prefix: &str, text: &str) -> Result<Option<&'a message_queue::QueuedMessage>> {
+    if let Some(item) = queue.iter().find(|item| item.id == id) { return Ok(Some(item)); }
+    for item in queue {
+        if prompt_matches(&item.text, prefix, text) && entry_request(store, &item.session_id, &item.id)?.is_none() {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
+}
+
+/// Only entries without their own request use the sender and body.
 fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>, status: &str, order: &str) -> Option<Running> {
+    if let Some(entry) = entry {
+        if let Some((request, current)) = entry_request(store, session_id, entry).ok()? {
+            return (current == status).then_some(request);
+        }
+    }
     let (sql, direct) = if text.starts_with("Message from ") {
         ("SELECT m.id,'Message from '||b.name||':',m.text FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status=?2", true)
     } else if text.starts_with("Work requested in #") {
@@ -907,11 +939,11 @@ fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>
     let order = order.split(',').map(|column| format!("{alias}.{column}")).collect::<Vec<_>>().join(",");
     let mut statement = store.db.prepare(&format!("{sql} ORDER BY {order}")).ok()?;
     let rows = statement.query_map([session_id,status], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).ok()?;
-    // Exact bodies win. Resolve appended context by queue id, then longest matching body.
+    // Exact bodies win. Resolve appended context by longest matching body.
     let body_len = text.split_once("\n\n")?.1.len();
     let (id, _, _) = rows.collect::<rusqlite::Result<Vec<_>>>().ok()?.into_iter()
         .filter(|(_, header, body)| prompt_matches(text, header, body))
-        .min_by_key(|(id, _, body)| (body.len() != body_len, entry != Some(id.as_str()), std::cmp::Reverse(body.len())))?;
+        .min_by_key(|(_, _, body)| (body.len() != body_len, std::cmp::Reverse(body.len())))?;
     Some(if direct { Running::Message(id) } else { Running::Delivery(id) })
 }
 

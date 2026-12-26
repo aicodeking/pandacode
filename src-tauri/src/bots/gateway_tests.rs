@@ -726,3 +726,64 @@ fn attribution_recognizes_context_but_prefers_the_complete_body() {
     assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(request), vec![]));
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_steers_keep_private_answers_out_of_both_destinations() {
+    for (prompt, destination) in [(CHANNEL_WORK, REPLIES), (BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
+        for steer in [PRIVATE, RESUME, MOVED, "unsaved", "refused"] {
+            let (store, session, root) = collaboration();
+            shared_channels::promote_taken(&store, &session, prompt).unwrap();
+            let turn = store.start_turn_message(&session, prompt).unwrap();
+            store.message(&session, "assistant", "public").unwrap();
+            let id = crate::storage::id();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            message_queue::steer_boundary(&store, &session, &id);
+            let wait = message_queue::await_steer(&id, rx, std::time::Duration::from_secs(15));
+            match steer {
+                PRIVATE => {
+                    assert!(wait.await.unwrap_err().contains("in time"));
+                    assert!(tx.send(Ok(json!({}))).is_err());
+                }
+                "refused" => {
+                    tx.send(Err("busy".into())).unwrap();
+                    assert_eq!(wait.await.unwrap_err(), "busy");
+                }
+                _ => {
+                    tx.send(Ok(json!({}))).unwrap();
+                    wait.await.unwrap();
+                    if steer != "unsaved" { store.message(&session, "user", steer).unwrap(); }
+                }
+            }
+            store.message(&session, "assistant", "answer").unwrap();
+            if steer == PRIVATE {
+                message_queue::steer_boundary(&store, &session, &crate::storage::id());
+            }
+            let request = shared_channels::ended_request(&store, &session, turn, true).0.unwrap();
+            let reply = shared_channels::latest_reply(&store, &session, turn).unwrap();
+            message_queue::clear_steer_boundaries(&session);
+            shared_channels::settle(&store, &request, "completed", &reply);
+            let next = store.start_turn_message(&session, "next").unwrap();
+            store.message(&session, "assistant", "next answer").unwrap();
+            assert_eq!(shared_channels::latest_reply(&store, &session, next).unwrap(), "next answer");
+            let result = text_of(&store, destination);
+            let _ = std::fs::remove_dir_all(root);
+            assert_eq!(result, if steer == "refused" { "public\n\nanswer" } else { "public" }, "{prompt}, {steer}");
+        }
+    }
+}
+
+#[test]
+fn queued_requests_survive_sender_and_channel_renames() {
+    let (store, session, root) = collaboration();
+    for (id, prompt) in [("d", CHANNEL_WORK), ("m", BOT_WORK)] {
+        message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+    }
+    store.db.execute_batch("UPDATE bots SET name='Renamed' WHERE name='Scout'; UPDATE bot_shared_channels SET name='renamed'").unwrap();
+    for (id, prompt, destination) in [("d", CHANNEL_WORK, REPLIES), ("m", BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
+        let entry = message_queue::take(&store, id).unwrap();
+        shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+        clean_end(&store, &session, prompt, "done", None);
+        assert_eq!(text_of(&store, destination), "done");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

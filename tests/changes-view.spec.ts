@@ -269,9 +269,9 @@ test('light rows compare each changed pair once, also when its rows leave the pa
   expect(counts.drawn).toBeGreaterThan(2 * pairs);
 });
 
-test('changed lines keep visible + and - signs in forced colours, also scrolled sideways', async ({ page, browserName }) => {
-  test.skip(browserName === 'webkit', 'Playwright cannot emulate forced colours in WebKit');
-  await page.emulateMedia({ forcedColors: 'active' });
+for (const look of ['forced colours', 'more contrast']) test(`changed lines keep visible + and - signs in ${look}, also scrolled sideways`, async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit' && look === 'forced colours', 'Playwright cannot emulate forced colours in WebKit');
+  await page.emulateMedia(look === 'forced colours' ? { forcedColors: 'active' } : { contrast: 'more' });
   await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH.replaceAll('(1)', `(${'1'.repeat(400)})`) });
   await expect(page.locator('.cr-row')).toHaveCount(6);
   // How far the brightest and darkest pixels right of the line number (the gutter's end padding) are apart, 0 to 255.

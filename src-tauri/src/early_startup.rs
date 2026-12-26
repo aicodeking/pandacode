@@ -153,8 +153,7 @@ fn ask_to_restore(date: &str) -> Option<bool> {
     let answer = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(RESTORE_TITLE)
-        // Windows shows its own OK and Cancel instead of the labels.
-        .set_description(format!("{}{}", restore_text(date), if cfg!(windows) { "\n\nOK restores the copy. Cancel quits PandaCode." } else { "" }))
+        .set_description(restore_text(date))
         .set_buttons(rfd::MessageButtons::OkCancelCustom("Restore".into(), "Quit".into()))
         .show();
     Some(answer == rfd::MessageDialogResult::Ok || matches!(answer, rfd::MessageDialogResult::Custom(label) if label == "Restore"))

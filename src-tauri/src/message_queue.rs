@@ -102,6 +102,11 @@ pub fn queue_holds_snapshot() -> HashMap<String, String> {
 /// Entries of `restored_queue` this process has held its queue for.
 static RETURNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(crate) fn forget_returned(id: &str) {
+    RETURNED.lock().unwrap().remove(id);
+}
+
 /// Holds the queue of an entry a killed process or a restored copy left (`restored_queue`).
 /// The hold's seq when this holds it now.
 pub(crate) fn hold_returned(id: &str, session_id: &str) -> Option<u64> {
@@ -150,7 +155,7 @@ pub(crate) fn mark_returned(store: &Store, id: &str) -> Result<()> {
 /// start, after a kill, finds them given back.
 static STEERING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-fn steering(id: &str) -> bool {
+pub(crate) fn steering(id: &str) -> bool {
     STEERING.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
 }
 
@@ -197,7 +202,7 @@ pub(crate) fn release_returned_on_send(session_id: &str, serve: bool) -> Option<
     serve.then(|| release_returned(session_id)).flatten()
 }
 
-fn release_returned(session_id: &str) -> Option<u64> {
+pub(crate) fn release_returned(session_id: &str) -> Option<u64> {
     let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
     if !state.returned.remove(session_id) {
         return None;
@@ -879,6 +884,7 @@ pub(crate) async fn steer_task_from(
             refuse_unattended_into_computer_run(&session_id, origin)?;
             let (tx, rx) = tokio::sync::oneshot::channel();
             let id = uuid::Uuid::new_v4().to_string();
+            steer_boundary(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &id);
             if origin.is_unattended() {
                 turn_origin::steer_sent(&id, &session_id);
             }
@@ -889,6 +895,7 @@ pub(crate) async fn steer_task_from(
                     reply: tx,
                 })
                 .map_err(|_| {
+                    refused_steer(&id);
                     turn_origin::steer_abandoned(&id);
                     "The agent has stopped.".to_string()
                 })?;
@@ -919,14 +926,37 @@ pub(crate) async fn steer_task_from(
 
 const STEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+// A run can answer before save_steer, even after the sender times out. Keep each
+// cutoff until run end so a refusal only removes that steer, even out of order.
+type SteerBoundaries = HashMap<String, (String, i64)>;
+static STEER_BOUNDARIES: LazyLock<Mutex<SteerBoundaries>> = LazyLock::new(Default::default);
+
+pub(crate) fn steer_boundary(store: &Store, session: &str, id: &str) {
+    let last = store.db.query_row("SELECT max(id) FROM messages WHERE session_id=?1", [session], |r| r.get(0)).unwrap_or(0);
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), (session.to_owned(), last));
+}
+
+fn refused_steer(id: &str) {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+}
+
+pub(crate) fn public_reply_end(session: &str) -> i64 {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).values()
+        .filter_map(|(sid, last)| (sid == session).then_some(*last)).min().unwrap_or(i64::MAX)
+}
+
+pub(crate) fn clear_steer_boundaries(session: &str) {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (sid, _)| sid != session);
+}
+
 /// The run's answer to steer `id`. On a timeout or an error the sender keeps or re-queues its
 /// own copy, so the steer is forgotten: a later `failed` must not queue it a second time.
-async fn await_steer(id: &str, reply: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>, timeout: std::time::Duration) -> Result<serde_json::Value> {
+pub(crate) async fn await_steer(id: &str, reply: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>, timeout: std::time::Duration) -> Result<serde_json::Value> {
     let reply = tokio::time::timeout(timeout, reply)
         .await
         .map_err(|_| "The agent did not accept the message in time; it stays queued.".to_owned())
         .and_then(|reply| reply.map_err(|_| "The agent stopped before taking the message.".to_owned()))
-        .and_then(|reply| reply);
+        .and_then(|reply| reply.inspect_err(|_| refused_steer(id)));
     reply.inspect_err(|_| turn_origin::steer_abandoned(id))
 }
 
@@ -1262,6 +1292,7 @@ mod kill_tests {
         let steer = &source[source.find("pub(crate) async fn steer_task_from(").unwrap()..];
         let steer = &steer[..steer.find("\n}\n").unwrap()];
         let at = |what: &str| steer.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("lock_agents(") < at("steer_boundary(") && at("steer_boundary(") < at(".send(RunInput::Steer"));
         assert!(at("mark_steered(") < at(".send(RunInput::Steer") && at("await_steer(") < at("unmark_steered(") && at("unmark_steered(") < at("save_steer("));
     }
 }

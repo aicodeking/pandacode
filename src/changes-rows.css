@@ -77,7 +77,7 @@ html[data-theme="light"] .cr { --cr-keep: 88%; }
 .cr::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 55%, transparent); background-clip: content-box; }
 /* Without the fills only the sign tells a changed line apart, so it is drawn in the gutter, which stays put sideways. The
    row keeps its own unseen, for screen readers. */
-@media (forced-colors: active) {
+@media (forced-colors: active), (prefers-contrast: more) {
   .cr-row:is([data-kind="add"], [data-kind="del"]) .cr-code::before { color: transparent; forced-color-adjust: none; }
   .cr-gutter > :is([data-kind="add"], [data-kind="del"])::after { display: inline-block; width: calc(1ch + 2px); margin-inline-end: calc(-1ch - 2px); }
   .cr-gutter > [data-kind="add"]::after { content: "+"; }

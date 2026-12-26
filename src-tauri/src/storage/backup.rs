@@ -438,13 +438,14 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     let Some(last) = newest()? else { return Ok(()) };
     let deleted = deleted_rows(&store.lock().map_err(text)?.db).map_err(text)?;
     let _background = crate::crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
-    let (mut clean, mut failed) = (Vec::new(), None);
+    let (mut clean, mut failed, mut replaced) = (Vec::new(), None, false);
     for copy in copies(db).map_err(text)? {
         let Err(error) = take_out(&copy.path, &deleted, host) else {
             clean.push(copy);
             continue;
         };
-        let replaced = clean.iter().any(|newer| open_copy(&newer.path).and_then(|newer| check_copy(&newer)).is_ok());
+        // Check each candidate only once, and only when an older copy needs it.
+        replaced = replaced || clean.drain(..).any(|newer| trial_restore(&newer.path, host) == Ok(true));
         let error = match replaced.then(|| remove(&copy.path)) {
             Some(Err(gone)) => format!("{error}; {gone}"),
             _ => error,
@@ -641,11 +642,47 @@ pub(crate) fn is_damage(error: &str) -> bool {
     is_lost(error) || !error.starts_with(NOT_IN_PLACE) && ["database disk image is malformed", "file is not a database", "malformed database schema"].iter().any(|words| error.contains(words))
 }
 
+/// Under the folder lock, try the restore on a disposable file. Even a kill during
+/// REINDEX leaves the original untouched. Only a duplicate key rules the copy out.
+fn trial_restore(copy: &Path, host: &Host) -> Result<bool> {
+    let partial = copy.with_file_name(PARTIAL);
+    sweep(&partial).map_err(text)?;
+    let attempt = || -> Result<bool> {
+        if (host.clone)(copy, &partial).is_err() {
+            if (host.free)(copy.parent().unwrap_or(copy)).map_err(text)? < size(copy) {
+                return Err("too little free disk space".into());
+            }
+            sweep(&partial).and_then(|()| fs::copy(copy, &partial)).map_err(text)?;
+        }
+        let db = Connection::open_with_flags(&partial, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
+        let settle = match begin_settle(&db) {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => return Ok(false),
+            result => result.map_err(text)?,
+        };
+        finish_settle(settle, (host.now)())?;
+        Ok(true)
+    };
+    let result = attempt();
+    sweep(&partial).map_err(text)?;
+    result
+}
+
 /// The newest copy that still passes its check and is PandaCode's. Only a bad copy is passed over:
 /// one that cannot be read now is an error, or an older copy, or none, would be used in its place.
 pub(crate) fn newest_good(db: &Path) -> Result<Option<Backup>> {
-    for copy in copies(db).map_err(unread)? {
+    let candidates = copies(db).map_err(unread)?;
+    let compare = candidates.len() > 1;
+    let mut duplicate = false;
+    for copy in candidates {
         match open_copy(&copy.path).and_then(|opened| check_copy(&opened)) {
+            Ok(()) if compare => {
+                let _lock = lock_folder(&folder(db)).map_err(unread)?.ok_or_else(|| unread("the backups are busy"))?;
+                let name = copy.path.file_name().unwrap_or_default().to_string_lossy();
+                if trial_restore(&copy.path, &SYSTEM).map_err(|_| unread(name))? {
+                    return Ok(Some(copy));
+                }
+                duplicate = true;
+            }
             Ok(()) => return Ok(Some(copy)),
             Err(error) if is_bad(&error) => eprintln!("PandaCode: the database backup from {} is not usable: {error}", copy.date()),
             Err(error) => {
@@ -655,7 +692,8 @@ pub(crate) fn newest_good(db: &Path) -> Result<Option<Backup>> {
             }
         }
     }
-    Ok(None)
+    // A lost database must not start empty just because no index can be rebuilt.
+    if duplicate { Err(unread("duplicate keys in the backups")) } else { Ok(None) }
 }
 
 fn staged(db: &Path) -> PathBuf {
@@ -812,9 +850,18 @@ pub(crate) const RESTORED_QUEUE: &str =
 /// kept apart make that fail, and with it the restore.
 fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
-    check_copy(&db).map_err(text)?;
-    let settle = db.unchecked_transaction().map_err(text)?;
-    rebuild_indexes(&settle).map_err(text)?;
+    let settle = begin_settle(&db).map_err(text)?;
+    finish_settle(settle, now)
+}
+
+fn begin_settle(db: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    check_copy(db)?;
+    let settle = db.unchecked_transaction()?;
+    rebuild_indexes(&settle)?;
+    Ok(settle)
+}
+
+fn finish_settle(settle: rusqlite::Transaction<'_>, now: i64) -> Result<()> {
     if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
         settle.execute_batch(RESTORED_QUEUE).map_err(text)?;
         settle.execute("INSERT OR IGNORE INTO restored_queue SELECT id FROM queued_messages", []).map_err(text)?;

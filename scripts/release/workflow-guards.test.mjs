@@ -129,3 +129,30 @@ test('the release gate needs green CI, a green smoke and a complete dry run of t
 test('mobile-release.yml names the repository for gh outside the checkout', () => {
   assert.match(readFileSync(`${WORKFLOWS}mobile-release.yml`, 'utf8').split('\n  publish:\n')[1], /\n {4}env:\n[\s\S]*? {6}GH_REPO: \$\{\{ github\.repository \}\}\n[\s\S]*?\n {4}steps:/);
 });
+
+test('mobile releases create and replace assets only at the built commit', { skip: process.platform === 'win32' }, () => {
+  const publish = readFileSync(`${WORKFLOWS}mobile-release.yml`, 'utf8').split('\n  publish:\n')[1]
+    .split('      - name: Publish the release\n        run: |\n')[1].split('\n      - name:')[0]
+    .replace(/^ {10}/gm, '').replace(/^cd .*?\ncat .*?\nEOF$/ms, '');
+  const mocks = `git() {
+    [[ "$*" == "ls-remote --tags origin refs/tags/ios-v1 refs/tags/ios-v1^{}" ]] || exit 2
+    printf '%s' "$REFS"
+  }
+  gh() {
+    if [[ "$2" == view ]]; then [[ "$EXISTS" == yes ]]; else echo "$*"; fi
+  }\n`;
+  const run = (refs, exists) => spawnSync('bash', ['-e', '-c', mocks + publish], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, VERSION: '1', GITHUB_SHA: 'built', REFS: refs, EXISTS: exists },
+  });
+  const tag = 'refs/tags/ios-v1';
+  assert.match(run('', 'no').stdout, /^release create ios-v1 .* --target built /);
+  for (const refs of [`built\t${tag}`, `object\t${tag}\nbuilt\t${tag}^{}`]) {
+    assert.match(run(refs, 'yes').stdout, /^release upload ios-v1 .* --clobber/);
+  }
+  for (const [refs, exists] of [['', 'yes'], [`other\t${tag}`, 'yes'], [`other\t${tag}`, 'no'], [`object\t${tag}\nother\t${tag}^{}`, 'yes']]) {
+    const refused = run(refs, exists);
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.match(refused.stdout, /^::error::/);
+    assert.doesNotMatch(refused.stdout, /release (create|upload)/);
+  }
+});

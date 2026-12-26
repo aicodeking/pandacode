@@ -59,11 +59,20 @@ test('the full app still runs the same smoke every week, and never holds up a di
   assert.match(tests, /fn real_audio_in_the_app_build\(\) \{\n {4}real_audio::run\(\);/);
 });
 
+function requiresMic(workflow) {
+  const job = workflow.split(/^  macos-release-smoke:$/m)[1]?.split(/^  [\w-]+:$/m)[0];
+  return /^          PANDACODE_REQUIRE_REAL_MIC: '1'$/m.test(job);
+}
+
+test('the weekly job cannot satisfy the dispatched microphone requirement', () => {
+  assert.equal(requiresMic(smoke.replace("PANDACODE_REQUIRE_REAL_MIC: '1'", "PANDACODE_REQUIRE_REAL_MIC: '0'")), false);
+});
+
 test('the smoke keeps its platform rows and what each must record', () => {
   assert.match(ci, /if: runner\.os == 'macOS' \|\| matrix\.target == 'windows-x86_64' \|\| matrix\.target == 'linux-aarch64'\n\s+timeout-minutes: 20\n/);
   assert.match(ci, /PANDACODE_REQUIRE_REAL_MIC: \$\{\{ runner\.os != 'Windows' && '1' \|\| '' \}\}/);
   assert.match(ci, /PANDACODE_REQUIRE_REAL_MIC: '1'/);
-  assert.match(smoke, /PANDACODE_REQUIRE_REAL_MIC: '1'/);
+  assert.ok(requiresMic(smoke));
   assert.equal(ci.split("grep -q 'fell back to the default input'").length, 3, 'both Linux rows check the fallback');
 });
 

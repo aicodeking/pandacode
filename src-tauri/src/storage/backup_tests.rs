@@ -851,6 +851,27 @@ fn a_deletion_before_a_quit_is_settled_at_the_next_launch_and_an_emptied_databas
 }
 
 #[test]
+fn a_newer_copy_with_hidden_duplicates_cannot_replace_the_last_restorable_copy() {
+    let temp = Temp::new();
+    let (store, ids, [_, older]) = copied(&temp);
+    let db = temp.db();
+    delete(&store, "sessions", &ids[0]);
+    let newer = make_at(&store, &db, NOW + 2 * DAY_MS);
+    assert!(!has(&newer, "sessions", &ids[0]));
+    with_wrong_message_indexes(&newer, |copy| (0..2).for_each(|_| add_tool_row(copy, &ids[1], "same")));
+    check_copy(&open_copy(&newer).unwrap()).unwrap();
+    let before = fs::read(&older).unwrap();
+    let damaged = fs::read(&newer).unwrap();
+    let full = Host { free: &|_| Ok(RESERVE - 1), ..ROOMY };
+    assert!(settle_deleted(&store, &db, &full).unwrap_err().contains("too little free disk space"));
+    assert_eq!(waiting(&db), 1);
+    assert!(fs::read(&older).unwrap() == before);
+    assert_eq!(newest_good(&db).unwrap().unwrap().path, older);
+    assert!(fs::read(&newer).unwrap() == damaged);
+    settle_copy(&older, NOW).unwrap();
+}
+
+#[test]
 fn without_disk_space_a_copy_waits_unless_a_newer_good_one_exists() {
     let temp = Temp::new();
     let (store, ids, made) = copied(&temp);
@@ -870,9 +891,15 @@ fn without_disk_space_a_copy_waits_unless_a_newer_good_one_exists() {
     damage(&newer, page_of(&store.lock().unwrap(), "messages"));
     assert!(settle_deleted(&store, &db, &full).is_err());
     assert!(made[1].exists());
-    // Once it is good, the older one goes without needing any space.
-    fs::write(&newer, good).unwrap();
+    fs::write(&newer, &good).unwrap();
+    // The rewrite and the trial restore both lack space.
+    let no_trial = Host { free: &|_| Ok(0), clone: &unsupported, ..ROOMY };
+    assert!(settle_deleted(&store, &db, &no_trial).is_err());
+    assert!(made[1].exists());
+    assert_eq!(waiting(&db), 1);
+    // The trial fits even though the rewrite would dip into the reserve.
     assert!(settle_deleted(&store, &db, &full).is_err(), "still reported");
+    assert!(fs::read(&newer).unwrap() == good);
     assert_eq!(copies(&db).unwrap().iter().map(|copy| copy.path.clone()).collect::<Vec<_>>(), [newer]);
     settle_deleted(&store, &db, &full).unwrap();
     assert_eq!(waiting(&db), 0);
@@ -1459,7 +1486,8 @@ fn a_copy_with_a_duplicate_is_refused_and_its_deletions_are_never_called_done() 
     assert_eq!(copies.each_ref().map(|copy| scanned(copy, &ids[0])), [(1, 201); 2], "and the copies are whole");
     drop(store);
     let before = fs::read(&db).unwrap();
-    let error = restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap_err();
+    assert!(newest_good(&db).unwrap_err().contains("duplicate keys"));
+    let error = restore(&db, &super::copies(&db).unwrap()[0]).unwrap_err();
     assert!(error.contains("UNIQUE") && !is_damage(&error), "{error}");
     assert!(fs::read(&db).unwrap() == before, "the database stays");
     assert!(copies.iter().all(|copy| copy.exists()) && beside(&db, ".restoring-failed").exists() && !staged(&db).exists());

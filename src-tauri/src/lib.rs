@@ -7528,14 +7528,22 @@ fn prepare_task_run_in_project(
     prepare_task_run_locked(&store, &mut agents, session, cwd, text, images, tx, stopped, admission)
 }
 
+pub(crate) const APP_INSTALL_ERROR: &str = "PandaCode is installing an update. Send this again after it restarts.";
 pub(crate) const SHUTDOWN_ERROR: &str = "PandaCode is shutting down.";
 pub(crate) const ALREADY_RUNNING_ERROR: &str = "This task is already running in an agent or harness console.";
 pub(crate) const CONSOLE_RUNNING_ERROR: &str = "This task is already running in a harness console.";
+
+fn deferred_run_error(error: &str) -> bool {
+    matches!(error, SHUTDOWN_ERROR | CONSOLE_RUNNING_ERROR | APP_INSTALL_ERROR | agent_updates::INSTALL_ERROR)
+}
 
 fn check_run_available(state: &AppState, agents: &HashMap<String, RunningAgent>, session_id: &str) -> Result<()> {
     agent_updates::ensure_not_installing()?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
+    }
+    if app_updates::installing() {
+        return Err(APP_INSTALL_ERROR.into());
     }
     if agents.contains_key(session_id) {
         return Err(ALREADY_RUNNING_ERROR.into());

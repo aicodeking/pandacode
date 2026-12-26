@@ -427,7 +427,7 @@ fn give_back_message(store: &Store, id: &str, sid: &str, owner: &str) -> Result<
     // a delete here would stand alone and lose the message.
     // The bot work of a restored copy may have been done since: startup marks it failed.
     if uuid::Uuid::parse_str(owner).is_ok() {
-        crate::bots::shared_channels::requeue_taken(store, sid, &prompt);
+        crate::bots::shared_channels::requeue_taken(store, sid, id, &prompt);
     }
     Ok(())
 }
@@ -1163,7 +1163,7 @@ mod tests {
     #[test]
     fn given_back_bot_work_waits_again_and_that_of_a_copy_fails() {
         use crate::bots::shared_channels::{self, Running};
-        for copy in [false, true] {
+        for (copy, rename) in [(false, false), (true, false), (false, true)] {
             let (data, store, sid) = Data::new();
             let project = store.session(&sid).unwrap().project_id;
             let from = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
@@ -1179,9 +1179,13 @@ mod tests {
             store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES('direct','a','b',?1,?2,'desktop','desktop','help','queued',1,1,1)", [&from, &sid]).unwrap();
             let work = [("Work requested in #launch:\n\ndraft it", Running::Delivery("new".into())), ("Message from a:\n\nhelp", Running::Message("direct".into()))];
             for (text, request) in &work {
-                let entry = message_queue::add(&store, &sid, text, &json!([])).unwrap();
+                let id = match request { Running::Delivery(id) | Running::Message(id) => id.as_str() };
+                let entry = message_queue::add_as(&store, rename.then_some(id), &sid, text, &json!([])).unwrap();
                 message_queue::take(&store, &entry.id).unwrap();
                 assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), Some(request));
+            }
+            if rename {
+                store.db.execute_batch("UPDATE bots SET name='renamed' WHERE id='a'; UPDATE bot_shared_channels SET name='renamed'").unwrap();
             }
             if copy {
                 store.db.execute("UPDATE queue_deliveries SET owner='restored-'||owner", []).unwrap();
@@ -1199,7 +1203,7 @@ mod tests {
             message_queue::set_queue_held(&sid, false);
             for ((text, request), entry) in work.iter().zip(message_queue::list(&store, Some(&sid)).unwrap()) {
                 assert_eq!(&message_queue::take(&store, &entry.id).unwrap().text, text);
-                assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), (!copy).then_some(request));
+                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(&entry.id)).as_ref(), (!copy).then_some(request));
             }
         }
     }
