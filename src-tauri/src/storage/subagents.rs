@@ -388,6 +388,10 @@ impl Store {
         } else {
             self.start_turn_message(sid, content)?
         };
+        // A turn PandaCode writes itself is nobody's queued message.
+        if kind.is_none() {
+            crate::live_checkpoint::prompt_saved(self, sid)?;
+        }
         for child in reported {
             // A thread still running (its computer went offline) stays unreported: the wake told
             // of it once (`reported_by`), and its end reports as usual.

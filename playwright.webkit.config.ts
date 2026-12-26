@@ -218,6 +218,8 @@ export default defineConfig(base, {
     /stacks every changed file/,
     /loads the first eight eagerly/,
     /virtual diff rows and placeholders/,
+    /long diff/,
+    /light rows /,
     /update keeps unchanged diffs mounted/,
     /narrow panels keep trailing folders/,
     /collapses per file and all at once/,

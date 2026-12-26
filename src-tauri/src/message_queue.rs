@@ -6,8 +6,9 @@
 use crate::{providers::RunInput, storage::Store, turn_origin::{self, Origin}, AppState, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex, PoisonError},
 };
 use tauri::{Emitter, State};
@@ -20,6 +21,8 @@ struct HoldState {
     // Allocate event sequence numbers in the same critical section as the hold change.
     seq: u64,
     holds: HashMap<String, String>,
+    /// Queues held only because entries were given back (`hold_returned`), until their hold changes.
+    returned: HashSet<String>,
 }
 
 static HELD_QUEUES: LazyLock<Mutex<HoldState>> = LazyLock::new(Default::default);
@@ -33,6 +36,7 @@ pub(crate) fn normalize_hold_reason(reason: Option<&str>) -> &str {
 
 pub fn set_queue_hold_state(session_id: &str, held: bool, reason: Option<&str>) -> u64 {
     let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    state.returned.remove(session_id);
     if held {
         state.holds.insert(session_id.to_owned(), normalize_hold_reason(reason).to_owned());
     } else {
@@ -50,6 +54,7 @@ pub fn transition_queue_hold_reason(session_id: &str, from: &str, to: &str) -> O
         return None;
     }
     *current = to.to_owned();
+    state.returned.remove(session_id);
     state.seq += 1;
     Some(state.seq)
 }
@@ -61,6 +66,7 @@ pub fn clear_queue_hold_if(session_id: &str, reasons: &[&str]) -> Option<u64> {
         return None;
     }
     state.holds.remove(session_id);
+    state.returned.remove(session_id);
     state.seq += 1;
     Some(state.seq)
 }
@@ -91,6 +97,168 @@ pub fn queue_hold_reason(session_id: &str) -> Option<String> {
 
 pub fn queue_holds_snapshot() -> HashMap<String, String> {
     HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner).holds.clone()
+}
+
+/// Entries of `restored_queue` this process has held its queue for.
+static RETURNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn forget_returned(id: &str) {
+    RETURNED.lock().unwrap().remove(id);
+}
+
+/// Holds the queue of an entry a killed process or a restored copy left (`restored_queue`).
+/// The hold's seq when this holds it now.
+pub(crate) fn hold_returned(id: &str, session_id: &str) -> Option<u64> {
+    RETURNED.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
+    let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    // A queue held for another reason (the user stopped it) stays theirs to resume. The desktop
+    // page's "restart" is no such reason: it goes by itself with the entries the page knew.
+    if state.holds.get(session_id).is_some_and(|reason| reason != "restart") {
+        return None;
+    }
+    state.holds.insert(session_id.to_owned(), "stopped".to_owned());
+    state.returned.insert(session_id.to_owned());
+    state.seq += 1;
+    Some(state.seq)
+}
+
+/// The page's own release of its "restart" hold (`set_queue_hold`): `Ok` with the release's seq, or
+/// `Err` with a new seq for the hold of a queue held for given-back entries, which stays. Checked and
+/// freed under one lock: a phone's Undo in between would lose the hold it just made.
+pub(crate) fn release_settled(session_id: &str) -> std::result::Result<u64, u64> {
+    let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    state.seq += 1;
+    if state.returned.contains(session_id) {
+        return Err(state.seq);
+    }
+    state.holds.remove(session_id);
+    Ok(state.seq)
+}
+
+/// Whether `id` is listed in `restored_queue`. Ask before removing it, which takes the row along.
+pub(crate) fn is_returned(store: &Store, id: &str) -> bool {
+    !steering(id) && store.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM restored_queue WHERE id=?1)")
+        .and_then(|mut query| query.query_row([id], |row| row.get(0)))
+        .unwrap_or(false)
+}
+
+/// Lists a given-back entry that a phone's Undo put back as given back again. The caller holds
+/// its queue again ([`hold_returned`]).
+pub(crate) fn mark_returned(store: &Store, id: &str) -> Result<()> {
+    store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).map_err(|e| e.to_string())?;
+    store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [id]).map(drop).map_err(|e| e.to_string())
+}
+
+/// Entries this process listed in `restored_queue` itself, for the time a running agent may have
+/// them before the queue knows ([`mark_steered`]). Here they are ordinary entries; only the next
+/// start, after a kill, finds them given back.
+static STEERING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+pub(crate) fn steering(id: &str) -> bool {
+    STEERING.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+}
+
+/// Lists an entry in `restored_queue` before an agent gets it as a steer. [`save_steer`] deletes the
+/// entry and the mark with it; a kill in between leaves both, so the message comes back held and
+/// is not sent again. False when it was listed already, or cannot be (a newer schema gets no table).
+fn mark_steered(store: &Store, id: &str) -> Result<bool> {
+    if !store.trackers_usable {
+        return Ok(false);
+    }
+    store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).map_err(|e| e.to_string())?;
+    let marked = store.db.execute("INSERT OR IGNORE INTO restored_queue SELECT id FROM queued_messages WHERE id=?1", [id]).map_err(|e| e.to_string())? > 0;
+    if marked {
+        STEERING.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned());
+    }
+    Ok(marked)
+}
+
+/// Undoes [`mark_steered`] for a steer that did not go: the entry is an ordinary one again.
+fn unmark_steered(store: &Store, id: &str) -> Result<()> {
+    store.db.execute("DELETE FROM restored_queue WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+    STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    Ok(())
+}
+
+/// `serve` only, which has no page to resume a queue (the desktop's page decides itself): frees a
+/// queue held for returned entries once none of them is left in it. Ordinary entries may then go.
+pub(crate) fn release_returned_on_remove(store: &Store, session_id: &str, serve: bool) -> Option<u64> {
+    if !serve {
+        return None;
+    }
+    // One that is still on its way back counts as well.
+    if !crate::live_checkpoint::stranded(&store.db, session_id).is_ok_and(|ids| ids.is_empty()) {
+        return None;
+    }
+    let left = store.db.prepare_cached("SELECT r.id FROM restored_queue r JOIN queued_messages q ON q.id=r.id WHERE q.session_id=?1")
+        .and_then(|mut query| query.query_map([session_id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>());
+    if left.map_or(true, |ids| ids.iter().any(|id| !steering(id))) { None } else { release_returned(session_id) }
+}
+
+/// `serve` only: a person's own send in the thread frees a queue held for returned entries, as
+/// the desktop page does, so they follow its run. Unattended sends never call this.
+pub(crate) fn release_returned_on_send(session_id: &str, serve: bool) -> Option<u64> {
+    serve.then(|| release_returned(session_id)).flatten()
+}
+
+pub(crate) fn release_returned(session_id: &str) -> Option<u64> {
+    let mut state = HELD_QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.returned.remove(session_id) {
+        return None;
+    }
+    state.holds.remove(session_id);
+    state.seq += 1;
+    Some(state.seq)
+}
+
+/// A person's own message on `serve` (a phone's `task.send`, `recipes.run` or `bot.message`, sent
+/// or queued): frees a queue held only for given-back entries, which then follow, as on the
+/// desktop page.
+pub(crate) fn person_sent(app: &tauri::AppHandle, session_id: &str) {
+    if let Some(seq) = release_returned_on_send(session_id, crate::headless::active()) {
+        emit_released(app, session_id, seq);
+        // The run may have ended before the queue was free; a running task is skipped. Each
+        // leaves the other's threads alone: a bot's drains only through its gateway.
+        crate::headless::queue_changed(app, session_id);
+        crate::bots::gateway::queue_released(app, session_id);
+    }
+}
+
+/// Tells windows and web tabs that a queue is no longer held.
+pub(crate) fn emit_released(app: &tauri::AppHandle, session_id: &str, seq: u64) {
+    let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id, "held": false, "holdSeq": seq }));
+}
+
+/// Another process on this data folder can give an entry back while this one runs, whose queue is
+/// not held. The first take here holds it instead; the user's own next one goes through.
+/// Ask before deleting the entry, which takes its `restored_queue` row along.
+fn newly_returned(db: &rusqlite::Connection, id: &str) -> bool {
+    // The table does not exist until something was given back.
+    let session = db.prepare_cached("SELECT q.session_id FROM restored_queue r JOIN queued_messages q ON q.id=r.id WHERE r.id=?1")
+        .and_then(|mut query| query.query_row([id], |row| row.get::<_, String>(0)));
+    let Ok(session) = session else { return false };
+    if steering(id) {
+        return false;
+    }
+    let new = !RETURNED.lock().unwrap_or_else(PoisonError::into_inner).contains(id);
+    if new {
+        hold_returned(id, &session);
+    }
+    new
+}
+
+/// As [`newly_returned`], for an earlier entry of the queue that a process took before it died and
+/// that is not given back yet (`live_checkpoint::stranded`): the entries behind it wait for the user.
+fn newly_stranded(db: &rusqlite::Connection, session_id: &str) -> Result<bool> {
+    let mut new = false;
+    for id in crate::live_checkpoint::stranded(db, session_id)? {
+        if !RETURNED.lock().unwrap_or_else(PoisonError::into_inner).contains(&id) {
+            hold_returned(&id, session_id);
+            new = true;
+        }
+    }
+    Ok(new)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,17 +331,65 @@ fn get(store: &Store, id: &str) -> Result<QueuedMessage> {
 /// caller is a schedule, an agent tool, Connect or a bot, so the entry is unattended. The
 /// desktop composer's own queue (`queue_add`) uses [`insert`] with its send's origin.
 pub(crate) fn add(store: &Store, session_id: &str, text: &str, attachments: &serde_json::Value) -> Result<QueuedMessage> {
-    insert(store, session_id, text, attachments, Origin::Unattended)
+    add_as(store, QUEUE_ID.try_with(std::cell::Cell::take).ok().flatten().as_deref(), session_id, text, attachments)
+}
+
+/// [`add`] under an id the caller chose ([`entry_id`]).
+pub(crate) fn add_as(store: &Store, id: Option<&str>, session_id: &str, text: &str, attachments: &serde_json::Value) -> Result<QueuedMessage> {
+    insert_as(store, id, session_id, text, attachments, Origin::Unattended)
+}
+
+/// The id of the entry a remote message with a `sendId` is queued as. The same in every process:
+/// after a restart, which forgets the `sendId`s, a retry still finds its message ([`queued_session`]).
+pub(crate) fn entry_id(key: &str) -> String {
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&Sha256::digest(key)[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+}
+
+tokio::task_local! {
+    /// The id of the first entry the current send adds ([`queueing_as`]).
+    static QUEUE_ID: std::cell::Cell<Option<String>>;
+}
+
+/// Runs `send`, which queues its message somewhere inside a bot's gateway, under entry id `id`.
+pub(crate) async fn queueing_as<T>(id: Option<String>, send: impl std::future::Future<Output = T>) -> T {
+    QUEUE_ID.scope(std::cell::Cell::new(id), Box::pin(send)).await
+}
+
+/// The thread whose queue holds entry `id`, also while the entry is on its way to the agent
+/// (`queue_deliveries`): that message is not to be sent again.
+pub(crate) fn queued_session(store: &Store, id: &str) -> Result<Option<String>> {
+    // A newer schema may lack the deliveries.
+    let sql = if store.trackers_usable {
+        "SELECT session_id FROM queued_messages WHERE id=?1 UNION SELECT session_id FROM queue_deliveries WHERE id=?1"
+    } else {
+        "SELECT session_id FROM queued_messages WHERE id=?1"
+    };
+    store.db.prepare_cached(sql).and_then(|mut query| query.query_row([id], |row| row.get(0)).optional()).map_err(|e| e.to_string())
+}
+
+/// How many steps of a recipe, whose entries are `ids` in order, an earlier run already sent and
+/// still has queued; None when none is queued. Steps go in order, so one before a queued step went.
+pub(crate) fn earlier_steps(store: &Store, ids: &[String]) -> Result<Option<(usize, usize)>> {
+    let queued = ids.iter().map(|id| Ok(queued_session(store, id)?.is_some())).collect::<Result<Vec<bool>>>()?;
+    let Some(last) = queued.iter().rposition(|queued| *queued) else { return Ok(None) };
+    let waiting = queued.iter().filter(|queued| **queued).count();
+    Ok(Some((last + 1 - waiting, waiting)))
 }
 
 pub(crate) fn insert(store: &Store, session_id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
+    insert_as(store, None, session_id, text, attachments, origin)
+}
+
+fn insert_as(store: &Store, id: Option<&str>, session_id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
     store.require_session(session_id)?;
     let encoded = validate(text, attachments)?;
     let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1").and_then(|mut query| query.query_row([session_id], |r| r.get(0))).map_err(|e| e.to_string())?;
     if count >= MAX_PER_TASK {
         return Err(format!("A task can queue up to {MAX_PER_TASK} messages."));
     }
-    let id = crate::storage::id();
+    let id = id.map_or_else(crate::storage::id, str::to_owned);
     let now = crate::storage::now();
     store
         .db
@@ -236,8 +452,19 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// entry) keeps that origin (`turn_origin::send_origin`): the webview delivers queued entries
 /// but never chooses their origin. A native drain that launches the entry itself calls
 /// `turn_origin::delivered` straight after, so no record outlives it.
+/// Until the prompt is saved (or [`restore`] undoes the take) `live_checkpoint` keeps the entry,
+/// so a kill in between gives it back.
 pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
-    let entry = withdraw(store, id)?;
+    let entry = store.in_transaction_immediate(|| {
+        if newly_returned(&store.db, id) {
+            return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
+        }
+        let entry = get(store, id)?;
+        if newly_stranded(&store.db, &entry.session_id)? {
+            return Err("PandaCode stopped before an earlier message of this queue was sent. Check the thread, then resume the queue.".into());
+        }
+        withdraw(store, id)
+    })?;
     record_deliveries(&entry.session_id, 1);
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
@@ -268,7 +495,7 @@ pub(crate) fn take_all_ready(
         params![session_id, crate::storage::now()],
         |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    if blocked {
+    if blocked || newly_stranded(transaction, session_id)? {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
@@ -277,7 +504,7 @@ pub(crate) fn take_all_ready(
         let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
         for entry in rows {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !ready(&entry) {
+            if newly_returned(transaction, &entry.id) || !ready(&entry) {
                 break;
             }
             entries.push(entry);
@@ -293,15 +520,32 @@ pub(crate) fn take_all_ready(
 /// Removes and returns an entry without counting a queue delivery: a sender that queued an
 /// entry and takes it straight back to send it itself (the run ended in between) is a direct
 /// send, not the queue moving on.
+///
+/// `live_checkpoint` keeps the entry until its prompt is saved, so a kill in between gives it
+/// back: send it with [`send_withdrawn`].
 pub(crate) fn withdraw(store: &Store, id: &str) -> Result<QueuedMessage> {
     store.in_transaction_immediate(|| {
-        store
+        let entry = store
             .db
             .prepare_cached(&format!("DELETE FROM queued_messages WHERE id=?1 RETURNING {COLUMNS}"))
             .and_then(|mut delete| delete_returning(&mut delete, id, row))
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "This queued message was already sent or removed.".into())
+            .ok_or("This queued message was already sent or removed.")?;
+        crate::live_checkpoint::record_delivery(store, &entry)?;
+        Ok(entry)
     })
+}
+
+/// Sends the entry `withdrawn` from its queue, if any. A failure goes to the sender, who still has
+/// the text, so the entry does not come back at the next start as well.
+pub(crate) async fn send_withdrawn(state: &AppState, withdrawn: Option<String>, send: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    let sent = crate::live_checkpoint::delivering(withdrawn.clone(), send).await;
+    if let (Err(_), Some(id)) = (&sent, &withdrawn) {
+        if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| crate::live_checkpoint::forget_delivery(&store, id)) {
+            eprintln!("PandaCode: could not settle a message that was not sent: {error}");
+        }
+    }
+    sent
 }
 
 /// Round 22: removes an entry that left the queue for a run or on someone else's behalf (the
@@ -368,13 +612,14 @@ pub(crate) fn restore(store: &Store, entry: &QueuedMessage) -> Result<QueuedMess
 pub(crate) fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMessage> {
     store.require_session(&entry.session_id)?;
     let encoded = validate(&entry.text, &entry.attachments)?;
-    store
-        .db
-        .prepare_cached(
+    store.in_transaction_immediate(|| {
+        store.db.prepare_cached(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?6,?7)",
         )
         .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now(), entry.unattended]))
         .map_err(|e| e.to_string())?;
+        crate::live_checkpoint::forget_delivery(store, &entry.id)
+    })?;
     get(store, &entry.id)
 }
 
@@ -484,10 +729,20 @@ pub async fn queue_remove(app: tauri::AppHandle, state: State<'_, AppState>, id:
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let session_id = get(&store, &id).ok().map(|e| e.session_id);
         remove(&store, &id)?;
-        session_id
+        session_id.map(|session_id| {
+            let released = release_returned_on_remove(&store, &session_id, crate::headless::active());
+            (session_id, released)
+        })
     };
-    if let Some(session_id) = session_id {
+    if let Some((session_id, released)) = session_id {
+        if let Some(seq) = released {
+            emit_released(&app, &session_id, seq);
+        }
         let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+        if released.is_some() {
+            crate::headless::queue_changed(&app, &session_id);
+            crate::bots::gateway::queue_released(&app, &session_id);
+        }
     }
     Ok(())
 }
@@ -553,7 +808,24 @@ pub async fn steer_task(
     attended: Option<bool>,
 ) -> Result<serde_json::Value> {
     let unattended = steer_unattended(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, queue_entry_id.as_deref(), attended)?;
-    steer_task_from(app, state, session_id, text, Origin::from_unattended(unattended)).await
+    // The entry leaves its queue with the steer that carries it (`save_steer`).
+    crate::live_checkpoint::delivering(queue_entry_id, steer_task_from(app, state, session_id, text, Origin::from_unattended(unattended))).await
+}
+
+/// Saves a steer the run took and, when it carries a queued entry, takes that entry out of the
+/// queue in the same transaction, so a kill cannot leave it both sent and queued. Counts like
+/// [`remove_delivered`], which the page still calls: a steer on another computer is saved there.
+fn save_steer(store: &Store, session_id: &str, text: &str) -> Result<bool> {
+    let entry = crate::live_checkpoint::delivered_entry();
+    let taken = store.in_transaction_immediate(|| {
+        store.message(session_id, "user", text)?;
+        let Some(id) = &entry else { return Ok(false) };
+        store.db.execute("DELETE FROM queued_messages WHERE id=?1 AND session_id=?2", [id.as_str(), session_id]).map(|gone| gone > 0).map_err(|e| e.to_string())
+    })?;
+    if taken {
+        record_deliveries(session_id, 1);
+    }
+    Ok(taken)
 }
 
 /// A webview steer's origin: a queued entry's steer takes the entry's recorded origin, and is
@@ -597,48 +869,94 @@ pub(crate) async fn steer_task_from(
         return Ok(reply);
     }
     refuse_switched_off_skill(&state, &session_id, &text).await?;
-    let (id, reply) = {
-        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
-        let agent = agents
-            .get(&session_id)
-            .ok_or("The agent is not running; the message stays queued.")?;
-        // Under the agents lock the run's computer mark was set under (at admission), so a
-        // run being registered can't take the steer before its mark exists.
-        refuse_unattended_into_computer_run(&session_id, origin)?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let id = uuid::Uuid::new_v4().to_string();
-        if origin.is_unattended() {
-            turn_origin::steer_sent(&id, &session_id);
-        }
-        agent
-            .send(RunInput::Steer {
-                id: id.clone(),
-                text: text.clone(),
-                reply: tx,
-            })
-            .map_err(|_| {
-                turn_origin::steer_abandoned(&id);
-                "The agent has stopped.".to_string()
-            })?;
-        (id, rx)
+    let marked = match crate::live_checkpoint::delivered_entry() {
+        Some(id) => mark_steered(&*state.store.lock().map_err(|e| e.to_string())?, &id)?.then_some(id),
+        None => None,
     };
-    let reply = await_steer(&id, reply, STEER_TIMEOUT).await?;
+    let sent = async {
+        let (id, reply) = {
+            let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+            let agent = agents
+                .get(&session_id)
+                .ok_or("The agent is not running; the message stays queued.")?;
+            // Under the agents lock the run's computer mark was set under (at admission), so a
+            // run being registered can't take the steer before its mark exists.
+            refuse_unattended_into_computer_run(&session_id, origin)?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = uuid::Uuid::new_v4().to_string();
+            steer_boundary(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &id);
+            if origin.is_unattended() {
+                turn_origin::steer_sent(&id, &session_id);
+            }
+            agent
+                .send(RunInput::Steer {
+                    id: id.clone(),
+                    text: text.clone(),
+                    reply: tx,
+                })
+                .map_err(|_| {
+                    refused_steer(&id);
+                    turn_origin::steer_abandoned(&id);
+                    "The agent has stopped.".to_string()
+                })?;
+            (id, rx)
+        };
+        await_steer(&id, reply, STEER_TIMEOUT).await
+    }
+    .await;
+    // Refused, never handed over, or not answered in time (it may have gone after all): the entry
+    // stays queued and goes later, as the error says.
+    if let (Err(_), Some(id)) = (&sent, &marked) {
+        if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| unmark_steered(&store, id)) {
+            eprintln!("PandaCode: could not settle a steer that did not go: {error}");
+        }
+    }
+    let reply = sent?;
     // ponytail: saved on acceptance; a steer later reported `failed` stays in the transcript.
     let _mode_gate = crate::task_mode_gate::write();
-    state.store.lock().map_err(|e| e.to_string())?.message(&session_id, "user", &text)?;
+    let taken = save_steer(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text)?;
+    if taken {
+        if let Some(id) = &marked {
+            STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+        }
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+    }
     Ok(reply)
 }
 
 const STEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+// A run can answer before save_steer, even after the sender times out. Keep each
+// cutoff until run end so a refusal only removes that steer, even out of order.
+type SteerBoundaries = HashMap<String, (String, i64)>;
+static STEER_BOUNDARIES: LazyLock<Mutex<SteerBoundaries>> = LazyLock::new(Default::default);
+
+pub(crate) fn steer_boundary(store: &Store, session: &str, id: &str) {
+    let last = store.db.query_row("SELECT max(id) FROM messages WHERE session_id=?1", [session], |r| r.get(0)).unwrap_or(0);
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_owned(), (session.to_owned(), last));
+}
+
+fn refused_steer(id: &str) {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+}
+
+pub(crate) fn public_reply_end(session: &str) -> i64 {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).values()
+        .filter_map(|(sid, last)| (sid == session).then_some(*last)).min().unwrap_or(i64::MAX)
+}
+
+pub(crate) fn clear_steer_boundaries(session: &str) {
+    STEER_BOUNDARIES.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (sid, _)| sid != session);
+}
+
 /// The run's answer to steer `id`. On a timeout or an error the sender keeps or re-queues its
 /// own copy, so the steer is forgotten: a later `failed` must not queue it a second time.
-async fn await_steer(id: &str, reply: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>, timeout: std::time::Duration) -> Result<serde_json::Value> {
+pub(crate) async fn await_steer(id: &str, reply: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>, timeout: std::time::Duration) -> Result<serde_json::Value> {
     let reply = tokio::time::timeout(timeout, reply)
         .await
         .map_err(|_| "The agent did not accept the message in time; it stays queued.".to_owned())
         .and_then(|reply| reply.map_err(|_| "The agent stopped before taking the message.".to_owned()))
-        .and_then(|reply| reply);
+        .and_then(|reply| reply.inspect_err(|_| refused_steer(id)));
     reply.inspect_err(|_| turn_origin::steer_abandoned(id))
 }
 
@@ -692,3 +1010,289 @@ pub(crate) fn steer_refusal(error: &str, instead: &str) -> String {
 mod tests;
 #[cfg(test)]
 mod origin_tests;
+
+#[cfg(test)]
+mod returned_hold_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A queue with two entries a killed process or a restored copy gave back, and an ordinary one.
+    fn returned() -> (Store, String, [QueuedMessage; 3]) {
+        let (store, task) = super::tests::store();
+        let entries = ["one", "two", "new"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+        store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).unwrap();
+        for entry in &entries[..2] {
+            store.db.execute("INSERT INTO restored_queue VALUES(?1)", [&entry.id]).unwrap();
+        }
+        crate::storage::backup::hold_restored(&store);
+        assert_eq!(queue_hold_reason(&task).as_deref(), Some("stopped"));
+        (store, task, entries)
+    }
+
+    #[test]
+    fn on_serve_a_returned_hold_goes_with_the_last_returned_entry() {
+        let (store, task, [one, two, _]) = returned();
+        remove(&store, &one.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, true), None, "one is still there");
+        assert!(is_queue_held(&task));
+        remove(&store, &two.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, false), None, "the desktop page decides there");
+        assert!(is_queue_held(&task));
+        assert!(release_returned_on_remove(&store, &task, true).is_some());
+        assert!(!is_queue_held(&task));
+        assert_eq!(list(&store, Some(&task)).unwrap().len(), 1, "the ordinary entry stays and may go");
+    }
+
+    #[test]
+    fn on_serve_a_hand_send_frees_a_returned_hold_and_unattended_work_does_not() {
+        let (store, task, _) = returned();
+        // A schedule, a bot or a wake queues behind it, and the native drains still find it held.
+        add(&store, &task, "from a schedule", &json!([])).unwrap();
+        let drain = store.db.unchecked_transaction().unwrap();
+        assert!(take_all_ready(&drain, &task, |_| true).unwrap().is_empty());
+        drop(drain);
+        assert!(is_queue_held(&task));
+        assert_eq!(release_returned_on_send(&task, false), None, "the desktop page decides there");
+        assert!(release_returned_on_send(&task, true).is_some());
+        assert!(!is_queue_held(&task));
+        // Only a person's message from a phone frees it: `person_sent` in `remote/host.rs`, for a
+        // task's send (queued behind a run or sent) and for a message to a bot, and for a recipe's
+        // in `remote/methods/tools.rs`. Channels, schedules, check-ins and wakes never do.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") && path.file_name().is_some_and(|name| name != "message_queue.rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    if source.contains("release_returned_on_send(") || source.contains("person_sent(") {
+                        callers.push((path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), source));
+                    }
+                }
+            }
+        }
+        callers.sort();
+        assert_eq!(callers.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["remote/host.rs", "remote/methods/tools.rs"]);
+        assert!(callers.iter().all(|(_, source)| !source.contains("release_returned_on_send(")));
+        let recipe = &callers[1].1[callers[1].1.find("async fn run_recipe(").unwrap()..];
+        let recipe = &recipe[..recipe.find("\n}\n").unwrap()];
+        assert_eq!((callers[1].1.matches("person_sent(").count(), recipe.matches("person_sent(").count()), (1, 1));
+        assert!(recipe.find("if sent + queued > 0 {").unwrap() < recipe.find("person_sent(").unwrap(), "only when a step went");
+        let source = &callers[0].1;
+        let body = |start: &str, end: &str| { let at = &source[source.find(start).unwrap()..]; at[..at.find(end).unwrap()].to_owned() };
+        let deliver = body("async fn deliver_prompt(", "\n}\n");
+        let queued = body("    if busy()? {\n", "\n    }\n");
+        let bot = body("Call::BotMessage { bot_id, text, send_id } => {", "\n        Call::");
+        assert_eq!((source.matches("person_sent(").count(), deliver.matches("person_sent(").count(), bot.matches("person_sent(").count()), (3, 2, 1));
+        assert!(deliver.contains(&queued) && queued.find("message_queue::person_sent(app, &session_id);").unwrap() < queued.find("return Ok(json!({\"queued\": true}));").unwrap(), "a message queued behind the run");
+        assert!(deliver.find("crate::send_prompt(").unwrap() < deliver.rfind("message_queue::person_sent(app, &session_id);").unwrap(), "after a send that started");
+        // Stop, help, a fresh conversation or an approval is no message to the agent.
+        assert!(bot.find("crate::bots::person_bot_message(").unwrap() < bot.find("if message {\n                    message_queue::person_sent(app, &session_id);").unwrap(), "after the bot took it");
+        // A run that ended before the release left the queue: each host drain looks again.
+        let queue = include_str!("message_queue.rs");
+        let sent = &queue[queue.find("pub(crate) fn person_sent(").unwrap()..];
+        let sent = &sent[..sent.find("\n}\n").unwrap()];
+        assert!(sent.contains("crate::headless::queue_changed(app, session_id);") && sent.contains("crate::bots::gateway::queue_released(app, session_id);"));
+    }
+
+    #[test]
+    fn a_queue_held_for_another_reason_is_not_released_by_these() {
+        let (store, task) = super::tests::store();
+        let entry = add(&store, &task, "one", &json!([])).unwrap();
+        // Stopped by the user, then an entry comes back from another process.
+        set_queue_hold_state(&task, true, Some("stopped"));
+        store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).unwrap();
+        store.db.execute("INSERT INTO restored_queue VALUES(?1)", [&entry.id]).unwrap();
+        crate::storage::backup::hold_restored(&store);
+        assert_eq!(release_returned_on_send(&task, true), None);
+        remove(&store, &entry.id).unwrap();
+        assert_eq!(release_returned_on_remove(&store, &task, true), None);
+        assert!(is_queue_held(&task));
+        set_queue_hold_state(&task, false, None);
+
+        // Held for a returned entry, then stopped or failed: that hold is no longer this one.
+        let (store, task, [one, two, _]) = returned();
+        set_queue_hold_state(&task, true, Some("stopped"));
+        assert_eq!(release_returned_on_send(&task, true), None);
+        [one, two].iter().for_each(|entry| remove(&store, &entry.id).unwrap());
+        assert_eq!(release_returned_on_remove(&store, &task, true), None);
+        assert!(is_queue_held(&task));
+        set_queue_hold_state(&task, false, None);
+    }
+}
+
+#[cfg(test)]
+mod kill_tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    /// A data folder: dropping its store is the kill, [`Data::open`] the next start.
+    struct Data(PathBuf);
+    impl Data {
+        fn new() -> (Self, Store, String) {
+            let data = Self(std::env::temp_dir().join(format!("pandacode-queue-kill-{}", uuid::Uuid::new_v4())));
+            std::fs::create_dir_all(&data.0).unwrap();
+            let store = data.open();
+            let project = store.add_project(&data.0).unwrap();
+            let task = store.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+            (data, store, task)
+        }
+        fn open(&self) -> Store { crate::early_startup::open_store(&self.0.join("kingcode.sqlite3")).unwrap() }
+    }
+    impl Drop for Data {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    fn texts(store: &Store, task: &str) -> Vec<String> {
+        list(store, Some(task)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    /// The page frees its "restart" hold while a phone's Undo makes a new one: whichever comes
+    /// first, the queue is held afterwards.
+    #[test]
+    fn a_hold_made_while_the_page_frees_its_own_always_stays() {
+        let task = format!("settled-{}", uuid::Uuid::new_v4());
+        let (start, done) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let undo = scope.spawn(|| {
+                (0..50_000).map(|_| {
+                    start.wait();
+                    let seq = hold_returned("undone", &task).expect("nothing else holds it");
+                    done.wait();
+                    seq
+                }).collect::<Vec<_>>()
+            });
+            let freed: Vec<_> = (0..50_000).map(|_| {
+                set_queue_hold_state(&task, true, Some("restart"));
+                start.wait();
+                let freed = release_settled(&task);
+                done.wait();
+                (freed, is_queue_held(&task))
+            }).collect();
+            for (undone, (freed, held)) in undo.join().unwrap().into_iter().zip(freed) {
+                assert!(held, "the page ended the Undo's hold: {undone} {freed:?}");
+                assert!(match freed { Ok(seq) => seq < undone, Err(seq) => seq > undone }, "{undone} {freed:?}");
+            }
+        });
+        set_queue_hold_state(&task, true, Some("restart"));
+        assert!(release_settled(&task).is_ok() && !is_queue_held(&task), "its own hold alone goes");
+        let lib = include_str!("lib.rs");
+        let command = &lib[lib.find("fn set_queue_hold(").unwrap()..];
+        assert!(command[..command.find("\n}\n").unwrap()].contains("message_queue::release_settled(&session_id)"));
+    }
+
+    /// `serve` is killed between taking a phone's message back to send it and saving its prompt.
+    #[test]
+    fn a_phones_retry_after_a_restart_finds_its_message_in_the_queue() {
+        let (data, store, task) = Data::new();
+        let id = entry_id("phone\ntask\nsend-1");
+        assert_eq!(id, entry_id("phone\ntask\nsend-1"), "the same in every process");
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        let image = json!([{ "kind": "image", "id": "i" }]);
+        let entry = add_as(&store, Some(&id), &task, "once", &image).unwrap();
+        assert_eq!((entry.id.as_str(), entry.unattended), (id.as_str(), true));
+        assert_eq!(queued_session(&store, &id).unwrap().as_deref(), Some(task.as_str()));
+        withdraw(&store, &id).unwrap();
+        assert_eq!(queued_session(&store, &id).unwrap().as_deref(), Some(task.as_str()), "on its way counts too");
+        drop(store);
+
+        let store = data.open();
+        assert_eq!(queued_session(&store, &id).unwrap().as_deref(), Some(task.as_str()), "so the retry is answered, not sent");
+        assert!(is_queue_held(&task));
+        assert_eq!(list(&store, Some(&task)).unwrap()[0].attachments, image);
+        // Another message is another entry. One that was sent or removed blocks nothing.
+        assert_eq!(queued_session(&store, &entry_id("phone\ntask\nsend-2")).unwrap(), None);
+        remove(&store, &id).unwrap();
+        assert_eq!(queued_session(&store, &id).unwrap(), None);
+        assert_eq!(add_as(&store, Some(&id), &task, "once", &image).unwrap().id, id);
+        set_queue_held(&task, false);
+
+        // The retry is answered before it claims an image, sends, or frees the queue.
+        let host = include_str!("remote/host.rs");
+        let send = &host[host.find("async fn send_prompt(").unwrap()..];
+        let send = &send[..send.find("\n}\n").unwrap()];
+        let known = send.find("message_queue::queued_session(").unwrap();
+        assert!(known < send.find("images::claim(").unwrap() && known < send.find("deliver_prompt(").unwrap());
+        assert!(send[known..send.find("images::claim(").unwrap()].contains("return Ok(json!({\"queued\": true}));"));
+        let bot = &host[host.find("Call::BotMessage { bot_id, text, send_id } => {").unwrap()..];
+        assert!(bot.find("message_queue::queued_session(").unwrap() < bot.find("message_queue::queueing_as(").unwrap());
+    }
+
+    /// A bot's message is queued deep inside its gateway; the first entry added takes the id.
+    #[tokio::test]
+    async fn a_bot_message_is_queued_under_its_send_id() {
+        let (_data, store, task) = Data::new();
+        let id = entry_id("phone\nbot:b\nsend-1");
+        let ids = queueing_as(Some(id.clone()), async { ["one", "two"].map(|text| add(&store, &task, text, &json!([])).unwrap().id) }).await;
+        assert_eq!(ids[0], id);
+        assert_ne!(ids[1], id);
+        assert_ne!(add(&store, &task, "three", &json!([])).unwrap().id, id);
+    }
+
+    #[test]
+    fn a_recipes_retry_goes_on_after_the_steps_that_went() {
+        let (data, store, task) = Data::new();
+        let ids: Vec<String> = (0..4).map(|step| entry_id(&format!("recipe\n{step}"))).collect();
+        assert_eq!(earlier_steps(&store, &ids).unwrap(), None, "a first run");
+        // Step 1 went at once, 2 was taken back to be sent when the kill came, 3 was queued.
+        add_as(&store, Some(&ids[1]), &task, "two", &json!([])).unwrap();
+        withdraw(&store, &ids[1]).unwrap();
+        add_as(&store, Some(&ids[2]), &task, "three", &json!([])).unwrap();
+        drop(store);
+        let store = data.open();
+        assert_eq!(earlier_steps(&store, &ids).unwrap(), Some((1, 2)), "only step 4 is left");
+        assert!(is_queue_held(&task));
+        set_queue_held(&task, false);
+        let tools = include_str!("remote/methods/tools.rs");
+        let recipe = &tools[tools.find("async fn run_recipe(").unwrap()..];
+        let recipe = &recipe[..recipe.find("\n}\n").unwrap()];
+        assert!(recipe.contains(".skip(sent + queued)") && recipe.contains("if earlier.is_none() {\n            crate::message_queue::person_sent("), "a retry frees no hold");
+    }
+
+    /// The harness took the steer; the kill comes before `save_steer`.
+    #[test]
+    fn a_steered_entry_comes_back_held_after_a_kill_and_changes_nothing_before_it() {
+        for refused in [false, true] {
+            let (data, store, task) = Data::new();
+            let [steered, next] = ["steer me", "next"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+            assert!(mark_steered(&store, &steered.id).unwrap());
+            // This process neither holds its queue for it nor counts it as given back.
+            assert!(!is_returned(&store, &steered.id) && !is_queue_held(&task));
+            hold_returned("other", &task);
+            assert!(release_returned_on_remove(&store, &task, true).is_some(), "no returned entry is left");
+            assert!(!newly_returned(&store.db, &steered.id) && !is_queue_held(&task));
+            if refused { unmark_steered(&store, &steered.id).unwrap(); }
+            drop(store);
+            let store = data.open();
+            assert_eq!(texts(&store, &task), ["steer me", "next"]);
+            assert_eq!(is_queue_held(&task), !refused, "refused: {refused}");
+            set_queue_held(&task, false);
+            remove(&store, &next.id).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_steer_takes_its_mark_along_and_a_refused_one_keeps_an_older_mark() {
+        let (data, store, task) = Data::new();
+        let [saved, returned] = ["saved", "given back"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+        assert!(mark_steered(&store, &saved.id).unwrap());
+        crate::live_checkpoint::delivering(Some(saved.id.clone()), async { assert!(save_steer(&store, &task, "saved").unwrap()) }).await;
+        mark_returned(&store, &returned.id).unwrap();
+        assert!(!mark_steered(&store, &returned.id).unwrap(), "not this steer's mark to remove");
+        assert!(is_returned(&store, &returned.id));
+        drop(store);
+        let store = data.open();
+        assert_eq!(texts(&store, &task), ["given back"]);
+        assert!(is_queue_held(&task));
+        set_queue_held(&task, false);
+        // Marked before the agent can have it, unmarked on any error, before the steer is saved.
+        let source = include_str!("message_queue.rs");
+        let steer = &source[source.find("pub(crate) async fn steer_task_from(").unwrap()..];
+        let steer = &steer[..steer.find("\n}\n").unwrap()];
+        let at = |what: &str| steer.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("lock_agents(") < at("steer_boundary(") && at("steer_boundary(") < at(".send(RunInput::Steer"));
+        assert!(at("mark_steered(") < at(".send(RunInput::Steer") && at("await_steer(") < at("unmark_steered(") && at("unmark_steered(") < at("save_steer("));
+    }
+}

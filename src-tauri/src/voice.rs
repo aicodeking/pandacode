@@ -10,6 +10,7 @@ mod tests;
 mod transport;
 
 use crate::Result;
+use capture::{MAX_AUDIO_BYTES, MAX_SECONDS};
 use closing::Closed;
 use config::{validate_endpoint, Configuration, ProfileInput, Snapshot};
 use serde::Serialize;
@@ -24,8 +25,6 @@ use tauri::{Emitter, Manager};
 use session::{Claimed, Phase, Session, StartIo, WorkerChannels};
 use tokio::sync::watch;
 
-const MAX_SECONDS: u64 = 120;
-const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 const CANCELLED: &str = "Voice input was cancelled.";
 const CANCELLED_REQUEST_TTL: Duration = Duration::from_secs(600);
 const MAX_CANCELLED_REQUESTS: usize = 64;

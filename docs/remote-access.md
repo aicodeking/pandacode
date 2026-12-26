@@ -1677,6 +1677,11 @@ calls that need the network or change the machine; both need **Full access for r
 on, because installing swaps the program the user runs. The check and the restart share one gate, so
 two phones asking at once make one manifest request and share its answer.
 
+If the desktop window has been in view for two minutes without drawing its first usable frame, the app
+itself makes one check through the same gate, unless the update setting the window last saved is Off.
+It records the result in the same state and, when there is a newer version, asks in a native dialog on
+the computer before it installs the signed update.
+
 A restart drops every phone's connection: the host answers `{ restarting: true }` first, tells each
 subscribed viewer with a `host.restarting` event, and only then installs and restarts (Windows exits
 into its installer; macOS and Linux relaunch). The phone acts on that event: `client.ts` records the

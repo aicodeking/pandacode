@@ -70,7 +70,7 @@ pub(crate) fn open_store_early(identifier: &str) {
     let opening = file.clone();
     let spawned = std::thread::Builder::new().name("store-open".into()).spawn(move || {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        Store::open(&opening)
+        open_store(&opening)
     });
     match spawned {
         Ok(handle) => {
@@ -88,6 +88,310 @@ pub(crate) fn take_early_store(file: &std::path::Path) -> Option<Result<Store>> 
     let (early_file, handle) = EARLY_STORE.lock().ok()?.take()?;
     let opened = handle.join().ok();
     opened.filter(|_| early_file == file)
+}
+
+/// Opens the database, first finishing a restore the user chose that was cut short. A missing or
+/// empty file with copies beside it is an error for `recover_store`, not a first launch.
+pub(crate) fn open_store(file: &std::path::Path) -> Result<Store> {
+    storage::backup::sweep_left(file);
+    storage::backup::finish_restore(file)?;
+    storage::backup::refuse_lost(file)?;
+    let store = Store::open(file)?;
+    storage::backup::hold_restored(&store);
+    Ok(store)
+}
+
+/// After a failed open: when the file is damaged or lost and a checked copy exists, the desktop offers
+/// to put it back and goes on with it; Quit ends the process. `serve` only says where it is.
+/// Every other error is returned as it came, and copies that cannot be read now are an error too.
+pub(crate) fn recover_store(file: &std::path::Path, error: String) -> Result<Store> {
+    recover_store_with(file, error, |date| if headless::active() { None } else { ask_to_restore(date) })?.ok_or_else(|| {
+        crash_guard::notify_exit();
+        std::process::exit(0)
+    })
+}
+
+/// `ask` gets the copy's date: Some(true) restores, Some(false) quits (`Ok(None)`), None cannot ask.
+fn recover_store_with(file: &std::path::Path, error: String, ask: impl FnOnce(&str) -> Option<bool>) -> Result<Option<Store>> {
+    use storage::backup;
+    if !backup::is_damage(&error) {
+        return Err(error);
+    }
+    eprintln!("PandaCode: the database is damaged: {error}");
+    let Some(copy) = backup::newest_good(file)? else {
+        // Nothing to lose and nothing to offer: a lost database starts new, as before copies.
+        return if backup::is_lost(&error) { Store::open(file).map(Some) } else { Err(error) };
+    };
+    match ask(&copy.date()) {
+        Some(true) => {
+            backup::restore(file, &copy)?;
+            open_store(file).map(Some)
+        }
+        Some(false) => Ok(None),
+        None => {
+            // The full path only here: on Linux the error can become another program's argument.
+            eprintln!("PandaCode: the checked copy is {}", copy.path.display());
+            let inside = file.parent().and_then(|dir| copy.path.strip_prefix(dir).ok()).unwrap_or(&copy.path);
+            Err(format!(
+                "The database is damaged ({error}). Nothing was changed. A checked copy from {} is {} in PandaCode's data folder",
+                copy.date(),
+                inside.display()
+            ))
+        }
+    }
+}
+
+const RESTORE_TITLE: &str = "PandaCode's database is damaged";
+
+fn restore_text(date: &str) -> String {
+    format!("Your history cannot be opened. PandaCode has a checked copy from {date}. Restoring it loses what changed after that and brings back the settings and access you had then. Bot channels are off until you turn them on again, and web chats get a new link. The damaged files are kept.")
+}
+
+/// Runs on the main thread during setup, like `crash_guard::desktop_startup_failed`'s alert.
+#[cfg(not(target_os = "linux"))]
+fn ask_to_restore(date: &str) -> Option<bool> {
+    let answer = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(RESTORE_TITLE)
+        .set_description(restore_text(date))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom("Restore".into(), "Quit".into()))
+        .show();
+    Some(answer == rfd::MessageDialogResult::Ok || matches!(answer, rfd::MessageDialogResult::Custom(label) if label == "Restore"))
+}
+
+/// Linux: a dialog of our own would run a nested GTK loop here and can deadlock, so the question
+/// comes from the desktop's own program, taken only from /usr/bin or /bin.
+#[cfg(target_os = "linux")]
+fn ask_to_restore(date: &str) -> Option<bool> {
+    let installed = |name: &str| ["/usr/bin", "/bin"].iter().map(|dir| std::path::Path::new(dir).join(name)).find(|path| path.is_file());
+    ["zenity", "kdialog"].into_iter().find_map(|name| {
+        let status = question_command(&installed(name)?, name, date).stdin(std::process::Stdio::null()).status().ok()?;
+        match status.code()? {
+            0 => Some(true),
+            1 | 2 => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Without an AppImage's library paths, which would make the system's program load its libraries.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn question_command(program: &std::path::Path, name: &str, date: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.args(question_args(name, date));
+    crate::child_env::sanitize(&mut command);
+    command
+}
+
+/// The date is all these get: other local users can read a program's arguments.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn question_args(program: &str, date: &str) -> Vec<String> {
+    let text = restore_text(date);
+    if program == "zenity" {
+        vec!["--question".into(), "--no-markup".into(), "--ok-label=Restore".into(), "--cancel-label=Quit".into(), format!("--title={RESTORE_TITLE}"), format!("--text={text}")]
+    } else {
+        vec!["--title".into(), RESTORE_TITLE.into(), "--yes-label".into(), "Restore".into(), "--no-label".into(), "Quit".into(), "--warningyesno".into(), text]
+    }
+}
+
+/// Daily database copies while no agent runs (`storage/backup.rs`).
+pub(crate) fn start_backups(app: &tauri::AppHandle) {
+    use storage::backup::{self, Activity};
+    let handle = app.clone();
+    let activity = move || {
+        let state = handle.state::<AppState>();
+        if state.shutdown.load(Ordering::SeqCst) != 0 {
+            return Activity::Stopped;
+        }
+        let idle = lock_agents(&state.agents).is_ok_and(|agents| agents.is_empty());
+        if idle { Activity::Idle } else { Activity::Running }
+    };
+    if let Err(error) = backup::start(app.state::<AppState>().store.clone(), activity) {
+        eprintln!("PandaCode: database backups are off: {error}");
+    }
+}
+
+#[cfg(test)]
+mod recover_tests {
+    use super::*;
+    use storage::backup;
+
+    const DAMAGE: &str = "database disk image is malformed";
+
+    /// A folder with a damaged database and one good copy of it, made before the damage.
+    fn damaged() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pandacode-recover-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(DATABASE_FILE);
+        let store = open_store(&file).unwrap();
+        store.add_canonical_project(&dir).unwrap();
+        std::fs::create_dir(backup::folder(&file)).unwrap();
+        store.db.execute("VACUUM INTO ?1", [backup::folder(&file).join("1800000000000.sqlite3").to_string_lossy()]).unwrap();
+        drop(store);
+        std::fs::write(&file, [0xAA; 8192]).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn restore_goes_on_with_the_copy_and_quit_changes_nothing() {
+        let (dir, file) = damaged();
+        let error = open_store(&file).err().unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let quit = recover_store_with(&file, error.clone(), |date| { assert!(date.contains("2027"), "{date}"); Some(false) }).unwrap();
+        assert!(quit.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let store = recover_store_with(&file, error, |_| Some(true)).unwrap().unwrap();
+        assert_eq!(store.projects().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn serve_restores_nothing_and_names_the_copy() {
+        let (dir, file) = damaged();
+        let before = std::fs::read(&file).unwrap();
+        let error = recover_store_with(&file, DAMAGE.into(), |_| None).err().unwrap();
+        let copy = backup::copies(&file).unwrap().remove(0);
+        assert!(error.contains(DAMAGE) && error.contains(&copy.date()), "{error}");
+        assert!(error.contains("1800000000000.sqlite3") && !error.contains(&*dir.to_string_lossy()), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn other_errors_and_a_missing_copy_offer_nothing() {
+        let (dir, file) = damaged();
+        for error in ["database is locked", "unable to open database file", "database or disk is full", "attempt to write a readonly database"] {
+            assert_eq!(recover_store_with(&file, error.into(), |_| panic!("asked")).err().unwrap(), error);
+        }
+        std::fs::remove_dir_all(backup::folder(&file)).unwrap();
+        assert_eq!(recover_store_with(&file, DAMAGE.into(), |_| panic!("asked")).err().unwrap(), DAMAGE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_empty_database_is_restored_when_there_are_copies() {
+        for empty in [false, true] {
+            let (dir, file) = damaged();
+            let lose = || {
+                let _ = std::fs::remove_file(&file);
+                if empty { std::fs::write(&file, b"").unwrap(); }
+            };
+            lose();
+            let left = || std::fs::metadata(&file).map(|meta| meta.len()).ok();
+            let error = open_store(&file).err().expect("not opened as new");
+            assert!(recover_store_with(&file, error.clone(), |_| Some(false)).unwrap().is_none());
+            let told = recover_store_with(&file, error.clone(), |_| None).err().unwrap();
+            assert!(told.contains("1800000000000.sqlite3"), "{told}");
+            assert_eq!(left(), empty.then_some(0), "asking changes nothing");
+            let store = recover_store_with(&file, error, |_| Some(true)).unwrap().unwrap();
+            assert_eq!(store.projects().unwrap().len(), 1);
+            drop(store);
+
+            // Without a usable copy it is a first launch, as before.
+            lose();
+            let copy = backup::copies(&file).unwrap().remove(0).path;
+            std::fs::write(&copy, [0xAA; 8192]).unwrap();
+            let error = open_store(&file).err().unwrap();
+            assert!(recover_store_with(&file, error, |_| panic!("asked")).unwrap().unwrap().projects().unwrap().is_empty());
+            std::fs::remove_file(copy).unwrap();
+            lose();
+            assert!(open_store(&file).unwrap().projects().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The copies are there but cannot be read for a moment. Nothing starts empty, nothing is offered.
+    #[test]
+    fn copies_that_cannot_be_read_now_stop_the_start_and_change_nothing() {
+        let (dir, file) = damaged();
+        let refused = |error: String| {
+            assert_eq!(recover_store_with(&file, error.clone(), |_| panic!("asked")).err().unwrap(), error);
+            assert!(error.contains("Nothing was changed") && error.contains("again") && !error.contains(&*dir.to_string_lossy()), "{error}");
+        };
+        let (folder, away) = (backup::folder(&file), dir.join("away"));
+        let hide = |hidden: bool| {
+            if hidden {
+                // Listing a file as a folder fails on every system, and not with "not found".
+                std::fs::rename(&folder, &away).unwrap();
+                std::fs::write(&folder, b"").unwrap();
+            } else {
+                std::fs::remove_file(&folder).unwrap();
+                std::fs::rename(&away, &folder).unwrap();
+            }
+        };
+        hide(true);
+        refused(recover_store_with(&file, DAMAGE.into(), |_| panic!("asked")).err().unwrap());
+        std::fs::remove_file(&file).unwrap();
+        refused(open_store(&file).err().expect("not opened as new"));
+        assert!(!file.exists());
+        hide(false);
+
+        // The folder can be listed, the copy cannot be opened.
+        let lost = open_store(&file).err().unwrap();
+        let copy = backup::copies(&file).unwrap().remove(0).path;
+        #[cfg(unix)]
+        let mode = |mode| std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        mode(0);
+        #[cfg(windows)]
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true), 0).open(&copy).unwrap();
+        let error = recover_store_with(&file, lost.clone(), |_| panic!("asked")).err().expect("not opened as new");
+        assert!(error.contains("1800000000000.sqlite3"), "{error}");
+        refused(error);
+        assert!(!file.exists());
+        #[cfg(unix)]
+        mode(0o600);
+        #[cfg(windows)]
+        drop(held);
+        let store = recover_store_with(&file, lost, |_| Some(true)).unwrap().unwrap();
+        assert_eq!(store.projects().unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_bad_file_put_up_for_restore_is_not_damage_to_a_healthy_database() {
+        let (dir, file) = damaged();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::copy(backup::copies(&file).unwrap().remove(0).path, &file).unwrap();
+        let mut staged = file.clone().into_os_string();
+        staged.push(".restoring");
+        std::fs::write(&staged, [0xAA; 8192]).unwrap();
+        let error = open_store(&file).err().unwrap();
+        assert_eq!(recover_store_with(&file, error.clone(), |_| panic!("asked")).err().unwrap(), error);
+        assert_eq!(open_store(&file).unwrap().projects().unwrap().len(), 1, "the next launch goes on");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_linux_question_has_both_choices_and_only_the_date() {
+        for program in ["zenity", "kdialog"] {
+            let args = question_args(program, "1 May 2026 at 10:00").join(" ");
+            assert!(args.contains("Restore") && args.contains("Quit") && args.contains("1 May 2026") && !args.contains('/'), "{args}");
+        }
+    }
+
+    #[test]
+    fn the_question_says_older_settings_and_access_come_back() {
+        let text = restore_text("1 May 2026 at 10:00");
+        assert!(text.contains("settings") && text.contains("access"), "{text}");
+        assert!(text.contains("Bot channels are off until you turn them on again") && text.contains("web chats get a new link"), "{text}");
+    }
+
+    /// An AppImage's library paths must not reach `zenity` or `kdialog`.
+    #[test]
+    fn the_linux_question_starts_without_the_appimage_environment() {
+        let source = include_str!("early_startup.rs");
+        let body = |name: &str| { let at = &source[source.find(name).unwrap()..]; at[..at.find("\n}\n").unwrap()].to_owned() };
+        let command = body("fn question_command(");
+        assert!(command.contains("crate::child_env::sanitize(&mut command);") && command.ends_with("\n    command"), "{command}");
+        let ask = body("#[cfg(target_os = \"linux\")]\nfn ask_to_restore(");
+        assert!(ask.contains("question_command(&") && !ask.contains("Command::new("), "{ask}");
+        let program = std::path::Path::new("/usr/bin/zenity");
+        let built = question_command(program, "zenity", "1 May 2026 at 10:00");
+        assert_eq!(built.get_program(), program.as_os_str());
+        assert_eq!(built.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>(), question_args("zenity", "1 May 2026 at 10:00"));
+    }
 }
 
 /// How long background services wait after setup: the window's first load and

@@ -1,8 +1,10 @@
-// CI startup check only: survival is not proof of rendering or feature behavior.
+// CI startup check only: survival is not proof of rendering or feature behavior. macOS and Windows
+// must also report the page's first frame, so an app waiting in an error dialog fails.
 // Never launch a developer's installed app or run against a self-hosted runner.
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rmdir, chmod, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { root, targetConfig, targets, isMain } from './common.mjs';
 import { sidecars } from './sidecars.mjs';
 
@@ -68,7 +70,7 @@ export function smokeEnvironment(env, directory) {
   for (const key of Object.keys(clean)) {
     if (/^(APPLE_|TAURI_SIGNING_)/.test(key) || /(_TOKEN|_SECRET|_PASSWORD|_API_KEY)$/.test(key)) delete clean[key];
   }
-  return { ...clean, HOME: join(directory, 'home'), USERPROFILE: join(directory, 'home'), APPDATA: join(directory, 'roaming'), LOCALAPPDATA: join(directory, 'local'), XDG_CONFIG_HOME: join(directory, 'config'), XDG_DATA_HOME: join(directory, 'data'), XDG_CACHE_HOME: join(directory, 'cache'), XDG_RUNTIME_DIR: join(directory, 'runtime'), GDK_BACKEND: 'x11', APPIMAGE_EXTRACT_AND_RUN: '1' };
+  return { ...clean, HOME: join(directory, 'home'), USERPROFILE: join(directory, 'home'), APPDATA: join(directory, 'roaming'), LOCALAPPDATA: join(directory, 'local'), XDG_CONFIG_HOME: join(directory, 'config'), XDG_DATA_HOME: join(directory, 'data'), XDG_CACHE_HOME: join(directory, 'cache'), XDG_RUNTIME_DIR: join(directory, 'runtime'), GDK_BACKEND: 'x11', APPIMAGE_EXTRACT_AND_RUN: '1', PANDACODE_BOOT_TRACE: '1' };
 }
 
 export function installArguments(directory) {
@@ -126,6 +128,23 @@ export async function cleanupSmokeDirectory(directory, { runnerTemp = process.en
 }
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** How long Node may take to notice that a child it could not signal has exited. */
+const REAP_LIMIT_MS = 2000;
+const isRunning = child => child.exitCode === null && child.signalCode === null;
+
+/**
+ * Signals the child's process group; a group that is gone needs none. Returns an EPERM instead of
+ * throwing it: macOS also answers EPERM when every process left in the group has exited but is not
+ * reaped yet, so the caller must check whether the child is still running.
+ */
+function signalGroup(child, signal) {
+  try { process.kill(-child.pid, signal); } catch (error) {
+    if (error.code === 'EPERM') return error;
+    if (error.code !== 'ESRCH') throw error;
+  }
+  return null;
+}
+
 async function killTree(child, platform) {
   if (!child.pid) return;
   if (platform === 'win32') {
@@ -138,45 +157,75 @@ async function killTree(child, platform) {
       killer.once('error', resolve); killer.once('close', resolve);
     });
   } else {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    // A refused SIGTERM is not judged here: SIGKILL follows and settles it.
+    signalGroup(child, 'SIGTERM');
     await delay(250);
-    try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    const refused = signalGroup(child, 'SIGKILL');
+    if (!refused) return;
+    for (let waited = 0; isRunning(child) && waited < REAP_LIMIT_MS; waited += 250) await delay(250);
+    if (isRunning(child)) throw refused;
   }
 }
 
-export async function observeProcess(command, args, { env, cwd, durationMs, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit' }) {
-  const child = spawn(command, args, { env, cwd, shell: false, detached: platform !== 'win32', windowsHide: true, windowsVerbatimArguments, stdio });
-  let timer;
+// boot_painted (src-tauri/src/early_startup.rs) prints the page's launch marks to stderr once the
+// main window has drawn a usable frame.
+const FIRST_FRAME = /^\[boot\] \d+(?:\.\d+)? js:first-frame\r?$/;
+/** How long a slow runner may take to draw; the launch time itself is printed, never judged. */
+const FIRST_FRAME_LIMIT_MS = 120_000;
+
+/** With `firstFrameMs`, the app must also report its first frame within that many ms of starting. */
+export async function observeProcess(command, args, { env, cwd, durationMs, firstFrameMs = 0, expectExit = false, platform = process.platform, windowsVerbatimArguments = false, stdio = 'inherit', start = spawn }) {
+  const started = Date.now();
+  // On Windows, windowsHide starts the process with SW_HIDE, which overrides the app's first
+  // ShowWindow call; an app that must draw has to be allowed to show its window.
+  const child = start(command, args, { env, cwd, shell: false, detached: platform !== 'win32', windowsHide: !firstFrameMs, windowsVerbatimArguments, stdio: firstFrameMs ? ['ignore', 'inherit', 'pipe'] : stdio });
+  const timers = [];
+  const wait = ms => new Promise(resolve => { timers.push(setTimeout(() => resolve(null), ms)); });
   const ended = new Promise(resolve => {
     child.once('error', error => resolve({ error }));
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });
+  let drawn = false;
+  const frame = firstFrameMs && new Promise(resolve => {
+    createInterface({ input: child.stderr }).on('line', line => {
+      console.error(line);
+      if (drawn || !FIRST_FRAME.test(line)) return;
+      drawn = true;
+      console.log(`First frame reported ${Date.now() - started} ms after starting the app.`);
+      resolve(null);
+    });
+  });
   const interrupted = () => { void killTree(child, platform); };
   process.once('SIGINT', interrupted); process.once('SIGTERM', interrupted);
   try {
-    const result = await Promise.race([ended, new Promise(resolve => { timer = setTimeout(() => resolve(null), durationMs); })]);
+    let result = await Promise.race([ended, wait(durationMs)]);
+    if (!result && firstFrameMs && !drawn) result = await Promise.race([ended, frame, wait(started + firstFrameMs - Date.now())]);
     if (result?.error) throw result.error;
     if (expectExit) {
       if (!result) throw new Error('Installer did not finish within the startup-smoke timeout.');
       if (result.code !== 0) throw new Error(`Installer failed (${result.code ?? result.signal}).`);
     } else if (result) {
       throw new Error(`App exited during the startup check (${result.code ?? result.signal}).`);
+    } else if (firstFrameMs && !drawn) {
+      throw new Error('The app stayed alive but never reported its first frame; it may be waiting in an error dialog.');
     }
   } finally {
-    clearTimeout(timer);
+    timers.forEach(clearTimeout);
     // Completed installers need no termination; startup processes are always stopped.
     if (!expectExit || child.exitCode === null) await killTree(child, platform);
+    // A surviving grandchild may still hold the pipe, which would keep this process alive.
+    child.stderr?.destroy();
     process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
   }
 }
 
 /** Runs the signed app's helpers, then the app itself, from the .app beside the DMG directory. */
-export async function smokeMacApp(bundle, target, env, { cwd, durationMs = 30_000 }) {
+export async function smokeMacApp(bundle, target, env, { cwd, durationMs = 30_000, firstFrameMs = FIRST_FRAME_LIMIT_MS }) {
   // build.mjs already compared both downloads to this signed app.
   const executables = join(dirname(bundle), 'macos/PandaCode.app/Contents/MacOS');
   smokeSidecars(executables, target, env);
   // Not through `open`: the app must be our child, with this environment, to see it exit.
-  await observeProcess(join(executables, 'pandacode'), [], { env, cwd, durationMs });
+  await observeProcess(join(executables, 'pandacode'), [], { env, cwd, durationMs, firstFrameMs });
 }
 
 async function main() {
@@ -190,7 +239,7 @@ async function main() {
     for (const name of ['home', 'roaming', 'local', 'config', 'data', 'cache', 'runtime']) await mkdir(join(directory, name), { mode: 0o700 });
     if (target.startsWith('darwin-')) {
       await smokeMacApp(bundle, target, env, { cwd: directory });
-      console.log(`${target}: signed app helpers returned their protocol greetings and the app stayed alive (no GUI or agent behavior asserted).`);
+      console.log(`${target}: signed app helpers returned their protocol greetings and the app stayed alive and drew its first frame (no other GUI or agent behavior asserted).`);
       return;
     }
     const installer = join(bundle, selectPackage(await readdir(bundle), version, target));
@@ -212,9 +261,9 @@ async function main() {
       await observeProcess(installer, installArguments(destination), { env, cwd: directory, durationMs: 120_000, expectExit: true, windowsVerbatimArguments: true });
       const app = installedWindowsApp(await readdir(destination, { withFileTypes: true }), target);
       smokeSidecars(destination, target, env);
-      await observeProcess(join(destination, app), [], { env, cwd: directory, durationMs: 30_000 });
+      await observeProcess(join(destination, app), [], { env, cwd: directory, durationMs: 30_000, firstFrameMs: FIRST_FRAME_LIMIT_MS });
     }
-    console.log(`${target}: packaged helpers returned their protocol greetings and the app stayed alive (no GUI or agent behavior asserted).`);
+    console.log(`${target}: packaged helpers returned their protocol greetings and the app stayed alive${target.startsWith('windows-') ? ' and drew its first frame' : ''} (no other GUI or agent behavior asserted).`);
   } finally {
     await cleanupSmokeDirectory(directory);
   }

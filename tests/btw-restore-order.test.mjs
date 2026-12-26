@@ -209,9 +209,10 @@ test('panel steer carries the original slash draft and submission id to its host
 test('main-composer /btw failures restore in submission order before newer typing', async () => {
   const ledger = createDraftRestoreLedger(), pending = [], work = [];
   const field = { value: '' }, session = { id: 'main' };
+  const drafts = Object.assign(new Map(), { clearText(id) { this.delete(id); } });
   const submit = mainFunction('btwFromComposer', {
     document: { querySelector: () => field }, session: () => session, parseBtw, btwRefusal: () => '',
-    attachments: { list: () => [] }, state: { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map(), drafts: new Map() },
+    attachments: { list: () => [] }, state: { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map(), drafts },
     voiceDictation: { draftCleared() {}, submit: fn => fn() }, resizePrompt() {}, openBtw() {},
     committedDrafts: ledger, btwPanel: { focus() {} },
     sendBtw: () => new Promise((_, reject) => pending.push(reject)), run: promise => work.push(promise.catch(() => {})),

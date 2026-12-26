@@ -1786,7 +1786,6 @@ mod tests {
                 read_request(&mut socket, context, &mut Cow::default(), &mut connection).await
             }));
         }
-        tokio::time::pause();
         for read in &mut stalled {
             assert!(futures_util::poll!(read).is_pending());
         }
@@ -1795,6 +1794,9 @@ mod tests {
         let cancel = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#;
         assert_eq!(submit(&pool, &context, cancel).await.status, 202);
         assert!(futures_util::poll!(Box::pin(cancelled.notified())).is_ready());
+        // Pause only now: submit() reads a real loopback socket, and a paused
+        // clock auto-advances past its probe deadline while that read waits.
+        tokio::time::pause();
         tokio::time::advance(PROBE_TIMEOUT).await;
         for read in stalled {
             assert_eq!(read.await, Err(408));

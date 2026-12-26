@@ -20,7 +20,7 @@ const CLAMPED_REPLY_BODY = `${CLAMPED_REPLY} > ${REPLY_BODY}`;
 const REPLY_ACTION = 'a[href], button, summary, input, select, textarea';
 const REPLY_INTERACTIVE = `${REPLY_ACTION}, [tabindex]:not([tabindex="-1"]), [contenteditable]`;
 const REPLY_INERT = 'data-reply-inert';
-const VIEW_SHADOW_HOSTS = 'pandacode-ui, .gu-custom, pandacode-rich-html';
+const VIEW_SHADOW_HOSTS = 'pandacode-ui, .gu-custom-host, pandacode-rich-html';
 const REPLY_SHADOW_HOSTS = `pandacode-code, ${VIEW_SHADOW_HOSTS}`;
 const REPLY_CANDIDATES = `${REPLY_INTERACTIVE}, ${REPLY_SHADOW_HOSTS}`;
 const codeScrollShadows = new WeakSet<ShadowRoot>();
@@ -212,7 +212,8 @@ function measureCodeScroll(pre: Element): CodeScroll {
   const tooWide = pre.scrollWidth > clientWidth + 1, tooTall = pre.scrollHeight > clientHeight + 1;
   const live = pre.matches('.turn-card-reply.is-live .live-text pre');
   // A live pre that starts overflowing needs its scroller back even though its current style clips.
-  const clippedWhileFit = live && !pre.hasAttribute('tabindex');
+  // Code hidden under Read more clips as well (turn-card.css): it scrolls again as soon as it is back in view.
+  const clippedWhileFit = (live && !pre.hasAttribute('tabindex')) || (overflowX === 'clip' && pre.closest('[inert]') !== null);
   const scrollable = (tooWide && (clippedWhileFit || allowsCodeScroll(overflowX)))
     || (tooTall && (clippedWhileFit || allowsCodeScroll(overflowY)));
   return { pre, scrollable, clip };

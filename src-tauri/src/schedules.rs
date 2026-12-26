@@ -859,6 +859,9 @@ async fn claim_manual(
     if firing::console_only(state, &schedule.session_id) {
         return Err("This thread's harness console is open; close it, then run the schedule.".into());
     }
+    if crate::app_updates::installing() {
+        return Err(crate::APP_INSTALL_ERROR.into());
+    }
     let schedule = advance(&*lock(state)?, &schedule, crate::storage::now(), true)?;
     Ok((schedule, guard))
 }

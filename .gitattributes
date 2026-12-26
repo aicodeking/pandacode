@@ -1,1 +1,5 @@
 tests/fixtures/*.pdf binary
+# Tests compare Rust source text, also on Windows runners that check out CRLF.
+*.rs text eol=lf
+# Release tests match workflow source text the same way, on every build target.
+*.yml text eol=lf

@@ -811,7 +811,7 @@ fn active(state: &AppState, local: &str) -> bool {
 }
 
 /// Ends a running mirror's turn once: false (and nothing changes) when it already ended.
-pub(super) fn finish_once(store: &Store, local: &str, successful: bool, stopped: bool) -> Result<bool> {
+pub(crate) fn finish_once(store: &Store, local: &str, successful: bool, stopped: bool) -> Result<bool> {
     let running: bool = store.db.query_row("SELECT status IN ('running','waiting') FROM sessions WHERE id=?1", [local], |r| r.get(0)).map_err(|e| e.to_string())?;
     if running {
         store.finish_task_turn(local, successful, stopped)?;

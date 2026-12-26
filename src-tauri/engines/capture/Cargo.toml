@@ -1,0 +1,16 @@
+[package]
+name = "pandacode-capture"
+version = "0.1.0"
+edition = "2021"
+description = "Microphone capture for PandaCode's voice input"
+license-file = "../../../LICENSE"
+repository = "https://github.com/aicodeking/pandacode"
+publish = false
+
+# A library linked into the app, not a helper executable. It is its own crate so CI's release-profile
+# real-audio smoke (examples/real_audio.rs) builds this code without building the app.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+cpal = "0.17"
+# 16 kHz resampling for on-device dictation.
+rubato = "5"

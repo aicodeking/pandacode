@@ -10,6 +10,7 @@ pub(crate) mod coordination;
 mod council;
 mod design_mode;
 pub(crate) mod internal_turns;
+mod memory_gate;
 pub(crate) mod profiles;
 mod routing;
 pub(crate) mod watchdog;
@@ -481,6 +482,7 @@ pub(crate) struct Admission {
 pub struct Runtime {
     scheduled: AtomicBool,
     dirty: AtomicBool,
+    memory: std::sync::Mutex<memory_gate::MemoryGate>,
 }
 fn active(status: &str) -> bool {
     matches!(status, "running" | "waiting")
@@ -908,6 +910,24 @@ pub(crate) fn active_team_session_ids(store: &Store) -> Result<std::collections:
     };
     tracker_or_snapshot(store, ACTIVE_TEAMS, ACTIVE_TEAMS_FALLBACK, read)
 }
+
+/// A waiting team may just be between turns. Only a local launch already
+/// reserved under the agents lock needs protection before its agent registers.
+pub(crate) fn has_launch_reservation(store: &Store) -> Result<bool> {
+    for sid in active_team_session_ids(store)? {
+        if crate::remote::mirror::of(store, &sid)?.is_some() {
+            continue;
+        }
+        let Some(team) = load(store, &sid)? else { continue };
+        if team.pending_turn.is_some_and(|turn| turn.reserved)
+            || team.workers.iter().any(|worker| worker.status == "running")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The teams the watchdog may run: see [`runnable_team_rows`]. Its query plan is checked in
 /// `architect::watchdog::query_tests`.
 #[cfg(test)]
@@ -956,11 +976,14 @@ fn limit_reset(store: &Store, sid: &str) -> Result<Option<i64>> {
 }
 // Equal-length SQLite records can reuse unchanged overflow pages. Keep the normal derived
 // field names, order and omissions, but reserve space for frequently changing values (including
-// the key and comma of an omitted field). An oversized value simply extends its slot. Only the
+// the key and comma of an omitted field). An oversized value simply extends its slot. Free text
+// has no slot, so each worker and the whole row also end in spare spaces: one changed length moves
+// every later byte and rewrites the whole row, first to the WAL and then to the main file. Only the
 // database uses this format: IPC, prompts and their size limits still use compact JSON.
 pub(super) fn serialize_team_stable_layout(team: &TeamSnapshot) -> serde_json::Result<String> {
     let mut bytes = Vec::with_capacity(team.objective.len() + 1024);
     team.serialize(snapshot_slots::Object { bytes: &mut bytes, workers: Some(&team.workers), first: true })?;
+    snapshot_slots::pad(&mut bytes, 0, 16);
     String::from_utf8(bytes).map_err(serde::ser::Error::custom)
 }
 
@@ -973,6 +996,15 @@ mod snapshot_slots {
         pub bytes: &'a mut Vec<u8>,
         pub workers: Option<&'a [Worker]>,
         pub first: bool,
+    }
+
+    /// Fills the JSON written since `start` with trailing spaces up to a multiple of about
+    /// 1/`share` of its size (a power of two, at least 1 KiB). The result depends only on the
+    /// content, and loading drops the spaces, so saving again never adds to them.
+    pub(super) fn pad(bytes: &mut Vec<u8>, start: usize, share: usize) {
+        let len = bytes.len() - start;
+        let step = (len / share).next_power_of_two().max(1024);
+        bytes.resize(start + len.next_multiple_of(step), b' ');
     }
 
     // Width in encoded bytes, including ,"key":. Avoid allocating a second tree (or copying
@@ -1018,7 +1050,9 @@ mod snapshot_slots {
                     if i != 0 {
                         self.bytes.push(b',');
                     }
+                    let start = self.bytes.len();
                     worker.serialize(Object { bytes: self.bytes, workers: None, first: true })?;
+                    pad(self.bytes, start, 8);
                 }
                 self.bytes.push(b']');
             } else {
@@ -2269,7 +2303,11 @@ pub async fn architect_start(
     // unattended. `from_task` can only make the origin stricter.
     let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
     let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
-    architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+    crate::live_checkpoint::delivering(queue_entry_id.clone(), async {
+        architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+        Ok::<_, String>(())
+    })
+    .await?;
     crate::turn_origin::delivered(queue_entry_id.as_deref());
     Ok(())
 }
@@ -2362,6 +2400,9 @@ pub(crate) fn start_state(
     let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(crate::SHUTDOWN_ERROR.into());
+    }
+    if crate::app_updates::installing() {
+        return Err(crate::APP_INSTALL_ERROR.into());
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_install_team(&store, session_id)?;
@@ -3010,6 +3051,10 @@ impl<'a> QueueReasons<'a> {
         if worker.status != "queued" {
             return None;
         }
+        self.blocker_reason(worker).or_else(|| memory_reason(self.team, worker))
+    }
+
+    fn blocker_reason(&self, worker: &Worker) -> Option<String> {
         if worker.depends_on.iter().any(|id| !self.completed.contains(id.as_str())) {
             return Some("Waiting for a dependency".into());
         }
@@ -3060,6 +3105,31 @@ fn queue_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
     }
     team.workers.iter().find(|w| w.id != worker.id && holds(&w.status) && conflicts(worker, w))
         .map(|w| format!("Waiting for {} to finish editing shared files", w.name))
+        .or_else(|| memory_reason(team, worker))
+}
+/// The memory hold of a queued worker nothing else blocks. A snapshot cannot recompute it, so the
+/// scheduler's saved mark is the source; every scheduler pass over an active team refreshes it.
+fn memory_reason(team: &TeamSnapshot, worker: &Worker) -> Option<String> {
+    worker.queue_reason.clone().filter(|reason| active(&team.status) && reason == memory_gate::WAITING)
+}
+/// Marks the queued workers this pass held for memory and clears marks that no longer apply.
+/// Returns whether anything changed, so an unchanged hold is not saved again on every pass.
+fn mark_memory_holds(team: &mut TeamSnapshot, held: &[usize]) -> bool {
+    let mut changed = false;
+    for (index, worker) in team.workers.iter_mut().enumerate().filter(|(_, w)| w.status == "queued") {
+        if held.contains(&index) {
+            if worker.queue_reason.is_none() {
+                worker.queue_reason = Some(memory_gate::WAITING.into());
+                worker.queued_since = Some(storage::now());
+                changed = true;
+            }
+        } else if worker.queue_reason.as_deref() == Some(memory_gate::WAITING) {
+            worker.queue_reason = None;
+            worker.queued_since = None;
+            changed = true;
+        }
+    }
+    changed
 }
 /// Whether `owner` (a direct worker's ID; `None` for the architect, who sees every worker)
 /// manages this worker.
@@ -4000,8 +4070,12 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
             // A bounded pass, so a launch that keeps failing the same way yields to the runtime.
             let mut remaining = 256;
             while remaining > 0 {
+                // Read before the scheduler takes the agent and store locks.
+                let memory_short = app.state::<Runtime>().memory.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .short(std::time::Instant::now(), memory_gate::read);
                 let wave = reserve_runnable_wave(
-                    &app.state::<AppState>(), remaining.min(MAX_WAVE), read_scheduler_workspace_roots,
+                    &app.state::<AppState>(), remaining.min(MAX_WAVE), memory_short, read_scheduler_workspace_roots,
                     &mut |team| emit(&app, team),
                 );
                 match wave {
@@ -4023,6 +4097,9 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
                                 eprintln!("Architect launch task: {error}");
                             }
                         }
+                    }
+                    Err(error) if error == crate::APP_INSTALL_ERROR => {
+                        crate::app_updates::wait_for_install().await;
                     }
                     Err(error) => {
                         eprintln!("Architect scheduler: {error}");
@@ -4720,7 +4797,7 @@ fn next_action_state_with(
     read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<Launch>> {
-    Ok(reserve_runnable_wave(state, 1, read_roots, notify)?.pop().map(|scheduled| scheduled.launch))
+    Ok(reserve_runnable_wave(state, 1, false, read_roots, notify)?.pop().map(|scheduled| scheduled.launch))
 }
 
 #[cfg(test)]
@@ -4728,7 +4805,7 @@ fn next_scheduled_launch(
     state: &AppState,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Option<ScheduledLaunch>> {
-    Ok(reserve_runnable_wave(state, 1, read_scheduler_workspace_roots, notify)?.pop())
+    Ok(reserve_runnable_wave(state, 1, false, read_scheduler_workspace_roots, notify)?.pop())
 }
 
 // Reserve one team's wave, then re-read in oldest-update order. A new pass sees every
@@ -4736,6 +4813,7 @@ fn next_scheduled_launch(
 fn reserve_runnable_wave(
     state: &AppState,
     limit: usize,
+    memory_short: bool,
     mut read_roots: impl FnMut(&AppState) -> ResolvedRoots,
     notify: &mut impl FnMut(&TeamSnapshot),
 ) -> Result<Vec<ScheduledLaunch>> {
@@ -4749,6 +4827,10 @@ fn reserve_runnable_wave(
         let (agents, _mode_gate) = lock_agents_with_optional_mode_gate(state, true)?;
         if state.shutdown.load(Ordering::SeqCst) != 0 {
             return Ok(Vec::new());
+        }
+        // Wait before reservation so the watchdog never sees a worker without an agent.
+        if crate::app_updates::installing() {
+            return Err(crate::APP_INSTALL_ERROR.into());
         }
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let teams = SchedulerRead::Snapshots.read(&store)?
@@ -4808,6 +4890,7 @@ fn reserve_runnable_wave(
                 &team_paths,
                 &team_scopes,
                 limit,
+                memory_short,
                 original,
                 captured_design,
                 checkout_probed,
@@ -4851,6 +4934,7 @@ fn team_action<'a>(
     team_paths: &std::cell::OnceCell<std::collections::HashMap<&'a str, WorkspacePaths>>,
     team_scopes: &[std::cell::OnceCell<Option<TeamReservations>>],
     limit: usize,
+    memory_short: bool,
     original: &TeamSnapshot,
     captured_design: Option<&design_mode::CapturedSummary>,
     checkout_probed: bool,
@@ -4930,6 +5014,7 @@ fn team_action<'a>(
     let mut local_scopes = std::cell::OnceCell::new();
     let mut other_root_missing = false;
     let mut rejected = Vec::new();
+    let mut held = Vec::new();
     let mut deferred = std::collections::VecDeque::new();
     let mut roster = 0..team.workers.len();
     let mut released_scope = false;
@@ -5021,6 +5106,12 @@ fn team_action<'a>(
             rejected.push(index);
             continue;
         }
+        // One worker of a team may always start, so a team cannot deadlock. A parked parent is work
+        // already under way whose sub-workers have ended, so it resumes.
+        if memory_short && running + wave.len() > 0 && team.workers[index].status == "queued" {
+            held.push(index);
+            continue;
+        }
         // Readiness includes dependencies, slots, checkout and both scope checks.
         let resuming = team.workers[index].state() == Some(WorkerState::Parked);
         let event = if resuming { WorkerEvent::Resume } else { WorkerEvent::Start };
@@ -5080,7 +5171,9 @@ fn team_action<'a>(
         // Queue reasons must reflect all released holders, including stopped children.
         local_scopes.take();
     }
-    if blocked || failed_checkout || !wave.is_empty() {
+    // A pass cut short by a missing root has not seen every worker: the retry settles the marks.
+    let holds_changed = !other_root_missing && mark_memory_holds(&mut team, &held);
+    if blocked || failed_checkout || holds_changed || !wave.is_empty() {
         save_with_scopes(store, &mut team, design_summary, local_scopes, &fitted_workers)?;
         notify(&team);
     }
@@ -6366,7 +6459,143 @@ mod wave_tests {
     }
 
     fn reserve(state: &AppState) -> Vec<ScheduledLaunch> {
-        reserve_runnable_wave(state, MAX_WAVE, read_scheduler_workspace_roots, &mut |_| {}).unwrap()
+        reserve_when(state, false)
+    }
+
+    fn reserve_when(state: &AppState, memory_short: bool) -> Vec<ScheduledLaunch> {
+        reserve_runnable_wave(state, MAX_WAVE, memory_short, read_scheduler_workspace_roots, &mut |_| {}).unwrap()
+    }
+
+    fn saved(state: &AppState, sid: &str) -> TeamSnapshot {
+        load(&state.store.lock().unwrap(), sid).unwrap().unwrap()
+    }
+
+    fn reasons(team: &TeamSnapshot) -> Vec<Option<&str>> {
+        team.workers.iter().map(|w| w.queue_reason.as_deref()).collect()
+    }
+
+    #[test]
+    fn install_allows_an_idle_team_but_waits_for_a_reserved_lead() {
+        let (state, project) = test_state();
+        let mut t = team(&state.store.lock().unwrap(), &project, &[]);
+        save(&state.store.lock().unwrap(), &mut t).unwrap();
+        drop(crate::app_updates::test_install(&state).unwrap());
+        t.pending_turn = Some(PendingTurn {
+            prompt: "review".into(), images: None, reserved: true,
+            reserved_at: storage::now(), kind: None, unattended: false,
+        });
+        save(&state.store.lock().unwrap(), &mut t).unwrap();
+        assert!(crate::app_updates::test_install(&state).is_err());
+    }
+
+    #[test]
+    fn install_leaves_workers_queued_until_reservation_is_safe() {
+        use futures_util::FutureExt;
+        let (state, project) = test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["a"]);
+            save(&store, &mut t).unwrap();
+            t.session_id
+        };
+        let install = crate::app_updates::test_install(&state).unwrap();
+        let wave = reserve_runnable_wave(&state, MAX_WAVE, false, read_scheduler_workspace_roots, &mut |_| {});
+        assert_eq!(wave.err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        assert_eq!(saved(&state, &sid).workers[0].status, "queued");
+        let mut waiter = std::pin::pin!(crate::app_updates::wait_for_install());
+        assert!(waiter.as_mut().now_or_never().is_none());
+        drop(install);
+        assert!(waiter.now_or_never().is_some());
+        assert_eq!(reserve(&state).len(), 1);
+        assert!(crate::app_updates::test_install(&state).is_err(), "reservation protects the worker until admission");
+        assert_eq!(saved(&state, &sid).workers[0].status, "running");
+    }
+
+    #[test]
+    fn short_memory_starts_one_worker_then_holds_the_rest_in_order() {
+        let (state, project) = test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["a", "b", "c", "d"]);
+            t.workers[3].depends_on = vec!["w0".into()];
+            save(&store, &mut t).unwrap();
+            t.session_id
+        };
+        let mut gate = memory_gate::MemoryGate::default();
+        let start = std::time::Instant::now();
+        let mut pass = |seconds, available| {
+            let short = gate.short(start + std::time::Duration::from_secs(seconds), || available);
+            reserve_when(&state, short).into_iter().map(|s| s.launch.prompt).collect::<Vec<_>>()
+        };
+        let gib = |n: u64| Some(memory_gate::Reading { total: 48 << 30, available: n << 30, critical: false });
+        let waiting = Some(memory_gate::WAITING);
+
+        assert_eq!(pass(0, gib(2)), ["assignment 0"], "none running: one starts");
+        let held = saved(&state, &sid);
+        assert_eq!(reasons(&held), [None, waiting, waiting, Some("Waiting for a dependency")]);
+        assert!(held.workers[1].queued_since.is_some());
+        let summary = summaries(&held, 0, None);
+        assert_eq!(summary["workers"][1]["queueReason"], memory_gate::WAITING);
+
+        assert!(pass(2, gib(2)).is_empty(), "one running: none starts");
+        assert!(pass(4, gib(6)).is_empty(), "between the levels nothing changes");
+        assert_eq!(saved(&state, &sid).revision, held.revision, "an unchanged hold is not saved again");
+
+        assert_eq!(pass(6, gib(20)), ["assignment 1", "assignment 2"]);
+        let started = saved(&state, &sid);
+        assert_eq!(reasons(&started), [None, None, None, Some("Waiting for a dependency")]);
+        assert_eq!(started.workers[1].queued_since, None);
+        assert_eq!(pass(8, gib(6)), Vec::<String>::new());
+        assert_eq!(reasons(&saved(&state, &sid)), reasons(&started), "between the levels nothing changes");
+    }
+
+    #[test]
+    fn unreadable_memory_starts_every_worker() {
+        let (state, project) = test_state();
+        {
+            let store = state.store.lock().unwrap();
+            save(&store, &mut team(&store, &project, &["a", "b", "c"])).unwrap();
+        }
+        let short = memory_gate::MemoryGate::default().short(std::time::Instant::now(), || None);
+        assert_eq!(reserve_when(&state, short).len(), 3);
+    }
+
+    #[test]
+    fn a_memory_mark_clears_when_another_reason_or_an_ended_team_replaces_it() {
+        let (state, project) = test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["a", "b"]);
+            save(&store, &mut t).unwrap();
+            t.session_id
+        };
+        assert_eq!(reserve_when(&state, true).len(), 1);
+        let mut t = saved(&state, &sid);
+        assert_eq!(reasons(&t), [None, Some(memory_gate::WAITING)]);
+        t.status = "paused".into();
+        assert_eq!(queue_reason(&t, &t.workers[1]), None);
+        t.status = "waiting".into();
+        t.config.max_parallel = 1;
+        save(&state.store.lock().unwrap(), &mut t).unwrap();
+        assert!(reserve_when(&state, true).is_empty());
+        assert_eq!(reasons(&saved(&state, &sid)), [None, Some("Waiting for an available worker slot")]);
+    }
+
+    #[test]
+    fn a_parked_parent_resumes_while_queued_workers_wait_for_memory() {
+        let (state, project) = test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let mut t = team(&store, &project, &["a", "b", "c"]);
+            t.workers[0].status = "running".into();
+            t.workers[2].status = "parked".into();
+            save(&store, &mut t).unwrap();
+            t.session_id
+        };
+        let wave = reserve_when(&state, true);
+        let t = saved(&state, &sid);
+        assert_eq!(wave.iter().map(|s| &s.launch.sid).collect::<Vec<_>>(), [&t.workers[2].session_id]);
+        assert_eq!(reasons(&t), [None, Some(memory_gate::WAITING), None]);
     }
 
     #[test]
@@ -6784,6 +7013,257 @@ mod wave_tests {
     }
 
     #[test]
+    fn ordinary_growth_of_a_large_team_rewrites_only_the_pages_it_touches() {
+        let root = std::env::temp_dir().join(format!("pandacode-team-growth-{}", storage::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("team.db")).unwrap();
+        let project = store.add_project(&root).unwrap();
+        let mut team = team(&store, &project.id, &["src"; 30]);
+        // Numbered lines, so text that moves never matches the page it moves onto.
+        let text = |from: usize, lines: usize| (from..from + lines).map(|n| format!("line {n:09}\n")).collect::<String>();
+        for (i, worker) in team.workers.iter_mut().enumerate() {
+            worker.assignment = text(i * 10_000, 8_600);
+            worker.summary = text(i * 10_000 + 9_000, 300);
+            worker.checkpoint = Some(coordination::WorkerCheckpoint {
+                summary: "Started".into(), next_steps: String::new(), blocker: None, updated_at: 1,
+            });
+        }
+        store.db.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+        save(&store, &mut team).unwrap();
+        let row = |store: &Store| snapshot_json(store, &team.session_id).unwrap().unwrap();
+        assert!(row(&store).len() > 4 * 1024 * 1024);
+
+        type Change = Box<dyn Fn(&mut TeamSnapshot)>;
+        let note = |w: &mut Worker| w.checkpoint.as_mut().unwrap().summary.push_str(" and forty more bytes of checkpoint text.");
+        let changes: [(&str, Change); 5] = [
+            ("first checkpoint", Box::new(move |t| note(&mut t.workers[0]))),
+            ("middle checkpoint", Box::new(move |t| note(&mut t.workers[15]))),
+            ("last checkpoint", Box::new(move |t| note(&mut t.workers[29]))),
+            ("summary", Box::new(|t| t.workers[15].summary.push_str(&"More result. ".repeat(160)))),
+            ("no change", Box::new(|_| {})),
+        ];
+        let mut current = load(&store, &team.session_id).unwrap().unwrap();
+        let mut frames = Vec::new();
+        for (name, change) in &changes {
+            store.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            change(&mut current);
+            save(&store, &mut current).unwrap();
+            let (busy, log): (i64, i64) = store.db
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(busy, 0);
+            frames.push((*name, log));
+        }
+        println!("WAL frames: {frames:?}");
+        assert!(frames.iter().all(|(_, log)| (1..40).contains(log)), "{frames:?}");
+
+        let mut added = current.workers[0].clone();
+        added.id = "added".into();
+        current.workers.push(added);
+        save(&store, &mut current).unwrap();
+        let saved = row(&store);
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), serde_json::to_value(&current).unwrap());
+        assert!(store.db.query_row("SELECT json_valid(?1)", [&saved], |r| r.get::<_, bool>(0)).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn padding_is_bounded_and_never_accumulates() {
+        let (state, project) = test_state();
+        let store = state.store.lock().unwrap();
+        for (workers, bytes) in [(1, 0), (2, 3_000), (8, 20_000), (30, 140_000)] {
+            let mut team = team(&store, &project, &vec!["src"; workers]);
+            for worker in &mut team.workers {
+                worker.assignment = "a".repeat(bytes);
+            }
+            let first = serialize_team_stable_layout(&team).unwrap();
+            // Compact JSON plus the field slots (under 4 KiB an object), then at most a quarter
+            // more for each worker and an eighth for the row, or 1 KiB each.
+            let compact = serde_json::to_string(&team).unwrap().len();
+            let limit = (compact + (workers + 1) * 5 * 1024) * 3 / 2;
+            assert!(first.len() <= limit, "{workers} x {bytes}: {} bytes over {limit}", first.len());
+            for _ in 0..3 {
+                save(&store, &mut team).unwrap();
+                let saved = snapshot_json(&store, &team.session_id).unwrap().unwrap();
+                assert_eq!(saved.len(), first.len());
+                team = serde_json::from_str(&saved).unwrap();
+            }
+        }
+    }
+
+    /// The team row serialisation of v0.3.199, copied unchanged: field slots, no padding.
+    mod v0_3_199 {
+        use super::*;
+
+        pub(super) fn serialize_team_stable_layout(team: &TeamSnapshot) -> serde_json::Result<String> {
+            let mut bytes = Vec::with_capacity(team.objective.len() + 1024);
+            team.serialize(snapshot_slots::Object { bytes: &mut bytes, workers: Some(&team.workers), first: true })?;
+            String::from_utf8(bytes).map_err(serde::ser::Error::custom)
+        }
+
+        mod snapshot_slots {
+            use super::Worker;
+            use serde::ser::{Error as _, Impossible, Serialize, SerializeStruct, Serializer};
+            use serde_json::{Error, Result};
+
+            pub(super) struct Object<'a> {
+                pub bytes: &'a mut Vec<u8>,
+                pub workers: Option<&'a [Worker]>,
+                pub first: bool,
+            }
+
+            // Width in encoded bytes, including ,"key":. Avoid allocating a second tree (or copying
+            // multi-MiB strings) just to find field boundaries. Nested values use serde_json directly.
+            fn width(key: &str) -> usize {
+                let value = match key {
+                    "status" => 16,
+                    "revision" | "generation" | "round" | "attempt" | "resultRevision" | "dispatchRevision"
+                    | "reviewedRevision" | "coordinationRevision" | "reviewedCoordinationRevision"
+                    | "continuedRevision" | "legacyPromptThroughId" | "createdAt" | "updatedAt"
+                    | "startedAt" | "wroteAt" | "queuedSince" | "lastWakeAt" | "changedAt"
+                    | "councilSince" | "designSince" | "designImplementedAt" => 20,
+                    "stalledWakes" | "toolCatalogVersion" => 10,
+                    "abandoned" | "timedOut" | "reported" | "nudged" | "scoreNudged" | "readOnly" => 5,
+                    "lastTurnKind" => 32,
+                    "wakeBaseline" => 43,
+                    "error" | "queueReason" => 128,
+                    "pendingTurn" | "leadFailure" => 256,
+                    "reasoningEffort" => 16,
+                    "failovers" => 20,
+                    "effortRetried" | "designHeld" => 5,
+                    _ => return 0,
+                };
+                key.len() + 4 + value
+            }
+
+            impl SerializeStruct for Object<'_> {
+                type Ok = ();
+                type Error = Error;
+
+                fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<()> {
+                    let start = self.bytes.len();
+                    let slot = width(key);
+                    if !self.first {
+                        self.bytes.push(b',');
+                    }
+                    self.first = false;
+                    serde_json::to_writer(&mut *self.bytes, key)?;
+                    self.bytes.push(b':');
+                    if let Some(workers) = self.workers.filter(|_| key == "workers") {
+                        self.bytes.push(b'[');
+                        for (i, worker) in workers.iter().enumerate() {
+                            if i != 0 {
+                                self.bytes.push(b',');
+                            }
+                            worker.serialize(Object { bytes: self.bytes, workers: None, first: true })?;
+                        }
+                        self.bytes.push(b']');
+                    } else {
+                        serde_json::to_writer(&mut *self.bytes, value)?;
+                    }
+                    if slot != 0 {
+                        // Repack an oversized value in 128-byte steps so small subsequent edits
+                        // (for example reserving a long pending turn) can reuse the enlarged slot.
+                        let extra = (self.bytes.len() - start).saturating_sub(slot);
+                        self.bytes.resize(start + slot + extra.next_multiple_of(128), b' ');
+                    }
+                    Ok(())
+                }
+
+                fn skip_field(&mut self, key: &'static str) -> Result<()> {
+                    self.bytes.resize(self.bytes.len() + width(key), b' ');
+                    Ok(())
+                }
+
+                fn end(self) -> Result<()> {
+                    self.bytes.push(b'}');
+                    Ok(())
+                }
+            }
+
+            // Only TeamSnapshot and Worker call this serializer, both via derive(Serialize).
+            macro_rules! unsupported {
+                ($($method:ident($($arg:ty),*) -> $out:ty;)*) => {$(
+                    fn $method(self, $(_: $arg),*) -> Result<$out> {
+                        Err(Error::custom("expected a team or worker struct"))
+                    }
+                )*};
+            }
+
+            impl Serializer for Object<'_> {
+                type Ok = ();
+                type Error = Error;
+                type SerializeStruct = Self;
+                type SerializeSeq = Impossible<(), Error>;
+                type SerializeTuple = Impossible<(), Error>;
+                type SerializeTupleStruct = Impossible<(), Error>;
+                type SerializeTupleVariant = Impossible<(), Error>;
+                type SerializeMap = Impossible<(), Error>;
+                type SerializeStructVariant = Impossible<(), Error>;
+
+                fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self> {
+                    self.bytes.push(b'{');
+                    Ok(self)
+                }
+
+                unsupported! {
+                    serialize_bool(bool) -> (); serialize_char(char) -> (); serialize_str(&str) -> ();
+                    serialize_bytes(&[u8]) -> (); serialize_unit() -> (); serialize_none() -> ();
+                    serialize_i8(i8) -> (); serialize_i16(i16) -> (); serialize_i32(i32) -> (); serialize_i64(i64) -> ();
+                    serialize_u8(u8) -> (); serialize_u16(u16) -> (); serialize_u32(u32) -> (); serialize_u64(u64) -> ();
+                    serialize_f32(f32) -> (); serialize_f64(f64) -> ();
+                    serialize_unit_struct(&'static str) -> ();
+                    serialize_unit_variant(&'static str, u32, &'static str) -> ();
+                    serialize_seq(Option<usize>) -> Self::SerializeSeq;
+                    serialize_tuple(usize) -> Self::SerializeTuple;
+                    serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct;
+                    serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant;
+                    serialize_map(Option<usize>) -> Self::SerializeMap;
+                    serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant;
+                }
+
+                fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<()> {
+                    self.serialize_none()
+                }
+                fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, _: &T) -> Result<()> {
+                    self.serialize_none()
+                }
+                fn serialize_newtype_variant<T: Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<()> {
+                    self.serialize_none()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_row_survives_a_load_and_save_by_v0_3_199() {
+        let (state, project) = test_state();
+        let store = state.store.lock().unwrap();
+        let mut team = team(&store, &project, &["a", "b", "c"]);
+        team.error = Some("escaped {\"status\":\n\"x\"} 🐼".into());
+        team.workers[0].assignment = "Long assignment 🐼\n".repeat(2_000);
+        team.workers[1].status = "running".into();
+        team.workers[1].checkpoint = Some(coordination::WorkerCheckpoint {
+            summary: "Trailing spaces stay   ".into(), next_steps: "Next".into(), blocker: Some("None".into()), updated_at: 7,
+        });
+        team.workers[2].queue_reason = Some(memory_gate::WAITING.into());
+        save(&store, &mut team).unwrap();
+        let row = || snapshot_json(&store, &team.session_id).unwrap().unwrap();
+        let padded = row();
+        assert!(padded.ends_with(' '), "the row is padded");
+
+        let read_by_old: TeamSnapshot = serde_json::from_str(&padded).unwrap();
+        let old = v0_3_199::serialize_team_stable_layout(&read_by_old).unwrap();
+        assert!(old.ends_with('}') && old.len() < padded.len(), "v0.3.199 writes no padding");
+        write_snapshot(&store, &read_by_old, &old).unwrap();
+        assert_eq!(row(), old);
+
+        let back = load(&store, &team.session_id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&team).unwrap());
+        assert_eq!(serialize_team_stable_layout(&back).unwrap(), padded, "today's save pads it again");
+    }
+
+    #[test]
     fn one_wave_one_save_with_dependencies_overlap_council_and_pause() {
         let (state, project) = test_state();
         let before = {
@@ -6800,7 +7280,7 @@ mod wave_tests {
             t
         };
         let (mut probes, mut revisions) = (0, Vec::new());
-        let wave = reserve_runnable_wave(&state, MAX_WAVE, |state| {
+        let wave = reserve_runnable_wave(&state, MAX_WAVE, false, |state| {
             probes += 1;
             read_scheduler_workspace_roots(state)
         }, &mut |t| revisions.push(t.revision)).unwrap();
@@ -6882,7 +7362,7 @@ mod wave_tests {
             t
         };
         model_efforts::seed("codex", &[("wave-model", &["low", "medium"])]);
-        assert!(reserve_runnable_wave(&state, MAX_WAVE, read_scheduler_workspace_roots,
+        assert!(reserve_runnable_wave(&state, MAX_WAVE, false, read_scheduler_workspace_roots,
             &mut |_| panic!("published a rolled-back wave")).unwrap().is_empty());
         let worker_sid = &before.workers[0].session_id;
         {
@@ -6916,7 +7396,7 @@ mod wave_tests {
                 BEGIN SELECT RAISE(ABORT,'test failure'); END").unwrap();
             t
         };
-        assert!(reserve_runnable_wave(&state, MAX_WAVE, read_scheduler_workspace_roots,
+        assert!(reserve_runnable_wave(&state, MAX_WAVE, false, read_scheduler_workspace_roots,
             &mut |_| panic!("unsaved wave")).unwrap().is_empty());
         {
             let store = state.store.lock().unwrap();

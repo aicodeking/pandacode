@@ -1416,6 +1416,18 @@ pub async fn bot_message(
     moodboard_ids: Option<Vec<String>>,
     force_queue: Option<bool>,
 ) -> Result<String> {
+    person_bot_message(app, bot_id, text, image_ids, moodboard_ids, force_queue).await.map(|(session_id, _)| session_id)
+}
+
+/// [`bot_message`], and whether it was a message for the agent (`gateway::deliver_with_queue`).
+pub(crate) async fn person_bot_message(
+    app: tauri::AppHandle,
+    bot_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    moodboard_ids: Option<Vec<String>>,
+    force_queue: Option<bool>,
+) -> Result<(String, bool)> {
     gateway::deliver_with_queue(
         &app,
         gateway::Inbound {
@@ -1430,6 +1442,7 @@ pub async fn bot_message(
             moodboard_ids,
         },
         force_queue.unwrap_or(false),
+        None,
     )
     .await
 }
@@ -1864,15 +1877,30 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 }
 
 /// Called when any task's run ends; replies for bot conversations go back to their channel.
-pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) {
+/// `turn` is the run's own prompt row (0 when it had none). A stopped run only marks the request it
+/// carried as stopped: no reply, no backup model, and the queue stays put.
+pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, turn: i64, successful: bool, stopped: bool) {
     let app = app.clone();
     let session_id = session_id.to_owned();
+    // Read here, while the caller still holds the run registry: no next turn has started, so the
+    // request and the reply are this run's.
+    let ((request, superseded), reply) = app.state::<AppState>().store.lock()
+        .map(|store| {
+            let ended = shared_channels::ended_request(&store, &session_id, turn, successful || stopped);
+            let reply = if successful && ended.0.is_some() { shared_channels::latest_reply(&store, &session_id, turn).unwrap_or_default() } else { String::new() };
+            (ended, reply)
+        })
+        .unwrap_or_default();
+    crate::message_queue::clear_steer_boundaries(&session_id);
+    // Their hold's card could only send the newer prompt now.
+    if !superseded.is_empty() { failover::superseded(&session_id); }
+    let outcome = if stopped { "stopped" } else if successful { "completed" } else { "failed" };
     tauri::async_runtime::spawn(async move {
-        let reply = app.state::<AppState>().store.lock().ok()
-            .and_then(|store| shared_channels::latest_reply(&store, &session_id).ok())
-            .unwrap_or_default();
-        if gateway::run_finished(&app, &session_id, successful).await {
-            shared_channels::run_finished(&app, &session_id, successful, &reply).await;
+        for request in superseded {
+            shared_channels::settle_ended(&app, &session_id, Some(request), "failed", "").await;
+        }
+        if stopped || gateway::run_finished(&app, &session_id, successful).await {
+            shared_channels::settle_ended(&app, &session_id, request, outcome, &reply).await;
         }
     });
 }

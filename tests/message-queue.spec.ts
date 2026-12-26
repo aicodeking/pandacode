@@ -94,6 +94,35 @@ test('delivers the next message when a run finishes and holds after a failure or
   await expect(panel(page)).toHaveCount(0);
 });
 
+test('a returned message a phone removes and puts back with Undo waits for Resume again', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Came back');
+  await prompt(page).press('Enter');
+  await expect(rows(page)).toHaveCount(1);
+  await page.reload();
+  await expect(panel(page)).toContainText('Paused after restart');
+  // The phone removes it: the page frees its restart hold by itself, and tells the host that nobody asked for it.
+  await page.evaluate(() => {
+    (window as any).__entries = localStorage.getItem('pandacode.preview.queue');
+    localStorage.setItem('pandacode.preview.queue', '[]');
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(panel(page)).toHaveCount(0);
+  await expect.poll(async () => (await calls(page, 'set_queue_hold')).map(c => c.args).at(-1)).toEqual({ sessionId: 'session-1', held: false, settled: true });
+  // Undo: the host holds the queue again and says so with the entry.
+  await page.evaluate(() => {
+    localStorage.setItem('pandacode.preview.queue', (window as any).__entries);
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1', held: true, reason: 'stopped', holdSeq: 1e6 });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Came back']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect(panel(page).getByRole('button', { name: 'Resume' })).toBeVisible();
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await panel(page).getByRole('button', { name: 'Resume' }).click();
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Came back']);
+  expect((await calls(page, 'set_queue_hold')).at(-1).args).toEqual({ sessionId: 'session-1', held: false });
+});
+
 test('queues a steer the running turn rejects', async ({ page }) => {
   await startRun(page);
   await page.evaluate(() => { (window as any).__rejectSteer = true; });
@@ -208,7 +237,8 @@ test('a queued message waiting on a thread load that a switch left still goes on
   expect(await calls(page, 'send_message')).toHaveLength(0);
   await page.locator('.task-item[data-id="session-1"]').click();
   await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
-  expect(await calls(page, 'send_message')).toHaveLength(0);
+  // Away from the thread it may go before or after the details land (native routes a team thread's message to its team
+  // either way), but it goes once.
   await page.evaluate(() => (window as any).__releaseDetails());
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
 });

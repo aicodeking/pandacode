@@ -66,6 +66,11 @@ and `host.updateAndRestart` write the same state, so whichever side checked last
 Both phone calls need Full access for remote tasks, and the restart they ask for drops every phone's
 connection (clients re-subscribe when presence returns).
 
+If the window has been in view for two minutes without drawing its first usable frame, the app itself
+(`src-tauri/src/app_updates/page_fallback.rs`) checks `latest.json` once and, when there is a newer
+version, offers to install the signed update in a native dialog. It makes no check when this copy cannot
+install updates or the update setting the window last saved is Off; with nothing saved yet, it checks.
+
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
 a new key; if it leaks, rotate it the same way. The maintainer's copy lives outside the
@@ -123,7 +128,7 @@ commit SHA; keep it that way. Run the helper's tests with `npm run test:release`
 `packages/npx` is the `pandacode` npm package: it downloads the latest release asset
 (the updater file and its `.sig`), verifies the signature against the public key in
 `tauri.conf.json` and installs it; on macOS it then runs the app with `--local-sign`.
-The `npm` job in `release.yml` publishes it on tag runs with the release version, using
+The `npm` job in `release.yml` publishes it on tag runs that publish, with the release version, using
 the repository secret `NPM_TOKEN` (an npm automation token); without it the job warns
 and skips. If the update key is ever rotated, update `PUBKEY` in
 `packages/npx/installer.mjs` (a test compares it with `tauri.conf.json`).
@@ -166,9 +171,10 @@ npm test
 npm run test:release
 npm ci --prefix website && npm run site:build   # the website build CI runs
 npm run engines:build  # put native debug helpers beside the app before testing
-cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-speech -p pandacode-profiler
+cargo test --manifest-path src-tauri/Cargo.toml --locked -p pandacode-engine-protocol -p pandacode-capture -p pandacode-speech -p pandacode-profiler
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --workspace --all-targets -- -D warnings
+cargo check --locked --release --manifest-path src-tauri/Cargo.toml --lib --features tauri/custom-protocol   # release-only code; needs dist/
 npx playwright test    # or a focused subset; see AGENTS.md
 ```
 
@@ -181,19 +187,39 @@ between CI passing and the tag building. To move to a newer Rust, change the
 commit, if it moves) in one commit, then let CI pass on it;
 `scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
 step floats on `stable` or differs from the others. The Release
-workflow refuses a tag whose commit has not passed CI.
+workflow refuses a tag whose commit has not passed CI, the release smoke below and a
+complete dry run (step 3).
 
-`ci.yml`'s real-audio smoke builds the pandacode test crate with 16 codegen units on
-both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
-took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
-cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
-the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
-step limit is 300. Each smoke builds the native helpers in release mode first.
-`release-smoke.yml` runs the same smoke on the unmodified
-release profile on macOS arm64 every week, with dependencies restored from the
-darwin-aarch64 row's cache. The hosted run can take over three hours and has a
-350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
-release commit, run it on that exact commit before tagging. `main` can move while you
+The real-audio smoke (`src-tauri/engines/capture/examples/real_audio.rs`) exists because
+cpal 0.16 let CoreAudio write through a pointer to an immutable local, so optimised builds
+could segfault while listing microphones although every debug test passed; 0.3.108 shipped with
+it. All the app's microphone code, and every generic cpal function it instantiates, is in the small
+`pandacode-capture` crate, which the app links. The smoke builds that crate with the
+app's own `[profile.release]` (opt level, one codegen unit, thin LTO, `panic = "abort"`), lists
+the inputs, and records from the default one. `ci.yml` runs it on Linux x64 and arm64, both Macs
+and Windows x64 without building the app.
+
+**What the small build proves.** The microphone code that ships lists, opens and records under
+today's release profile on each of those platforms without crashing (a Windows runner without an
+input only lists). A crash that comes from how
+cpal or the capture crate is optimised shows up without the app around it: a program of a few
+lines that lists inputs through cpal 0.16.0 segfaulted on Apple silicon when built with the
+profile 0.3.108 shipped (`opt-level = "s"`), with all five Rust versions tried (1.92.0 to 1.100.1).
+
+**What it does not prove.** The same program ran cleanly at today's `opt-level = 3` and in a debug
+build. A passing smoke therefore says nothing about other profiles, and does not show that cpal has
+no such bug, only that this compiler and profile do not turn one into a crash. Changing the
+profile or the Rust version needs a new run. The small build also cannot see
+effects of the app around the code: thin LTO across the app's crates, and extra features the app
+turns on in shared crates such as `objc2` (cpal's own features are the same).
+
+For that rest, the weekly run of `release-smoke.yml` also builds the whole app in the release profile
+on macOS arm64 and runs the same smoke inside it. It is a test build, so Cargo makes panics unwind
+there. It can take over four hours and does not gate a release: a dispatched run skips it. If it
+fails, treat it as a bug in the released app.
+
+`release-smoke.yml` runs the small smoke on macOS arm64 both weekly and on demand, with nothing
+restored from a cache. Also run it on the exact release commit before tagging. `main` can move while you
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
@@ -222,7 +248,9 @@ wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scra
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
 counts: the loop selects by `headSha`, and `--exit-status` fails on any other conclusion.
 `scripts/release/release-smoke.test.mjs` (in `npm run test:release`) fails if
-its command drifts from `ci.yml`'s smoke or the override reaches another row.
+its command drifts from `ci.yml`'s smoke, the release profile or its overrides change, or the app
+stops recording through that crate. No push or pull request run compiles the whole app in the release
+profile; the weekly job and the Release workflow do, including on a manual run without publishing.
 
 ### The database-evidence pin gate
 
@@ -247,7 +275,7 @@ is pushed to `main` and tagged. Run the strict check locally first:
 PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 ```
 
-## 3. Commit, wait for CI, then tag
+## 3. Commit, wait for CI, smoke and dry run, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -265,7 +293,10 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-Tag only the commit CI passed on. Recheck remote `main` immediately before
+Then run the release smoke (step 2) and a dry run (below) on that same commit and
+wait for both to pass.
+
+Tag only the commit all three passed on. Recheck remote `main` immediately before
 tagging it (the tag workflow builds and publishes):
 
 ```sh
@@ -301,15 +332,38 @@ every later `main` CI run: cancel that run with `gh run cancel <id>` to unblock
 runners are available. Never move a published tag; fix problems in a higher
 version.
 
+The same check also requires, for the exact commit:
+
+- a successful `release-smoke.yml` run (step 2);
+- a successful manual run of `release.yml` with **publish** unchecked, whose
+  `verify_preflight` job passed. That job needs all six builds. A publishing run skips it,
+  so it never counts as a dry run, and the run being checked never counts itself.
+
+Both may come from any branch at that commit, including a scratch branch deleted since, and
+one success is enough even if another run of the same commit failed. When the check refuses,
+its error names what is missing and the newest run it found:
+
+- missing: run it on the release commit;
+- still running: wait for it;
+- failed for a flaky or infrastructure reason: re-run its failed jobs with
+  `gh run rerun <id> --failed`;
+- failed for a real reason: fix it in a new commit and release a higher version;
+- "lookup failed": GitHub's API did not answer properly.
+
+Then re-run the refused Release run with `gh run rerun <id> --failed`. The tag stays where it is.
+
 To try the build without publishing, run the workflow manually (Actions →
-Release → Run workflow) and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Its
+Release → Run workflow), on a branch or a tag, and leave **publish** unchecked: the installers are kept
+as workflow artifacts for 14 days, and the checks above are skipped. Its
 `verify_preflight` job downloads all six platform artifacts and the SBOM artifact
 and checks the installer checksums and, when an updater signing key is set, the
-updater signatures and `latest.json`. This dry run is optional: a release does
-not need one, because the tag run builds, signs, notarizes and verifies the same
-way before `publish` creates the GitHub Release. Checking
-**publish** on a manual run requires green CI for that commit. The workflow then
+updater signatures and `latest.json`. This dry run on the release
+commit is required before pushing the tag; if `main` has moved, dispatch it from a scratch
+branch as in step 2 (`gh workflow run release.yml --ref "${BRANCH}" -f publish=false`) and
+delete that branch only when the run has finished. No other run before the tag builds the whole app
+in its release form on macOS and Windows, so without it a packaging failure shows
+up only after the tag exists, and fixing it takes a new version number. Checking
+**publish** on a manual run requires the same green CI, smoke and dry run for that commit. The workflow then
 creates the release and the
 `vX.Y.Z` tag at the selected commit.
 
@@ -331,10 +385,11 @@ loading a model (`scripts/release/ci-startup-smoke.mjs`). macOS uses the signed
 `PandaCode.app` that the build compared with the DMG and updater archive, Windows
 checks the NSIS install directory and Linux extracts the executables from the final
 AppImage. Each job then starts the desktop app and fails if it exits within 30
-seconds (15 on Linux). Staying alive is not proof of rendering: window rendering and
-model inference remain untested by the startup check, and macOS starts the
-executable directly, not through Finder or Gatekeeper. On macOS and Windows a setup
-error waits in an alert, so the process stays alive and the check passes. Before calling
+seconds (15 on Linux). On macOS and Windows it also sets `PANDACODE_BOOT_TRACE=1` and requires the
+page's `js:first-frame` mark on the app's stderr within two minutes, so an app waiting in a setup
+error alert fails. Launch times are printed and never judged. On Linux staying alive is not proof of
+rendering. Model inference and everything after the first frame remain untested, and macOS starts the
+executable directly, not through Finder or Gatekeeper. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 

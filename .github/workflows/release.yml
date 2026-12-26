@@ -23,35 +23,39 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read # read CI runs for the release commit
+      actions: read # read CI, smoke and dry runs for the release commit
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Require a green CI run for this commit
-        # Tag pushes and publishing manual runs ship this commit, so its CI must have
-        # passed. A manual run with publish unchecked only builds artifacts and may skip.
-        if: github.ref_type == 'tag' || inputs.publish
+      - name: Require green CI, smoke and dry runs for this commit
+        # Tag pushes and publishing manual runs ship this commit, so its CI, its release smoke
+        # and a dry run of this workflow must have passed. A manual run with publish unchecked
+        # is that dry run: it only builds artifacts and skips this step.
+        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          lookup_failed() {
+            echo "::error::The $1 lookup for $GITHUB_SHA failed: gh did not return a list of $2. This is usually a transient GitHub API problem; re-run this workflow."
+            exit 1
+          }
+          # list_runs NAME WORKFLOW [FILTER...] sets $runs to this commit's runs, newest first.
+          list_runs() {
+            local name=$1 workflow=$2
+            shift 2
+            runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$GITHUB_SHA" \
+              "$@" --limit 1000 --json databaseId,status,conclusion,event,url) || lookup_failed "$name" runs
+            if [ -z "$runs" ] || ! jq -e 'type == "array" and all(.[]; type == "object")' <<<"$runs" >/dev/null 2>&1; then
+              lookup_failed "$name" runs
+            fi
+          }
+          newest='.[0] | if . == null then "none found" elif .status != "completed" then "the newest is still \(.status), \(.url)" else "the newest concluded \(.conclusion), \(.url)" end'
+
           # Only push runs on main count: a pull request or branch run of the same commit
           # did not test what main ships.
-          lookup_failed="::error::The CI lookup for $GITHUB_SHA failed: gh did not return a list of runs. This is usually a transient GitHub API problem; re-run this workflow."
-          if ! runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
-            --event push --branch main --limit 20 --json databaseId,status,conclusion,event,url); then
-            echo "$lookup_failed"
-            exit 1
-          fi
-          if [ -z "$runs" ] || ! jq -e 'type == "array"' <<<"$runs" >/dev/null 2>&1; then
-            echo "$lookup_failed"
-            exit 1
-          fi
+          list_runs CI ci.yml --event push --branch main
           if [ "$(jq length <<<"$runs")" -eq 0 ]; then
             echo "::error::No CI run from a push to main found for $GITHUB_SHA. The commit must be on main and pushed; wait for its CI to pass before tagging (docs/releasing.md step 3)."
-            exit 1
-          fi
-          if ! jq -e '.[0] | type == "object"' <<<"$runs" >/dev/null 2>&1; then
-            echo "$lookup_failed"
             exit 1
           fi
           # gh lists the newest run first; that run decides. Read each field on its own:
@@ -77,6 +81,33 @@ jobs:
               exit 1
               ;;
           esac
+
+          # The smoke and the dry run are dispatched on a scratch branch at this commit
+          # (docs/releasing.md), so any branch counts, and so does any successful run.
+          list_runs 'release smoke' release-smoke.yml
+          url=$(jq -r '[.[] | select(.status == "completed" and .conclusion == "success")][0].url // ""' <<<"$runs")
+          if [ -z "$url" ]; then
+            echo "::error::No successful release-smoke.yml run for $GITHUB_SHA ($(jq -r "$newest" <<<"$runs")). Run it on this commit (docs/releasing.md step 2), then re-run this workflow once it passes."
+            exit 1
+          fi
+          echo "Release smoke passed for $GITHUB_SHA: $url"
+
+          # Never count this run itself. A publishing manual run skips verify_preflight, so only
+          # that job's success, which needs every build target, proves a complete dry run.
+          list_runs 'dry run' release.yml --event workflow_dispatch
+          runs=$(jq --arg self "$GITHUB_RUN_ID" 'map(select((.databaseId | tostring) != $self))' <<<"$runs")
+          for run_id in $(jq -r '.[] | select(.status == "completed" and .conclusion == "success") | .databaseId' <<<"$runs"); do
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100") || lookup_failed 'dry run' jobs
+            if [ -z "$jobs" ] || ! jq -e '.jobs | type == "array"' <<<"$jobs" >/dev/null 2>&1; then
+              lookup_failed 'dry run' jobs
+            fi
+            if jq -e 'any(.jobs[]; .name == "verify_preflight" and .conclusion == "success")' <<<"$jobs" >/dev/null; then
+              echo "Dry run $run_id passed for $GITHUB_SHA"
+              exit 0
+            fi
+          done
+          echo "::error::No complete dry run of release.yml for $GITHUB_SHA: it needs a successful manual run with publish unchecked whose verify_preflight job passed ($(jq -r "$newest" <<<"$runs")). Run one on this commit (docs/releasing.md step 3), then re-run this workflow once it passes."
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Read and check the version
         id: version
@@ -121,8 +152,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Intel macOS took 71 of 90 minutes at opt-level "s". macOS builds take 40-48 minutes at opt-level 3
     # with one codegen unit on a normal runner, but the slow runners macos-latest often hands out compile
-    # it about 3.7 times slower (about 150-180 minutes), so both macOS targets get 200.
-    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 200 || 90 }}
+    # it about 3.7 times slower (about 150-180 minutes), and hosted Mac speed varies
+    # widely, so both macOS targets get 330.
+    timeout-minutes: ${{ startsWith(matrix.target, 'darwin-') && 330 || 90 }}
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       # Empty on Apple silicon: an empty value adds no CMake arguments.
@@ -180,9 +212,9 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       - name: Check packaged app startup (not GUI behavior)
         # All six targets must launch the bundled engines, receive their greetings,
-        # then launch the desktop app and see it stay alive. That does not prove it
-        # rendered.
-        timeout-minutes: 4
+        # then launch the desktop app and see it stay alive. macOS and Windows must
+        # also report the page's first frame; on Linux staying alive proves no rendering.
+        timeout-minutes: 6
         run: node scripts/release/ci-startup-smoke.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -283,7 +315,7 @@ jobs:
 
   verify_preflight:
     needs: [prepare, build, sbom]
-    if: github.ref_type != 'tag' && !inputs.publish
+    if: github.event_name != 'push' && !inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -316,7 +348,7 @@ jobs:
 
   publish:
     needs: [prepare, build, sbom, relay-selfhost]
-    if: github.ref_type == 'tag' || inputs.publish
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -401,7 +433,7 @@ jobs:
 
   npm:
     needs: [prepare, publish]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

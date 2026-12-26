@@ -230,12 +230,14 @@ pub struct Store {
     pub restart_interrupted: usize,
     /// The v38 trackers this open may use, disabled on all newer schemas. A runtime loss of
     /// `architect_team_meta` is tracked separately in `team_trackers_disabled`.
-    trackers_usable: bool,
+    pub(crate) trackers_usable: bool,
     /// Set at runtime when this process finds `architect_team_meta` gone (another build's repair
     /// on the same data folder): team reads fall back to the snapshots until the next open.
     team_trackers_disabled: AtomicBool,
     model_audit_usable: bool,
     strata_cursor: Arc<AtomicUsize>,
+    /// This process in the rows of `live_checkpoint`, claimed at its first one.
+    pub(crate) live_owner: std::cell::OnceCell<Option<crate::live_checkpoint::Owner>>,
 }
 type Result<T> = std::result::Result<T, String>;
 /// The WAL size limit (64 MiB) after a reset, set by `Store::open`.
@@ -248,6 +250,7 @@ macro_rules! journal_size_limit_pragma {
 const STMT_CACHE_CAPACITY: usize = 256;
 /// `Store::open_read_only`'s page cache (4 MiB) and in-memory temp storage.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY;";
+pub(crate) mod backup;
 mod display;
 pub(crate) use display::{ListedProject, ProjectList};
 pub use display::RemoteDevice;
@@ -401,6 +404,7 @@ impl Store {
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable: false,
             strata_cursor: Default::default(),
+            live_owner: Default::default(),
         })
     }
 
@@ -545,6 +549,10 @@ impl Store {
 
     fn open_with_before_recovery(path: &Path, before_recovery: impl FnOnce()) -> Result<Self> {
         let mut db = Connection::open(path).map_err(|e| e.to_string())?;
+        // A failed open leaves the files as they are: closing would otherwise copy a damaged WAL
+        // into the database, which the restore offer (`backup`) keeps for repair.
+        let keep_wal = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        db.set_db_config(keep_wal, true).map_err(|e| e.to_string())?;
         schema_v38::register_recovery_utf8(&db).map_err(|e| e.to_string())?;
         db.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         db.execute_batch(concat!("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA mmap_size=0; ", journal_size_limit_pragma!())).map_err(|e| e.to_string())?;
@@ -562,6 +570,7 @@ impl Store {
         // older database lacks.
         if version <= SCHEMA_VERSION {
             crate::schedules::ensure_agent_columns(&mut db)?;
+            crate::live_checkpoint::ensure_tables(&mut db)?;
         }
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
@@ -581,9 +590,15 @@ impl Store {
             team_trackers_disabled: AtomicBool::new(false),
             model_audit_usable,
             strata_cursor: Default::default(),
+            live_owner: Default::default(),
         };
         tracked_recovery(&store.db, recovery_version, "team library", |_| crate::architect::profiles::initialize(&store))?;
         tracked_recovery(&store.db, recovery_version, "archived tasks", |_| store.settle_archived())?;
+        // What cannot be given back now stays for the next start.
+        if let Err(error) = crate::live_checkpoint::recover(&store) {
+            eprintln!("PandaCode: could not give back unfinished replies and messages: {error}");
+        }
+        store.db.set_db_config(keep_wal, false).map_err(|e| e.to_string())?;
         Ok(store)
     }
 

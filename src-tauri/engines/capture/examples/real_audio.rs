@@ -1,14 +1,18 @@
 //! The real audio stack, for what mocks cannot see: cpal 0.16 segfaulted while listing devices,
-//! but only under the release profile. Run with `--release --ignored`. A machine with no usable
-//! input passes, so only a crash fails, unless `REQUIRE_MIC_ENV` is `1` or `true` (any case),
-//! which asks for real samples.
+//! but only under the release profile. Run with `cargo run --release` (docs/releasing.md); an example
+//! rather than a test because Cargo always builds tests with unwinding panics, and the app ships
+//! with `panic = "abort"`. The weekly full build runs it from the app's tests (`src/voice/tests.rs`).
+//! A machine with no usable input passes, so only a crash fails, unless `REQUIRE_MIC_ENV` is `1` or
+//! `true` (any case), which asks for real samples.
 //!
 //! The probe's cap is wall time; audio is only bounded by `Pcm`'s `MAX_SECONDS` buffer, which an
 //! unpaced input (Linux CI's null ALSA default) fills within the cap. So the limit is checked by
 //! when the probe's meter stops, which holds on any device, and by audio length only when the
 //! input runs in real time.
 
-use super::*;
+use pandacode_capture as capture;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const RECORD_FOR: Duration = Duration::from_millis(800);
 /// Lets the probe pass its own cap well before `finish` asks it to stop, so an ignored cap shows.
@@ -20,9 +24,13 @@ const SLACK: Duration = Duration::from_millis(150);
 const AUDIO_BOUND: Duration = Duration::from_millis(1100);
 const REQUIRE_MIC_ENV: &str = "PANDACODE_REQUIRE_REAL_MIC";
 
-#[test]
-#[ignore = "opens the real audio stack; run in --release to match shipped builds"]
-fn real_audio_lists_opens_and_records() {
+fn main() {
+    run();
+    // CI requires this line, so a run that ended early cannot pass.
+    eprintln!("real_audio: ok");
+}
+
+pub fn run() {
     let required = std::env::var(REQUIRE_MIC_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let devices = capture::devices(None);
     let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
@@ -69,7 +77,7 @@ fn real_audio_lists_opens_and_records() {
         pcm.samples.len(), audio.as_millis(), wall.as_millis(), metered.as_millis(),
     );
     assert!(metered <= RECORD_FOR + SLACK, "the probe recorded for {metered:?}, past its {RECORD_FOR:?} cap");
-    assert!(audio <= Duration::from_secs(MAX_SECONDS), "{audio:?} of audio exceeds the {MAX_SECONDS} s buffer");
+    assert!(audio <= Duration::from_secs(capture::MAX_SECONDS), "{audio:?} of audio exceeds the {} s buffer", capture::MAX_SECONDS);
     assert!(!paced || audio <= AUDIO_BOUND, "{audio:?} of real-time audio is past {AUDIO_BOUND:?} for the {RECORD_FOR:?} cap");
     assert!(!required || !pcm.samples.is_empty(), "{REQUIRE_MIC_ENV} is set but nothing was captured");
     if !pcm.samples.is_empty() {
@@ -95,12 +103,4 @@ fn unprobed_falls_back_for_dictation(required: bool) {
             assert!(!required || samples > 0, "{REQUIRE_MIC_ENV} is set but the fallback captured nothing");
         }
     }
-}
-
-#[test]
-fn saved_windows_ids_stay_the_friendly_name() {
-    let builder = || cpal::DeviceDescriptionBuilder::new("Microphone");
-    let differing = builder().add_extended_line("Microphone (USB Audio)").build();
-    assert_eq!(capture::friendly_name(&differing), "Microphone (USB Audio)");
-    assert_eq!(capture::friendly_name(&builder().build()), "Microphone");
 }

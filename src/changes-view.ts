@@ -3,6 +3,7 @@ import type { BranchList, GitCompare, GitFile, GitStatus } from './types';
 import type { DiffViewerController } from './diff-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
 import './changes-view.css';
+import './changes-rows.css';
 import { errorText } from './error-text';
 
 export interface ChangesViewDeps {
@@ -310,6 +311,16 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
     entry.viewer = entry.slot = entry.shown = undefined;
   }
 
+  /** Takes an entry off the list for good. Its new token turns away a patch or viewer still on its way: mounted into the
+   *  detached entry, nothing would ever dispose it. */
+  function discard(entry: Entry): void {
+    drop(entry);
+    entry.token++;
+    observer.unobserve(entry.el);
+    entry.el.remove();
+    entries.delete(entry.path);
+  }
+
   function reset(entry: Entry): void {
     drop(entry);
     entry.token++;
@@ -376,7 +387,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
         slot.classList.add('cv-diff-next');
         entry.body.append(slot);
       } else entry.body.replaceChildren(slot);
-      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS });
+      const viewer = mountDiffViewer(slot, { patch: entry.patch, path: entry.path, layout: 'unified', light: true, truncated: entry.el.dataset.truncated === 'true', scrollRoot: body, shadowCSS: SHADOW_CSS });
       Object.assign(entry, { viewer, slot, shown: raw });
       void viewer.ready.then(() => {
         if (disposed || entry.viewer !== viewer) return;
@@ -411,8 +422,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   }
 
   function message(html: string, cls = ''): void {
-    for (const entry of entries.values()) { drop(entry); observer.unobserve(entry.el); }
-    entries.clear();
+    for (const entry of entries.values()) discard(entry);
     order = [];
     list.innerHTML = `<div class="cv-state ${cls}">${html}</div>`;
   }
@@ -440,13 +450,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   function sync(wanted: { file: GitFile; staged: boolean }[]): void {
     list.querySelector('.cv-state')?.remove();
     const keep = new Set(wanted.map(w => w.file.path));
-    for (const [path, entry] of entries) {
-      if (keep.has(path)) continue;
-      drop(entry);
-      observer.unobserve(entry.el);
-      entry.el.remove();
-      entries.delete(path);
-    }
+    for (const [path, entry] of entries) if (!keep.has(path)) discard(entry);
     let previous: Element | null = null;
     const fresh: Entry[] = [];
     wanted.forEach(({ file, staged }) => {
@@ -705,8 +709,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
       clearTimeout(refetchTimer);
       clearTimeout(hiddenTimer);
       cancelAnimationFrame(fitFrame);
-      for (const entry of entries.values()) drop(entry);
-      entries.clear();
+      for (const entry of entries.values()) discard(entry);
       host.replaceChildren();
       host.classList.remove('changes-view');
     },

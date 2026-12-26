@@ -285,6 +285,35 @@ async fn run_tick_does_not_consume_or_deliver_due_work_during_shutdown() {
 }
 
 #[tokio::test]
+async fn install_defers_both_one_shot_and_heartbeat_exactly_once() {
+    let f = fixture();
+    let now = 1_767_225_600_000;
+    let due = now + MINUTE;
+    let bot = super::super::create(&f.store, &bot_input("Scout", 10), &f.root.0).unwrap();
+    f.store.db.execute("UPDATE bots SET next_heartbeat_at=?2 WHERE id=?1", params![bot.id, due]).unwrap();
+    create(&f.store, &bot.id, &ScheduleInput {
+        title: "Once".into(), prompt: "Send digest".into(), kind: "once".into(),
+        run_at: Some(due), ..Default::default()
+    }, "user", now).unwrap();
+    let store = Mutex::new(f.store);
+    let mut runs = Vec::new();
+    let mut beats = Vec::new();
+    for tick in due..=due + 2 {
+        let outcome = || std::future::ready(if tick == due && is_deferred_error(crate::APP_INSTALL_ERROR) {
+            RunOutcome::Deferred
+        } else {
+            RunOutcome::Settled
+        });
+        run_tick(&store, &AtomicU8::new(0), &crate::schedules::ClaimCleanup::new(), tick,
+            |_| { runs.push(tick); outcome() },
+            |_| { beats.push(tick); outcome() },
+            || {}).await;
+    }
+    assert_eq!(runs, [due, due + 1]);
+    assert_eq!(beats, runs);
+}
+
+#[tokio::test]
 async fn shutdown_between_claim_and_admission_restores_bot_schedule_and_heartbeat() {
     let f = fixture();
     let now = 1_767_225_600_000;

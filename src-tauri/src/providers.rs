@@ -5160,6 +5160,10 @@ pub(crate) async fn run_with_tools_reporting(
     local: Option<LocalRun>,
 ) -> Result<(), String> {
     let session_id = config.session_id.clone();
+    // Every harness, host tool, retry and account switch of the run emits through this sink.
+    // It wraps the owner's directly, so the watchers below still see each event as it happens.
+    let progress = crate::tool_progress::ToolProgress::new(sink);
+    let sink = progress.sink();
     let announce = {
         let sink = sink.clone();
         let session_id = session_id.clone();
@@ -6529,6 +6533,96 @@ mod coalesce_tests {
 
 #[cfg(test)]
 mod tests {
+    // Codex resends a running command's whole output for every chunk; the run's sink keeps
+    // the newest one per 250 ms and still ends on today's exact rows, in today's order.
+    #[tokio::test(start_paused = true)]
+    async fn codex_command_output_is_paced_without_changing_order_or_the_final_row() {
+        use serde_json::json;
+        let mut protocol = super::Protocol::new(super::RunConfig {
+            session_id: "local".into(), provider: "codex".into(), model: "default".into(),
+            reasoning_effort: None, mode: "ask".into(), cwd: std::path::PathBuf::from("/tmp"),
+            resume_id: None, prompt: "Build".into(), instructions: String::new(), skill: None,
+            goal: None, codex_settings: None, images: Vec::new(), no_fresh_resume_fallback: false,
+            install_lock: None, auto_retry: false,
+        });
+        protocol.remote_id = "main".into();
+        protocol.turn_id = "turn-main".into();
+        let params = |rest: serde_json::Value| {
+            let mut params = json!({"threadId":"main","turnId":"turn-main"});
+            params.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            params
+        };
+        let command = |status: &str, output: Option<&str>| {
+            let mut item = json!({"type":"commandExecution","id":"cmd","command":"make","cwd":"/tmp","status":status});
+            if let Some(output) = output { item["aggregatedOutput"] = output.into(); item["exitCode"] = 0.into(); }
+            json!({"item": item})
+        };
+        let mut script = vec![json!({"method":"item/started","params":params(command("inProgress", None))})];
+        let chunk = "y".repeat(63) + "\n";
+        for index in 0..160 {
+            script.push(json!({"method":"item/commandExecution/outputDelta","params":params(json!({"itemId":"cmd","delta":chunk}))}));
+            if index == 40 {
+                script.push(json!({"method":"item/agentMessage/delta","params":params(json!({"itemId":"m","delta":"Still building."}))}));
+            }
+            if index == 90 {
+                script.push(json!({"id":9,"method":"item/commandExecution/requestApproval","params":params(json!({"itemId":"cmd2","command":"rm -r build"}))}));
+            }
+        }
+        script.push(json!({"method":"item/completed","params":params(command("completed", Some(&chunk.repeat(160))))}));
+
+        let (sink, paced) = {
+            let paced = Arc::new(Mutex::new(Vec::new()));
+            let seen = paced.clone();
+            (Arc::new(move |event: AgentEvent| seen.lock().unwrap().push(event)) as Sink, paced)
+        };
+        let progress = crate::tool_progress::ToolProgress::new(sink);
+        let paced_sink = progress.sink();
+        let mut unpaced = Vec::new();
+        for envelope in script {
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+            for _ in 0..8 { tokio::task::yield_now().await; }
+            for event in protocol.receive(envelope).unwrap().events {
+                unpaced.push(event.clone());
+                paced_sink(event);
+            }
+        }
+        drop(progress);
+        let paced = paced.lock().unwrap().clone();
+        let running = |event: &AgentEvent| event.tool.as_ref().is_some_and(|tool| tool.status == "running");
+        let json = |events: &[AgentEvent]| events.iter().map(|event| serde_json::to_string(event).unwrap()).collect::<Vec<_>>();
+        // Codex's own frames: the start, 128 chunks that fill the 8 KB limit exactly, and the
+        // next one, which only adds the truncation marker. Later chunks change nothing.
+        let outputs: Vec<&str> = unpaced.iter().filter(|event| running(event)).map(|event| event.tool.as_ref().unwrap().output.as_str()).collect();
+        assert_eq!(outputs[128], chunk.repeat(128));
+        assert!(outputs[129].ends_with(super::PREVIEW_TRUNCATED));
+        assert_eq!(outputs.len(), 1 + 128 + 1);
+        assert_eq!(unpaced.len(), 130 + 4);
+        // One frame per 10 ms from 10 ms on: the first snapshot, 250 ms later (260), the one held
+        // when the text arrived (430), 680, 930, the one held when the approval arrived (940),
+        // 1190, and 1440 ms, which carries the marker. Nothing changes after that.
+        let sizes: Vec<usize> = paced.iter().filter(|event| running(event)).map(|event| event.tool.as_ref().unwrap().output.len()).collect();
+        assert_eq!(sizes, [0, 24 * 64, 41 * 64, 65 * 64, 90 * 64, 91 * 64, 115 * 64, super::TOOL_OUTPUT_LIMIT]);
+        assert_eq!(paced.len(), 8 + 4);
+        // Same events in the same order; each kept snapshot is the newest one before the next
+        // other event, byte for byte, and the completed row is identical.
+        let others = |events: &[AgentEvent]| json(&events.iter().filter(|event| !running(event)).cloned().collect::<Vec<_>>());
+        assert_eq!(others(&paced), others(&unpaced));
+        assert_eq!(others(&paced).iter().map(|event| event.contains("\"kind\":\"approval\"")).filter(|x| *x).count(), 1);
+        let (paced_json, unpaced_json) = (json(&paced), json(&unpaced));
+        let mut cursor = 0;
+        for event in &paced_json {
+            cursor += unpaced_json[cursor..].iter().position(|seen| seen == event).expect("paced events keep their order") + 1;
+        }
+        for (index, event) in unpaced.iter().enumerate().skip(1).filter(|(_, event)| !running(event)) {
+            if running(&unpaced[index - 1]) {
+                let at = paced_json.iter().position(|seen| *seen == unpaced_json[index]).unwrap();
+                assert_eq!(paced_json[at - 1], unpaced_json[index - 1], "the newest snapshot went out before {}", event.kind);
+            }
+        }
+        assert_eq!(json(&paced).last(), json(&unpaced).last());
+        assert_eq!(paced.last().unwrap().tool.as_ref().unwrap().status, "completed");
+    }
+
     #[cfg(unix)]
     fn with_claude_probe_file(test: impl FnOnce(&std::path::Path)) {
         use std::os::unix::fs::PermissionsExt;
@@ -10292,6 +10386,9 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
 
     #[tokio::test]
     async fn removing_a_folder_ends_only_the_agents_working_in_it() {
+        // `end_all_lingering` ends the agents of every other test too (those run on Unix only).
+        #[cfg(unix)]
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
         let root = std::env::temp_dir().join(format!("pandacode-linger-in-{}", uuid::Uuid::new_v4()));
         let (inside, other) = (root.join("gone/deep"), root.join("kept"));
         std::fs::create_dir_all(&inside).unwrap();

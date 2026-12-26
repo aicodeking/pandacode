@@ -1,13 +1,13 @@
 # The on-demand engines are separate executables shipped beside the app, so launching the app
 # never maps or initializes ggml, Metal or ONNX Runtime (src/lib.rs `engine_helper`).
 [workspace]
-members = [".", "engines/protocol", "engines/speech", "engines/profiler"]
+members = [".", "engines/protocol", "engines/capture", "engines/speech", "engines/profiler"]
 default-members = ["."]
 resolver = "2"
 
 [package]
 name = "pandacode"
-version = "0.3.199"
+version = "0.3.200"
 description = "A lightweight native workspace for coding agents"
 authors = ["PandaCode contributors"]
 edition = "2021"
@@ -70,9 +70,9 @@ if-addrs = "=0.15.0"
 pandacode-engine-protocol = { path = "engines/protocol" }
 # Panda Router (src/panda_router): deterministic matcher; its ONNX profiler is engines/profiler.
 libm = "0.2"
-cpal = "0.17"
-# On-device dictation (src/voice/local): 16 kHz resampling and the free-space check before downloads.
-rubato = "5"
+# Microphone capture (cpal), in its own crate so CI can smoke-test it without building the app.
+pandacode-capture = { path = "engines/capture" }
+# On-device dictation (src/voice/local): the free-space check before downloads.
 fs4 = "1.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

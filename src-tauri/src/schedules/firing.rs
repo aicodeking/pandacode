@@ -113,7 +113,7 @@ pub(super) fn console_only(state: &AppState, session_id: &str) -> bool {
 }
 
 /// Pre- and post-claim snapshots of a due schedule, so an occurrence that could not be started
-/// or durably queued due to shutdown or console ownership can be restored without clobbering
+/// or durably queued due to shutdown, an update or console ownership can be restored without clobbering
 /// concurrent user edits.
 struct ClaimedSchedule {
     before: TaskSchedule,
@@ -154,7 +154,7 @@ pub(super) fn note_enabled_edit(id: &str, enabled: bool) {
 enum DeliverStatus {
     /// Started, durably queued, skipped, or failed for a real non-deferral error.
     Settled,
-    /// Refused before starting/queueing due to shutdown or console ownership; restore claim.
+    /// Refused before starting/queueing due to shutdown, an update or console ownership; restore claim.
     Deferred,
 }
 
@@ -228,7 +228,7 @@ fn restore_unstarted(store: &Store, claimed: &ClaimedSchedule) -> Result<bool> {
 }
 
 fn is_deferred_admission_error(error: &str) -> bool {
-    matches!(error, crate::SHUTDOWN_ERROR | crate::CONSOLE_RUNNING_ERROR)
+    crate::deferred_run_error(error)
 }
 
 #[cfg(test)]
@@ -252,7 +252,7 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, schedule: &TaskSchedule, man
 }
 
 /// Returns `Ok(None)` only for automatic runs (`manual == false`) when delivery could not start or
-/// durably queue because shutdown began or a harness console owns the thread.
+/// durably queue because of shutdown, an update or a harness console.
 async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: bool) -> Result<Option<ScheduleRun>> {
     let state = app.state::<AppState>();
     if !manual && (state.shutdown.load(Ordering::SeqCst) != 0 || console_only(&state, &schedule.session_id)) {
@@ -896,6 +896,44 @@ mod tests {
         assert!(take(&third).is_empty());
         let held = get(&store, &one_shot.id).unwrap();
         assert_eq!((held.run_count, held.enabled, held.next_run_at), (0, true, Some(now)));
+    }
+
+    #[tokio::test]
+    async fn install_defers_a_one_shot_until_the_next_tick() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let now = crate::storage::now();
+        let due = now + 1000;
+        let schedule = {
+            let store = state.store.lock().unwrap();
+            let session = store.create_session(&project, "codex", "default", "ask").unwrap();
+            create(&store, &ScheduleInput {
+                session_id: session.id, prompt: "Check build".into(), kind: "once".into(),
+                run_at: Some(due), ..Default::default()
+            }, "user", None, now).unwrap()
+        };
+        {
+            use futures_util::FutureExt;
+            let _install = crate::app_updates::test_install(&state).unwrap();
+            let manual = claim_manual(&state, &schedule.id).now_or_never().unwrap();
+            let saved = get(&state.store.lock().unwrap(), &schedule.id).unwrap();
+            assert_eq!((saved.run_count, saved.enabled, saved.next_run_at), (0, true, Some(due)));
+            assert_eq!(manual.err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        }
+        let mut attempts = Vec::new();
+        for tick in due..=due + 2 {
+            let state = &*state;
+            tick_with(state, &ClaimCleanup::new(), tick, |_| false, |s| {
+                attempts.push(tick);
+                async move {
+                    let result = deliver_message(state, &s, false, tick, false, AgentPlan::Keep,
+                        |_| std::future::ready(if tick == due { Err(crate::APP_INSTALL_ERROR.into()) } else { Ok(()) }),
+                        || panic!("idle thread")).await.unwrap();
+                    if result.is_none() { DeliverStatus::Deferred } else { DeliverStatus::Settled }
+                }
+            }).await;
+        }
+        assert_eq!(attempts, [due, due + 1]);
+        assert_eq!(get(&state.store.lock().unwrap(), &schedule.id).unwrap().run_count, 1);
     }
 
     #[tokio::test]

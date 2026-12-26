@@ -413,6 +413,13 @@ latest 200 messages and 64 KiB); the full visible transcript remains unchanged.
 - PandaCode imposes no global limit on simultaneous agents. New team setups use
   **Unlimited** parallel workers; existing finite team preferences remain saved.
   A team with a finite limit queues excess assignments until a slot is available.
+- When memory is short, a team with a worker already running starts no other queued
+  worker; the rest stay queued with the reason **Waiting for memory**. Running work is
+  never paused or stopped, a parent whose sub-workers ended still resumes, and one worker
+  per team can always start. Short means less than 10% of memory available (at most 8 GiB)
+  or critical pressure reported by macOS; workers start again, in order, from 15% (at most
+  12 GiB). PandaCode checks again when a run ends and about every 30 seconds while the team
+  is active. Swap use alone holds nothing, and if memory cannot be read nothing is held.
   Each worker has its own persistent harness session and conversation.
 - Workers use the parent task's project and checkout. If the task is already in
   a worktree, the team works there. Workers do not create projects or clutter the

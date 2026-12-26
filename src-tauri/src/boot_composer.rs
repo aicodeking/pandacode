@@ -1,5 +1,6 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
+use crate::app_updates::page_fallback::Unsent;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -83,13 +84,26 @@ impl LaunchDraft {
     }
 
     pub(crate) fn unsent(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> bool {
-        let key = match *self.0.lock().unwrap() {
-            DraftOwner::None => return false,
-            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => return unsent,
-            DraftOwner::Editor(key) | DraftOwner::Detached(key, _, None) => key,
+        self.unsent_text(kept_text).any()
+    }
+
+    /// Only the AppKit editor's text can be read. The page's field takes the keyboard with the
+    /// handoff or the expiry, and reports no more than whether it holds text.
+    pub(crate) fn unsent_text(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> Unsent {
+        let (key, detached) = match *self.0.lock().unwrap() {
+            DraftOwner::None => return Unsent::Nothing,
+            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => {
+                return if unsent { Unsent::Unreadable(true) } else { Unsent::Nothing };
+            }
+            DraftOwner::Editor(key) => (key, false),
+            DraftOwner::Detached(key, _, None) => (key, true),
         };
         // Do not hold the ownership lock while calling AppKit.
-        kept_text(key).is_some_and(|text| !text.trim().is_empty())
+        let text = kept_text(key).filter(|text| !text.trim().is_empty());
+        if detached {
+            return Unsent::Unreadable(text.is_some());
+        }
+        text.map_or(Unsent::Nothing, Unsent::Text)
     }
 
     pub(crate) fn release(&self, key: usize) {
@@ -1315,6 +1329,26 @@ mod tests {
         assert!(!draft.unsent(|_| Some("old".into())));
         draft.page_gone();
         assert!(draft.unsent(|_| Some("old".into())));
+    }
+
+    /// An update offer compares these: text it cannot see changing is never called readable.
+    #[test]
+    fn only_the_native_editors_text_can_be_read() {
+        let draft = LaunchDraft::default();
+        let kept = |text: &str| { let text = text.to_owned(); move |_: usize| Some(text) };
+        assert_eq!(draft.unsent_text(kept("old")), Unsent::Nothing);
+        draft.install(7);
+        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Text("typed".into()));
+        assert_eq!(draft.unsent_text(kept(" \n")), Unsent::Nothing);
+        draft.detach(7, "current");
+        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Unreadable(true));
+        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(false), "a page that never ran cannot report its field");
+        draft.report(7, "current", 1, true);
+        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(true));
+        draft.report(7, "current", 2, false);
+        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Nothing);
+        draft.commit(7, "current", 3, true);
+        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(true));
     }
 
     #[test]

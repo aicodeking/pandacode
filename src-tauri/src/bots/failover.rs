@@ -381,6 +381,11 @@ pub(crate) fn cancel(session: &str) -> bool {
     failover.asks.remove(session).is_some()
 }
 
+/// Drops the card of a held message that a newer prompt followed: it could only send that prompt.
+pub(crate) fn superseded(session: &str) {
+    if let Ok(mut failover) = state().lock() { failover.asks.remove(session); }
+}
+
 /// The card for a held message, if one waits (e.g. after the window reloads).
 #[tauri::command]
 pub async fn bot_failover_pending(session_id: String) -> Result<Option<Ask>> {
@@ -442,7 +447,7 @@ pub async fn bot_failover_decide(app: tauri::AppHandle, session_id: String, acti
             } else {
                 // Nothing will run this message again, so settle its channel or bot delivery as
                 // failed now (recoverable from the channel); a later turn must not finish it.
-                super::shared_channels::run_finished(&app, &session_id, false, "").await;
+                super::shared_channels::hold_dismissed(&app, &session_id, turn.map_or(0, |turn| turn.prompt_id)).await;
             }
             let summary = if ask.cause == Cause::Limit && ask.resets_at.is_some() { "Waiting for the reset" } else { "Hold dismissed" };
             super::note(&app, &bot.id, "failover", summary, json!({"sessionId": session_id}));
@@ -476,6 +481,19 @@ mod tests {
         assert!(plan.iter().any(|step| step.contains("bot_activity_model_switch")), "{plan:?}");
         assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
         assert!(switches(&store, "s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_newer_prompt_drops_only_its_own_threads_card() {
+        let [held, other] = [crate::storage::id(), crate::storage::id()];
+        for session in [&held, &other] {
+            let ask = Ask { bot_id: "b".into(), session_id: session.clone(), cause: Cause::Limit, provider: "claude".into(), model: "m".into(), target: BackupModel { provider: "codex".into(), model: "n".into() }, resets_at: None };
+            state().lock().unwrap().asks.insert(session.clone(), ask);
+        }
+        superseded(&held);
+        let asks = |session: &str| state().lock().unwrap().asks.contains_key(session);
+        assert_eq!((asks(&held), asks(&other)), (false, true));
+        cancel(&other);
     }
 
     #[test]

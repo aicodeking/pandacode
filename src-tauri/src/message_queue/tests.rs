@@ -661,3 +661,24 @@ async fn a_running_computer_run_keeps_its_mark_until_it_ends() {
     assert_eq!(handle.await.unwrap(), Some(()));
     assert!(!turn_origin::has_computer_run(&task), "cleared when the run ends");
 }
+
+/// A steered entry leaves its queue in the transaction that saves the steer, so a kill cannot
+/// leave it both sent and queued. Only the steer that carries it takes it.
+#[tokio::test]
+async fn a_steered_entry_leaves_the_queue_with_its_message() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "steer me", &json!([])).unwrap();
+    let prompts = || store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='user'", [&task], |row| row.get::<_, i64>(0)).unwrap();
+    assert!(!save_steer(&store, &task, "steer me").unwrap(), "a typed steer takes nothing");
+    crate::live_checkpoint::delivering(Some(entry.id.clone()), async {
+        store.db.execute_batch("CREATE TEMP TRIGGER refuse BEFORE DELETE ON queued_messages BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
+        assert!(save_steer(&store, &task, "steer me").is_err());
+        assert_eq!((prompts(), list(&store, Some(&task)).unwrap().len()), (1, 1), "both or neither");
+        store.db.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(save_steer(&store, &task, "steer me").unwrap());
+    })
+    .await;
+    assert_eq!((prompts(), list(&store, Some(&task)).unwrap().len(), deliveries(&task)), (2, 0, 1));
+    remove_delivered(&store, &entry.id).unwrap();
+    assert_eq!(deliveries(&task), 1, "the page's own call then counts nothing");
+}

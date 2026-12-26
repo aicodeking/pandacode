@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "pandacode"
-version = "0.3.199"
+version = "0.3.200"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3655,7 +3655,6 @@ dependencies = [
  "cairo-rs",
  "chacha20poly1305",
  "chrono",
- "cpal",
  "des",
  "dirs",
  "dunce",
@@ -3679,12 +3678,12 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-web-kit",
+ "pandacode-capture",
  "pandacode-engine-protocol",
  "portable-pty",
  "regex",
  "reqwest",
  "rfd",
- "rubato",
  "rusqlite",
  "rustls",
  "security-framework",
@@ -3711,6 +3710,15 @@ dependencies = [
  "windows",
  "x25519-dalek",
  "zip",
+]
+
+[[package]]
+name = "pandacode-capture"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "rubato",
+ "serde",
 ]
 
 [[package]]

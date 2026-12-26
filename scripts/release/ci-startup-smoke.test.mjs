@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { setImmediate as settle } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
@@ -108,7 +111,7 @@ test('isolated app data and literal NSIS arguments do not inherit credentials', 
   assert.equal(env.XDG_RUNTIME_DIR, join(directory, 'runtime'));
   assert.equal(env.PATH, 'path'); assert.equal(env.GDK_BACKEND, 'x11');
   assert.equal(env.GITHUB_TOKEN, undefined); assert.equal(env.ANTHROPIC_API_KEY, undefined); assert.equal(env.TAURI_SIGNING_PRIVATE_KEY, undefined);
-  assert.equal(env.RUST_LOG, 'info');
+  assert.equal(env.RUST_LOG, 'info'); assert.equal(env.PANDACODE_BOOT_TRACE, '1');
   assert.deepEqual(installArguments(directory), ['/S', `/D=${directory}`]);
   assert.throws(() => installArguments('bad"path'), /Invalid/);
 });
@@ -148,6 +151,124 @@ test('startup observation stops a surviving fixture and bounds installer executi
   await assert.rejects(observeProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...options, expectExit: true }), /timeout/);
 });
 
+// What a launch prints with PANDACODE_BOOT_TRACE=1 (early_startup.rs `boot_mark`, `boot_painted`).
+const RUST_MARKS = ['[boot] 1798184580205.0 rust:main +0.001ms', '[boot] 1798184580405.1 rust:built +200.100ms'];
+const COMPLETE_TRACE = [...RUST_MARKS, '[boot] 1798184580805.2 js:first-render', '[boot] 1798184580821.0 js:first-frame', '[boot] 1798184580822.4 js:after-frame'];
+const trace = lines => lines.map(line => `echo '${line}' >&2`).join('\n');
+const observeTrace = (lines, options = {}) => observeProcess(process.execPath,
+  ['-e', 'for (const line of JSON.parse(process.argv[1])) console.error(line); setInterval(() => {}, 1000)', JSON.stringify(lines)],
+  { env: process.env, cwd: tmpdir(), durationMs: 100, firstFrameMs: EXIT_WINDOW_MS, ...options });
+
+test('a complete boot trace passes', async () => {
+  await observeTrace(COMPLETE_TRACE);
+});
+
+test('a trace without the page\'s first-frame mark fails', async () => {
+  const missing = COMPLETE_TRACE.filter(line => !line.endsWith('js:first-frame'));
+  // Neither a native mark of that name nor other output that mentions it counts.
+  const lookalikes = ['[boot] 1798184580821.0 rust:first-frame +1.000ms', 'waiting for [boot] 1798184580821.0 js:first-frame'];
+  await assert.rejects(observeTrace([...missing, ...lookalikes], { durationMs: 100, firstFrameMs: 2000 }), /never reported its first frame/);
+});
+
+test('an app waiting in an error dialog fails although it stays alive', async () => {
+  // Startup failed before the page: only native marks, then a modal alert keeps the process up.
+  await assert.rejects(observeTrace([...RUST_MARKS, 'PandaCode could not start.'], { durationMs: 100, firstFrameMs: 2000 }), /error dialog/);
+});
+
+/** An app whose output and exit the test controls, observed on a mocked clock past its minimum run time. */
+async function pastMinimumRun(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const app = Object.assign(new EventEmitter(), { stderr: new PassThrough(), exitCode: null });
+  const state = { outcome: 'waiting' };
+  void observeProcess('app', [], { durationMs: 30_000, firstFrameMs: 120_000, start: () => app })
+    .then(() => { state.outcome = 'passed'; }, error => { state.outcome = error.message; });
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(state.outcome, 'waiting', 'the check must keep waiting for the first frame');
+  return { app, state };
+}
+
+test('a first frame after the minimum run time but within the limit passes', async t => {
+  const { app, state } = await pastMinimumRun(t);
+  t.mock.timers.tick(89_999);
+  await settle();
+  assert.equal(state.outcome, 'waiting');
+  app.stderr.write(`${COMPLETE_TRACE.join('\n')}\n`);
+  await settle();
+  assert.equal(state.outcome, 'passed');
+});
+
+test('an exit after the minimum run time without a first frame fails as an exit', async t => {
+  for (const code of [0, 42]) {
+    const { app, state } = await pastMinimumRun(t);
+    app.emit('exit', code, null);
+    await settle();
+    assert.equal(state.outcome, `App exited during the startup check (${code}).`);
+    t.mock.timers.reset();
+  }
+});
+
+test('no first frame by the limit fails', async t => {
+  const { state } = await pastMinimumRun(t);
+  t.mock.timers.tick(90_000);
+  await settle();
+  assert.match(state.outcome, /never reported its first frame/);
+});
+
+/** Stops an app whose group refuses the signals in `refusals`; `reapedAfter` is the signal after which its exit is seen. */
+async function stopRefused(t, refusals, reapedAfter) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const app = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null });
+  const sent = [];
+  const kill = t.mock.method(process, 'kill', (pid, signal) => {
+    sent.push([pid, signal]);
+    // Node learns of the exit only on a later turn, as with a real unreaped child.
+    if (signal === reapedAfter) setImmediate(() => { app.signalCode = 'SIGTERM'; app.emit('exit', null, 'SIGTERM'); });
+    if (refusals[signal]) throw Object.assign(new Error(`kill ${refusals[signal]}`), { code: refusals[signal] });
+    return true;
+  });
+  let outcome;
+  void observeProcess('app', [], { durationMs: 1000, platform: 'darwin', start: () => app })
+    .then(() => { outcome = 'passed'; }, error => { outcome = error.message; });
+  t.mock.timers.tick(1000);
+  await settle();
+  for (let waited = 0; outcome === undefined && waited < 10_000; waited += 250) {
+    t.mock.timers.tick(250);
+    await settle();
+  }
+  kill.mock.restore();
+  t.mock.timers.reset();
+  return { outcome, sent };
+}
+const BOTH_SIGNALS = [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']];
+
+test('a group that refuses signals because the app already exited does not fail the check', async t => {
+  assert.deepEqual(await stopRefused(t, { SIGTERM: 'EPERM', SIGKILL: 'EPERM' }, 'SIGTERM'), { outcome: 'passed', sent: BOTH_SIGNALS });
+  // The exit is seen only after the last signal was refused.
+  assert.deepEqual(await stopRefused(t, { SIGKILL: 'EPERM' }, 'SIGKILL'), { outcome: 'passed', sent: BOTH_SIGNALS });
+  assert.deepEqual(await stopRefused(t, { SIGTERM: 'EPERM', SIGKILL: 'ESRCH' }), { outcome: 'passed', sent: BOTH_SIGNALS });
+});
+
+test('an app that refuses to be stopped and keeps running fails the check', async t => {
+  assert.deepEqual(await stopRefused(t, { SIGTERM: 'EPERM', SIGKILL: 'EPERM' }), { outcome: 'kill EPERM', sent: BOTH_SIGNALS });
+  // Any other error is never the exit race.
+  assert.deepEqual(await stopRefused(t, { SIGTERM: 'EINVAL' }, 'SIGTERM'), { outcome: 'kill EINVAL', sent: BOTH_SIGNALS.slice(0, 1) });
+});
+
+test('only an app that must draw may show its window', async () => {
+  for (const [firstFrameMs, windowsHide] of [[1000, false], [0, true]]) {
+    let launched;
+    const start = (_command, _args, options) => {
+      launched = options;
+      const app = Object.assign(new EventEmitter(), { stderr: new PassThrough(), exitCode: 0 });
+      setImmediate(() => app.emit('exit', 0, null));
+      return app;
+    };
+    await assert.rejects(observeProcess('app', [], { durationMs: EXIT_WINDOW_MS, firstFrameMs, start }), /App exited/);
+    assert.equal(launched.windowsHide, windowsHide);
+  }
+});
+
 // Shell scripts stand in for the signed app's executables, so these need a Unix host.
 const unixOnly = { skip: process.platform === 'win32' && 'the fake app executables are shell scripts' };
 
@@ -162,7 +283,7 @@ async function withFakeMacApp(app, check, speech = 'printf PCSPEECH') {
       await writeFile(join(executables, name), `#!/bin/sh\necho "${name} $$" >> "$SMOKE_LOG"\n${body}\n`, { mode: 0o755 });
     }
     const started = async () => (await readFile(log, 'utf8')).trim().split('\n').map(line => line.split(' '));
-    const run = durationMs => smokeMacApp(bundle, 'darwin-aarch64', { ...process.env, SMOKE_LOG: log }, { cwd: directory, durationMs });
+    const run = (durationMs, firstFrameMs = EXIT_WINDOW_MS) => smokeMacApp(bundle, 'darwin-aarch64', { ...process.env, SMOKE_LOG: log }, { cwd: directory, durationMs, firstFrameMs });
     await check({ run, started, log });
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -179,7 +300,7 @@ test('the macOS check fails when the app exits early, even cleanly', unixOnly, a
 });
 
 test('the macOS check runs the helpers, then passes and stops an app that stays alive', unixOnly, async () => {
-  await withFakeMacApp('exec sleep 600', async ({ run, started, log }) => {
+  await withFakeMacApp(`${trace(COMPLETE_TRACE)}\nexec sleep 600`, async ({ run, started, log }) => {
     // A busy host can outlast a short window before the app logs its pid; widen and retry.
     let runs;
     for (let durationMs = 500; runs?.length !== 3 && durationMs <= 16_000; durationMs *= 2) {
