@@ -3645,6 +3645,7 @@ fn dispatch_as_inner(
                     crate::turn_origin::pin_sub_worker(&me.session_id, &worker.session_id);
                 }
                 store.db.execute("UPDATE sessions SET title=?2,task_description=?3,worktree_path=?4,reasoning_effort=?5 WHERE id=?1",params![worker.session_id,worker.name,worker.assignment,parent.worktree_path,worker.reasoning_effort]).map_err(|e|e.to_string())?;
+                store.copy_session_worktrees(sid, &worker.session_id)?;
                 store.db.execute("INSERT INTO architect_workers(parent_session_id,worker_id,session_id) VALUES(?1,?2,?3)",params![sid,worker.id,worker.session_id]).map_err(|e|e.to_string())?;
                 record_request(&store, sid, &request_key(&worker.keys[0]), "dispatch", &request, &worker.id)?;
                 team.workers.push(worker);

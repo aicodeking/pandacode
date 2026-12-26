@@ -16,11 +16,14 @@ type ProjectPickerOptions = {
   /** Repoints a project at a folder picked on disk; the picker closes before it runs. */
   onRelocate?: (projectId: string) => Promise<void>;
   canRelocate?: (project: Project) => boolean;
+  /** Attaches an extra folder to this workspace; the picker closes before it runs. */
+  onAddFolder?: (projectId: string) => Promise<void>;
+  canAddFolder?: (project: Project) => boolean;
 };
 
 /** A transient project chooser. It owns no application state or global actions. */
 export function openProjectPicker(options: ProjectPickerOptions): () => void {
-  const { anchor, currentProjectId, onSelect, onNewProject, onClose, onRemove, canRemove, onRelocate, canRelocate } = options;
+  const { anchor, currentProjectId, onSelect, onNewProject, onClose, onRemove, canRemove, onRelocate, canRelocate, onAddFolder, canAddFolder } = options;
   const projects = options.projects.map(project => ({ ...project }));
   const panel = document.createElement('section');
   panel.className = 'project-menu floating-menu';
@@ -108,7 +111,10 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
     list.innerHTML = visible.map(project => {
       const removable = Boolean(onRemove) && (canRemove ? canRemove(project) : true);
       const relocatable = Boolean(onRelocate) && (canRelocate ? canRelocate(project) : true);
-      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(projectTitle(project) + ' — ' + project.path)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(projectTitle(project))}</span><span class="project-menu-path" title="${escape(project.path)}">${escape(project.path)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${relocatable ? `<button type="button" class="project-menu-change" data-relocate-project-id="${escape(project.id)}" aria-label="${escape(`Change folder for ${projectTitle(project)}`)}" title="Change folder…" ${pending ? 'disabled' : ''}>${icon('move')}</button>` : ''}${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${projectTitle(project)} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
+      const expandable = Boolean(onAddFolder) && (canAddFolder ? canAddFolder(project) : true);
+      const extraCount = project.additionalFolders?.length ?? 0;
+      const pathHint = extraCount ? `${project.path} (+${extraCount} folder${extraCount === 1 ? '' : 's'})` : project.path;
+      return `<div class="project-menu-row" role="none"><button type="button" role="option" class="project-menu-option" data-project-id="${escape(project.id)}" aria-label="${escape(projectTitle(project) + ' — ' + pathHint)}" aria-selected="${project.id === currentProjectId}" tabindex="-1" ${pending ? 'disabled' : ''}>${icon('folder')}<span class="project-menu-label"><span class="project-menu-name">${escape(projectTitle(project))}</span><span class="project-menu-path" title="${escape(pathHint)}">${escape(pathHint)}</span></span>${project.id === currentProjectId ? icon('check') : ''}</button>${expandable ? `<button type="button" class="project-menu-add-folder" data-add-folder-project-id="${escape(project.id)}" aria-label="${escape(`Add folder to ${projectTitle(project)} workspace`)}" title="Add Folder to Workspace…" ${pending ? 'disabled' : ''}>${icon('plus')}</button>` : ''}${relocatable ? `<button type="button" class="project-menu-change" data-relocate-project-id="${escape(project.id)}" aria-label="${escape(`Change folder for ${projectTitle(project)}`)}" title="Change folder…" ${pending ? 'disabled' : ''}>${icon('move')}</button>` : ''}${removable ? `<button type="button" class="project-menu-remove" data-remove-project-id="${escape(project.id)}" aria-label="${escape(`Remove ${projectTitle(project)} from list`)}" title="Remove from list" ${pending ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</div>`;
     }).join('');
     empty.hidden = visible.length > 0;
     empty.textContent = projects.length ? 'No matching projects.' : 'No projects yet.';
@@ -160,6 +166,17 @@ export function openProjectPicker(options: ProjectPickerOptions): () => void {
 
   search.addEventListener('input', () => { activeId = ''; error.hidden = true; renderChoices(); });
   list.addEventListener('click', event => {
+    const addFolderButton = (event.target as Element).closest<HTMLButtonElement>('.project-menu-add-folder');
+    if (addFolderButton) {
+      if (pending || closed || addFolderButton.disabled || !onAddFolder) return;
+      const id = addFolderButton.dataset.addFolderProjectId;
+      if (!id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      void onAddFolder(id);
+      return;
+    }
     const relocateButton = (event.target as Element).closest<HTMLButtonElement>('.project-menu-change');
     if (relocateButton) {
       if (pending || closed || relocateButton.disabled || !onRelocate) return;

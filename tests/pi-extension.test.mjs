@@ -356,3 +356,41 @@ test('Pi plan mode blocks Windows 8.3 short names resolving to sensitive files o
   assert.equal(isSafePlanReadTool('ls', { path: 'GIT~1' }, cwdShort, home, env), false);
   assert.equal(isSafePlanReadTool('find', { pattern: '*.txt', path: 'OUT~1' }, cwdShort, home, env), false);
 });
+
+test('isSafePlanReadTool resolves relative paths strictly against primary cwd even with additionalDirs', () => {
+  const base = fs.mkdtempSync(path.join('/tmp', 'pandacode-pi-dirs-'));
+  try {
+    const home = path.join(base, 'home');
+    const primary = path.join(base, 'primary');
+    const extra = path.join(base, 'extra');
+    const outside = path.join(base, 'outside');
+    for (const dir of [home, primary, extra, outside]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+    fs.writeFileSync(path.join(extra, 'alias.txt'), 'benign');
+    fs.writeFileSync(path.join(extra, 'ok.txt'), 'ok');
+    fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(primary, 'alias.txt'));
+
+    assert.equal(
+      isSafePlanReadTool('read', { path: 'alias.txt' }, primary, home, { additionalDirs: [extra] }),
+      false,
+    );
+    assert.equal(
+      isSafePlanReadTool('read', { path: path.join(extra, 'ok.txt') }, primary, home, { additionalDirs: [extra] }),
+      true,
+    );
+    assert.equal(
+      isSafePlanReadTool('grep', { pattern: 'foo' }, base, home, { additionalDirs: [extra] }),
+      false,
+    );
+    // Additional dir at or above $HOME must be rejected for grep/find/ls even with no glob.
+    for (const tool of ['grep', 'find', 'ls']) {
+      assert.equal(
+        isSafePlanReadTool(tool, { path: base }, primary, home, { additionalDirs: [base] }),
+        false,
+        `${tool} targeting ancestor of home via additionalDirs must be blocked`,
+      );
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

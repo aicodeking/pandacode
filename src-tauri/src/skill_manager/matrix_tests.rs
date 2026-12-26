@@ -9,6 +9,7 @@ fn config(provider: &str, prompt: &str) -> crate::providers::RunConfig {
         reasoning_effort: None,
         mode: "ask".into(),
         cwd: std::env::temp_dir(),
+        additional_dirs: Vec::new(),
         resume_id: None,
         prompt: prompt.into(),
         instructions: String::new(),

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MAX_PROJECT_DISPLAY_NAME, normalizeProjectDisplayName, projectTitle } from '../src/project-title.ts';
+import { MAX_PROJECT_DISPLAY_NAME, defaultFolderAlias, normalizeProjectDisplayName, projectRoots, projectTitle, workspaceRootKey } from '../src/project-title.ts';
 
 test('projectTitle prefers the custom name and falls back to the folder name', () => {
   assert.equal(projectTitle({ name: 'Workbench', displayName: 'Workbench HQ' }), 'Workbench HQ');
@@ -20,4 +20,24 @@ test('normalizeProjectDisplayName trims, clears and rejects control characters a
   assert.throws(() => normalizeProjectDisplayName(longest + 'x'), /at most 80 characters/);
   // The limit counts code points, like Rust's `chars().count()`.
   assert.equal([...normalizeProjectDisplayName('😀'.repeat(MAX_PROJECT_DISPLAY_NAME))].length, MAX_PROJECT_DISPLAY_NAME);
+});
+
+test('defaultFolderAlias, projectRoots, and workspaceRootKey match Rust rules on Windows paths and 48-char collisions', () => {
+  assert.equal(defaultFolderAlias('C:/repo-a/sub'), 'sub');
+  assert.equal(defaultFolderAlias('C:\\repo-a\\sub\\'), 'sub');
+  assert.equal(workspaceRootKey('C:/Repo-A/Sub/'), 'c:\\repo-a\\sub');
+  assert.equal(workspaceRootKey('C://Repo-A///Sub\\\\'), 'c:\\repo-a\\sub');
+  assert.equal(workspaceRootKey('\\??\\C:\\Repo-A\\Sub\\'), 'c:\\repo-a\\sub');
+  assert.equal(workspaceRootKey('\\??\\UNC\\Server\\Share\\Dir\\'), '\\\\server\\share\\dir');
+  assert.equal(workspaceRootKey('/work//app///'), '/work/app');
+  assert.equal(defaultFolderAlias('\\??\\C:\\repo-a\\sub\\'), 'sub');
+
+  const longName = 'a'.repeat(48);
+  const roots = projectRoots({
+    path: `/work/${longName}`,
+    additionalFolders: [{ path: `/other/${longName}` }],
+  });
+  assert.equal([...roots[0].alias].length, 48);
+  assert.equal([...roots[1].alias].length, 48);
+  assert.ok(roots[1].alias.endsWith('-2'));
 });

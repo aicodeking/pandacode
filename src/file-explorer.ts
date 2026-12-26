@@ -5,7 +5,7 @@ import { escape, isImeKey } from './dom';
 import type { openChoiceMenu } from './choice-menu';
 import { onWindowFocus, windowFocused } from './window-focus';
 
-type Context = { projectId: string; sessionId?: string };
+type Context = { projectId: string; sessionId?: string; root?: string };
 type Deps = {
   call<T>(command: string, args: Record<string, unknown>): Promise<T>;
   menu(options: Omit<Parameters<typeof openChoiceMenu>[0], 'onClose'>): void;
@@ -15,6 +15,8 @@ type Deps = {
   changed(context: Context, path: string, next?: string): void;
   hasChanges(context: Context, path: string): boolean;
   created(context: Context, parent: string): void;
+  /** Removes a secondary root folder from the workspace (never deleting files on disk). */
+  removeRoot?(context: Context, rootPath: string): Promise<void>;
   /** Re-reads the tree and the open file; true when the tree changed. */
   refresh(): Promise<boolean>;
   /** Whether the open thread's agent is working: its edits land without any input, so the poll keeps the quick rate. */
@@ -168,8 +170,8 @@ export function createFileExplorer(deps: Deps) {
       })();
     });
   }
-  function menu(anchor: HTMLElement, context: Context, path: string, directory: boolean, point?: { x: number; y: number }): void {
-    deps.menu({ anchor, point, title: path.split('/').pop() || 'Project files', actions: true, items: [
+  function menu(anchor: HTMLElement, context: Context, path: string, directory: boolean, point?: { x: number; y: number }, removableRoot?: string): void {
+    deps.menu({ anchor, point, title: path.split('/').pop() || (removableRoot ? removableRoot.split(/[\\/]/).pop() : '') || 'Project files', actions: true, items: [
       { id: 'new-file', label: 'New File', icon: 'file' },
       { id: 'new-folder', label: 'New Folder', icon: 'folder' },
       ...(path ? [{ id: 'rename', label: 'Rename', icon: 'edit', separator: true }, { id: 'delete', label: 'Delete', icon: 'trash', danger: true }] : []),
@@ -177,7 +179,12 @@ export function createFileExplorer(deps: Deps) {
       // Revealing or opening in a default app happens on the PandaCode machine, never from a browser tab.
       ...(webMode ? [] : [{ id: 'reveal', label: 'Reveal in OS', icon: 'folder' }]),
       ...(!directory && !webMode ? [{ id: 'open-external', label: 'Open in Default App', icon: 'external' }] : []),
+      ...(!path && removableRoot && deps.removeRoot ? [{ id: 'remove-root', label: 'Remove from workspace', icon: 'trash', danger: true, separator: true }] : []),
     ], onSelect: async action => {
+      if (action === 'remove-root' && removableRoot && deps.removeRoot) {
+        await deps.removeRoot(context, removableRoot);
+        return;
+      }
       if (['copy-path', 'reveal', 'open-external'].includes(action)) {
         if (action === 'open-external') { await deps.call('open_workspace_file', { ...context, path }); return; }
         const absolute = deps.call<string>('manage_workspace_entry', { ...context, action: 'path', path });

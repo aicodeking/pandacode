@@ -727,6 +727,7 @@ pub struct HarnessContext<'a> {
     pub model: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub mode: &'a str,
+    pub additional_dirs: &'a [PathBuf],
 }
 
 /// Pending harness console registration created under a brief `task_mode_gate::write()`
@@ -1196,6 +1197,7 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
             if context.mode == "auto" {
                 args.push("--approve-for-me".into());
             }
+            args.extend(crate::providers::additional_dir_args(provider, context.additional_dirs));
         }
         "claude" | "glm" | "mimo" | "alibaba" => {
             let mode = match context.mode {
@@ -1209,6 +1211,7 @@ fn harness_arguments_for(context: &HarnessContext<'_>) -> Result<Vec<String>, St
             if context.mode == "full" {
                 args.push("--allow-dangerously-skip-permissions".into());
             }
+            args.extend(crate::providers::additional_dir_args(provider, context.additional_dirs));
         }
         "muse" => {
             // The TUI's flags: approval policy plus the same sandbox posture as task runs.
@@ -2187,6 +2190,7 @@ mod tests {
                 model: None,
                 reasoning_effort: None,
                 mode: "ask",
+                additional_dirs: &[],
             };
             let args = harness_arguments_with_skills(&context, &disabled).unwrap();
             assert_eq!(
@@ -2220,6 +2224,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "ask",
+            additional_dirs: &[],
         };
         let args = harness_arguments_with_skills(&context, &disabled).unwrap();
         assert!(args
@@ -2251,6 +2256,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "ask",
+            additional_dirs: &[],
         };
         let args = harness_arguments_with_skills(&context, &codex).unwrap();
         assert!(
@@ -2267,6 +2273,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "ask",
+            additional_dirs: &[],
         };
         assert!(harness_arguments_with_skills(&context, &all)
             .unwrap()
@@ -2280,6 +2287,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "full",
+            additional_dirs: &[],
         };
         let args = harness_arguments_with_skills(&context, &all).unwrap();
         assert!(
@@ -2300,6 +2308,7 @@ mod tests {
                 model: None,
                 reasoning_effort: None,
                 mode: "ask",
+                additional_dirs: &[],
             };
             let plain = harness_arguments(&context).unwrap();
             assert_eq!(
@@ -2331,6 +2340,7 @@ mod tests {
                 model: Some("example-model"),
                 reasoning_effort: None,
                 mode: "ask",
+                additional_dirs: &[],
             };
             let args = harness_arguments(&context).unwrap();
             assert_eq!(&args[..2], &[flag, "session_123"]);
@@ -2349,6 +2359,7 @@ mod tests {
                 model: None,
                 reasoning_effort: None,
                 mode: "ask",
+                additional_dirs: &[],
             };
             assert!(harness_arguments(&context).is_err());
         }
@@ -2362,6 +2373,7 @@ mod tests {
             model: Some("anthropic/sonnet"),
             reasoning_effort: Some("xhigh"),
             mode: "full",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         // The TUI may offer to fork a session from another folder, so it takes `--session`.
@@ -2383,6 +2395,7 @@ mod tests {
             model: Some("muse-spark-1.3"),
             reasoning_effort: Some("low"),
             mode: "plan",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert_eq!(&args[..2], &["resume", "01a16681-4036-7383-ab96-9dd8865524d8"]);
@@ -2411,6 +2424,7 @@ mod tests {
             model: Some("anthropic/claude-sonnet-5.5"),
             reasoning_effort: Some("high"),
             mode: "plan",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert_eq!(
@@ -2432,6 +2446,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "full",
+            additional_dirs: &[],
         };
         let full_args = harness_arguments(&full_context).unwrap();
         assert_eq!(
@@ -2446,6 +2461,7 @@ mod tests {
             model: None,
             reasoning_effort: None,
             mode: "ask",
+            additional_dirs: &[],
         };
         let ask_args = harness_arguments(&ask_context).unwrap();
         assert_eq!(ask_args, ["-i", "--auto-approve", "false"]);
@@ -2460,6 +2476,7 @@ mod tests {
             model: Some("nous/hermes-3-llama-3.1-405b"),
             reasoning_effort: None,
             mode: "full",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert_eq!(args, ["--resume", "session-123", "--yolo", "--model", "nous/hermes-3-llama-3.1-405b"]);
@@ -2474,6 +2491,7 @@ mod tests {
             model: Some("gpt-5.5"),
             reasoning_effort: Some("high"),
             mode: "plan",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert_eq!(args, ["--resume", "aa1e2638-6c14-4a30-8eb8-e7ad3e2238ce", "--plan", "--model", "gpt-5.5"]);
@@ -2492,6 +2510,7 @@ mod tests {
             model: Some("default"),
             reasoning_effort: None,
             mode: "ask",
+            additional_dirs: &[],
         };
         assert_eq!(harness_arguments(&context).unwrap(), ["--no-auto-update"]);
         let selected_model = harness_arguments(&HarnessContext {
@@ -2522,6 +2541,7 @@ mod tests {
             model: None,
             reasoning_effort: Some("high"),
             mode: "plan",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert!(args
@@ -2553,6 +2573,7 @@ mod tests {
             model: Some("provider/model"),
             reasoning_effort: None,
             mode: "plan",
+            additional_dirs: &[],
         };
         let args = harness_arguments(&context).unwrap();
         assert!(args.windows(2).any(|args| args == ["--agent", "plan"]));
@@ -2637,6 +2658,7 @@ mod tests {
             model: Some("gemini-3-pro"),
             reasoning_effort: Some("high"),
             mode: "plan",
+            additional_dirs: &[],
         };
         let agy = Path::new("/usr/local/bin/agy");
         let acp_server = Path::new("/opt/agy_acp_server.par");

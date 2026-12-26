@@ -1,3 +1,4 @@
+mod workspace_folders;
 mod account_config;
 mod boot_commands;
 #[cfg(any(target_os = "macos", test))]
@@ -4101,6 +4102,56 @@ impl AppState {
         storage::resolve_workspace_root(project_path, worktree)
     }
 
+    /// Resolves an optional root selector (`alias`, `key`, base path, or worktree path) strictly
+    /// against `project_id`'s registered folders without holding the store lock during disk I/O.
+    fn root_for(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        requested_root: Option<&str>,
+    ) -> Result<PathBuf> {
+        let (project_path, worktree) = {
+            let store = self.store.lock().map_err(|e| e.to_string())?;
+            store.workspace_paths_for_root(project_id, session_id, requested_root)?
+        };
+        storage::resolve_workspace_root(project_path, worktree)
+    }
+
+    /// Reads all resolved roots for a project/session under the store lock (no disk I/O).
+    fn resolved_roots(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<workspace_folders::ResolvedRoot>> {
+        let store = self.store.lock().map_err(|e| e.to_string())?;
+        store.resolved_workspace_roots(project_id, session_id)
+    }
+
+    /// True when `requested_root` explicitly targets an additional (non-primary) folder.
+    fn is_secondary_root(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        requested_root: Option<&str>,
+    ) -> Result<bool> {
+        let Some(selector) = requested_root.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let roots = self.resolved_roots(project_id, session_id)?;
+        let sel_key = workspace_folders::workspace_path_key(selector);
+        let matched = roots
+            .into_iter()
+            .find(|r| {
+                r.alias == selector
+                    || workspace_folders::workspace_path_key(&r.key) == sel_key
+                    || workspace_folders::workspace_path_key(&r.base_path.to_string_lossy())
+                        == sel_key
+                    || workspace_folders::workspace_path_key(&r.path.to_string_lossy()) == sel_key
+            })
+            .ok_or_else(|| "Workspace folder not found in this project.".to_owned())?;
+        Ok(!matched.is_primary)
+    }
+
     /// The stored Design checkout, read under the Store lock with no disk I/O; the lock is
     /// released on return, and `StoredCheckout::resolve` probes the folder on a blocking thread.
     fn design_checkout(
@@ -4474,7 +4525,8 @@ fn a_missing_attended_flag_starts_terminals_and_checks_unattended() {
         ("commit_message_generate(", "blocking_as(unattended(attended), move ||"),
         ("github_merge_pull_request(", "blocking_as(unattended(attended), move ||"),
         ("remove_worktree(", "remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended))"),
-        ("remove_task_worktree(", "blocking_as(unattended, move ||"),
+        ("remove_task_worktree(", "remove_task_worktree_for(state, session_id, delete_branch, None, trust, unattended)"),
+        ("remove_task_worktree_for(", "blocking_as(unattended, move ||"),
         ("run_turn_checks(", "let unattended = unattended(attended) || turn_origin::follow_up_unattended(&session_id);"),
     ] {
         let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
@@ -4681,12 +4733,14 @@ fn remove_project_in(store: &Arc<Mutex<Store>>, agents: &Agents, project_id: &st
     removed.map(|_| session_ids)
 }
 
+type WorktreeBinding = (String, String, bool);
+
 fn relink_project_in(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
     project_id: &str,
     path: &std::path::Path,
-) -> Result<(Project, Vec<String>)> {
+) -> Result<(Project, Vec<WorktreeBinding>)> {
     let (path, chats) = Store::prepare_project_relink(path)?;
     let (agents, _mode_gate) = lock_agents_with_mode_gate(agents)?;
     let _store_order =
@@ -4705,7 +4759,7 @@ fn relink_project_in(
     }
     refuse_project_worktree_ops(&store, project_id)?;
     let updated = store.in_transaction_immediate(|| {
-        let worktrees = store.project_worktrees(project_id)?;
+        let worktrees = store.project_all_worktrees(project_id)?;
         let project = store.relink_canonical_project(project_id, &path, &chats)?;
         Ok((project, worktrees))
     });
@@ -4732,6 +4786,243 @@ async fn remove_project(state: State<'_, AppState>, project_id: String) -> Resul
 async fn rename_project(state: State<'_, AppState>, project_id: String, name: String) -> Result<Project> {
     let store = state.store.clone();
     blocking(move || store.lock().map_err(|e| e.to_string())?.set_project_display_name(&project_id, &name)).await
+}
+
+fn prepare_additional_folder_path(raw_path: &str) -> Result<(PathBuf, String)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Choose a folder.".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Choose an absolute folder path.".into());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot open folder: {e}"))?;
+    if !canonical.is_dir() {
+        return Err("Choose a folder.".into());
+    }
+    let chats = chats::root();
+    let chats = chats.canonicalize().unwrap_or(chats);
+    if canonical.starts_with(&chats) {
+        return Err("Chat folders cannot be added to a workspace.".into());
+    }
+    let display = workspace_folders::display_root_path(&canonical);
+    let normalized = workspace_folders::normalize_workspace_path(&display)?;
+    Ok((canonical, normalized))
+}
+
+fn workspace_path_matches_key(path: &str, target_key: &str) -> bool {
+    if workspace_folders::workspace_path_key(path) == target_key {
+        return true;
+    }
+    std::fs::canonicalize(path).ok().is_some_and(|canon| {
+        let display = workspace_folders::display_root_path(&canon);
+        workspace_folders::workspace_path_key(&display) == target_key
+    })
+}
+
+#[tauri::command]
+async fn validate_workspace_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+    attended: Option<bool>,
+) -> Result<workspace_folders::WorkspaceFolderValidation> {
+    let store = state.store.clone();
+    blocking_as(unattended(attended), move || {
+        let (canonical, normalized) = prepare_additional_folder_path(&path)?;
+        let is_git_repo = workspace::is_repository(&canonical).unwrap_or(false);
+        let project = store.lock().map_err(|e| e.to_string())?.project(&project_id)?;
+        let target_key = workspace_folders::workspace_path_key(&normalized);
+        let duplicate = workspace_path_matches_key(&project.path, &target_key)
+            || project
+                .additional_folders
+                .iter()
+                .any(|f| workspace_path_matches_key(&f.path, &target_key));
+        let mut taken = std::collections::HashSet::new();
+        taken.insert(workspace_folders::default_folder_alias(&project.path).to_lowercase());
+        for existing in &project.additional_folders {
+            let existing_alias = existing
+                .alias
+                .as_deref()
+                .filter(|a| !a.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| workspace_folders::default_folder_alias(&existing.path));
+            taken.insert(existing_alias.to_lowercase());
+        }
+        let alias = workspace_folders::assign_unique_alias(
+            &workspace_folders::default_folder_alias(&normalized),
+            &mut taken,
+        );
+        Ok(workspace_folders::WorkspaceFolderValidation {
+            path: normalized,
+            alias,
+            is_dir: true,
+            is_git_repo,
+            duplicate,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn add_workspace_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+    alias: Option<String>,
+) -> Result<Project> {
+    let store = state.store.clone();
+    let project = blocking(move || {
+        let (_, normalized) = prepare_additional_folder_path(&path)?;
+        let requested_alias = match alias.as_deref() {
+            Some(a) => workspace_folders::normalize_alias(a)?,
+            None => None,
+        };
+        let chats = chats::root();
+        let chats = chats.canonicalize().unwrap_or(chats);
+        let updated = {
+            let store = store.lock().map_err(|e| e.to_string())?;
+            store.in_transaction_immediate(|| {
+                let current = store.project(&project_id)?;
+                if Path::new(&current.path).parent() == Some(&chats) {
+                    return Err("Chat folders cannot hold additional workspace folders.".into());
+                }
+                let target_key = workspace_folders::workspace_path_key(&normalized);
+                if workspace_path_matches_key(&current.path, &target_key)
+                    || current
+                        .additional_folders
+                        .iter()
+                        .any(|f| workspace_path_matches_key(&f.path, &target_key))
+                {
+                    return Err("This folder is already in this workspace.".into());
+                }
+                let mut next = current.additional_folders.clone();
+                next.push(workspace_folders::WorkspaceFolder {
+                    path: normalized,
+                    alias: requested_alias,
+                });
+                let cleaned = workspace_folders::normalize_additional_folders_on(
+                    &current.path,
+                    next,
+                    cfg!(windows),
+                )?;
+                store.set_project_additional_folders(&project_id, &cleaned)
+            })
+        };
+        updated
+    })
+    .await;
+    if project.is_ok() {
+        skill_manager::projects_changed();
+    }
+    project
+}
+
+#[tauri::command]
+async fn remove_workspace_folder(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+) -> Result<Project> {
+    let store = state.store.clone();
+    let agents = state.agents.clone();
+    let project = blocking(move || {
+        let (agents, _mode_gate) = lock_agents_with_mode_gate(&agents)?;
+        let _store_order = crate::task_mode_gate::lock_order::acquire(
+            crate::task_mode_gate::lock_order::Rank::Store,
+        );
+        let store = store.lock().map_err(|e| e.to_string())?;
+        for session_id in agents.keys() {
+            if store
+                .launch_session_project(session_id)?
+                .is_some_and(|(id, _)| id == project_id)
+            {
+                return Err("Stop the agents running on this project before removing a workspace folder.".into());
+            }
+        }
+        refuse_project_worktree_ops(&store, &project_id)?;
+        let target_key = workspace_folders::workspace_path_key(&path);
+        store.in_transaction_immediate(|| {
+            let current = store.project(&project_id)?;
+            if workspace_path_matches_key(&current.path, &target_key) {
+                return Err("The primary project folder cannot be removed here. Use Remove project instead.".into());
+            }
+            let mut removed_keys = vec![target_key.clone()];
+            let mut remaining = Vec::with_capacity(current.additional_folders.len());
+            for folder in current.additional_folders {
+                if workspace_path_matches_key(&folder.path, &target_key) {
+                    removed_keys.push(workspace_folders::workspace_path_key(&folder.path));
+                } else {
+                    remaining.push(folder);
+                }
+            }
+            removed_keys.sort();
+            removed_keys.dedup();
+            let updated = store.set_project_additional_folders(&project_id, &remaining)?;
+            store.delete_project_folder_worktrees(&project_id, &removed_keys)?;
+            Ok(updated)
+        })
+    })
+    .await;
+    if project.is_ok() {
+        skill_manager::projects_changed();
+    }
+    project
+}
+
+#[tauri::command]
+async fn reorder_workspace_folders(
+    state: State<'_, AppState>,
+    project_id: String,
+    paths: Vec<String>,
+) -> Result<Project> {
+    let store = state.store.clone();
+    let project = blocking(move || {
+        let store = store.lock().map_err(|e| e.to_string())?;
+        store.in_transaction_immediate(|| {
+            let current = store.project(&project_id)?;
+            let mut slots: Vec<Option<workspace_folders::WorkspaceFolder>> = current
+                .additional_folders
+                .into_iter()
+                .map(Some)
+                .collect();
+            let mut by_key: std::collections::HashMap<String, usize> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    slot.as_ref()
+                        .map(|f| (workspace_folders::workspace_path_key(&f.path), idx))
+                })
+                .collect();
+            let mut reordered = Vec::with_capacity(slots.len());
+            for requested in paths {
+                let key = workspace_folders::workspace_path_key(&requested);
+                if let Some(idx) = by_key.remove(&key) {
+                    if let Some(folder) = slots[idx].take() {
+                        reordered.push(folder);
+                    }
+                }
+            }
+            // Append any folder omitted from `paths` in original order so reorder stays deterministic.
+            for leftover in slots.into_iter().flatten() {
+                reordered.push(leftover);
+            }
+            let cleaned = workspace_folders::normalize_additional_folders_on(
+                &current.path,
+                reordered,
+                cfg!(windows),
+            )?;
+            store.set_project_additional_folders(&project_id, &cleaned)
+        })
+    })
+    .await;
+    if project.is_ok() {
+        skill_manager::projects_changed();
+    }
+    project
 }
 fn project_session_ids(store: &storage::Store, project_id: &str) -> Result<Vec<String>> {
     let mut stmt = store.db.prepare("SELECT id FROM sessions WHERE project_id=?1").map_err(|e| e.to_string())?;
@@ -4876,20 +5167,50 @@ async fn relink_project(
         std::path::Path::new(&path),
     )?;
     // Task worktrees stay where they are, but their `.git` files still name the old folder:
-    // `git worktree repair` from the moved checkout points them back. Best effort, since a
+    // `git worktree repair` from each moved repo root points them back. Best effort, since a
     // folder that is not a Git repository has no worktrees to repair.
     if !worktrees.is_empty() {
-        let root = PathBuf::from(&project.path);
-        if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
-            let args: Vec<&str> = ["worktree", "repair"].into_iter().chain(worktrees.iter().map(String::as_str)).collect();
-            workspace::run_git_bounded(&root, &args, 64 * 1024, false, std::time::Duration::from_secs(30))
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.and_then(|out| if out.status.success() { Ok(()) } else { Err(format!("git exited with {}", out.status)) }))
-        {
-            eprintln!("relink_project: worktree repair failed: {error}");
+        let primary_path = project.path.clone();
+        let mut by_repo: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (folder, wt, is_primary) in worktrees {
+            // Repair primary worktrees against the new primary path; keep secondary worktrees on their own repo.
+            let target = if is_primary {
+                primary_path.clone()
+            } else {
+                folder
+            };
+            let entry = by_repo.entry(target).or_default();
+            if !entry.contains(&wt) {
+                entry.push(wt);
+            }
         }
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            for (repo, wts) in by_repo {
+                let root = PathBuf::from(&repo);
+                let args: Vec<&str> = ["worktree", "repair"]
+                    .into_iter()
+                    .chain(wts.iter().map(String::as_str))
+                    .collect();
+                if let Err(error) = workspace::run_git_bounded(
+                    &root,
+                    &args,
+                    64 * 1024,
+                    false,
+                    std::time::Duration::from_secs(30),
+                )
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("git exited with {}", out.status))
+                    }
+                }) {
+                    eprintln!("relink_project: worktree repair failed in {repo}: {error}");
+                }
+            }
+        })
+        .await;
     }
     Ok(project)
 }
@@ -7354,6 +7675,7 @@ fn task_run_config(session: Session, cwd: PathBuf, team_worker: bool) -> RunConf
         reasoning_effort: session.reasoning_effort,
         mode: session.mode,
         cwd,
+        additional_dirs: Vec::new(),
         resume_id: session.resume_id,
         prompt: String::new(),
         instructions,
@@ -7679,11 +8001,19 @@ fn prepare_task_run_locked(
     };
     let install_lock = pandaos::install_target(store, &session_id).map_err(restore)?;
     let project_id = session.project_id.clone();
+    let additional_dirs: Vec<PathBuf> = store
+        .resolved_workspace_roots(&project_id, Some(&session_id))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| !r.is_primary)
+        .map(|r| r.path)
+        .collect();
     let mut config = RunConfig {
         mode: effective_mode,
         prompt,
         images,
         skill,
+        additional_dirs,
         goal: admission.goal,
         // A resume-continue retry must not fall through to a fresh session (`retry_turn`).
         no_fresh_resume_fallback: admission.retry.as_ref().is_some_and(|retry| retry.resume),
@@ -7774,6 +8104,7 @@ fn prepare_cloud_attach(
         reasoning_effort: session.reasoning_effort,
         mode: session.mode,
         cwd,
+        additional_dirs: Vec::new(),
         resume_id: session.resume_id,
         prompt: String::new(),
         instructions: String::new(),
@@ -8293,8 +8624,8 @@ async fn start_prepared_run(
     let (base_host, computer_run) = computer::tools::attach_run(base_host, app.clone(), &session_id, stopped.clone(), unattended, cloud);
     // One store lock for the launch's remaining reads, off the Tokio core.
     let system_instructions = providers::takes_system_instructions(&config.provider);
-    let (title_run, turns) = blocking_snapshot(|| {
-        let Ok(db) = store.lock() else { return (None, 1) };
+    let (title_run, turns, workspace_roots) = blocking_snapshot(|| {
+        let Ok(db) = store.lock() else { return (None, 1, Vec::new()) };
         // Optional title metadata must never block a conversation. Maintenance, coordination,
         // and manually named tasks do not offer a title suggestion for this turn.
         let title_run = if restore_stage.is_none() {
@@ -8305,7 +8636,10 @@ async fn start_prepared_run(
         let turns = if restore_stage.is_none() && !system_instructions {
             db.user_turns(&session_id).unwrap_or(1)
         } else { 1 };
-        (title_run, turns)
+        let workspace_roots = db
+            .resolved_workspace_roots(&project_id, Some(&session_id))
+            .unwrap_or_default();
+        (title_run, turns, workspace_roots)
     });
     let claude_metadata = apply_run_instructions_with_design(
         &mut config,
@@ -8317,6 +8651,30 @@ async fn start_prepared_run(
         turns,
         design_tools,
     );
+    // Multi-folder workspaces:
+    // 1. Expand `@<alias>/<rel>` tokens strictly in the outgoing harness prompt (leaving stored
+    //    transcript text readable as `@alias/path`), resolving against active worktrees.
+    // 2. Inject `<workspace_roots>` into system instructions where supported, otherwise append it
+    //    to the outgoing prompt on every turn so all roots stay visible and authorized.
+    if workspace_roots.len() > 1 {
+        let is_slash_command = slash_commands::split_command(config.prompt.trim()).is_some();
+        config.prompt =
+            workspace_folders::resolve_workspace_mentions(&config.prompt, &workspace_roots);
+        let roots_block = workspace_folders::format_workspace_roots_block(&workspace_roots);
+        if !roots_block.is_empty() {
+            if providers::takes_system_instructions(&config.provider) {
+                if !config.instructions.is_empty() {
+                    config.instructions.push_str("\n\n");
+                }
+                config.instructions.push_str(&roots_block);
+            } else if !is_slash_command {
+                if !config.prompt.is_empty() {
+                    config.prompt.push_str("\n\n");
+                }
+                config.prompt.push_str(&roots_block);
+            }
+        }
+    }
     let run = holding((computer_run, admitted_computer_run), async move {
         let changes_root = config.cwd.clone();
         let changes_cache = app
@@ -9456,8 +9814,8 @@ async fn reveal_path(path: String) -> Result<()> {
 }
 
 #[tauri::command]
-async fn open_workspace_file(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: String) -> Result<()> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+async fn open_workspace_file(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: String, root: Option<String>) -> Result<()> {
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     // Canonical regular file inside the project. A symlink is opened only when its
     // target stays in the checkout, and the path handed to the OS is that target.
     let target = workspace::openable_file(&root, &path)?;
@@ -9481,37 +9839,105 @@ async fn prompt_image(app: tauri::AppHandle, id: String) -> Result<Option<String
 }
 
 #[tauri::command]
-async fn jj_status(state: State<'_, AppState>, project_id: String, session_id: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking_as(unattended(attended), move || jj::status(&root)).await
+async fn jj_status(state: State<'_, AppState>, project_id: String, session_id: Option<String>, root: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
+    let multi = state.resolved_roots(&project_id, session_id.as_deref()).map(|r| r.len() > 1).unwrap_or(false);
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+    blocking_as(unattended(attended), move || if multi { jj::status_exact(&root) } else { jj::status(&root) }).await
 }
 #[tauri::command]
-async fn jj_diff(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: Option<String>, attended: Option<bool>) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+async fn jj_diff(state: State<'_, AppState>, project_id: String, session_id: Option<String>, path: Option<String>, root: Option<String>, attended: Option<bool>) -> Result<String> {
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || jj::diff(&root, path.as_deref())).await
 }
 #[tauri::command]
-async fn jj_describe(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, attended: Option<bool>) -> Result<jj::JjStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+async fn jj_describe(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, root: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || jj::describe(&root, &message)).await
 }
 #[tauri::command]
-async fn jj_new(state: State<'_, AppState>, project_id: String, session_id: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+async fn jj_new(state: State<'_, AppState>, project_id: String, session_id: Option<String>, root: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || jj::new_change(&root)).await
 }
 #[tauri::command]
 /// Like every `web_server::WEB_CHECKOUT_COMMANDS` handler: only the window's `attended: true` is
 /// attended; anything else runs isolated while computer use is on.
-async fn jj_commit(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, attended: Option<bool>) -> Result<jj::JjStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+async fn jj_commit(state: State<'_, AppState>, project_id: String, session_id: Option<String>, message: String, root: Option<String>, attended: Option<bool>) -> Result<jj::JjStatus> {
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || jj::commit(&root, &message)).await
 }
 #[tauri::command]
-async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Option<String>, limit: Option<usize>, attended: Option<bool>) -> Result<Vec<jj::Change>> {
+async fn jj_log(state: State<'_, AppState>, project_id: String, session_id: Option<String>, limit: Option<usize>, root: Option<String>, attended: Option<bool>) -> Result<Vec<jj::Change>> {
     tab_scoped(attended, async move {
-        let root = state.root(&project_id, session_id.as_deref())?;
+        let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
         blocking(move || jj::log(&root, limit.unwrap_or(20))).await
+    })
+    .await
+}
+
+#[tauri::command]
+async fn git_workspace_status(
+    state: State<'_, AppState>,
+    project_id: String,
+    session_id: Option<String>,
+    attended: Option<bool>,
+) -> Result<Vec<workspace::WorkspaceRepoStatus>> {
+    let roots = state.resolved_roots(&project_id, session_id.as_deref())?;
+    blocking_as(unattended(attended), move || {
+        let mut out = Vec::with_capacity(roots.len());
+        for entry in roots {
+            let worktree = entry.is_worktree.then(|| entry.path.clone());
+            let resolved = storage::resolve_workspace_root(entry.base_path.clone(), worktree);
+            match resolved {
+                Ok(dir) => match workspace::git_status(&dir, workspace::Trust::Desktop) {
+                    Ok(git) => out.push(workspace::WorkspaceRepoStatus {
+                        key: entry.key,
+                        alias: entry.alias,
+                        path: workspace_folders::display_root_path(&dir),
+                        base_path: workspace_folders::display_root_path(&entry.base_path),
+                        is_primary: entry.is_primary,
+                        is_worktree: entry.is_worktree,
+                        worktree_branch: entry.worktree_branch,
+                        worktree_missing: false,
+                        git,
+                        error: None,
+                    }),
+                    Err(error) => out.push(workspace::WorkspaceRepoStatus {
+                        key: entry.key,
+                        alias: entry.alias,
+                        path: workspace_folders::display_root_path(&entry.path),
+                        base_path: workspace_folders::display_root_path(&entry.base_path),
+                        is_primary: entry.is_primary,
+                        is_worktree: entry.is_worktree,
+                        worktree_branch: entry.worktree_branch,
+                        worktree_missing: entry.is_worktree && !entry.path.is_dir(),
+                        git: workspace::GitStatus {
+                            branch: String::new(),
+                            files: Vec::new(),
+                            is_repo: false,
+                        },
+                        error: Some(error),
+                    }),
+                },
+                Err(error) => out.push(workspace::WorkspaceRepoStatus {
+                    key: entry.key,
+                    alias: entry.alias,
+                    path: workspace_folders::display_root_path(&entry.path),
+                    base_path: workspace_folders::display_root_path(&entry.base_path),
+                    is_primary: entry.is_primary,
+                    is_worktree: entry.is_worktree,
+                    worktree_branch: entry.worktree_branch,
+                    worktree_missing: entry.is_worktree,
+                    git: workspace::GitStatus {
+                        branch: String::new(),
+                        files: Vec::new(),
+                        is_repo: false,
+                    },
+                    error: Some(error),
+                }),
+            }
+        }
+        Ok(out)
     })
     .await
 }
@@ -9521,9 +9947,10 @@ async fn git_status(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::GitStatus> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_status(&root, workspace::Trust::Desktop)).await
 }
 #[tauri::command]
@@ -9533,9 +9960,10 @@ async fn git_diff(
     session_id: Option<String>,
     path: Option<String>,
     staged: Option<bool>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_diff(&root, path, staged.unwrap_or(false), workspace::Trust::Desktop)).await
 }
 #[tauri::command]
@@ -9545,11 +9973,13 @@ async fn git_compare(
     session_id: Option<String>,
     base: String,
     commit: Option<String>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::GitCompare> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_compare(&root, &base, commit.as_deref(), workspace::Trust::Desktop)).await
 }
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn git_compare_diff(
     state: State<'_, AppState>,
@@ -9558,9 +9988,10 @@ async fn git_compare_diff(
     base: String,
     commit: Option<String>,
     path: String,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_compare_diff(&root, &base, commit.as_deref(), &path, workspace::Trust::Desktop)).await
 }
 #[tauri::command]
@@ -9570,9 +10001,11 @@ async fn git_stage(
     session_id: Option<String>,
     paths: Vec<String>,
     staged: bool,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<()> {
-    stage_files(&state, &project_id, session_id.as_deref(), paths, staged, workspace::Trust::Desktop, unattended(attended)).await
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+    blocking_as(unattended(attended), move || workspace::git_stage(&root, paths, staged, workspace::Trust::Desktop)).await
 }
 /// `git_stage`, and the phone's `git.stage` with its [`workspace::Trust`] (always `unattended`).
 pub(crate) async fn stage_files(state: &AppState, project_id: &str, session_id: Option<&str>, paths: Vec<String>, staged: bool, trust: workspace::Trust, unattended: bool) -> Result<()> {
@@ -9585,13 +10018,15 @@ async fn git_commit(
     project_id: String,
     session_id: Option<String>,
     message: String,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_commit(&root, message, workspace::Trust::Desktop)).await
 }
 /// A commit message written by the chosen agent: one read-only run of its CLI,
 /// which never commits anything itself (see `commit_message`).
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn commit_message_generate(
     state: State<'_, AppState>,
@@ -9600,9 +10035,10 @@ async fn commit_message_generate(
     provider: String,
     model: String,
     staged: Option<bool>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     // The agent CLI runs in the checkout, so its project hooks (`.claude/settings.json`) and
     // the diff's Git filters run isolated for a web tab while computer use is on.
     blocking_as(unattended(attended), move || commit_message::generate(&root, &provider, &model, staged.unwrap_or(true))).await
@@ -9642,16 +10078,60 @@ fn create_worktree_task_with_hook(
     before_commit: impl FnOnce(),
 ) -> Result<Session> {
     let _worktree_op = reserve_worktree_id(session_id)?;
-    let (source, stored, workspace_paths) = {
+    let (source, stored, workspace_paths, all_roots) = {
         let store = store.lock().map_err(|e| e.to_string())?;
         let source = store.session(session_id)?;
         let stored =
             checkout::StoredCheckout::from_store(&store, &source.project_id, Some(session_id))?;
         let workspace_paths = store.workspace_paths(&source.project_id, Some(session_id))?;
-        (source, stored, workspace_paths)
+        let all_roots = store.resolved_workspace_roots(&source.project_id, None)?;
+        (source, stored, workspace_paths, all_roots)
     };
-    let root = Store::resolve_workspace_paths(workspace_paths)?;
-    let worktree = workspace::create_worktree_with(&root, &branch, base.as_deref(), existing)?;
+    // Single-folder projects keep the exact historical path (and also mirror into session_worktrees).
+    let (created_worktrees, primary_wt) = if all_roots.len() <= 1 {
+        let root = Store::resolve_workspace_paths(workspace_paths)?;
+        let wt = workspace::create_worktree_with(&root, &branch, base.as_deref(), existing)?;
+        let entry = (all_roots[0].base_path.clone(), root, wt.clone(), true);
+        (vec![entry], Some(wt))
+    } else {
+        let mut git_roots = Vec::new();
+        for r in all_roots {
+            let dir = storage::resolve_workspace_root(r.base_path.clone(), None)?;
+            if workspace::is_repository(&dir)? {
+                git_roots.push((r, dir));
+            }
+        }
+        if git_roots.is_empty() {
+            return Err(workspace::NOT_REPOSITORY_ROOT.into());
+        }
+        let multi = git_roots.len() > 1;
+        let mut created: Vec<(PathBuf, PathBuf, workspace::Worktree, bool)> = Vec::new();
+        let mut primary_wt = None;
+        for (r, dir) in git_roots {
+            let use_base = if !multi || r.is_primary { base.as_deref() } else { None };
+            match workspace::create_worktree_with(&dir, &branch, use_base, existing) {
+                Ok(wt) => {
+                    if r.is_primary {
+                        primary_wt = Some(wt.clone());
+                    }
+                    created.push((r.base_path, dir, wt, r.is_primary));
+                }
+                Err(error) => {
+                    for (_, repo_dir, prev, _) in created.into_iter().rev() {
+                        let _ = workspace::remove_worktree_for(
+                            &repo_dir,
+                            &prev.path,
+                            Some(&prev.branch),
+                            !existing,
+                            workspace::Trust::Desktop,
+                        );
+                    }
+                    return Err(format!("Failed to create worktree in {}: {error}", dir.display()));
+                }
+            }
+        }
+        (created, primary_wt)
+    };
     before_commit();
     let committed: Result<Session> = (|| {
         let store = crate::task_mode_gate::write_then_lock(store)?;
@@ -9675,21 +10155,44 @@ fn create_worktree_task_with_hook(
             if inherit_defaults {
                 source.mode = storage::DEFAULT_PERMISSION_MODE.into();
             }
-            let task = store.create_canonical_worktree_session(
-                &source,
-                &worktree.path,
-                Some(&worktree.branch),
-            )?;
+            let task = if let Some(primary) = &primary_wt {
+                store.create_canonical_worktree_session(
+                    &source,
+                    &primary.path,
+                    Some(&primary.branch),
+                )?
+            } else {
+                let created = store.create_session(&source.project_id, &source.provider, &source.model, &source.mode)?;
+                if let Some(effort) = source.reasoning_effort.as_deref() {
+                    store
+                        .db
+                        .execute(
+                            "UPDATE sessions SET reasoning_effort=?2 WHERE id=?1",
+                            rusqlite::params![created.id, effort],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                created
+            };
+            for (base_path, _, wt, _) in &created_worktrees {
+                store.set_session_worktree(
+                    &task.id,
+                    &workspace_folders::display_root_path(base_path),
+                    &wt.path.to_string_lossy(),
+                    Some(&wt.branch),
+                )?;
+            }
             if inherit_defaults {
                 architect::profiles::apply_default(&store, &task.id)?;
             }
             store.session(&task.id)
         })()
         .map_err(|error| {
-            format!(
-                "Worktree created at {}, but the task could not be saved: {error}",
-                worktree.path.display()
-            )
+            let first = created_worktrees
+                .first()
+                .map(|(_, _, wt, _)| wt.path.display().to_string())
+                .unwrap_or_default();
+            format!("Worktree created at {first}, but the task could not be saved: {error}")
         })?;
         transaction.commit().map_err(|e| e.to_string())?;
         Ok(created)
@@ -9701,21 +10204,27 @@ fn create_worktree_task_with_hook(
         }
         Err(error) => {
             // Best-effort cleanup after releasing all global locks so a rejected commit does
-            // not strand an orphaned worktree (or newly created branch) on disk.
-            if let Err(rollback_err) = workspace::remove_worktree_for(
-                &root,
-                &worktree.path,
-                Some(&worktree.branch),
-                !existing,
-                workspace::Trust::Desktop,
-            ) {
-                eprintln!(
-                    "create_worktree_task_with_defaults: rollback of {} failed: {rollback_err}",
-                    worktree.path.display()
-                );
+            // not strand orphaned worktrees (or newly created branches) on disk.
+            let mut rollback_errors = Vec::new();
+            for (_, repo_dir, wt, _) in created_worktrees.into_iter().rev() {
+                if let Err(rollback_err) = workspace::remove_worktree_for(
+                    &repo_dir,
+                    &wt.path,
+                    Some(&wt.branch),
+                    !existing,
+                    workspace::Trust::Desktop,
+                ) {
+                    eprintln!(
+                        "create_worktree_task_with_defaults: rollback of {} failed: {rollback_err}",
+                        wt.path.display()
+                    );
+                    rollback_errors.push(format!("{}: {rollback_err}", wt.path.display()));
+                }
+            }
+            if !rollback_errors.is_empty() {
                 return Err(format!(
-                    "{error} (Worktree rollback at {} also failed: {rollback_err})",
-                    worktree.path.display()
+                    "{error} (Worktree rollback also failed: {})",
+                    rollback_errors.join("; ")
                 ));
             }
             Err(error)
@@ -9767,7 +10276,7 @@ fn attach_worktree_task_with_hook(
         session_id,
         "Stop the agent before moving this task into a worktree.",
     )?;
-    let (source, stored, workspace_paths) = {
+    let (source, stored, workspace_paths, all_roots) = {
         let store = store.lock().map_err(|e| e.to_string())?;
         if !store.worktree_attachable(session_id)? {
             return Err(
@@ -9779,10 +10288,53 @@ fn attach_worktree_task_with_hook(
         let stored =
             checkout::StoredCheckout::from_store(&store, &source.project_id, Some(session_id))?;
         let workspace_paths = store.workspace_paths(&source.project_id, Some(session_id))?;
-        (source, stored, workspace_paths)
+        let all_roots = store.resolved_workspace_roots(&source.project_id, None)?;
+        (source, stored, workspace_paths, all_roots)
     };
-    let root = Store::resolve_workspace_paths(workspace_paths)?;
-    let worktree = workspace::create_worktree_with(&root, branch, base, existing)?;
+    let (created_worktrees, primary_wt) = if all_roots.len() <= 1 {
+        let root = Store::resolve_workspace_paths(workspace_paths)?;
+        let wt = workspace::create_worktree_with(&root, branch, base, existing)?;
+        let entry = (all_roots[0].base_path.clone(), root, wt.clone(), true);
+        (vec![entry], Some(wt))
+    } else {
+        let mut git_roots = Vec::new();
+        for r in all_roots {
+            let dir = storage::resolve_workspace_root(r.base_path.clone(), None)?;
+            if workspace::is_repository(&dir)? {
+                git_roots.push((r, dir));
+            }
+        }
+        if git_roots.is_empty() {
+            return Err(workspace::NOT_REPOSITORY_ROOT.into());
+        }
+        let multi = git_roots.len() > 1;
+        let mut created: Vec<(PathBuf, PathBuf, workspace::Worktree, bool)> = Vec::new();
+        let mut primary_wt = None;
+        for (r, dir) in git_roots {
+            let use_base = if !multi || r.is_primary { base } else { None };
+            match workspace::create_worktree_with(&dir, branch, use_base, existing) {
+                Ok(wt) => {
+                    if r.is_primary {
+                        primary_wt = Some(wt.clone());
+                    }
+                    created.push((r.base_path, dir, wt, r.is_primary));
+                }
+                Err(error) => {
+                    for (_, repo_dir, prev, _) in created.into_iter().rev() {
+                        let _ = workspace::remove_worktree_for(
+                            &repo_dir,
+                            &prev.path,
+                            Some(&prev.branch),
+                            !existing,
+                            workspace::Trust::Desktop,
+                        );
+                    }
+                    return Err(format!("Failed to create worktree in {}: {error}", dir.display()));
+                }
+            }
+        }
+        (created, primary_wt)
+    };
     before_commit();
 
     // Commit in the exact global lock hierarchy (`agents` -> `task_mode_gate::write` -> `store`
@@ -9817,14 +10369,37 @@ fn attach_worktree_task_with_hook(
                     .into(),
             );
         }
-        store
-            .attach_canonical_worktree(&current_source.id, &worktree.path, &worktree.branch)
-            .map_err(|error| {
-                format!(
-                    "Worktree created at {}, but the task could not be updated: {error}",
-                    worktree.path.display()
-                )
-            })
+        let transaction = store
+            .db
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let attached = (|| {
+            if let Some(primary) = &primary_wt {
+                store.attach_canonical_worktree(
+                    &current_source.id,
+                    &primary.path,
+                    &primary.branch,
+                )?;
+            }
+            for (base_path, _, wt, _) in &created_worktrees {
+                store.set_session_worktree(
+                    &current_source.id,
+                    &workspace_folders::display_root_path(base_path),
+                    &wt.path.to_string_lossy(),
+                    Some(&wt.branch),
+                )?;
+            }
+            store.session(&current_source.id)
+        })()
+        .map_err(|error| {
+            let first = created_worktrees
+                .first()
+                .map(|(_, _, wt, _)| wt.path.display().to_string())
+                .unwrap_or_default();
+            format!("Worktree created at {first}, but the task could not be updated: {error}")
+        })?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(attached)
     })();
 
     match committed {
@@ -9834,21 +10409,27 @@ fn attach_worktree_task_with_hook(
         }
         Err(error) => {
             // Best-effort cleanup after releasing all global locks so a rejected commit does
-            // not strand an orphaned worktree (or newly created branch) on disk.
-            if let Err(rollback_err) = workspace::remove_worktree_for(
-                &root,
-                &worktree.path,
-                Some(&worktree.branch),
-                !existing,
-                workspace::Trust::Desktop,
-            ) {
-                eprintln!(
-                    "attach_worktree_task: rollback of {} failed: {rollback_err}",
-                    worktree.path.display()
-                );
+            // not strand orphaned worktrees (or newly created branches) on disk.
+            let mut rollback_errors = Vec::new();
+            for (_, repo_dir, wt, _) in created_worktrees.into_iter().rev() {
+                if let Err(rollback_err) = workspace::remove_worktree_for(
+                    &repo_dir,
+                    &wt.path,
+                    Some(&wt.branch),
+                    !existing,
+                    workspace::Trust::Desktop,
+                ) {
+                    eprintln!(
+                        "attach_worktree_task: rollback of {} failed: {rollback_err}",
+                        wt.path.display()
+                    );
+                    rollback_errors.push(format!("{}: {rollback_err}", wt.path.display()));
+                }
+            }
+            if !rollback_errors.is_empty() {
                 return Err(format!(
-                    "{error} (Worktree rollback at {} also failed: {rollback_err})",
-                    worktree.path.display()
+                    "{error} (Worktree rollback also failed: {})",
+                    rollback_errors.join("; ")
                 ));
             }
             Err(error)
@@ -9966,27 +10547,80 @@ struct StoredWorktreePaths {
 
 /// Read the task's stored worktree metadata under the Store lock (no disk I/O).
 fn stored_worktree_paths(store: &Store, session_id: &str) -> Result<StoredWorktreePaths> {
+    stored_worktree_paths_for(store, session_id, None)
+}
+
+fn stored_worktree_paths_for(
+    store: &Store,
+    session_id: &str,
+    requested_root: Option<&str>,
+) -> Result<StoredWorktreePaths> {
     let task = store.session(session_id)?;
     if let Some(device) = task.remote_device {
         return Err(format!("This task runs on {}.", device.name));
     }
-    let worktree = task.worktree_path.ok_or("This task uses the main checkout.")?;
-    let main = store.workspace_paths(&task.project_id, None)?;
-    Ok(StoredWorktreePaths {
-        project_id: task.project_id,
-        main,
-        path: PathBuf::from(worktree),
-        branch: task.worktree_branch,
-    })
+    if let Some(selector) = requested_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let roots = store.resolved_workspace_roots(&task.project_id, Some(session_id))?;
+        let sel_key = workspace_folders::workspace_path_key(selector);
+        let matched = roots
+            .into_iter()
+            .find(|r| {
+                r.alias == selector
+                    || workspace_folders::workspace_path_key(&r.key) == sel_key
+                    || workspace_folders::workspace_path_key(&r.base_path.to_string_lossy())
+                        == sel_key
+                    || workspace_folders::workspace_path_key(&r.path.to_string_lossy()) == sel_key
+            })
+            .ok_or_else(|| "Workspace folder not found in this project.".to_owned())?;
+        if !matched.is_worktree {
+            return Err("This folder uses its main checkout.".into());
+        }
+        return Ok(StoredWorktreePaths {
+            project_id: task.project_id,
+            main: (matched.base_path, None),
+            path: matched.path,
+            branch: matched.worktree_branch,
+        });
+    }
+    if let Some(worktree) = task.worktree_path {
+        let main = store.workspace_paths(&task.project_id, None)?;
+        return Ok(StoredWorktreePaths {
+            project_id: task.project_id,
+            main,
+            path: PathBuf::from(worktree),
+            branch: task.worktree_branch,
+        });
+    }
+    // Secondary-only worktree tasks have `worktree_path = NULL`; `session_worktrees` is sorted by `folder_path`.
+    if let Some(extra) = store.session_worktrees(session_id)?.into_iter().next() {
+        return Ok(StoredWorktreePaths {
+            project_id: task.project_id,
+            main: (PathBuf::from(extra.folder_path), None),
+            path: PathBuf::from(extra.worktree_path),
+            branch: extra.worktree_branch,
+        });
+    }
+    Err("This task uses the main checkout.".into())
 }
 
 /// Briefly checks `agents` -> `task_mode_gate::write` -> `store` -> `LIVE_HARNESSES` -> `WORKTREE_OPS`
 /// (preserving the global lock hierarchy), reserves `session_id` in `WORKTREE_OPS`, and releases
 /// every global lock before returning so blocking `git` worktree subprocesses never hold them.
+#[cfg(test)]
 fn reserve_worktree_op(
     agents: &Agents,
     store: &Arc<Mutex<Store>>,
     session_id: &str,
+    busy_error: &str,
+) -> Result<(WorktreeGuard, StoredWorktreePaths)> {
+    reserve_worktree_op_for(agents, store, session_id, None, busy_error)
+}
+
+fn reserve_worktree_op_for(
+    agents: &Agents,
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    requested_root: Option<&str>,
     busy_error: &str,
 ) -> Result<(WorktreeGuard, StoredWorktreePaths)> {
     let (active, _gate) = lock_agents_with_mode_gate(agents)?;
@@ -9998,7 +10632,7 @@ fn reserve_worktree_op(
             crate::task_mode_gate::lock_order::Rank::Store,
         );
         let store = store.lock().map_err(|e| e.to_string())?;
-        stored_worktree_paths(&store, session_id)?
+        stored_worktree_paths_for(&store, session_id, requested_root)?
     };
     terminal::refuse_live_harness(session_id)?;
     let mut ops = WORKTREE_OPS.lock().map_err(|e| e.to_string())?;
@@ -10024,8 +10658,21 @@ fn worktree_paths(
 }
 
 #[tauri::command]
-async fn worktree_status(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<workspace::WorktreeStatus> {
+async fn worktree_status(state: State<'_, AppState>, session_id: String, root: Option<String>, attended: Option<bool>) -> Result<workspace::WorktreeStatus> {
     tab_scoped(attended, async move {
+        if let Some(selector) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let store = state.store.clone();
+            let selector = selector.to_owned();
+            return blocking(move || {
+                let StoredWorktreePaths { main, path, branch, .. } = {
+                    let store = store.lock().map_err(|e| e.to_string())?;
+                    stored_worktree_paths_for(&store, &session_id, Some(&selector))?
+                };
+                let main = checkout::open_checkout_dir(std::path::Path::new(&main.0))?;
+                workspace::worktree_status(main.canonical_path(), &path, branch.as_deref(), workspace::Trust::Desktop)
+            })
+            .await;
+        }
         task_worktree_status(&state, session_id, workspace::Trust::Desktop).await
     })
     .await
@@ -10042,11 +10689,38 @@ pub(crate) async fn task_worktree_status(state: &AppState, session_id: String, t
 }
 
 #[tauri::command]
-async fn merge_worktree(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<workspace::WorktreeMerge> {
+async fn merge_worktree(state: State<'_, AppState>, session_id: String, root: Option<String>, attended: Option<bool>) -> Result<workspace::WorktreeMerge> {
     let store = state.store.clone();
     let agents = state.agents.clone();
-    blocking_as(unattended(attended), move || merge_worktree_task(&store, &agents, &session_id, workspace::Trust::Desktop))
-        .await
+    blocking_as(unattended(attended), move || {
+        if let Some(selector) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _worktree_op = reserve_worktree_session(
+                &agents,
+                &session_id,
+                "Wait for the agent to finish before merging its worktree.",
+            )?;
+            terminal::refuse_live_harness(&session_id)?;
+            let selector = selector.to_owned();
+            let read_route = || {
+                let store = store.lock().map_err(|error| error.to_string())?;
+                if checkout::task_has_cloud_record(&store, &session_id)? {
+                    return Err(checkout::CHECKOUT_CHANGED.to_owned());
+                }
+                terminal::refuse_live_harness(&session_id)?;
+                stored_worktree_paths_for(&store, &session_id, Some(&selector))
+            };
+            let route = read_route()?;
+            let project_root = std::path::Path::new(&route.main.0);
+            return workspace::merge_worktree_for(project_root, &route.path, workspace::Trust::Desktop, || {
+                if read_route()? != route {
+                    return Err(checkout::CHECKOUT_CHANGED.into());
+                }
+                Ok(())
+            });
+        }
+        merge_worktree_task(&store, &agents, &session_id, workspace::Trust::Desktop)
+    })
+    .await
 }
 
 /// Reserves `session_id` in `WORKTREE_OPS` (refusing active agents and live harnesses without
@@ -10092,8 +10766,25 @@ async fn remove_worktree(
     state: State<'_, AppState>,
     session_id: String,
     delete_branch: Option<bool>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::WorktreeRemoval> {
+    let requested_root = root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(selector) = requested_root {
+        return remove_task_worktree_for(
+            &state,
+            session_id,
+            delete_branch.unwrap_or(false),
+            Some(selector),
+            workspace::Trust::Desktop,
+            unattended(attended),
+        )
+        .await;
+    }
     remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended)).await
 }
 
@@ -10106,11 +10797,29 @@ pub(crate) async fn remove_task_worktree(
     trust: workspace::Trust,
     unattended: bool,
 ) -> Result<workspace::WorktreeRemoval> {
+    remove_task_worktree_for(state, session_id, delete_branch, None, trust, unattended).await
+}
+
+async fn remove_task_worktree_for(
+    state: &AppState,
+    session_id: String,
+    delete_branch: bool,
+    requested_root: Option<String>,
+    trust: workspace::Trust,
+    unattended: bool,
+) -> Result<workspace::WorktreeRemoval> {
     if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before removing its worktree.".into());
     }
     refuse_worktree_op(&session_id)?;
-    let (_, path, _) = worktree_paths(&state.store, &session_id)?;
+    let path = {
+        let StoredWorktreePaths { main, path, .. } = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            stored_worktree_paths_for(&store, &session_id, requested_root.as_deref())?
+        };
+        let _ = checkout::open_checkout_dir(std::path::Path::new(&main.0))?;
+        path
+    };
     // A lingering agent's working directory would block the removal on Windows.
     providers::end_lingering_in(&path).await;
     let agents = state.agents.clone();
@@ -10122,10 +10831,11 @@ pub(crate) async fn remove_task_worktree(
             StoredWorktreePaths {
                 main, path, branch, ..
             },
-        ) = reserve_worktree_op(
+        ) = reserve_worktree_op_for(
             &agents,
             &store,
             &session_id,
+            requested_root.as_deref(),
             "Stop the agent before removing its worktree.",
         )?;
         let main = checkout::open_checkout_dir(std::path::Path::new(&main.0))?
@@ -10148,19 +10858,22 @@ pub(crate) async fn remove_task_worktree(
 }
 
 #[tauri::command]
-async fn recreate_worktree(state: State<'_, AppState>, session_id: String, attended: Option<bool>) -> Result<Session> {
+async fn recreate_worktree(state: State<'_, AppState>, session_id: String, root: Option<String>, attended: Option<bool>) -> Result<Session> {
     let store = state.store.clone();
     let agents = state.agents.clone();
     blocking_as(unattended(attended), move || {
+        let requested_root = root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (
             _worktree_guard,
-            StoredWorktreePaths {
-                main, path, branch, ..
-            },
-        ) = reserve_worktree_op(
+            StoredWorktreePaths { main, path, branch, .. },
+        ) = reserve_worktree_op_for(
             &agents,
             &store,
             &session_id,
+            requested_root,
             "Stop the agent before recreating its worktree.",
         )?;
         let main = Store::resolve_workspace_paths(main)?;
@@ -10884,9 +11597,14 @@ async fn git_branches(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::BranchList> {
     tab_scoped(attended, async move {
+        if let Some(selector) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let dir = state.root_for(&project_id, session_id.as_deref(), Some(selector))?;
+            return blocking(move || workspace::git_branches(&dir, workspace::Trust::Desktop)).await;
+        }
         task_branches(&state, &project_id, session_id.as_deref(), workspace::Trust::Desktop).await
     })
     .await
@@ -10905,8 +11623,71 @@ async fn git_switch_branch(
     project_id: String,
     session_id: Option<String>,
     branch: String,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::BranchList> {
+    if let Some(selector) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let store = state.store.clone();
+        let selector = selector.to_owned();
+        return blocking_as(unattended(attended), move || {
+            let expected_base = {
+                let store = store.lock().map_err(|error| error.to_string())?;
+                if let Some(id) = session_id.as_deref() {
+                    if checkout::task_has_cloud_record(&store, id)? {
+                        return Err(
+                            "This task runs on a cloud machine; its files are not on this computer."
+                                .into(),
+                        );
+                    }
+                }
+                let (base, worktree) = store.workspace_paths_for_root(
+                    &project_id,
+                    session_id.as_deref(),
+                    Some(&selector),
+                )?;
+                if worktree.is_some() {
+                    return Err(
+                        "This folder works in its own worktree; its branch stays as it is.".into(),
+                    );
+                }
+                base
+            };
+            checkout::with_any_mount(|| {
+                checkout::open_checkout_dir(&expected_base)
+                    .map_err(|_| "Project folder is unavailable.")?;
+                let dir = expected_base.as_path();
+                let expected = checkout::checkout_token(dir)?;
+                checkout::with_expected_checkout_lock(dir, Some(&expected), || {
+                    {
+                        let _assignment = crate::task_mode_gate::read();
+                        let store = store.lock().map_err(|_| checkout::CHECKOUT_CHANGED)?;
+                        if let Some(id) = session_id.as_deref() {
+                            if checkout::task_has_cloud_record(&store, id)
+                                .map_err(|_| checkout::CHECKOUT_CHANGED)?
+                            {
+                                return Err(checkout::CHECKOUT_CHANGED.into());
+                            }
+                        }
+                        let (cur_base, cur_wt) = store
+                            .workspace_paths_for_root(
+                                &project_id,
+                                session_id.as_deref(),
+                                Some(&selector),
+                            )
+                            .map_err(|_| checkout::CHECKOUT_CHANGED)?;
+                        if cur_wt.is_some() || cur_base != expected_base {
+                            return Err(checkout::CHECKOUT_CHANGED.into());
+                        }
+                    }
+                    design::with_recovered_design(dir, || {
+                        checkout::recheck_live_checkout(dir, &expected)?;
+                        workspace::git_switch(dir, &branch, workspace::Trust::Desktop)
+                    })
+                })
+            })
+        })
+        .await;
+    }
     switch_branch(&state, &project_id, session_id.as_deref(), branch, workspace::Trust::Desktop, unattended(attended)).await
 }
 
@@ -10972,9 +11753,10 @@ async fn git_push(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    root: Option<String>,
     attended: Option<bool>,
 ) -> Result<String> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_push(&root, workspace::Trust::Desktop)).await
 }
 
@@ -12091,6 +12873,7 @@ fn manage_workspace_entry_in(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn manage_workspace_entry(
     app: tauri::AppHandle,
@@ -12100,11 +12883,23 @@ async fn manage_workspace_entry(
     action: String,
     path: String,
     name: Option<String>,
+    root: Option<String>,
 ) -> Result<String> {
     if action == "path" {
-        let root = state.root(&project_id, session_id.as_deref())?;
+        let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
         return blocking(move || workspace::manage_entry(&root, &action, &path, name.as_deref()))
             .await;
+    }
+    if state.is_secondary_root(&project_id, session_id.as_deref(), root.as_deref())? {
+        if let Some(sid) = session_id.as_deref() {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let task = store.session(sid)?;
+            if task.archived || task.task_stage == "completed" {
+                return Err("This task is archived or completed and its files are read-only.".into());
+            }
+        }
+        let dir = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+        return blocking(move || workspace::manage_entry(&dir, &action, &path, name.as_deref())).await;
     }
     let checkout = state.design_checkout(&project_id, session_id.as_deref())?;
     let store = state.store.clone();
@@ -12938,7 +13733,16 @@ async fn write_workspace_file(
     content: String,
     expected: String,
     stamp: Option<String>,
+    root: Option<String>,
 ) -> Result<Option<String>> {
+    if state.is_secondary_root(&project_id, session_id.as_deref(), root.as_deref())? {
+        let dir = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+        return blocking(move || {
+            workspace::write_file(&dir, &path, &content, &expected)?;
+            workspace::file_stamp(&dir, &path).map(Some)
+        })
+        .await;
+    }
     design::write_design_doc_file(
         &app,
         &state,
@@ -12957,7 +13761,12 @@ async fn workspace_file_stamp(
     project_id: String,
     session_id: Option<String>,
     path: String,
+    root: Option<String>,
 ) -> Result<String> {
+    if state.is_secondary_root(&project_id, session_id.as_deref(), root.as_deref())? {
+        let dir = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+        return blocking(move || workspace::file_stamp(&dir, &path)).await;
+    }
     design::design_doc_file_stamp(&state, &project_id, session_id.as_deref(), path).await
 }
 #[tauri::command]
@@ -12966,8 +13775,9 @@ async fn list_files(
     project_id: String,
     session_id: Option<String>,
     path: Option<String>,
+    root: Option<String>,
 ) -> Result<Vec<workspace::FileEntry>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking(move || workspace::list_files(&root, path)).await
 }
 #[tauri::command]
@@ -12982,9 +13792,25 @@ async fn search_files(
         Some(id) => state.store.lock().map_err(|e| e.to_string())?.session(id)?.remote_device.is_some(),
         None => false,
     };
-    let root = state.root(&project_id, if mirror { None } else { session_id.as_deref() })?;
-    blocking(move || workspace::search_files(&root, query, limit)).await
+    let effective_session = if mirror { None } else { session_id.as_deref() };
+    let roots = state.resolved_roots(&project_id, effective_session)?;
+    if roots.len() <= 1 {
+        let root = state.root(&project_id, effective_session)?;
+        return blocking(move || workspace::search_files(&root, query, limit)).await;
+    }
+    blocking(move || {
+        let mut resolved = Vec::with_capacity(roots.len());
+        for entry in roots {
+            let worktree = entry.is_worktree.then(|| entry.path.clone());
+            if let Ok(dir) = storage::resolve_workspace_root(entry.base_path, worktree) {
+                resolved.push((entry.key, entry.alias, dir));
+            }
+        }
+        workspace::search_files_multi(&resolved, query, limit)
+    })
+    .await
 }
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn search_text(
     state: State<'_, AppState>,
@@ -12994,9 +13820,28 @@ async fn search_text(
     match_case: bool,
     whole_word: bool,
     regex: bool,
+    root: Option<String>,
 ) -> Result<workspace::TextSearchResult> {
-    let root = state.root(&project_id, session_id.as_deref())?;
-    blocking(move || workspace::search_text(&root, &query, match_case, whole_word, regex)).await
+    if root.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        let dir = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+        return blocking(move || workspace::search_text(&dir, &query, match_case, whole_word, regex)).await;
+    }
+    let roots = state.resolved_roots(&project_id, session_id.as_deref())?;
+    if roots.len() <= 1 {
+        let dir = state.root(&project_id, session_id.as_deref())?;
+        return blocking(move || workspace::search_text(&dir, &query, match_case, whole_word, regex)).await;
+    }
+    blocking(move || {
+        let mut resolved = Vec::with_capacity(roots.len());
+        for entry in roots {
+            let worktree = entry.is_worktree.then(|| entry.path.clone());
+            if let Ok(dir) = storage::resolve_workspace_root(entry.base_path, worktree) {
+                resolved.push((entry.key, entry.alias, dir));
+            }
+        }
+        workspace::search_text_multi(&resolved, &query, match_case, whole_word, regex)
+    })
+    .await
 }
 async fn read_file(
     state: State<'_, AppState>,
@@ -13004,7 +13849,7 @@ async fn read_file(
     session_id: Option<String>,
     path: String,
 ) -> Result<String> {
-    read_file_command(state, project_id, session_id, path, None).await
+    read_file_command(state, project_id, session_id, path, None, None).await
 }
 #[tauri::command(rename = "read_file")]
 async fn read_file_command(
@@ -13013,7 +13858,12 @@ async fn read_file_command(
     session_id: Option<String>,
     path: String,
     stamp: Option<String>,
+    root: Option<String>,
 ) -> Result<String> {
+    if state.is_secondary_root(&project_id, session_id.as_deref(), root.as_deref())? {
+        let dir = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
+        return blocking(move || workspace::read_file(&dir, path)).await;
+    }
     design::read_design_doc_file(&state, &project_id, session_id.as_deref(), path, stamp).await
 }
 /// A PDF, Word, spreadsheet or image file for the file viewer, sent as raw bytes rather than JSON.
@@ -13023,8 +13873,9 @@ async fn read_document_file(
     project_id: String,
     session_id: Option<String>,
     path: String,
+    root: Option<String>,
 ) -> Result<tauri::ipc::Response> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking(move || workspace::read_document_bytes(&root, &path)).await.map(tauri::ipc::Response::new)
 }
 #[tauri::command]
@@ -13032,19 +13883,38 @@ async fn workspace_checkout_id(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    root: Option<String>,
 ) -> Result<String> {
     let store = state.store.clone();
-    blocking(move || workspace_checkout_id_from(&store, &project_id, session_id.as_deref())).await
+    blocking(move || {
+        workspace_checkout_id_from_root(
+            &store,
+            &project_id,
+            session_id.as_deref(),
+            root.as_deref(),
+        )
+    })
+    .await
 }
 
+#[cfg(test)]
 fn workspace_checkout_id_from(
     store: &Mutex<Store>,
     project_id: &str,
     session_id: Option<&str>,
 ) -> Result<String> {
+    workspace_checkout_id_from_root(store, project_id, session_id, None)
+}
+
+fn workspace_checkout_id_from_root(
+    store: &Mutex<Store>,
+    project_id: &str,
+    session_id: Option<&str>,
+    requested_root: Option<&str>,
+) -> Result<String> {
     let stored = {
         let store = store.lock().map_err(|e| e.to_string())?;
-        checkout::StoredCheckout::from_store(&store, project_id, session_id)?
+        checkout::StoredCheckout::from_store_for_root(&store, project_id, session_id, requested_root)?
     };
     stored.with_resolved(checkout::checkout_token)
 }
@@ -13073,26 +13943,40 @@ async fn workspace_image(
     project_id: Option<String>,
     session_id: Option<String>,
     path: String,
+    root: Option<String>,
     expected_checkout: Option<String>,
 ) -> Result<String> {
     let store = state.store.clone();
     blocking(move || {
-        workspace_image_from(
+        workspace_image_from_root(
             &store,
             project_id.as_deref(),
             session_id.as_deref(),
             &path,
+            root.as_deref(),
             expected_checkout.as_deref(),
         )
     })
     .await
 }
 
+#[cfg(test)]
 fn workspace_image_from(
     store: &Mutex<Store>,
     project_id: Option<&str>,
     session_id: Option<&str>,
     path: &str,
+    expected_checkout: Option<&str>,
+) -> Result<String> {
+    workspace_image_from_root(store, project_id, session_id, path, None, expected_checkout)
+}
+
+fn workspace_image_from_root(
+    store: &Mutex<Store>,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    path: &str,
+    requested_root: Option<&str>,
     expected_checkout: Option<&str>,
 ) -> Result<String> {
     let checkout = {
@@ -13115,7 +13999,12 @@ fn workspace_image_from(
         let project_id = project_id
             .or_else(|| session.as_ref().map(|session| session.project_id.as_str()))
             .ok_or("A task is required to show images")?;
-        checkout::StoredCheckout::from_store(&store, project_id, session_id)?
+        checkout::StoredCheckout::from_store_for_root(
+            &store,
+            project_id,
+            session_id,
+            requested_root,
+        )?
     };
     if session_id.is_some() && expected_checkout.is_none_or(|token| token.trim().is_empty()) {
         return Err(checkout::CHECKOUT_CHANGED.into());
@@ -13358,8 +14247,9 @@ async fn resolve_workspace_files(
     project_id: String,
     session_id: Option<String>,
     paths: Vec<String>,
+    root: Option<String>,
 ) -> Result<Vec<file_preview::ResolvedFile>> {
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking(move || file_preview::resolve_files(&root, paths)).await
 }
 #[tauri::command]
@@ -13369,11 +14259,12 @@ async fn prepare_file_preview(
     project_id: String,
     session_id: Option<String>,
     path: String,
+    root: Option<String>,
 ) -> Result<file_preview::FilePreview> {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
     }
-    let root = state.root(&project_id, session_id.as_deref())?;
+    let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking(move || app.state::<file_preview::FilePreviews>().prepare(&root, &path)).await
 }
 #[tauri::command]
@@ -14694,6 +15585,10 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         remove_project,
         rename_project,
         relink_project,
+        validate_workspace_folder,
+        add_workspace_folder,
+        remove_workspace_folder,
+        reorder_workspace_folders,
         list_sessions,
         pin_session,
         dismiss_error_messages,
@@ -14749,6 +15644,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         list_providers,
         list_provider_models,
         git_status,
+        git_workspace_status,
         git_diff,
         git_compare,
         git_compare_diff,

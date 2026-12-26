@@ -4,7 +4,7 @@
 //! credentials, keys, browser profiles or app data goes to the user. When unsure, ask.
 use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const ACP_MAX_PATHS: usize = 200;
 
@@ -211,10 +211,21 @@ pub(super) fn plan_read_only(tool: &str, input: &Value, cwd: &Path) -> bool {
     plan_read_only_with_policy(tool, input, cwd, PlanReadPolicy::Interactive)
 }
 
+#[cfg(test)]
 pub(super) fn plan_read_only_with_policy(
     tool: &str,
     input: &Value,
     cwd: &Path,
+    policy: PlanReadPolicy,
+) -> bool {
+    plan_read_only_with_policy_and_dirs(tool, input, cwd, &[], policy)
+}
+
+pub(super) fn plan_read_only_with_policy_and_dirs(
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+    additional_dirs: &[PathBuf],
     policy: PlanReadPolicy,
 ) -> bool {
     if !READ_ONLY.contains(&tool) {
@@ -223,7 +234,19 @@ pub(super) fn plan_read_only_with_policy(
     let home = ["HOME", "USERPROFILE"]
         .iter()
         .find_map(|key| std::env::var(key).ok().filter(|home| !home.is_empty()));
-    allowed_with_policy(tool, input, &cwd.to_string_lossy(), home.as_deref(), policy)
+    let extras: Vec<String> = additional_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect();
+    let extra_refs: Vec<&str> = extras.iter().map(String::as_str).collect();
+    allowed_with_policy_and_dirs(
+        tool,
+        input,
+        &cwd.to_string_lossy(),
+        &extra_refs,
+        home.as_deref(),
+        policy,
+    )
 }
 
 /// Whether an ACP `session/request_permission` read-only tool call (`read`, `search`,
@@ -249,6 +272,7 @@ pub(super) fn acp_plan_read_only(
     )
 }
 
+#[cfg(all(test, unix))]
 pub(super) fn acp_plan_read_only_with_policy(
     kind: &str,
     tool_call: &Value,
@@ -257,15 +281,41 @@ pub(super) fn acp_plan_read_only_with_policy(
     cwd: &Path,
     policy: PlanReadPolicy,
 ) -> bool {
+    acp_plan_read_only_with_policy_and_dirs(
+        kind,
+        tool_call,
+        cached_input,
+        cached_locations,
+        cwd,
+        &[],
+        policy,
+    )
+}
+
+pub(super) fn acp_plan_read_only_with_policy_and_dirs(
+    kind: &str,
+    tool_call: &Value,
+    cached_input: Option<&Value>,
+    cached_locations: Option<&[String]>,
+    cwd: &Path,
+    additional_dirs: &[PathBuf],
+    policy: PlanReadPolicy,
+) -> bool {
     let home = ["HOME", "USERPROFILE"]
         .iter()
         .find_map(|key| std::env::var(key).ok().filter(|home| !home.is_empty()));
-    acp_allowed_with_policy(
+    let extras: Vec<String> = additional_dirs
+        .iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect();
+    let extra_refs: Vec<&str> = extras.iter().map(String::as_str).collect();
+    acp_allowed_with_policy_and_dirs(
         kind,
         tool_call,
         cached_input,
         cached_locations,
         &cwd.to_string_lossy(),
+        &extra_refs,
         home.as_deref(),
         policy,
     )
@@ -347,12 +397,63 @@ fn is_known_local_search_title(title: &str) -> bool {
         .any(|token| ACP_LOCAL_SEARCH_TOOLS.contains(&token))
 }
 
+#[cfg(test)]
 fn acp_allowed_with_policy(
     kind: &str,
     tool_call: &Value,
     cached_input: Option<&Value>,
     cached_locations: Option<&[String]>,
     cwd: &str,
+    home: Option<&str>,
+    policy: PlanReadPolicy,
+) -> bool {
+    acp_allowed_with_policy_and_dirs(
+        kind,
+        tool_call,
+        cached_input,
+        cached_locations,
+        cwd,
+        &[],
+        home,
+        policy,
+    )
+}
+
+fn resolve_extra_roots(additional_dirs: &[&str], home: &ResolvedPath) -> Vec<(ResolvedPath, PathBuf)> {
+    let mut out = Vec::new();
+    for dir in additional_dirs {
+        let Some(root_path) = resolve_path(dir, "/", Some(home)) else {
+            continue;
+        };
+        let Ok(root_canonical) = std::fs::canonicalize(dir) else {
+            continue;
+        };
+        if !safe_path(&root_path, &home.parts) {
+            continue;
+        }
+        out.push((root_path, root_canonical));
+    }
+    out
+}
+
+fn in_any_root(
+    target: &ResolvedPath,
+    roots: &[(ResolvedPath, PathBuf)],
+    home: &[String],
+) -> bool {
+    roots
+        .iter()
+        .any(|(root, canon)| in_cwd(target, root, home, Some(canon)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acp_allowed_with_policy_and_dirs(
+    kind: &str,
+    tool_call: &Value,
+    cached_input: Option<&Value>,
+    cached_locations: Option<&[String]>,
+    cwd: &str,
+    additional_dirs: &[&str],
     home: Option<&str>,
     policy: PlanReadPolicy,
 ) -> bool {
@@ -374,6 +475,8 @@ fn acp_allowed_with_policy(
     let Ok(cwd_canonical) = std::fs::canonicalize(cwd) else {
         return false;
     };
+    let mut allowed_roots = vec![(cwd_path.clone(), cwd_canonical)];
+    allowed_roots.extend(resolve_extra_roots(additional_dirs, &home));
     let title = tool_call["title"].as_str().unwrap_or_default();
     if policy == PlanReadPolicy::Sandboxed && kind == "search" && looks_like_web_search_title(title) {
         return false;
@@ -426,9 +529,8 @@ fn acp_allowed_with_policy(
                     if !safe_acp_search_pattern(
                         pattern,
                         std::slice::from_ref(&cwd_path),
-                        &cwd_path,
+                        &allowed_roots,
                         &home,
-                        &cwd_canonical,
                     ) {
                         return false;
                     }
@@ -440,7 +542,7 @@ fn acp_allowed_with_policy(
             return false;
         };
         for raw in paths {
-            if !safe_acp_path(&raw, cwd, &cwd_path, &home, &cwd_canonical) {
+            if !safe_acp_path(&raw, cwd, &allowed_roots, &home) {
                 return false;
             }
         }
@@ -457,7 +559,7 @@ fn acp_allowed_with_policy(
         if has_file_scheme(raw) {
             return false;
         }
-        let Some(resolved) = safe_acp_resolved_path(raw, cwd, &cwd_path, &home, &cwd_canonical) else {
+        let Some(resolved) = safe_acp_resolved_path(raw, cwd, &allowed_roots, &home) else {
             return false;
         };
         checked_any_path = true;
@@ -476,7 +578,7 @@ fn acp_allowed_with_policy(
                 let Some(pattern) = val.as_str() else {
                     return false;
                 };
-                if !safe_acp_search_pattern(pattern, &glob_roots, &cwd_path, &home, &cwd_canonical) {
+                if !safe_acp_search_pattern(pattern, &glob_roots, &allowed_roots, &home) {
                     return false;
                 }
                 found_input_target = true;
@@ -485,7 +587,12 @@ fn acp_allowed_with_policy(
     }
 
     if kind == "search" {
-        if !safe_path(&cwd_path, &home.parts) || lower(&home.parts).starts_with(&lower(&cwd_path.parts)) {
+        if !safe_path(&cwd_path, &home.parts)
+            || lower(&home.parts).starts_with(&lower(&cwd_path.parts))
+            || search_roots
+                .iter()
+                .any(|root| lower(&home.parts).starts_with(&lower(&root.parts)))
+        {
             return false;
         }
         let title_lower = title.to_ascii_lowercase();
@@ -501,9 +608,8 @@ fn acp_allowed_with_policy(
                     && !safe_acp_search_pattern(
                         pattern,
                         &glob_roots,
-                        &cwd_path,
+                        &allowed_roots,
                         &home,
-                        &cwd_canonical,
                     )
                 {
                     return false;
@@ -516,7 +622,7 @@ fn acp_allowed_with_policy(
         return false;
     }
     for candidate in title_path_candidates(title) {
-        if !safe_acp_path(&candidate, cwd, &cwd_path, &home, &cwd_canonical) {
+        if !safe_acp_path(&candidate, cwd, &allowed_roots, &home) {
             return false;
         }
         checked_any_path = true;
@@ -930,9 +1036,8 @@ fn title_path_candidates(title: &str) -> Vec<String> {
 fn safe_acp_search_pattern(
     pattern: &str,
     search_roots: &[ResolvedPath],
-    cwd_path: &ResolvedPath,
+    allowed_roots: &[(ResolvedPath, PathBuf)],
     home: &ResolvedPath,
-    cwd_canonical: &Path,
 ) -> bool {
     if has_evasive_glob_syntax(pattern) {
         return false;
@@ -952,8 +1057,8 @@ fn safe_acp_search_pattern(
         };
         if !safe_path(&resolved, &home.parts)
             || !safe_path(&search_root, &home.parts)
-            || !in_cwd(&resolved, cwd_path, &home.parts, Some(cwd_canonical))
-            || !in_cwd(&search_root, cwd_path, &home.parts, Some(cwd_canonical))
+            || !in_any_root(&resolved, allowed_roots, &home.parts)
+            || !in_any_root(&search_root, allowed_roots, &home.parts)
             || lower(&home.parts).starts_with(&lower(&search_root.parts))
         {
             return false;
@@ -965,22 +1070,20 @@ fn safe_acp_search_pattern(
 fn safe_acp_path(
     raw: &str,
     cwd: &str,
-    cwd_path: &ResolvedPath,
+    allowed_roots: &[(ResolvedPath, PathBuf)],
     home: &ResolvedPath,
-    cwd_canonical: &Path,
 ) -> bool {
-    safe_acp_resolved_path(raw, cwd, cwd_path, home, cwd_canonical).is_some()
+    safe_acp_resolved_path(raw, cwd, allowed_roots, home).is_some()
 }
 
 fn safe_acp_resolved_path(
     raw: &str,
     cwd: &str,
-    cwd_path: &ResolvedPath,
+    allowed_roots: &[(ResolvedPath, PathBuf)],
     home: &ResolvedPath,
-    cwd_canonical: &Path,
 ) -> Option<ResolvedPath> {
     let resolved = resolve_path(raw, cwd, Some(home))?;
-    if !safe_path(&resolved, &home.parts) || !in_cwd(&resolved, cwd_path, &home.parts, Some(cwd_canonical)) {
+    if !safe_path(&resolved, &home.parts) || !in_any_root(&resolved, allowed_roots, &home.parts) {
         return None;
     }
     Some(resolved)
@@ -1092,10 +1195,22 @@ fn allowed(tool: &str, input: &Value, cwd: &str, home: Option<&str>) -> bool {
     allowed_with_policy(tool, input, cwd, home, PlanReadPolicy::Interactive)
 }
 
+#[cfg(test)]
 fn allowed_with_policy(
     tool: &str,
     input: &Value,
     cwd: &str,
+    home: Option<&str>,
+    policy: PlanReadPolicy,
+) -> bool {
+    allowed_with_policy_and_dirs(tool, input, cwd, &[], home, policy)
+}
+
+fn allowed_with_policy_and_dirs(
+    tool: &str,
+    input: &Value,
+    cwd: &str,
+    additional_dirs: &[&str],
     home: Option<&str>,
     policy: PlanReadPolicy,
 ) -> bool {
@@ -1107,7 +1222,7 @@ fn allowed_with_policy(
         return false;
     };
     let sandboxed = policy == PlanReadPolicy::Sandboxed;
-    let sandbox_cwd = if sandboxed {
+    let sandbox_roots = if sandboxed {
         let Some(cwd_path) = resolve_path(cwd, "/", Some(&home)) else {
             return false;
         };
@@ -1117,7 +1232,9 @@ fn allowed_with_policy(
         if !safe_path(&cwd_path, &home.parts) {
             return false;
         }
-        Some((cwd_path, cwd_canonical))
+        let mut roots = vec![(cwd_path, cwd_canonical)];
+        roots.extend(resolve_extra_roots(additional_dirs, &home));
+        Some(roots)
     } else {
         None
     };
@@ -1146,8 +1263,8 @@ fn allowed_with_policy(
             if !safe_path(&resolved, &home.parts) {
                 return false;
             }
-            if let Some((cwd_path, cwd_canonical)) = &sandbox_cwd {
-                if !in_cwd(&resolved, cwd_path, &home.parts, Some(cwd_canonical)) {
+            if let Some(roots) = &sandbox_roots {
+                if !in_any_root(&resolved, roots, &home.parts) {
                     return false;
                 }
             }
@@ -1168,8 +1285,9 @@ fn allowed_with_policy(
             if !safe_path(&root, &home.parts) {
                 return false;
             }
-            if let Some((cwd_path, cwd_canonical)) = &sandbox_cwd {
-                if !in_cwd(&root, cwd_path, &home.parts, Some(cwd_canonical))
+            if let Some(roots) = &sandbox_roots {
+                let cwd_path = &roots[0].0;
+                if !in_any_root(&root, roots, &home.parts)
                     || lower(&home.parts).starts_with(&lower(&cwd_path.parts))
                 {
                     return false;
@@ -1205,9 +1323,9 @@ fn allowed_with_policy(
             {
                 return false;
             }
-            if let Some((cwd_path, cwd_canonical)) = &sandbox_cwd {
-                if !in_cwd(&resolved, cwd_path, &home.parts, Some(cwd_canonical))
-                    || !in_cwd(&search_root, cwd_path, &home.parts, Some(cwd_canonical))
+            if let Some(roots) = &sandbox_roots {
+                if !in_any_root(&resolved, roots, &home.parts)
+                    || !in_any_root(&search_root, roots, &home.parts)
                 {
                     return false;
                 }
@@ -2591,5 +2709,100 @@ mod tests {
         .expect("POSIX symlink resolves");
         assert_eq!(canon_calls, ["/Users/Me/link"]);
         assert_eq!(posix.parts, ["opt", "real-target", "sub"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn additional_dirs_resolve_relative_paths_only_against_primary_cwd() {
+        let base = Path::new("/tmp").join(format!("pandacode-plan-dirs-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let primary = base.join("primary");
+        let extra = base.join("extra");
+        let outside = base.join("outside");
+        for d in [&home, &primary, &extra, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::write(extra.join("note.txt"), "ok").unwrap();
+        std::fs::write(extra.join("alias.txt"), "benign").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), primary.join("alias.txt")).unwrap();
+        let home_str = home.to_string_lossy().into_owned();
+        let primary_str = primary.to_string_lossy().into_owned();
+        let extra_str = extra.to_string_lossy().into_owned();
+
+        // Relative path escaping primary cwd via symlink must be denied even though `alias.txt` is benign in extra.
+        assert!(!allowed_with_policy_and_dirs(
+            "Read",
+            &json!({"file_path": "alias.txt"}),
+            &primary_str,
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+        assert!(!acp_allowed_with_policy_and_dirs(
+            "read",
+            &json!({"title": "Read alias.txt", "rawInput": {"file_path": "alias.txt"}}),
+            None,
+            None,
+            &primary_str,
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+
+        // Explicit absolute path inside additional dir is allowed in both Claude and ACP.
+        let extra_note = extra.join("note.txt").to_string_lossy().into_owned();
+        assert!(allowed_with_policy_and_dirs(
+            "Read",
+            &json!({"file_path": extra_note}),
+            &primary_str,
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+        assert!(acp_allowed_with_policy_and_dirs(
+            "read",
+            &json!({"title": "Read", "rawInput": {"file_path": extra_note}}),
+            None,
+            None,
+            &primary_str,
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+
+        // Pathless search must fail if primary cwd is at or above home even when extra dir is safe.
+        assert!(!allowed_with_policy_and_dirs(
+            "Grep",
+            &json!({"pattern": "foo"}),
+            &base.to_string_lossy(),
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+        assert!(!acp_allowed_with_policy_and_dirs(
+            "search",
+            &json!({"title": "grep", "rawInput": {"pattern": "foo"}}),
+            None,
+            None,
+            &base.to_string_lossy(),
+            &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+
+        // Search targeting an additional dir that is an ancestor of $HOME must be denied in ACP too.
+        assert!(!acp_allowed_with_policy_and_dirs(
+            "search",
+            &json!({"title": "grep", "rawInput": {"pattern": "foo", "path": base.to_string_lossy()}}),
+            None,
+            None,
+            &primary_str,
+            &[base.to_string_lossy().as_ref()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

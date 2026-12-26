@@ -4,3 +4,10 @@
 .file-explorer-tools{display:flex;align-items:center;gap:4px}
 .file-explorer .file-list{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
 .file-row:focus-within .file-attach{opacity:1}
+.file-root-row>button:first-child{font-weight:var(--weight-medium)}
+.repo-switcher{display:flex;gap:2px;margin:8px 12px 0;padding:2px;overflow-x:auto;flex:none}
+.repo-switcher>button{flex:none;white-space:nowrap;padding-inline:10px;display:inline-flex;align-items:center;gap:6px}
+.repo-switcher-count{font-size:var(--type-caption);line-height:var(--type-caption-leading);color:var(--muted)}
+.project-extra-folders{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+.project-extra-folder{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.project-extra-actions{display:flex;align-items:center;gap:4px;flex:none}

@@ -177,6 +177,7 @@ async fn openai_runner_stops_a_stalled_sse_stream_without_waiting_for_the_server
             model: model_key(&host.id, "test-coder"),
             mode: "plan".into(),
             cwd: dir.0.clone(),
+            additional_dirs: Vec::new(),
             prompt: "Say hello.".into(),
             reasoning_effort: None,
             resume_id: None,

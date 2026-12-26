@@ -10,7 +10,7 @@ use std::{
 const MAX_FILES: usize = 20_000;
 const MAX_PATH_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(3);
-const MAX_ROOTS: usize = 3;
+const MAX_ROOTS: usize = 33;
 
 struct IndexedFile {
     path: String,
@@ -39,6 +39,81 @@ pub fn search_files(
     CACHE
         .get_or_init(SearchCache::default)
         .search(root, &query, limit)
+}
+
+/// Searches across multiple workspace roots `(key, alias, effective_path)`.
+///
+/// When `roots` holds a single folder, delegates directly to [`search_files`] with `root` /
+/// `root_alias` left `None` so single-folder workspaces keep exact legacy results. When `roots`
+/// holds multiple folders, supports `<alias>/<subquery>` prefix filtering, stamps `root` and
+/// `root_alias` on every match, and merges results in rank order.
+pub fn search_files_multi(
+    roots: &[(String, String, PathBuf)],
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<FileEntry>, String> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if roots.len() == 1 {
+        return search_files(&roots[0].2, query, limit);
+    }
+    let limit = limit.unwrap_or(40).min(100);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let alias_filter = trimmed.split_once('/').and_then(|(prefix, rest)| {
+        let matched = roots.iter().find(|(_, alias, _)| alias.eq_ignore_ascii_case(prefix))?;
+        Some((matched.0.as_str(), prefix.to_lowercase(), rest.to_owned()))
+    });
+
+    let mut ranked_entries: Vec<(u8, bool, String, String, FileEntry)> = Vec::new();
+    for (key, alias, path) in roots {
+        let (sub_query, require_prefix) = match &alias_filter {
+            Some((wanted_key, _, rest)) if *wanted_key == key.as_str() => (rest.clone(), None),
+            Some((_, prefix_low, _)) => (trimmed.to_owned(), Some(format!("{prefix_low}/"))),
+            None => (trimmed.to_owned(), None),
+        };
+        let Ok(matches) = search_files(path, sub_query.clone(), Some(limit)) else {
+            continue;
+        };
+        let q_low = sub_query.trim().trim_end_matches('/').to_lowercase();
+        for mut entry in matches {
+            let name_low = entry.name.to_lowercase();
+            let path_low = entry.path.to_lowercase();
+            if let Some(prefix_slash) = &require_prefix {
+                let norm = path_low.replace('\\', "/");
+                let nested = format!("/{prefix_slash}");
+                if !norm.starts_with(prefix_slash.as_str()) && !norm.contains(&nested) {
+                    continue;
+                }
+            }
+            let score = if q_low.is_empty() || name_low == q_low {
+                0
+            } else if name_low.starts_with(&q_low) {
+                1
+            } else if name_low.contains(&q_low) {
+                2
+            } else if path_low.contains(&q_low) {
+                3
+            } else {
+                4
+            };
+            entry.root = Some(key.clone());
+            entry.root_alias = Some(alias.clone());
+            ranked_entries.push((score, entry.is_dir, alias.to_lowercase(), path_low, entry));
+        }
+    }
+    ranked_entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+    ranked_entries.truncate(limit);
+    Ok(ranked_entries.into_iter().map(|(_, _, _, _, entry)| entry).collect())
 }
 
 impl SearchCache {
@@ -104,6 +179,8 @@ impl SearchCache {
                 name: path.rsplit('/').next().unwrap_or(&path).to_owned(),
                 path,
                 is_dir,
+                root: None,
+                root_alias: None,
             })
             .collect())
     }

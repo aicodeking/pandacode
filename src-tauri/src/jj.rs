@@ -70,6 +70,13 @@ pub fn status(root: &Path) -> Result<JjStatus, String> {
     status_with(root, repo_root(root), &[])
 }
 
+/// Like [`status`], except only a `.jj` inside `root` itself counts (never an enclosing parent).
+/// Used for multi-folder workspaces so plain folders cannot adopt an ancestor `.jj` repo.
+pub fn status_exact(root: &Path) -> Result<JjStatus, String> {
+    let repo = root.join(".jj").is_dir().then(|| root.to_path_buf());
+    status_with(root, repo, &[])
+}
+
 /// Global options for a phone's read-only jj call with the host's Full access switch off:
 /// no working-copy snapshot (it would write a commit, through the repository's signing
 /// program and fsmonitor), signing dropped, no watchman, no pager.

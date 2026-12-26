@@ -30,6 +30,7 @@ pub(super) const WEB_CHECKOUT_COMMANDS: &[&str] = &[
     "run_turn_checks", "start_run_script_terminal", "git_stage", "git_commit", "git_push", "git_switch_branch",
     "jj_describe", "jj_new", "jj_commit", "create_worktree", "attach_worktree", "recreate_worktree", "merge_worktree",
     "github_create_pull_request", "commit_message_generate", "remove_worktree", "github_merge_pull_request",
+    "validate_workspace_folder", "git_workspace_status",
 ];
 
 /// Reads that run Git, Jujutsu or `gh` in a checkout (its fsmonitor, clean filters, signing,
@@ -78,7 +79,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "get_tool_output", "loom_compile_segment", "loom_compile_highlights",
     // Threads, projects, files and the composer (DB rows, the app's own files, in-process reads
     // of the checkout; no Git, no `rg`).
-    "add_project", "remove_project", "rename_project", "list_projects", "reorder_sessions", "list_sessions",
+    "add_project", "remove_project", "rename_project", "add_workspace_folder", "remove_workspace_folder", "reorder_workspace_folders", "list_projects", "reorder_sessions", "list_sessions",
     "pin_session", "dismiss_error_messages", "get_task", "create_session", "create_board_task",
     "update_task_details", "configure_session", "set_reasoning_effort", "get_messages", "get_subagent",
     "list_subagents", "discard_draft", "sessions_missing", "prompt_activity", "set_task_link",

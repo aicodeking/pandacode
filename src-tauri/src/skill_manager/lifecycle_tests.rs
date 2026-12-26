@@ -157,6 +157,7 @@ fn skill_manager_ask_only_reminder_skips_slash_command_turns() {
         reasoning_effort: None,
         mode: "ask".into(),
         cwd: PathBuf::from("/tmp"),
+        additional_dirs: Vec::new(),
         resume_id: None,
         prompt: prompt.into(),
         instructions: String::new(),

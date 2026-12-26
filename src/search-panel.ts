@@ -8,11 +8,11 @@ import { errorText } from './error-text';
 
 type Context = { projectId: string; sessionId?: string };
 type TextMatch = { line: number; text: string; ranges: [number, number][] };
-export type TextSearchResult = { files: { path: string; matches: TextMatch[] }[]; truncated: boolean };
+export type TextSearchResult = { files: { path: string; matches: TextMatch[]; root?: string; rootAlias?: string }[]; truncated: boolean };
 type Deps = {
   call<T>(command: string, args: Record<string, unknown>): Promise<T>;
   context(): Context | null;
-  open(path: string): void;
+  open(path: string, root?: string): void;
 };
 type Toggle = 'matchCase' | 'wholeWord' | 'regex';
 
@@ -60,9 +60,9 @@ export function createSearchPanel(deps: Deps) {
     });
     target.querySelector('.search-results')!.addEventListener('click', event => {
       const element = (event.target as HTMLElement).closest<HTMLElement>('[data-search-open],[data-search-group]'); if (!element) return;
-      if (element.dataset.searchOpen) { deps.open(element.dataset.searchOpen); return; }
-      const path = element.dataset.searchGroup!;
-      if (!state.collapsed.delete(path)) state.collapsed.add(path);
+      if (element.dataset.searchOpen) { deps.open(element.dataset.searchOpen, element.dataset.searchRoot || undefined); return; }
+      const groupKey = element.dataset.searchGroup!;
+      if (!state.collapsed.delete(groupKey)) state.collapsed.add(groupKey);
       paint();
     });
     paint();
@@ -91,13 +91,21 @@ export function createSearchPanel(deps: Deps) {
     results.setAttribute('aria-busy', String(state.loading));
     if (!state.query.trim()) { results.innerHTML = '<p class="search-hint">Search file names and text in this project.</p>'; return; }
     if (state.loading && !state.text && !state.files.length) { results.innerHTML = '<p class="search-hint" role="status">Searching…</p>'; return; }
-    const fileRows = state.files.map(file => { const { name, folder } = split(file.path); return `<button type="button" class="search-row search-file" data-search-open="${escape(file.path)}" title="${escape(file.path)}">${fileIcon(name, false)}<span class="search-name">${escape(name)}</span><small>${escape(folder)}</small></button>`; }).join('');
+    const fileRows = state.files.map(file => {
+      const { name, folder } = split(file.path);
+      const display = file.rootAlias ? `${file.rootAlias}/${file.path}` : file.path;
+      const folderLabel = file.rootAlias ? (folder ? `${file.rootAlias}/${folder}` : file.rootAlias) : folder;
+      return `<button type="button" class="search-row search-file" data-search-open="${escape(file.path)}" data-search-root="${escape(file.root ?? '')}" title="${escape(display)}">${fileIcon(name, false)}<span class="search-name">${escape(name)}</span><small>${escape(folderLabel)}</small></button>`;
+    }).join('');
     const groups = state.text?.files ?? [];
     const total = groups.reduce((sum, group) => sum + group.matches.reduce((n, match) => n + Math.max(1, match.ranges.length), 0), 0);
     const summary = state.text ? `${total.toLocaleString()} ${total === 1 ? 'result' : 'results'} in ${groups.length.toLocaleString()} ${groups.length === 1 ? 'file' : 'files'}${state.text.truncated ? ' · showing the first 2,000' : ''}` : '';
     const textRows = groups.map(group => {
-      const { name, folder } = split(group.path), open = !state.collapsed.has(group.path);
-      return `<div class="search-group"><button type="button" class="search-row search-group-title" data-search-group="${escape(group.path)}" aria-expanded="${open}" title="${escape(group.path)}">${icon('chevron')}${fileIcon(name, false)}<span class="search-name">${escape(name)}</span><small>${escape(folder)}</small><span class="search-count">${group.matches.length}</span></button>${open ? group.matches.map(match => `<button type="button" class="search-row search-line" data-search-open="${escape(group.path)}" title="${escape(group.path)}:${match.line}"><span class="search-text">${highlight(match.text, match.ranges)}</span><small>${match.line}</small></button>`).join('') : ''}</div>`;
+      const groupKey = group.root ? `${group.root}\0${group.path}` : group.path;
+      const { name, folder } = split(group.path), open = !state.collapsed.has(groupKey);
+      const display = group.rootAlias ? `${group.rootAlias}/${group.path}` : group.path;
+      const folderLabel = group.rootAlias ? (folder ? `${group.rootAlias}/${folder}` : group.rootAlias) : folder;
+      return `<div class="search-group"><button type="button" class="search-row search-group-title" data-search-group="${escape(groupKey)}" aria-expanded="${open}" title="${escape(display)}">${icon('chevron')}${fileIcon(name, false)}<span class="search-name">${escape(name)}</span><small>${escape(folderLabel)}</small><span class="search-count">${group.matches.length}</span></button>${open ? group.matches.map(match => `<button type="button" class="search-row search-line" data-search-open="${escape(group.path)}" data-search-root="${escape(group.root ?? '')}" title="${escape(display)}:${match.line}"><span class="search-text">${highlight(match.text, match.ranges)}</span><small>${match.line}</small></button>`).join('') : ''}</div>`;
     }).join('');
     results.innerHTML = (state.files.length ? `<section class="search-section" aria-label="Matching file names"><h3>Files</h3>${fileRows}</section>` : '')
       + `<section class="search-section" aria-label="Text matches"><h3>Text${summary ? ` <span class="search-summary">${summary}</span>` : ''}</h3>${state.error ? `<p class="search-error" role="alert">${escape(state.error)}</p>` : groups.length ? textRows : state.text ? '<p class="search-hint">No text matches.</p>' : ''}</section>`;

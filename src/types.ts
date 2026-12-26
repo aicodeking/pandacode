@@ -2,7 +2,9 @@ export type ProviderId = 'claude' | 'codex' | 'kimi' | 'opencode' | 'glm' | 'ant
 export type Mode = 'ask' | 'auto' | 'review' | 'plan' | 'full';
 export type TaskStage = 'pending' | 'in_progress' | 'review' | 'completed';
 export const TASK_DESCRIPTION_PREVIEW_LENGTH = 512;
-export interface Project { id: string; name: string; /** A custom in-app name; null/absent uses the folder name. */ displayName?: string | null; path: string; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }
+export interface WorkspaceFolder { path: string; alias?: string | null; }
+export interface WorkspaceFolderValidation { path: string; alias: string; isDir: boolean; isGitRepo: boolean; duplicate: boolean; }
+export interface Project { id: string; name: string; /** A custom in-app name; null/absent uses the folder name. */ displayName?: string | null; path: string; /** Additional workspace root folders attached alongside the primary root. */ additionalFolders?: WorkspaceFolder[]; /** Increases with each project added (the native rowid); orders Projects: Added. */ addedOrder?: number; }
 export interface ContextUsage { usedTokens: number; contextWindow: number | null; }
 /** Token totals for one task, summed from the harness's own local session logs. */
 export interface TaskTokenUsage { input: number; cacheRead: number; cacheWrite: number; output: number; firstUsed: number | null; lastUsed: number | null; }
@@ -50,7 +52,8 @@ export interface CompareCommit { hash: string; short: string; subject: string; }
 /** The current branch against a base: the commits since the merge base (newest first) and the files they change (`index` holds the status letter). */
 export interface GitCompare { base: string; files: GitFile[]; commits: CompareCommit[]; }
 export interface GitStatus { branch: string; files: GitFile[]; isRepo: boolean; }
-export interface FileEntry { name: string; path: string; isDir: boolean; }
+export interface WorkspaceRepoStatus { key: string; alias: string; path: string; basePath: string; isPrimary: boolean; isWorktree: boolean; worktreeBranch?: string | null; worktreeMissing: boolean; git: GitStatus; error?: string | null; }
+export interface FileEntry { name: string; path: string; isDir: boolean; root?: string; rootAlias?: string; }
 export interface ToolActivity { id: string; name: string; status: 'running' | 'completed' | 'failed'; input: string; output: string; outputDeferred?: boolean; outputBytes?: number; }
 export interface SubagentActivity { id: string; parentId: string | null; name: string; prompt: string; status: 'running' | 'waiting' | 'completed' | 'failed' | 'stopped'; response: string; tools: ToolActivity[]; startedAt: number; updatedAt: number; }
 export interface AgentQuestion { id: string; header?: string; question: string; options?: { label: string; description?: string }[]; isOther?: boolean; isSecret?: boolean; multiSelect?: boolean; }

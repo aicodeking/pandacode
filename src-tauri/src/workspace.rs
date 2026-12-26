@@ -5,8 +5,8 @@ mod text_search;
 mod explorer;
 pub use explorer::{file_stamp, manage_entry, openable_file, write_file};
 pub(crate) use explorer::is_symlink_or_reparse;
-pub use file_search::search_files;
-pub use text_search::{search_text, search_text_for_phone, TextSearchResult};
+pub use file_search::{search_files, search_files_multi};
+pub use text_search::{search_text, search_text_for_phone, search_text_multi, TextSearchResult};
 /// Build output and version-control folders that no listing should walk into.
 pub(crate) fn excluded_entry(name: &str, directory: bool) -> bool {
     file_search::excluded(std::ffi::OsStr::new(name), directory)
@@ -54,12 +54,32 @@ pub struct GitStatus {
     pub files: Vec<GitFile>,
     pub is_repo: bool,
 }
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRepoStatus {
+    pub key: String,
+    pub alias: String,
+    pub path: String,
+    pub base_path: String,
+    pub is_primary: bool,
+    pub is_worktree: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    pub worktree_missing: bool,
+    pub git: GitStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_alias: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1694,7 +1714,7 @@ fn settle_read<T>(root: &Path, result: &Result<T, String>) {
     }
 }
 
-const NOT_REPOSITORY_ROOT: &str = "Open the Git repository's root folder to use Git actions";
+pub(crate) const NOT_REPOSITORY_ROOT: &str = "Open the Git repository's root folder to use Git actions";
 
 fn require_repository(root: &Path) -> Result<(), String> {
     if is_repository(root)? {
@@ -1705,7 +1725,7 @@ fn require_repository(root: &Path) -> Result<(), String> {
 }
 
 /// `repository_root`, remembered for `REPOSITORY_TTL` while `.git` still looks intact.
-fn is_repository(root: &Path) -> Result<bool, String> {
+pub(crate) fn is_repository(root: &Path) -> Result<bool, String> {
     let fresh = verified_repositories()
         .lock()
         .is_ok_and(|verified| verified.get(root).and_then(|entry| entry.git).is_some_and(|at| at.elapsed() < REPOSITORY_TTL));
@@ -2495,7 +2515,7 @@ fn valid_start_point(base: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"/-_.".contains(&c))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worktree {
     pub path: PathBuf,
@@ -3415,6 +3435,8 @@ fn list_directory(
             name,
             path,
             is_dir: !file,
+            root: None,
+            root_alias: None,
         })
         .collect())
 }

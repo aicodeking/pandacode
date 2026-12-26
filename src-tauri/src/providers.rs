@@ -253,6 +253,8 @@ pub struct RunConfig {
     pub reasoning_effort: Option<String>,
     pub mode: String,
     pub cwd: PathBuf,
+    /// Extra workspace root folders (already resolved to active task worktrees when isolated).
+    pub additional_dirs: Vec<PathBuf>,
     pub resume_id: Option<String>,
     pub prompt: String,
     /// Fixed app instructions. Claude-family harnesses receive them as an appended system
@@ -2594,6 +2596,7 @@ struct Protocol {
     // Grok Build authenticates before session calls; the session request waits here.
     acp_pending_session: Option<Value>,
     acp_can_load: bool,
+    acp_can_additional_dirs: bool,
     acp_resuming: bool,
     acp_load_fallback_tried: bool,
     acp_fresh_fallback_tried: bool,
@@ -2796,6 +2799,7 @@ impl Protocol {
             acp_config: Value::Null,
             acp_pending_session: None,
             acp_can_load: false,
+            acp_can_additional_dirs: false,
             acp_resuming: false,
             acp_load_fallback_tried: false,
             acp_fresh_fallback_tried: false,
@@ -2961,7 +2965,9 @@ impl Protocol {
                 "danger-full-access" => json!({"type":"dangerFullAccess"}),
                 "read-only" => json!({"type":"readOnly","networkAccess":false}),
                 _ => {
-                    json!({"type":"workspaceWrite","writableRoots":[self.config.cwd],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false})
+                    let mut writable_roots = vec![self.config.cwd.clone()];
+                    writable_roots.extend(self.config.additional_dirs.iter().cloned());
+                    json!({"type":"workspaceWrite","writableRoots":writable_roots,"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false})
                 }
             };
         } else {
@@ -4422,10 +4428,11 @@ impl Protocol {
                         // and approvals; mutating non-design host tools stay on approval.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else if self.config.mode == "plan"
-                        && plan_reads::plan_read_only_with_policy(
+                        && plan_reads::plan_read_only_with_policy_and_dirs(
                             &name,
                             &value["request"]["input"],
                             &self.config.cwd,
+                            &self.config.additional_dirs,
                             self.plan_read_policy(),
                         )
                     {
@@ -5515,6 +5522,7 @@ fn configure_command_with_agents(
             if !config.instructions.is_empty() {
                 command.args(["--append-system-prompt", &claude_system_prompt(&config.instructions)]);
             }
+            command.args(additional_dir_args(&config.provider, &config.additional_dirs));
             command.env_remove("CLAUDECODE");
         }
     }
@@ -5523,16 +5531,34 @@ fn configure_command_with_agents(
         command.env(
             "OPENCODE_CONFIG_CONTENT",
             crate::skill_manager::opencode_enforcement_with(
-                &acp::configuration_with_tools(
+                &acp::configuration_with_tools_and_dirs(
                     &config.mode,
                     is_unattended_plan_session(&config.session_id),
                     &[],
+                    &config.additional_dirs,
                 ),
                 disabled,
                 opencode_agents,
             ),
         );
     }
+}
+
+/// Returns native `--add-dir <path>` CLI flags for harnesses that accept extra workspace roots
+/// directly on the command line (Claude-family task runs and Claude/Codex interactive consoles).
+pub fn additional_dir_args(provider: &str, additional_dirs: &[PathBuf]) -> Vec<String> {
+    if !matches!(provider, "claude" | "glm" | "mimo" | "alibaba" | "codex") {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(additional_dirs.len() * 2);
+    for dir in additional_dirs {
+        let plain = crate::workspace_folders::display_root_path(dir);
+        if !plain.trim().is_empty() {
+            args.push("--add-dir".into());
+            args.push(plain);
+        }
+    }
+    args
 }
 
 /// Applies after named connections so connection `model`/`provider` settings survive,
@@ -5558,10 +5584,11 @@ fn enforce_opencode_after_connection(
     // OpenCode merges OPENCODE_PERMISSION last (higher precedence than OPENCODE_CONFIG_CONTENT).
     // Always strip any inherited or connection-supplied OPENCODE_PERMISSION first.
     command.env_remove("OPENCODE_PERMISSION");
-    let enforced_inline = acp::enforce_opencode_inline_config(
+    let enforced_inline = acp::enforce_opencode_inline_config_with_dirs(
         current_inline.as_deref(),
         &config.mode,
         is_unattended_plan_session(&config.session_id),
+        &config.additional_dirs,
     );
     if !disabled.is_empty() {
         let launch = crate::skill_manager::opencode_launch_with(
@@ -6022,7 +6049,13 @@ async fn run_launched_process(
         crate::blocking(move || Ok(mcp_host::stdio_servers(&session_id))).await?
     };
     let _pi_bridge = if matches!(config.provider.as_str(), "pi" | "omp") {
-        Some(pi::Bridge::configure(command.as_mut().expect("Pi starts cold"), &config.mode, &config.cwd, mcp.as_ref())?)
+        Some(pi::Bridge::configure_with_dirs(
+            command.as_mut().expect("Pi starts cold"),
+            &config.mode,
+            &config.cwd,
+            &config.additional_dirs,
+            mcp.as_ref(),
+        )?)
     } else { None };
     let cline_settings = if config.provider == "cline"
         && (mcp.is_some() || !stdio.is_empty())
@@ -7340,6 +7373,7 @@ echo --include-hook-events
             reasoning_effort: None,
             mode: "ask".into(),
             cwd: PathBuf::from("/tmp"),
+            additional_dirs: Vec::new(),
             resume_id: None,
             prompt: "Explain this project".into(),
             instructions: String::new(),
@@ -8751,6 +8785,85 @@ echo --include-hook-events
         assert!(mismatch.events.iter().all(|event| event.kind != "usage"));
         let step=p.receive(json!({"method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"usage_update","used":-1,"size":262144}}})).unwrap();
         assert!(step.events.is_empty());
+    }
+
+    #[test]
+    fn additional_dir_args_and_codex_writable_roots_and_opencode_policy() {
+        let extras = vec![
+            PathBuf::from("/work/backend"),
+            PathBuf::from(r"\\?\D:\shared-docs"),
+        ];
+        assert_eq!(
+            additional_dir_args("claude", &extras),
+            vec!["--add-dir", "/work/backend", "--add-dir", r"D:\shared-docs"]
+        );
+        assert_eq!(
+            additional_dir_args("codex", &extras),
+            vec!["--add-dir", "/work/backend", "--add-dir", r"D:\shared-docs"]
+        );
+        assert!(additional_dir_args("opencode", &extras).is_empty());
+
+        // Codex app-server turn/start includes primary + additional roots in writableRoots.
+        let mut cfg = config("codex");
+        cfg.mode = "ask".into();
+        cfg.cwd = PathBuf::from("/work/frontend");
+        cfg.additional_dirs = vec![PathBuf::from("/work/backend")];
+        let protocol = Protocol::new(cfg);
+        let turn_perms = protocol.codex_permissions(true);
+        assert_eq!(
+            turn_perms["sandboxPolicy"]["writableRoots"],
+            json!(["/work/frontend", "/work/backend"])
+        );
+
+        // OpenCode scopes external_directory strictly to explicit additional roots.
+        let ask_cfg: Value = serde_json::from_str(&acp::configuration_with_tools_and_dirs(
+            "ask",
+            false,
+            &[],
+            &[PathBuf::from("/work/backend")],
+        ))
+        .unwrap();
+        assert_eq!(ask_cfg["permission"]["external_directory"]["*"], json!("ask"));
+        assert_eq!(ask_cfg["permission"]["external_directory"]["/work/backend"], json!("allow"));
+        assert_eq!(ask_cfg["permission"]["external_directory"]["/work/backend/**"], json!("allow"));
+
+        let sandbox_cfg: Value = serde_json::from_str(&acp::configuration_with_tools_and_dirs(
+            "plan",
+            true,
+            &[],
+            &[PathBuf::from("/work/backend")],
+        ))
+        .unwrap();
+        assert_eq!(sandbox_cfg["permission"]["external_directory"]["*"], json!("deny"));
+        assert_eq!(sandbox_cfg["permission"]["external_directory"]["/work/backend"], json!("allow"));
+        assert_eq!(sandbox_cfg["permission"]["external_directory"]["/work/backend/**"], json!("allow"));
+
+        // Full mode remains globally unrestricted.
+        let full_cfg: Value = serde_json::from_str(&acp::configuration_with_tools_and_dirs(
+            "full",
+            false,
+            &[],
+            &[PathBuf::from("/work/backend")],
+        ))
+        .unwrap();
+        assert_eq!(full_cfg["permission"], json!({"*": "allow"}));
+
+        // Glob metacharacters in POSIX folder names are escaped in external_directory rules.
+        let meta_cfg: Value = serde_json::from_str(&acp::configuration_with_tools_and_dirs(
+            "ask",
+            false,
+            &[],
+            &[PathBuf::from("/work/repo*[1]?{a}")],
+        ))
+        .unwrap();
+        assert_eq!(
+            meta_cfg["permission"]["external_directory"][r"/work/repo\*\[1\]\?\{a\}"],
+            json!("allow")
+        );
+        assert_eq!(
+            meta_cfg["permission"]["external_directory"][r"/work/repo\*\[1\]\?\{a\}/**"],
+            json!("allow")
+        );
     }
 
     #[test]
@@ -10677,6 +10790,7 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
                 reasoning_effort: None,
                 mode: "ask".into(),
                 cwd: root.clone(),
+                additional_dirs: Vec::new(),
                 resume_id: resume.clone(),
                 prompt: prompt.into(),
                 instructions: String::new(),

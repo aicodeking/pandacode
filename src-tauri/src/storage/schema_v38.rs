@@ -453,9 +453,10 @@ pub(super) fn settle_unfinished_subagents(db: &Connection, sid: Option<&str>, st
     Ok(())
 }
 
-/// The additive nullable `projects` columns: the in-app display name and the icon the user
-/// chose (`storage/project_icons.rs`). Older readers select columns by name and never see them.
-const PROJECT_COLUMNS: [&str; 2] = ["display_name", "custom_icon"];
+/// The additive nullable `projects` columns: the in-app display name, the icon the user
+/// chose (`storage/project_icons.rs`), and additional workspace root folders (`workspace_folders`).
+/// Older readers select columns by name and never see them.
+const PROJECT_COLUMNS: [&str; 3] = ["display_name", "custom_icon", "additional_folders"];
 
 /// Whether one `projects` column exists.
 fn project_column_present(db: &Connection, column: &str) -> Result<bool> {
@@ -498,6 +499,44 @@ fn ensure_project_columns(db: &mut Connection) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     add_project_columns(&upgrade)?;
+    upgrade.commit().map_err(|e| e.to_string())
+}
+
+/// Ensures the additive `session_worktrees` table exists (per-repo worktree isolation for
+/// multi-folder workspaces). Keeps `user_version` at 37 so older readers keep opening the DB.
+pub(super) fn ensure_session_worktrees_table(db: &mut Connection) -> Result<()> {
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_worktrees')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let index_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='session_worktrees_path')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if exists && index_exists {
+        return Ok(());
+    }
+    let upgrade = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    upgrade
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_worktrees (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                folder_path TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                worktree_branch TEXT,
+                PRIMARY KEY (session_id, folder_path)
+            );
+            CREATE INDEX IF NOT EXISTS session_worktrees_path ON session_worktrees(worktree_path);",
+        )
+        .map_err(|e| e.to_string())?;
     upgrade.commit().map_err(|e| e.to_string())
 }
 

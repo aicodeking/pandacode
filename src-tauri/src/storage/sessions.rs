@@ -38,15 +38,27 @@ pub(super) fn rank_published_drafts(db: &Connection) -> Result<()> {
         END;").map_err(|e| e.to_string())
 }
 
-const PROJECT_LIST_SQL: &str = "SELECT id,name,path,display_name,rowid FROM projects ORDER BY name COLLATE NOCASE";
+const PROJECT_LIST_SQL: &str = "SELECT id,name,path,display_name,additional_folders,rowid FROM projects ORDER BY name COLLATE NOCASE";
 
 fn saved_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+    let raw_folders: Option<String> = row.get(4)?;
+    let additional_folders = match raw_folders {
+        Some(raw) => crate::workspace_folders::parse_additional_folders_json(&raw).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                "Invalid additional_folders JSON".into(),
+            )
+        })?,
+        None => Vec::new(),
+    };
     Ok(Project {
         id: row.get(0)?,
         name: row.get(1)?,
         path: row.get(2)?,
         display_name: row.get(3)?,
-        added_order: row.get(4)?,
+        additional_folders,
+        added_order: row.get(5)?,
     })
 }
 
@@ -135,7 +147,7 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.db
             .query_row(
-                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
+                "SELECT id,name,path,display_name,additional_folders,rowid FROM projects WHERE path=?1",
                 [path_str],
                 saved_project,
             )
@@ -143,13 +155,262 @@ impl Store {
     }
     pub fn project(&self, project_id: &str) -> Result<Project> {
         self.db
-            .prepare_cached("SELECT id,name,path,display_name,rowid FROM projects WHERE id=?1")
+            .prepare_cached("SELECT id,name,path,display_name,additional_folders,rowid FROM projects WHERE id=?1")
             .and_then(|mut statement| {
                 statement.query_row([project_id], saved_project)
             })
             .optional()
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Project not found.".into())
+    }
+    /// Replaces a project's persisted additional workspace folders (validated and normalized).
+    pub fn set_project_additional_folders(
+        &self,
+        project_id: &str,
+        folders: &[crate::workspace_folders::WorkspaceFolder],
+    ) -> Result<Project> {
+        let encoded = crate::workspace_folders::serialize_additional_folders_json(folders)?;
+        self.in_transaction_immediate(|| {
+            let changed = self
+                .db
+                .execute(
+                    "UPDATE projects SET additional_folders=?2 WHERE id=?1",
+                    params![project_id, encoded],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Project not found.".into());
+            }
+            self.project(project_id)
+        })
+    }
+    /// Lists per-folder worktree overrides stored in `session_worktrees`.
+    pub fn session_worktrees(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::workspace_folders::SessionWorktree>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT folder_path,worktree_path,worktree_branch FROM session_worktrees WHERE session_id=?1 ORDER BY folder_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([session_id], |r| {
+                Ok(crate::workspace_folders::SessionWorktree {
+                    folder_path: r.get(0)?,
+                    worktree_path: r.get(1)?,
+                    worktree_branch: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+    /// Records or updates one repo's worktree binding for a session.
+    pub fn set_session_worktree(
+        &self,
+        session_id: &str,
+        folder_path: &str,
+        worktree_path: &str,
+        worktree_branch: Option<&str>,
+    ) -> Result<()> {
+        let key = crate::workspace_folders::normalize_workspace_path(folder_path)
+            .unwrap_or_else(|_| folder_path.to_owned());
+        self.db
+            .execute(
+                "INSERT INTO session_worktrees(session_id,folder_path,worktree_path,worktree_branch)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(session_id,folder_path) DO UPDATE SET
+                   worktree_path=excluded.worktree_path,
+                   worktree_branch=excluded.worktree_branch",
+                params![session_id, key, worktree_path, worktree_branch],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Deletes `session_worktrees` rows for `project_id` matching any normalized key in `folder_keys`.
+    pub(crate) fn delete_project_folder_worktrees(
+        &self,
+        project_id: &str,
+        folder_keys: &[String],
+    ) -> Result<()> {
+        if folder_keys.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .db
+                .prepare_cached(
+                    "SELECT sw.session_id, sw.folder_path
+                     FROM session_worktrees sw
+                     JOIN sessions s ON s.id = sw.session_id
+                     WHERE s.project_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (sid, folder_path) in rows {
+            let key = crate::workspace_folders::workspace_path_key(&folder_path);
+            if folder_keys.iter().any(|target| target == &key) {
+                self.db
+                    .execute(
+                        "DELETE FROM session_worktrees WHERE session_id=?1 AND folder_path=?2",
+                        params![sid, folder_path],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    /// Copies all `session_worktrees` rows from `source_id` to `target_id`.
+    pub fn copy_session_worktrees(&self, source_id: &str, target_id: &str) -> Result<()> {
+        for item in self.session_worktrees(source_id)? {
+            self.set_session_worktree(
+                target_id,
+                &item.folder_path,
+                &item.worktree_path,
+                item.worktree_branch.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+    /// Returns all `(base_folder_path, worktree_path, is_primary)` bindings across a project's local sessions.
+    pub fn project_all_worktrees(&self, project_id: &str) -> Result<Vec<(String, String, bool)>> {
+        let primary = self.project(project_id)?.path;
+        let primary_key = crate::workspace_folders::workspace_path_key(&primary);
+        let mut out: Vec<(String, String, bool)> = self
+            .project_worktrees(project_id)?
+            .into_iter()
+            .map(|wt| (primary.clone(), wt, true))
+            .collect();
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT sw.folder_path, sw.worktree_path
+                 FROM session_worktrees sw
+                 JOIN sessions s ON s.id = sw.session_id
+                 WHERE s.project_id = ?1 AND s.remote_device IS NULL
+                 ORDER BY sw.folder_path, sw.worktree_path",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (folder, wt) = row.map_err(|e| e.to_string())?;
+            let is_primary = crate::workspace_folders::workspace_path_key(&folder) == primary_key;
+            out.push((folder, wt, is_primary));
+        }
+        Ok(out)
+    }
+    /// Returns every root folder belonging to `project_id`, resolving each Git root to the
+    /// session's active worktree path when present (falling back to its base path for non-Git
+    /// folders or non-worktree sessions).
+    pub(crate) fn resolved_workspace_roots(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<crate::workspace_folders::ResolvedRoot>> {
+        let project = self.project(project_id)?;
+        let (primary_wt, primary_branch, extra_wts) = if let Some(sid) = session_id {
+            let (task_project, worktree, branch, remote_device): (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = self.session_columns(
+                "SELECT project_id,worktree_path,worktree_branch,remote_device FROM sessions WHERE id=?1",
+                sid,
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            if task_project != project_id {
+                return Err("This task does not belong to the selected project.".into());
+            }
+            if let Some(device) = remote_device {
+                return Err(format!(
+                    "This task runs on {}.",
+                    crate::remote::device_label(&device)
+                ));
+            }
+            (worktree, branch, self.session_worktrees(sid)?)
+        } else {
+            (None, None, Vec::new())
+        };
+
+        let aliases = crate::workspace_folders::workspace_aliases_for(
+            &project.path,
+            &project.additional_folders,
+        );
+        let mut out = Vec::with_capacity(aliases.len());
+        for (alias, base_str, is_primary) in aliases {
+            let base_key = crate::workspace_folders::workspace_path_key(&base_str);
+            let matched = extra_wts.iter().find(|sw| {
+                crate::workspace_folders::workspace_path_key(&sw.folder_path) == base_key
+            });
+            let (path, is_worktree, worktree_branch) = if let Some(sw) = matched {
+                (
+                    PathBuf::from(&sw.worktree_path),
+                    true,
+                    sw.worktree_branch.clone(),
+                )
+            } else if is_primary {
+                if let Some(wt) = &primary_wt {
+                    (PathBuf::from(wt), true, primary_branch.clone())
+                } else {
+                    (PathBuf::from(&base_str), false, None)
+                }
+            } else {
+                (PathBuf::from(&base_str), false, None)
+            };
+            out.push(crate::workspace_folders::ResolvedRoot {
+                key: crate::workspace_folders::normalize_workspace_path(&base_str)
+                    .unwrap_or_else(|_| base_str.clone()),
+                alias,
+                path,
+                base_path: PathBuf::from(&base_str),
+                is_primary,
+                is_worktree,
+                worktree_branch,
+            });
+        }
+        Ok(out)
+    }
+    /// Resolves an optional caller-supplied `root` selector (matching folder `key`, `alias`,
+    /// base path, or active worktree path) strictly against the project's registered roots.
+    pub(crate) fn workspace_paths_for_root(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        requested_root: Option<&str>,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        let Some(selector) = requested_root.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.workspace_paths(project_id, session_id);
+        };
+        let roots = self.resolved_workspace_roots(project_id, session_id)?;
+        let sel_key = crate::workspace_folders::workspace_path_key(selector);
+        let root = roots
+            .into_iter()
+            .find(|r| {
+                r.alias == selector
+                    || crate::workspace_folders::workspace_path_key(&r.key) == sel_key
+                    || crate::workspace_folders::workspace_path_key(&r.base_path.to_string_lossy())
+                        == sel_key
+                    || crate::workspace_folders::workspace_path_key(&r.path.to_string_lossy())
+                        == sel_key
+            })
+            .ok_or_else(|| "Workspace folder not found in this project.".to_owned())?;
+        if root.is_worktree {
+            Ok((root.base_path, Some(root.path)))
+        } else {
+            Ok((root.base_path, None))
+        }
     }
     /// Sets a project's in-app display name (trimmed, validated); an empty value clears it.
     /// The folder `name` and `path` are never touched.
@@ -480,7 +741,7 @@ impl Store {
     /// Whether a task can still be converted in place.
     pub fn worktree_attachable(&self, sid: &str) -> Result<bool> {
         let (has_worktree, has_resume, status, empty): (bool, bool, String, bool) = self.session_columns(
-            "SELECT worktree_path IS NOT NULL,resume_id IS NOT NULL,status,NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+            "SELECT (worktree_path IS NOT NULL OR EXISTS(SELECT 1 FROM session_worktrees WHERE session_id=?1)),resume_id IS NOT NULL,status,NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
             sid,
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;

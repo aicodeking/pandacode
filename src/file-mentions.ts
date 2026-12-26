@@ -140,18 +140,22 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   }
   function render(): void {
     if (!opened) return;
-    const visible = new Set(files.map(file => file.path));
-    for (const [path, row] of rows) if (!visible.has(path)) { row.remove(); rows.delete(path); }
+    const keyOf = (file: MentionEntry) => file.root ? `${file.root}\0${file.path}` : file.path;
+    const visible = new Set(files.map(keyOf));
+    for (const [key, row] of rows) if (!visible.has(key)) { row.remove(); rows.delete(key); }
     panel.querySelectorAll('.file-mention-group').forEach(group => group.remove());
     for (const [index, file] of files.entries()) {
-      let row = rows.get(file.path);
+      const key = keyOf(file);
+      const displayPath = file.rootAlias ? `${file.rootAlias}/${file.path}` : file.path;
+      let row = rows.get(key);
       if (!row) {
         row = document.createElement('button'); row.type = 'button'; row.tabIndex = -1;
-        row.className = 'file-mention-option'; row.dataset.filePath = file.path;
-        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app || file.settings ? file.name : file.path;
+        row.className = 'file-mention-option'; row.dataset.filePath = key;
+        row.setAttribute('role', 'option'); row.id = `${list.id}-option-${++rowId}`; row.title = file.app || file.settings ? file.name : displayPath;
         const copy = document.createElement('span'), name = document.createElement('strong'), directory = document.createElement('small');
-        name.textContent = file.isDir ? file.name + '/' : file.name; directory.textContent = file.detail ?? (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Project root');
-        copy.append(name, directory); row.innerHTML = file.icon ? icon(file.icon) : fileIcon(file.name, file.isDir); row.append(copy); rows.set(file.path, row);
+        name.textContent = file.isDir ? file.name + '/' : file.name;
+        directory.textContent = file.detail ?? (file.rootAlias ? (file.path.includes('/') ? `${file.rootAlias}/${file.path.slice(0, file.path.lastIndexOf('/'))}` : file.rootAlias) : (file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : 'Project root'));
+        copy.append(name, directory); row.innerHTML = file.icon ? icon(file.icon) : fileIcon(file.name, file.isDir); row.append(copy); rows.set(key, row);
         if (file.mention && !file.app) row.classList.add('file-mention-reference');
         if (file.isDir) row.classList.add('file-mention-folder');
         if (file.app) row.classList.add('file-mention-app');
@@ -165,7 +169,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     }
     // App rows exist only once app-mention-search.ts has loaded: it labels their groups.
     appSearch?.labelGroups(list, files, rows);
-    setActive(visible.has(active) ? active : files[0]?.path ?? '');
+    setActive(visible.has(active) ? active : files[0] ? keyOf(files[0]) : '');
     list.setAttribute('aria-busy', String(loading));
     const apps = files.filter(file => file.app).length, references = files.filter(file => file.mention && !file.app).length;
     const hints = files.filter(file => file.settings).length;
@@ -195,8 +199,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
       const seen = new Set<string>();
       // Folders are offered as `@path/` so an agent can be pointed at an area of the checkout.
       found = result.value.filter(file => {
-        if (!file.path || seen.has(file.path)) return false;
-        seen.add(file.path); return true;
+        const key = file.root ? `${file.root}\0${file.path}` : file.path;
+        if (!file.path || seen.has(key)) return false;
+        seen.add(key); return true;
       }).slice(0, 50);
     } else error = result.reason instanceof Error ? result.reason.message : String(result.reason);
     const merge = (looked: Awaited<typeof lookup> | undefined) => {
@@ -256,10 +261,12 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     if (entering) showPopover(panel, textarea);
   }
   function choose(path: string): void {
-    const current = token(), file = files.find(item => item.path === path);
+    const keyOf = (item: MentionEntry) => item.root ? `${item.root}\0${item.path}` : item.path;
+    const current = token(), file = files.find(item => keyOf(item) === path);
     if (!current || !file || loading || context !== options.contextKey()) return;
     if (file.settings) { close(true); openSettings(file.settings); return; }
-    const reference = file.mention ?? fileMention(file.isDir ? file.path.replace(/\/?$/, '/') : file.path);
+    const targetPath = file.rootAlias ? `${file.rootAlias}/${file.path}` : file.path;
+    const reference = file.mention ?? fileMention(file.isDir ? targetPath.replace(/\/?$/, '/') : targetPath);
     const suffix = textarea.value.slice(current.end);
     const insertion = reference + (/^\s/.test(suffix) ? '' : ' ');
     if (textarea.maxLength >= 0 && textarea.value.length - (current.end - current.start) + insertion.length > textarea.maxLength) {
@@ -276,8 +283,9 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault(); event.stopImmediatePropagation();
       if (!loading && files.length) {
-        const index = files.findIndex(file => file.path === active);
-        setActive(files[(index + (event.key === 'ArrowDown' ? 1 : -1) + files.length) % files.length].path, true);
+        const keyOf = (item: MentionEntry) => item.root ? `${item.root}\0${item.path}` : item.path;
+        const index = files.findIndex(file => keyOf(file) === active);
+        setActive(keyOf(files[(index + (event.key === 'ArrowDown' ? 1 : -1) + files.length) % files.length]), true);
       }
     } else if (event.key === 'Enter' || event.key === 'Tab') {
       // A lone settings hint (computer use off): Tab acts as on an empty picker; Enter opens it, like a click.

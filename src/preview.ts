@@ -2744,6 +2744,58 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       (window as any).__filesFail = false;
       result = { ...project, addedOrder: projects.indexOf(project) + 1 }; break;
     }
+    case 'validate_workspace_folder': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      const path = String(args.path ?? '').trim().replace(/[\\/]+$/, '') || String(args.path ?? '');
+      const extras = project.additionalFolders ?? [];
+      const duplicate = project.path === path || extras.some(f => f.path === path);
+      result = { path, alias: path.split(/[\\/]/).pop() || 'folder', isDir: true, isGitRepo: true, duplicate };
+      break;
+    }
+    case 'add_workspace_folder': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      const path = String(args.path ?? '').trim().replace(/[\\/]+$/, '') || String(args.path ?? '');
+      const extras = [...(project.additionalFolders ?? [])];
+      if (project.path !== path && !extras.some(f => f.path === path)) {
+        extras.push({ path, ...(args.alias ? { alias: String(args.alias) } : {}) });
+      }
+      project.additionalFolders = extras;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
+    case 'remove_workspace_folder': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      const target = String(args.path ?? '');
+      project.additionalFolders = (project.additionalFolders ?? []).filter(f => f.path !== target);
+      if (!project.additionalFolders.length) delete project.additionalFolders;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
+    case 'reorder_workspace_folders': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      const order = Array.isArray(args.paths) ? args.paths.map(String) : [];
+      const byPath = new Map((project.additionalFolders ?? []).map(f => [f.path, f]));
+      const next = order.flatMap(path => { const hit = byPath.get(path); byPath.delete(path); return hit ? [hit] : []; });
+      for (const leftover of byPath.values()) next.push(leftover);
+      project.additionalFolders = next;
+      result = { ...project, addedOrder: projects.indexOf(project) + 1 };
+      break;
+    }
+    case 'git_workspace_status': {
+      const project = projects.find(p => p.id === args.projectId);
+      if (!project) throw new Error('Project not found.');
+      const primaryGit = args.sessionId ? checkoutGit(args.sessionId) : git;
+      const extras = project.additionalFolders ?? [];
+      result = [
+        { key: project.path, alias: project.path.split(/[\\/]/).pop() || 'project', path: project.path, basePath: project.path, isPrimary: true, isWorktree: Boolean(args.sessionId && session(args.sessionId).worktreePath), worktreeMissing: false, git: primaryGit },
+        ...extras.map(extra => ({ key: extra.path, alias: extra.alias || extra.path.split(/[\\/]/).pop() || 'folder', path: extra.path, basePath: extra.path, isPrimary: false, isWorktree: false, worktreeMissing: false, git: { branch: 'main', files: [], isRepo: true } })),
+      ];
+      break;
+    }
     case 'delete_session': {
       const task = session(args.sessionId); assertIdle(task);
       if (architect.isActive(task.id)) throw new Error('Stop the team before deleting this task.');
@@ -3276,11 +3328,25 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const files = previewWorkspaceFiles.map(path => ({ path, isDir: false }));
       // Folders join typed queries only, like the native index.
       const folders = query ? ['src', 'src/components', 'src/lib', 'public', 'docs'].map(path => ({ path, isDir: true })) : [];
-      result = [...files, ...folders]
-        .filter(entry => entry.path.toLocaleLowerCase().includes(query))
-        .map(entry => ({ name: entry.path.split('/').pop()!, ...entry }))
-        .sort((a, b) => Number(b.name.toLocaleLowerCase().startsWith(query)) - Number(a.name.toLocaleLowerCase().startsWith(query)) || Number(a.isDir) - Number(b.isDir) || a.path.localeCompare(b.path))
-        .slice(0, Math.min(100, Math.max(1, Number(args.limit) || 40))) satisfies FileEntry[];
+      const project = projects.find(p => p.id === args.projectId);
+      const extras = project?.additionalFolders ?? [];
+      if (extras.length) {
+        const allRoots = [
+          { key: project!.path, alias: project!.path.split(/[\\/]/).pop() || 'project' },
+          ...extras.map(extra => ({ key: extra.path, alias: extra.alias || extra.path.split(/[\\/]/).pop() || 'folder' })),
+        ];
+        result = allRoots.flatMap(root => [...files, ...folders]
+          .filter(entry => (`${root.alias}/${entry.path}`).toLocaleLowerCase().includes(query))
+          .map(entry => ({ name: entry.path.split('/').pop()!, ...entry, root: root.key, rootAlias: root.alias })))
+          .sort((a, b) => Number(b.name.toLocaleLowerCase().startsWith(query)) - Number(a.name.toLocaleLowerCase().startsWith(query)) || Number(a.isDir) - Number(b.isDir) || a.path.localeCompare(b.path))
+          .slice(0, Math.min(100, Math.max(1, Number(args.limit) || 40))) satisfies FileEntry[];
+      } else {
+        result = [...files, ...folders]
+          .filter(entry => entry.path.toLocaleLowerCase().includes(query))
+          .map(entry => ({ name: entry.path.split('/').pop()!, ...entry }))
+          .sort((a, b) => Number(b.name.toLocaleLowerCase().startsWith(query)) - Number(a.name.toLocaleLowerCase().startsWith(query)) || Number(a.isDir) - Number(b.isDir) || a.path.localeCompare(b.path))
+          .slice(0, Math.min(100, Math.max(1, Number(args.limit) || 40))) satisfies FileEntry[];
+      }
       break;
     }
     case 'search_text': {

@@ -35,6 +35,10 @@ pub struct TextMatch {
 pub struct TextFileMatches {
     pub path: String,
     pub matches: Vec<TextMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_alias: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +55,66 @@ pub fn search_text(
     regex: bool,
 ) -> Result<TextSearchResult, String> {
     search_text_with(root, query, match_case, whole_word, regex, false, |_| true)
+}
+
+/// Runs [`search_text`] across multiple workspace roots, tagging matches with `root` and
+/// `root_alias` when there is more than one root.
+pub fn search_text_multi(
+    roots: &[(String, String, PathBuf)],
+    query: &str,
+    match_case: bool,
+    whole_word: bool,
+    regex: bool,
+) -> Result<TextSearchResult, String> {
+    if roots.is_empty() {
+        return Ok(TextSearchResult { files: Vec::new(), truncated: false });
+    }
+    if roots.len() == 1 {
+        return search_text(&roots[0].2, query, match_case, whole_word, regex);
+    }
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut total = 0usize;
+    let mut first_error = None;
+    let mut any_ok = false;
+    for (key, alias, path) in roots {
+        match search_text(path, query, match_case, whole_word, regex) {
+            Ok(mut result) => {
+                any_ok = true;
+                truncated |= result.truncated;
+                for mut file in result.files.drain(..) {
+                    if total >= MAX_MATCHES {
+                        truncated = true;
+                        break;
+                    }
+                    let remaining = MAX_MATCHES - total;
+                    if file.matches.len() > remaining {
+                        file.matches.truncate(remaining);
+                        truncated = true;
+                    }
+                    total += file.matches.len();
+                    file.root = Some(key.clone());
+                    file.root_alias = Some(alias.clone());
+                    files.push(file);
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if total >= MAX_MATCHES {
+            break;
+        }
+    }
+    if !any_ok {
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+    }
+    files.sort_by(|a, b| a.root_alias.cmp(&b.root_alias).then(a.path.cmp(&b.path)));
+    Ok(TextSearchResult { files, truncated })
 }
 
 /// [`search_text`] for a phone (`files.grep`): files with more than one hard link are never
@@ -186,6 +250,8 @@ fn search_text_with(
             files.push(TextFileMatches {
                 path: rel_normalized.into_owned(),
                 matches,
+                root: None,
+                root_alias: None,
             });
         }
         if total >= MAX_MATCHES {

@@ -123,7 +123,15 @@ pub(super) fn project(row: &Row<'_>) -> Result<ListedProject> {
         name: fields.text(row, 1, "name", "Unavailable")?,
         path: fields.text(row, 2, "path", "Unavailable")?,
         display_name: fields.optional(row, 3, "display_name")?,
-        added_order: row.get(4)?,
+        additional_folders: fields
+            .json(
+                row,
+                4,
+                "additionalFolders",
+                crate::workspace_folders::parse_additional_folders_json,
+            )?
+            .unwrap_or_default(),
+        added_order: row.get(5)?,
     };
     Ok(ListedProject {
         project,

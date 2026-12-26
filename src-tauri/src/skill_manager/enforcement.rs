@@ -734,6 +734,7 @@ mod behavior_tests {
                 reasoning_effort: None,
                 mode: "ask".into(),
                 cwd: f.0.clone(),
+                additional_dirs: Vec::new(),
                 resume_id: Some("resume".into()),
                 prompt: "User text".into(),
                 instructions: "System text".into(),

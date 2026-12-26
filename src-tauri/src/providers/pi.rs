@@ -4,10 +4,20 @@ use tokio::io::AsyncBufReadExt;
 
 pub(super) struct Bridge(PathBuf);
 impl Bridge {
+    #[cfg(test)]
     pub(super) fn configure(
         command: &mut Command,
         mode: &str,
         cwd: &Path,
+        server: Option<&mcp_host::Server>,
+    ) -> Result<Self, String> {
+        Self::configure_with_dirs(command, mode, cwd, &[], server)
+    }
+    pub(super) fn configure_with_dirs(
+        command: &mut Command,
+        mode: &str,
+        cwd: &Path,
+        additional_dirs: &[PathBuf],
         server: Option<&mcp_host::Server>,
     ) -> Result<Self, String> {
         let directory = std::env::temp_dir().join(format!("pandacode-pi-{}", uuid::Uuid::new_v4()));
@@ -23,6 +33,12 @@ impl Bridge {
             .unwrap_or_else(|| json!({}));
         config["mode"] = json!(mode);
         config["cwd"] = json!(cwd.to_string_lossy());
+        if !additional_dirs.is_empty() {
+            config["additionalDirs"] = json!(additional_dirs
+                .iter()
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .collect::<Vec<_>>());
+        }
         // The token goes in a 0600 file in this 0700 folder, never the environment, which
         // same-user processes can read while Pi runs.
         let file = bridge.0.join("bridge.json");

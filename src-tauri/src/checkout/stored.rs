@@ -31,12 +31,30 @@ impl StoredCheckout {
         project_id: &str,
         session_id: Option<&str>,
     ) -> Result<Self> {
+        Self::from_store_for_root(store, project_id, session_id, None)
+    }
+
+    /// Reads the checkout for a specific registered workspace root (`None` uses the primary root).
+    pub(crate) fn from_store_for_root(
+        store: &crate::storage::Store,
+        project_id: &str,
+        session_id: Option<&str>,
+        requested_root: Option<&str>,
+    ) -> Result<Self> {
         if let Some(session_id) = session_id {
             if task_has_cloud_record(store, session_id)? {
                 return Err(
                     "This task runs on a cloud machine; its files are not on this computer.".into(),
                 );
             }
+        }
+        if let Some(selector) = requested_root.map(str::trim).filter(|s| !s.is_empty()) {
+            let (base, worktree) =
+                store.workspace_paths_for_root(project_id, session_id, Some(selector))?;
+            return Ok(Self {
+                project: worktree.as_ref().map(|_| base.clone()),
+                path: worktree.unwrap_or(base),
+            });
         }
         let project = store.project(project_id)?;
         let worktree = match session_id {

@@ -122,6 +122,7 @@ fn skill_manager_switchable_and_off_explicit_invocation() {
         reasoning_effort: None,
         mode: "ask".into(),
         cwd: f.0.clone(),
+        additional_dirs: Vec::new(),
         resume_id: None,
         prompt: "hello".into(),
         instructions: String::new(),

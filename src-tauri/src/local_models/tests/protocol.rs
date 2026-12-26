@@ -98,6 +98,7 @@ async fn unknown_ollama_tools_retry_once_without_tools_and_report_length_limit()
             model: key,
             mode: "auto".into(),
             cwd: dir.0.clone(),
+            additional_dirs: Vec::new(),
             prompt: "respond".into(),
             reasoning_effort: None,
             resume_id: None,

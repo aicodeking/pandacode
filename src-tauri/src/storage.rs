@@ -24,7 +24,7 @@ pub fn valid_permission_mode(mode: &str) -> bool {
 // selected mode, including restrictive modes chosen before this default changed.
 pub const DEFAULT_PERMISSION_MODE: &str = "full";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
@@ -32,9 +32,13 @@ pub struct Project {
     pub name: String,
     pub path: String,
     /// A custom name shown only in the app, keyed by project id. `None` uses `name`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Additional root folders attached to this workspace, persisted as JSON on `projects`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_folders: Vec<crate::workspace_folders::WorkspaceFolder>,
     /// When the project was added, as an increasing number (its rowid): the sidebar's Added sort.
+    #[serde(default)]
     pub added_order: i64,
 }
 /// The longest custom project name accepted by `rename_project`; keep it equal to
@@ -562,6 +566,7 @@ impl Store {
         // older database lacks.
         if version <= SCHEMA_VERSION {
             crate::schedules::ensure_agent_columns(&mut db)?;
+            schema_v38::ensure_session_worktrees_table(&mut db)?;
         }
         before_recovery();
         let (restart_interrupted, recovery_version, model_audit_usable) = recover_after_restart(&mut db)?;
@@ -972,15 +977,28 @@ impl Store {
             .map_err(|e| e.to_string())?;
         self.db
             .query_row(
-                "SELECT id,name,path,display_name,rowid FROM projects WHERE path=?1",
+                "SELECT id,name,path,display_name,additional_folders,rowid FROM projects WHERE path=?1",
                 [path_str],
                 |r| {
+                    let raw_folders: Option<String> = r.get(4)?;
+                    let additional_folders = match raw_folders {
+                        Some(raw) => crate::workspace_folders::parse_additional_folders_json(&raw)
+                            .ok_or_else(|| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    4,
+                                    rusqlite::types::Type::Text,
+                                    "Invalid additional_folders JSON".into(),
+                                )
+                            })?,
+                        None => Vec::new(),
+                    };
                     Ok(Project {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         path: r.get(2)?,
                         display_name: r.get(3)?,
-                        added_order: r.get(4)?,
+                        additional_folders,
+                        added_order: r.get(5)?,
                     })
                 },
             )
@@ -1017,6 +1035,19 @@ impl Store {
         if path_str == project.path {
             return Ok(project);
         }
+        let old_primary_key = crate::workspace_folders::workspace_path_key(&project.path);
+        let new_primary_key = crate::workspace_folders::workspace_path_key(&path_str);
+        if project.additional_folders.iter().any(|f| {
+            if crate::workspace_folders::workspace_path_key(&f.path) == new_primary_key {
+                return true;
+            }
+            std::fs::canonicalize(&f.path).ok().is_some_and(|canon| {
+                crate::workspace_folders::workspace_path_key(&canon.to_string_lossy())
+                    == new_primary_key
+            })
+        }) {
+            return Err("This folder is already attached to this workspace as an additional folder.".into());
+        }
         let taken: bool = self
             .db
             .query_row(
@@ -1039,6 +1070,36 @@ impl Store {
                 params![project_id, name, path_str],
             )
             .map_err(|e| e.to_string())?;
+        let normalized_new = crate::workspace_folders::normalize_workspace_path(&path_str)
+            .unwrap_or_else(|_| path_str.clone());
+        let matching_worktrees: Vec<(String, String)> = {
+            let mut stmt = self
+                .db
+                .prepare_cached(
+                    "SELECT sw.session_id, sw.folder_path
+                     FROM session_worktrees sw
+                     JOIN sessions s ON s.id = sw.session_id
+                     WHERE s.project_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (sid, folder_path) in matching_worktrees {
+            if crate::workspace_folders::workspace_path_key(&folder_path) == old_primary_key {
+                self.db
+                    .execute(
+                        "UPDATE session_worktrees SET folder_path=?3 WHERE session_id=?1 AND folder_path=?2",
+                        params![sid, folder_path, normalized_new],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.project(project_id)
     }
     /// Narrow candidate query for the Running agents dock: only sessions whose SQLite status is

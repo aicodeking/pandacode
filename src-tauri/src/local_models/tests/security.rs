@@ -181,6 +181,7 @@ async fn local_provider_restores_history_and_streams_an_approved_tool() {
             model: key,
             mode: "ask".into(),
             cwd: dir.0.clone(),
+            additional_dirs: Vec::new(),
             prompt: "Create the requested file.".into(),
             reasoning_effort: None,
             resume_id: None,

@@ -832,6 +832,7 @@ mod tests {
             reasoning_effort: None,
             mode: "full".into(),
             cwd: dir.clone(),
+            additional_dirs: Vec::new(),
             resume_id: None,
             prompt: "hello".into(),
             instructions: String::new(),

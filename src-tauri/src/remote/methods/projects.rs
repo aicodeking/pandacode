@@ -496,7 +496,7 @@ mod tests {
         assert!(body.find("crate::send_prompt(").unwrap() < body.find("made_but_not_sent(&task.id, error)").unwrap());
         let recent = &source[source.find("impl Run for RecentRepos").unwrap()..];
         assert!(recent[..recent.find("\n}\n").unwrap()].contains("repo_projects(projects, &bots)"));
-        let project = |id: &str, path: std::path::PathBuf| crate::storage::Project { id: id.into(), name: id.into(), display_name: None, path: path.to_string_lossy().into_owned(), added_order: 0 };
+        let project = |id: &str, path: std::path::PathBuf| crate::storage::Project { id: id.into(), name: id.into(), display_name: None, additional_folders: Vec::new(), path: path.to_string_lossy().into_owned(), added_order: 0 };
         let chat = crate::chats::root().join("some-chat");
         let kept = repo_projects(
             vec![project("repo", std::env::temp_dir().join("pandacode-repo")), project("bot", std::env::temp_dir().join("pandacode-bot")), project("chat", chat)],
@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn repo_rows_carry_no_paths_and_mark_repos_already_here() {
         let repo = github_hub::HubRepo { name_with_owner: "Octo/Hello".into(), description: "d".repeat(500), private: true, fork: false, archived: false, pushed_at: "2026-01-01T00:00:00Z".into(), url: "https://github.com/Octo/Hello".into(), default_branch: "main".into(), open_issues: 0, language: "Rust".into() };
-        let project = Project { id: "p1".into(), name: "hello".into(), display_name: Some("Hello Team".into()), path: "/private/hello".into(), added_order: 0 };
+        let project = Project { id: "p1".into(), name: "hello".into(), display_name: Some("Hello Team".into()), additional_folders: Vec::new(), path: "/private/hello".into(), added_order: 0 };
         let cloned = CloneState::done(project.clone(), true).reply("Octo/Hello");
         assert_eq!(cloned["name"], "hello");
         assert_eq!(cloned["displayName"], "Hello Team");

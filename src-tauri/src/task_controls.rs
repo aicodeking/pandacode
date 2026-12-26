@@ -864,11 +864,19 @@ pub(super) async fn start_harness_terminal_as(
     crate::providers::end_lingering(&session_id).await;
     blocking(move || {
         // Prepare the checkout pin and harness command before acquiring any global lock.
-        let expected_paths = {
+        let (expected_paths, extra_dirs) = {
             let db = store.lock().map_err(|error| error.to_string())?;
             let current = verify_console_task(&db, &task)?;
             ensure_console_goal_inactive(current.goal_state.as_ref())?;
-            db.workspace_paths(&current.project_id, Some(&session_id))?
+            let paths = db.workspace_paths(&current.project_id, Some(&session_id))?;
+            let extras: Vec<std::path::PathBuf> = db
+                .resolved_workspace_roots(&current.project_id, Some(&session_id))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| !r.is_primary)
+                .map(|r| r.path)
+                .collect();
+            (paths, extras)
         };
         if Store::resolve_workspace_paths(expected_paths.clone())? != cwd {
             return Err(
@@ -883,6 +891,7 @@ pub(super) async fn start_harness_terminal_as(
             model: Some(&task.model),
             reasoning_effort: task.reasoning_effort.as_deref(),
             mode: &task.mode,
+            additional_dirs: &extra_dirs,
         };
         let cmd = crate::disclaim::launching_as(origin.is_unattended(), || terminal::prepare_harness_command(&context, &cwd))?;
         // Register the pending live harness under a brief `agents` -> `task_mode_gate::write`

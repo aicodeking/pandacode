@@ -210,6 +210,7 @@ fn soft_instructions_are_idempotent_on_resumes_and_claude_uses_only_tools() {
             reasoning_effort: None,
             mode: "ask".into(),
             cwd: PathBuf::from("/fixture"),
+            additional_dirs: Vec::new(),
             resume_id: None,
             prompt: String::new(),
             instructions: String::new(),

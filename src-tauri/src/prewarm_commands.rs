@@ -44,16 +44,30 @@ pub(crate) async fn prewarm_claude(
             let state = app.state::<AppState>();
             // The switch is read before the store lock (never the settings lock inside it).
             let computer_on = computer::switches().enabled;
-            let Some((config, design_bot_mode, cloud)) = ({
+            let Some((config, design_bot_mode, cloud, roots_block)) = ({
                 let store = state.store.lock().map_err(|e| e.to_string())?;
                 // Read with the held store (`transport::is_cloud` would lock it again), and only
                 // with computer use on. Off or unreadable counts as cloud: no computer tools.
                 let cloud = !computer_on || cloud_agents::load(&store, &sid).map_or(true, |cloud| cloud.is_some());
-                prewarm_launch_inputs(&store, &sid)?.map(|(config, mode)| (config, mode, cloud))
+                prewarm_launch_inputs(&store, &sid)?.map(|(config, mode)| {
+                    let block = store
+                        .session(&sid)
+                        .ok()
+                        .and_then(|s| store.resolved_workspace_roots(&s.project_id, Some(&sid)).ok())
+                        .map(|roots| crate::workspace_folders::format_workspace_roots_block(&roots))
+                        .unwrap_or_default();
+                    (config, mode, cloud, block)
+                })
             }) else {
                 return Ok(None);
             };
-            let (config, design_tools) = finalize_prewarm_launch(config, &design_bot_mode);
+            let (mut config, design_tools) = finalize_prewarm_launch(config, &design_bot_mode);
+            if !roots_block.is_empty() {
+                if !config.instructions.is_empty() {
+                    config.instructions.push_str("\n\n");
+                }
+                config.instructions.push_str(&roots_block);
+            }
             Ok(Some((config, design_tools, cloud)))
         })
         .await?
@@ -146,7 +160,15 @@ pub(crate) fn prewarm_config(store: &Store, session_id: &str) -> Result<Option<R
         return Ok(None);
     }
     let cwd = store.workspace_root(&session.project_id, Some(session_id))?;
+    let roots = store
+        .resolved_workspace_roots(&session.project_id, Some(session_id))
+        .unwrap_or_default();
     let mut config = task_run_config(session, cwd, false);
+    config.additional_dirs = roots
+        .iter()
+        .filter(|r| !r.is_primary)
+        .map(|r| r.path.clone())
+        .collect();
     config.mode = effective_prewarm_mode(store, session_id, false, config.mode);
     Ok(Some(config))
 }

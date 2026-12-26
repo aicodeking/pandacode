@@ -2267,7 +2267,8 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "architect_start", "architect_control", "architect_worker_messages", "architect_team_messages", "task_goal",
     "codex_command", "codex_jobs", "set_task_preference", "fork_codex_task", "fork_session_at_message",
     "get_message_content", "archive_codex_task", "export_task", "save_task_export", "export_debug_bundle", "start_harness_terminal",
-    "list_projects", "add_project", "remove_project", "rename_project", "relink_project", "list_sessions", "pin_session",
+    "list_projects", "add_project", "remove_project", "rename_project", "relink_project",
+    "validate_workspace_folder", "add_workspace_folder", "remove_workspace_folder", "reorder_workspace_folders", "list_sessions", "pin_session",
     "dismiss_error_messages", "reorder_sessions", "get_task", "create_session", "create_board_task",
     "update_task_details", "set_task_stage", "start_task", "configure_session", "set_reasoning_effort",
     "update_session", "delete_session", "chat_create", "chat_cleanup", "get_messages", "get_tool_output",
@@ -2278,7 +2279,7 @@ const WEB_ALLOWED_COMMANDS: &[&str] = &[
     "list_slash_commands", "recipes_list", "recipes_save", "recipes_delete", "recipes_dry_run",
     "provider_check_connection", "resolve_slash_command", "stop_session", "respond_approval",
     "respond_user_input", "list_agent_integrations", "list_app_tools", "agent_ui_request_active",
-    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
+    "resolve_agent_ui_action", "list_providers", "list_provider_models", "git_status", "git_workspace_status", "git_diff", "git_compare", "git_compare_diff", "jj_status",
     "jj_diff", "jj_describe", "jj_new", "jj_commit", "jj_log", "git_stage", "git_commit", "git_branches",
     // Writes no file: one read-only CLI run returns text for the Changes commit box.
     "commit_message_generate",

@@ -270,7 +270,7 @@ fn key_with_disabled(
     json!({
         "namedConnection": connection,
         "provider": config.provider, "model": config.model, "effort": config.reasoning_effort,
-        "mode": config.mode, "cwd": external_path(&config.cwd), "resume": config.resume_id,
+        "mode": config.mode, "cwd": external_path(&config.cwd), "additionalDirs": config.additional_dirs.iter().map(|dir| external_path(dir)).collect::<Vec<_>>(), "resume": config.resume_id,
         "instructions": config.instructions, "tools": tools,
         // Claude's fast mode rides `--settings` on the command line.
         "serviceTier": config.codex_settings.as_ref().map(|settings| settings["serviceTier"].clone()),
@@ -289,6 +289,7 @@ fn key_with_disabled(
         // So does turning Colab's MCP on or off: its server rides `--mcp-config`.
         // An edited CLAUDE.md, settings or MCP file must never adopt a spare that already read it.
         "projectConfig": project_config_stamps(&config.cwd),
+        "additionalConfig": config.additional_dirs.iter().map(|dir| project_config_stamps(dir)).collect::<Vec<_>>(),
         "stdioMcp": stdio.iter().map(|server| json!([server.name, server.command, server.args])).collect::<Vec<_>>(),
         // Isolation is fixed at spawn: a spare started before Isolate agents was turned on
         // must never be adopted unisolated.

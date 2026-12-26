@@ -7,7 +7,7 @@ import { errorText } from './error-text';
 export interface JjChange { changeId: string; commitId: string; description: string; bookmarks: string[]; author: string; when: string; conflict: boolean; empty: boolean; current: boolean; }
 export interface JjFile { status: string; path: string; }
 export interface JjStatus { isRepo: boolean; colocated: boolean; change: JjChange | null; files: JjFile[]; }
-export type JjContext = { projectId: string; sessionId?: string };
+export type JjContext = { projectId: string; sessionId?: string; root?: string };
 export interface JjCallbacks {
   call<T>(command: string, args: Record<string, unknown>): Promise<T>;
   context(): JjContext;

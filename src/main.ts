@@ -52,7 +52,7 @@ import { TRACE_HEADER } from './schedules-trace';
 import { afterRun as turnChecksAfterRun, enabled as turnChecksEnabled, noteManualSend, setEnabled as turnChecksSetEnabled } from './turn-checks';
 import { limitActive, limitBanner, resetLabel } from './usage-limit';
 import { cancelRequest, cancelSession, notifyEvent } from './notifications';
-import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast } from './motion';
+import { cascade, enterView, glideIn, glideOut, hidePanel, hideToast, holdDim, installDialogMotion, materializeIn, materializeOut, publishSpringEasings, releaseHold, syncPulses, revealIn, settleIn, showPanel, showToast, trackSegment } from './motion';
 import { teamSignature, updateTeamProgress } from './team-progress';
 import { installedCatalog, setTeamRecency, TEAM_MODELS_EVENT } from './team-catalog';
 import { classicTeamSetup, isTeam, namedTeams, sameTeamSetup, teamDetail, TEAM_MODE_EVENT } from './team-mode';
@@ -62,7 +62,7 @@ import { SKELETON_HTML, bridgeCard, fadeInFoot, fadeInReply, holdCard, keepReply
 import { mountWallpapers } from './wallpapers';
 import { mountThreadTiles, paintTileReply, releaseTileReply } from './thread-tiles';
 import { parseSkyTime } from './sky-math';
-import { TASK_DESCRIPTION_PREVIEW_LENGTH, type AgentEvent, type BranchList, type BrowserAttachment, type ContextUsage, type FileEntry, type GitCompare, type GitStatus, type JournalWatermark, type LiveTextSnapshot, type Message, type MessagePage, type Mode, type OpenThreadPayload, type Project, type Provider, type ProviderId, type ProviderModel, type Session, type TaskLink, type TaskStage, type ToolActivity, type TurnChanges, type TurnChangeDiff, type WorktreeRemoval, type WorktreeStatus } from './types';
+import { TASK_DESCRIPTION_PREVIEW_LENGTH, type AgentEvent, type BranchList, type BrowserAttachment, type ContextUsage, type FileEntry, type GitCompare, type GitStatus, type JournalWatermark, type LiveTextSnapshot, type Message, type MessagePage, type Mode, type OpenThreadPayload, type Project, type Provider, type ProviderId, type ProviderModel, type Session, type TaskLink, type TaskStage, type ToolActivity, type TurnChanges, type TurnChangeDiff, type WorkspaceFolderValidation, type WorkspaceRepoStatus, type WorktreeRemoval, type WorktreeStatus } from './types';
 import type { BrowserPanel } from './browser';
 import { call, chooseFolder, getToolOutput, loomSearchCold, loomSetObservedSessions, nativeDesktop, preview, subscribe, webMode } from './bridge';
 // Take the access token out of the address bar as early as possible.
@@ -188,7 +188,7 @@ import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave,
 import { mountTextUndo } from './text-undo';
 import { forgetProjectIcon, projectIconHtml } from './project-icons';
 import './token-saver.css';
-import { projectTitle } from './project-title';
+import { projectRoots, projectTitle, workspaceRootKey } from './project-title';
 import { councilNotice } from './council';
 // design-mode-panel.ts and design-mode.ts load lazily via createLazyDesignMode.
 // No CSS of its own (architect.css arrives with ./architect): safe in the always-loaded bundle.
@@ -258,7 +258,7 @@ const state = {
   projectFilter: localStorage.getItem('pandacode.projectFilter') ?? '', collapsedFolders: readCollapsed(localStorage, 'pandacode.collapsedFolders'), expandedFolders: new Set<string>(),
   /** Follow-ups typed while an agent works, per task, in delivery order; mirrored from native storage. */
   queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: '', queueBusy: new Set<string>(),
-  git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
+  git: null as GitStatus | null, repoStatuses: [] as WorkspaceRepoStatus[], selectedRepoRoot: '', jj: null as JjStatus | null, files: [] as FileEntry[], rootFiles: new Map<string, FileEntry[]>(), openRootFolders: new Set<string>(), rootOpenKey: '', openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
   attachments: [] as string[], drafts: new PersistedDrafts(localStorage, Date.now, browserDraftTimer), defaultProvider: (localStorage.getItem('pandacode.defaultProvider') ?? localStorage.getItem('pandacode.provider') ?? 'claude') as ProviderId,
@@ -1120,7 +1120,7 @@ const { loadDesignMode, designMode } = createLazyDesignMode({
 const searchPanel = createLazySearchPanel({
   call,
   context: () => project() ? workspaceContext() : null,
-  open: path => run(openFile(path, 'file')),
+  open: (path, root) => run(openFile(path, 'file', false, root ? { ...workspaceContext(), root } : workspaceContext())),
 }, target => target.isConnected && state.inspectorTab === 'search' && !state.selectedKind, report);
 function designDocStamp(doc: DesignDocPayload): string {
   return JSON.stringify({ checkoutId: doc.checkoutId ?? '', modified: doc.designDocModified ?? 0 });
@@ -1151,6 +1151,7 @@ const { createAgentInput, readAgentImageCheckout } = createLazyAgentInput(report
 const fileTabs = createLazyFileTabs({
   call: async <T>(command: string, args?: Record<string, unknown>) => {
     if (typeof args?.path === 'string'
+      && (typeof args.root !== 'string' || isPrimaryRoot(args.root, projectOf(typeof args.projectId === 'string' ? args.projectId : undefined) ?? project()))
       && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '') === 'DESIGN.md'
       && (command === 'workspace_file_stamp' || command === 'read_file' || command === 'write_workspace_file')) {
       const { projectId, sessionId } = args;
@@ -1180,11 +1181,22 @@ const fileTabs = createLazyFileTabs({
       }
     }
     if (command !== 'workspace_image' || typeof args?.sessionId !== 'string') return call<T>(command, args);
-    const expectedCheckout = await readAgentImageCheckout(args.sessionId, typeof args.projectId === 'string' ? args.projectId : undefined);
+    const rootArg = typeof args.root === 'string' && args.root ? args.root : undefined;
+    const expectedCheckout = rootArg
+      ? await call<string>('workspace_checkout_id', { projectId: args.projectId, sessionId: args.sessionId, root: rootArg })
+      : await readAgentImageCheckout(args.sessionId, typeof args.projectId === 'string' ? args.projectId : undefined);
     return call<T>(command, { ...args, expectedCheckout });
   },
   canAttach: context => Boolean(state.sessionId) && (context.sessionId === state.sessionId || (!context.sessionId && isPendingDraft(state.sessionId))),
-  attach: path => attachFile(path),
+  attach: (path, root) => attachFile(path, root),
+  rootLabel: (root, context) => {
+    const p = projectOf(context.projectId);
+    if (!p?.additionalFolders?.length) return undefined;
+    const roots = projectRoots(p);
+    if (!root) return roots.find(r => r.isPrimary)?.alias;
+    const key = workspaceRootKey(root);
+    return roots.find(r => workspaceRootKey(r.key) === key)?.alias;
+  },
   preview: (path, context) => previewFile(path, context),
   notify: text => notify(text),
   report: error => report(error),
@@ -1225,12 +1237,15 @@ const fileExplorer = createFileExplorer({
     fileTabs.remap(context, path, next);
     const activeSession = isPendingDraft(state.sessionId) ? '' : state.sessionId;
     if (context.projectId !== state.projectId || (context.sessionId ?? '') !== activeSession) return;
-    for (const folder of [...state.openFolders]) if (folder === path || folder.startsWith(path + '/')) {
-      state.openFolders.delete(folder); if (next) state.openFolders.add(next + folder.slice(path.length));
+    const prefix = context.root ? `${context.root}\0` : '';
+    const full = prefix + path;
+    for (const folder of [...state.openFolders]) if (folder === full || folder.startsWith(full + '/')) {
+      state.openFolders.delete(folder); if (next) state.openFolders.add(prefix + next + folder.slice(full.length));
     }
     state.folderFiles.clear();
   },
-  created: (context, parent) => { if (parent && context.projectId === state.projectId && (context.sessionId ?? '') === (isPendingDraft(state.sessionId) ? '' : state.sessionId)) state.openFolders.add(parent); },
+  created: (context, parent) => { if (parent && context.projectId === state.projectId && (context.sessionId ?? '') === (isPendingDraft(state.sessionId) ? '' : state.sessionId)) state.openFolders.add(context.root ? `${context.root}\0${parent}` : parent); },
+  removeRoot: async (context, rootPath) => { await removeWorkspaceFolder(context.projectId, rootPath).catch(report); },
   hasChanges: (context, path) => fileTabs.hasChanges(context, path),
   refresh: async () => { fileTabs.reload(); return refreshExplorerFiles(); },
   busy: () => Boolean(state.sessionId) && isRunning(state.sessionId),
@@ -1240,24 +1255,28 @@ document.querySelector<HTMLElement>('#inspector-content')!.addEventListener('con
   const anchor = (event.target as Element).closest('.file-row')?.querySelector<HTMLElement>('button[data-path]');
   if (!anchor) return;
   event.preventDefault();
-  fileExplorer.menu(anchor, workspaceContext(), anchor.dataset.path!, anchor.hasAttribute('aria-expanded'), { x: event.clientX, y: event.clientY });
+  const root = anchor.dataset.root || undefined;
+  const ctx = root ? { ...workspaceContext(), root } : workspaceContext();
+  fileExplorer.menu(anchor, ctx, anchor.dataset.path!, anchor.hasAttribute('aria-expanded'), { x: event.clientX, y: event.clientY }, anchor.dataset.rootRemovable === 'true' ? root : undefined);
 });
 document.querySelector<HTMLElement>('#inspector-content')!.addEventListener('keydown', event => {
   const anchor = (event.target as Element).closest<HTMLElement>('.file-row>button:first-child[data-path]');
   if (!anchor || isImeKey(event)) return;
+  const root = anchor.dataset.root || undefined;
+  const ctx = root ? { ...workspaceContext(), root } : workspaceContext();
   const path = anchor.dataset.path!, directory = anchor.hasAttribute('aria-expanded');
   if (event.key === 'F10' && event.shiftKey || event.key === 'ContextMenu') {
-    event.preventDefault(); fileExplorer.menu(anchor, workspaceContext(), path, directory); return;
+    event.preventDefault(); fileExplorer.menu(anchor, ctx, path, directory, undefined, anchor.dataset.rootRemovable === 'true' ? root : undefined); return;
   }
-  if (event.key === 'F2' || event.key === 'Delete') {
-    event.preventDefault(); fileExplorer.edit(workspaceContext(), event.key === 'F2' ? 'rename' : 'delete', path, directory); return;
+  if ((event.key === 'F2' || event.key === 'Delete') && path) {
+    event.preventDefault(); fileExplorer.edit(ctx, event.key === 'F2' ? 'rename' : 'delete', path, directory); return;
   }
   if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault(); event.stopPropagation();
   const rows = [...document.querySelectorAll<HTMLButtonElement>('#inspector-content .file-row>button:first-child')], index = rows.indexOf(anchor as HTMLButtonElement);
   if (directory && (event.key === 'ArrowRight' && anchor.getAttribute('aria-expanded') === 'false' || event.key === 'ArrowLeft' && anchor.getAttribute('aria-expanded') === 'true')) { anchor.click(); return; }
   const parent = path.split('/').slice(0, -1).join('/');
-  const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1) : event.key === 'ArrowLeft' ? rows.find(row => row.dataset.path === parent) : rows[index + (event.key === 'ArrowUp' ? -1 : 1)];
+  const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1) : event.key === 'ArrowLeft' ? rows.find(row => row.dataset.path === parent && (row.dataset.root || undefined) === root) : rows[index + (event.key === 'ArrowUp' ? -1 : 1)];
   next?.focus();
 });
 const pullView = createLazyPullView({
@@ -1314,7 +1333,8 @@ async function callForDialogOpen<T>(command: string, args?: Record<string, unkno
 const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   call: callForDialogOpen, modal, closeModal, notify, notifyError, showChoices,
   session, project,
-  git: () => state.git, gitError: () => state.gitError,
+  git: () => state.repoStatuses.find(r => r.isPrimary)?.git ?? state.git,
+  gitError: () => state.repoStatuses.find(r => r.isPrimary)?.error ?? state.gitError,
   draft: () => promptField()?.value ?? '',
   attachable: () => newTaskView(),
   computer: (task, fresh) => computerControl(task, fresh, remoteTargets, remoteChoice, cloudTargets, remoteChoiceName) + botTaskControl(task, fresh),
@@ -2241,8 +2261,44 @@ window.addEventListener('pagehide', () => {
 
 function projectOf(id?: string | null): Project | undefined { return state.projects.find(p => p.id === id); }
 function project(): Project | undefined { return projectOf(state.projectId); }
-function workspaceContext(s = session()): { projectId: string; sessionId?: string } { return { projectId: s?.projectId ?? state.projectId, ...(s && !isPendingDraft(s.id) ? { sessionId: s.id } : {}) }; }
-function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
+function workspaceContext(s = session()): { projectId: string; sessionId?: string; root?: string } { return { projectId: s?.projectId ?? state.projectId, ...(s && !isPendingDraft(s.id) ? { sessionId: s.id } : {}) }; }
+function isPrimaryRoot(root?: string, p = project()): boolean {
+  if (!root) return true;
+  if (!p) return false;
+  return workspaceRootKey(root) === workspaceRootKey(p.path);
+}
+function canonicalFileContext(context: { projectId: string; sessionId?: string; root?: string }): { projectId: string; sessionId?: string; root?: string } {
+  const p = projectOf(context.projectId);
+  if (!context.root || (p && workspaceRootKey(context.root) === workspaceRootKey(p.path))) {
+    const { root: _drop, ...rest } = context;
+    return rest;
+  }
+  return context;
+}
+function parseAttachedFile(s: Session, raw: string): { path: string; root?: string; label: string } {
+  const p = projectOf(s.projectId);
+  if (raw.startsWith('@') && p?.additionalFolders?.length) {
+    const quoted = raw.startsWith('@"') && raw.endsWith('"') && raw.length > 3;
+    const inner = quoted ? raw.slice(2, -1) : raw.slice(1);
+    const slash = inner.indexOf('/');
+    if (slash > 0) {
+      const alias = inner.slice(0, slash);
+      const matched = projectRoots(p).find(r => !r.isPrimary && r.alias.toLowerCase() === alias.toLowerCase());
+      if (matched) {
+        const rel = inner.slice(slash + 1);
+        return { path: rel, root: matched.key, label: `${matched.alias}/${rel.split('/').pop() ?? rel}` };
+      }
+    }
+  }
+  return { path: raw, label: raw.split('/').pop() ?? raw };
+}
+function workspaceKey(): string {
+  const s = session(), p = project();
+  if (p?.additionalFolders?.length && s && !isPendingDraft(s.id)) {
+    return `${state.projectId}:${s.id}:${s.worktreePath ?? ''}`;
+  }
+  return `${state.projectId}:${s?.worktreePath ?? ''}`;
+}
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 function workspacePath(task = session()): string {
@@ -5341,7 +5397,10 @@ function updateWorkTimer(): void {
 // keeps the prompt's focus and caret when something is pasted or dropped mid-sentence.
 function attachmentBar(s: Session): string {
   const boardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
-  return state.attachments.map(path => `<span>${icon('file')}${escape(path.split('/').pop())}<button type="button" data-action="detach" data-path="${escape(path)}" aria-label="Remove ${escape(path)}">${icon('close')}</button></span>`).join('')
+  return state.attachments.map(token => {
+    const label = parseAttachedFile(s, token).label;
+    return `<span title="${escape(token)}">${icon('file')}${escape(label)}<button type="button" data-action="detach" data-path="${escape(token)}" aria-label="Remove ${escape(token)}">${icon('close')}</button></span>`;
+  }).join('')
     + boardItems.map(item => `<span>${icon('images')}${escape(item.name)}<button type="button" data-action="detach-moodboard" data-id="${escape(item.id)}" aria-label="Remove moodboard ${escape(item.name)}">${icon('close')}</button></span>`).join('')
     + attachments.chips(s.id);
 }
@@ -7428,6 +7487,49 @@ async function changeProjectFolder(id: string): Promise<Project | null> {
   const p = state.projects.find(project => project.id === id);
   return p && !isChatProject(p) ? repointProject(p, `Choose the folder for "${projectTitle(p)}"`) : null;
 }
+async function addWorkspaceFolder(id: string): Promise<Project | null> {
+  const p = state.projects.find(item => item.id === id);
+  if (!p || isChatProject(p)) return null;
+  const picked = await chooseFolder(`Add folder to "${projectTitle(p)}" workspace`);
+  if (!picked) return null;
+  const validation = await call<WorkspaceFolderValidation>('validate_workspace_folder', { projectId: id, path: picked, attended: true });
+  if (validation.duplicate) { notify('That folder is already in this workspace.'); return p; }
+  const updated = await call<Project>('add_workspace_folder', { projectId: id, path: validation.path });
+  state.projects = await call<Project[]>('list_projects');
+  state.openRootFolders.add(p.path);
+  state.openRootFolders.add(validation.path);
+  renderNavigation(); renderHeader();
+  if (state.projectId === id) await refreshInspector();
+  notify(`Added ${validation.alias} to ${projectTitle(updated)}`);
+  return updated;
+}
+async function removeWorkspaceFolder(id: string, folderPath: string): Promise<Project> {
+  const updated = await call<Project>('remove_workspace_folder', { projectId: id, path: folderPath });
+  state.projects = await call<Project[]>('list_projects');
+  const removedKey = workspaceRootKey(folderPath);
+  state.openRootFolders.delete(folderPath);
+  state.rootFiles.delete(folderPath);
+  for (const key of [...state.openFolders]) {
+    const { root } = splitFolderKey(key);
+    if (root && workspaceRootKey(root) === removedKey) state.openFolders.delete(key);
+  }
+  for (const key of [...state.folderFiles.keys()]) {
+    const { root } = splitFolderKey(key);
+    if (root && workspaceRootKey(root) === removedKey) state.folderFiles.delete(key);
+  }
+  if (state.selectedRepoRoot && workspaceRootKey(state.selectedRepoRoot) === removedKey) state.selectedRepoRoot = updated.path;
+  renderNavigation(); renderHeader();
+  if (state.projectId === id) await refreshInspector();
+  notify('Removed folder from workspace');
+  return updated;
+}
+async function reorderWorkspaceFolders(id: string, paths: string[]): Promise<Project> {
+  const updated = await call<Project>('reorder_workspace_folders', { projectId: id, paths });
+  state.projects = await call<Project[]>('list_projects');
+  renderNavigation(); renderHeader();
+  if (state.projectId === id) await refreshInspector();
+  return updated;
+}
 const SLASH_INSTRUCTIONS: Record<string, string> = {
   init: 'Inspect this repository and create or update AGENTS.md with concise, accurate project instructions: setup, development commands, tests, architecture, and conventions. Preserve existing useful guidance.',
   recap: 'Summarize this conversation concisely: objective, changes, important decisions, validation, and remaining work.',
@@ -7914,14 +8016,16 @@ async function limitAction(action: string, element: HTMLElement): Promise<void> 
 }
 /** A project file's text as it is here. A task on another computer has no checkout here, so its
  * files are read from this computer's copy of the project, which the host cloned the same repo of. */
-async function projectFileText(s: Session, path: string): Promise<string> {
-  if (!s.remoteDevice) return call<string>('read_file', { ...workspaceContext(s), path });
-  try { return await call<string>('read_file', { projectId: s.projectId, path }); }
-  catch { throw new Error(`${path} can’t be read on this computer, so it can’t go to ${s.remoteDevice.name}. Remove it, or paste the part you need.`); }
+async function projectFileText(s: Session, raw: string): Promise<string> {
+  const { path, root } = parseAttachedFile(s, raw);
+  const rootArg = root ? { root } : {};
+  if (!s.remoteDevice) return call<string>('read_file', { ...workspaceContext(s), ...rootArg, path });
+  try { return await call<string>('read_file', { projectId: s.projectId, ...rootArg, path }); }
+  catch { throw new Error(`${raw} can’t be read on this computer, so it can’t go to ${s.remoteDevice.name}. Remove it, or paste the part you need.`); }
 }
-async function fileContext(s: Session, path: string): Promise<string> {
-  const content = await projectFileText(s, path);
-  return `\n\nFile context: ${path}\n\`\`\`\n${content.slice(0, 32768)}${content.length > 32768 ? '\n[Context truncated at 32 KiB]' : ''}\n\`\`\``;
+async function fileContext(s: Session, raw: string): Promise<string> {
+  const content = await projectFileText(s, raw);
+  return `\n\nFile context: ${raw}\n\`\`\`\n${content.slice(0, 32768)}${content.length > 32768 ? '\n[Context truncated at 32 KiB]' : ''}\n\`\`\``;
 }
 /** `/wake` is handled here for every harness, so it works whether or not the CLI knows it. */
 const WAKE_SLASH: SlashCommand = { id: 'pandacode:wake', name: '/wake', description: 'Wake this thread later', argumentHint: '[30m | 9:00 | tomorrow] [message]', kind: 'action', source: 'PandaCode' };
@@ -8974,19 +9078,60 @@ function sameListing(current: FileEntry[] | undefined, next: FileEntry[]): boole
   }
   return true;
 }
+function activeRepoRoot(): string | undefined {
+  const p = project();
+  if (!p || !p.additionalFolders?.length) return undefined;
+  return state.selectedRepoRoot || p.path;
+}
+function activeRepoStatus(): WorkspaceRepoStatus | undefined {
+  if (!state.repoStatuses.length) return undefined;
+  return state.repoStatuses.find(r => r.key === state.selectedRepoRoot) ?? state.repoStatuses[0];
+}
+function folderKey(path: string, root?: string): string { return root ? `${root}\0${path}` : path; }
+function splitFolderKey(key: string): { path: string; root?: string } {
+  const at = key.indexOf('\0');
+  return at < 0 ? { path: key } : { root: key.slice(0, at), path: key.slice(at + 1) };
+}
 /** Re-reads the open tree; true when it changed and was redrawn. */
 async function refreshExplorerFiles(): Promise<boolean> {
-  if (!project() || session()?.remoteDevice || state.inspectorTab !== 'files' || !state.inspector || state.inspectorLoading) return false;
-  const key = workspaceKey(), context = workspaceContext(), folders = ['', ...state.openFolders];
-  const results = await Promise.allSettled(folders.map(path => call<FileEntry[]>('list_files', { ...context, path })));
+  const p = project();
+  if (!p || session()?.remoteDevice || state.inspectorTab !== 'files' || !state.inspector || state.inspectorLoading) return false;
+  const key = workspaceKey(), context = workspaceContext();
+  const roots = projectRoots(p);
+  if (roots.length <= 1) {
+    const folders = ['', ...state.openFolders];
+    const results = await Promise.allSettled(folders.map(entry => {
+      const { path, root } = splitFolderKey(entry);
+      return call<FileEntry[]>('list_files', { ...context, path, ...(root ? { root } : {}) });
+    }));
+    if (key !== workspaceKey()) return false;
+    let changed = false;
+    results.forEach((result, i) => {
+      if (result.status !== 'fulfilled') return;
+      if (!folders[i]) {
+        if (!sameListing(state.files, result.value) || state.filesError) { state.files = result.value; state.filesError = ''; changed = true; }
+      } else if (state.openFolders.has(folders[i]) && !sameListing(state.folderFiles.get(folders[i]), result.value)) {
+        state.folderFiles.set(folders[i], result.value); changed = true;
+      }
+    });
+    if (changed) renderInspector();
+    return changed;
+  }
+  const targets = [
+    ...roots.map(r => ({ isRoot: true, key: r.key, path: '', root: r.key })),
+    ...[...state.openFolders].map(entry => { const split = splitFolderKey(entry); return { isRoot: false, key: entry, path: split.path, root: split.root ?? p.path }; }),
+  ];
+  const results = await Promise.allSettled(targets.map(t => call<FileEntry[]>('list_files', { ...context, path: t.path, root: t.root })));
   if (key !== workspaceKey()) return false;
   let changed = false;
   results.forEach((result, i) => {
     if (result.status !== 'fulfilled') return;
-    if (!folders[i]) {
-      if (!sameListing(state.files, result.value) || state.filesError) { state.files = result.value; state.filesError = ''; changed = true; }
-    } else if (state.openFolders.has(folders[i]) && !sameListing(state.folderFiles.get(folders[i]), result.value)) {
-      state.folderFiles.set(folders[i], result.value); changed = true;
+    const t = targets[i];
+    if (t.isRoot) {
+      if (!sameListing(state.rootFiles.get(t.key), result.value)) { state.rootFiles.set(t.key, result.value); changed = true; }
+      if (t.key === p.path && (!sameListing(state.files, result.value) || state.filesError)) { state.files = result.value; state.filesError = ''; changed = true; }
+    } else if (state.openFolders.has(t.key) && !sameListing(state.folderFiles.get(t.key), result.value)) {
+      state.folderFiles.set(t.key, result.value); changed = true;
     }
   });
   if (changed) renderInspector();
@@ -9011,18 +9156,57 @@ async function refreshInspector(): Promise<void> {
   finishPendingDraftOpen();
   void projectRunner.refresh();
   const request = ++inspectorRequest;
-  const p = project(); if (!p) { state.git = null; state.jj = null; state.files = []; state.gitError = ''; state.filesError = ''; state.inspectorLoading = false; renderInspector(); return; }
+  const p = project(); if (!p) { state.git = null; state.repoStatuses = []; state.selectedRepoRoot = ''; state.jj = null; state.files = []; state.rootFiles.clear(); state.gitError = ''; state.filesError = ''; state.inspectorLoading = false; renderInspector(); return; }
   state.inspectorLoading = true; renderInspector();
   const id = p.id, folders = [...state.openFolders], context = workspaceContext(), key = workspaceKey();
+  const roots = projectRoots(p);
+  if (roots.length > 1) {
+    if (state.rootOpenKey !== key) {
+      state.rootOpenKey = key;
+      state.openRootFolders = new Set(roots.map(r => r.key));
+    }
+    if (!state.selectedRepoRoot || !roots.some(r => r.key === state.selectedRepoRoot)) state.selectedRepoRoot = roots[0].key;
+    const selectedRoot = state.selectedRepoRoot || roots[0].key;
+    const [repoResult, jjResult, rootListings, children] = await Promise.all([
+      call<WorkspaceRepoStatus[]>('git_workspace_status', { ...context, attended: true }).then(v => ({ ok: true as const, v }), e => ({ ok: false as const, e })),
+      call<JjStatus>('jj_status', { ...context, root: selectedRoot, attended: true }).then(v => ({ ok: true as const, v }), () => ({ ok: false as const })),
+      Promise.allSettled(roots.map(r => call<FileEntry[]>('list_files', { ...context, path: '', root: r.key }))),
+      Promise.allSettled(folders.map(entry => { const s = splitFolderKey(entry); return call<FileEntry[]>('list_files', { ...context, path: s.path, root: s.root ?? p.path }); })),
+    ]);
+    if (request !== inspectorRequest || id !== state.projectId || key !== workspaceKey()) return;
+    state.rootFiles.clear();
+    rootListings.forEach((result, i) => {
+      if (result.status === 'fulfilled') state.rootFiles.set(roots[i].key, result.value);
+    });
+    children.forEach((result, index) => {
+      const fKey = folders[index];
+      if (result.status === 'fulfilled' && state.openFolders.has(fKey)) state.folderFiles.set(fKey, result.value);
+    });
+    state.inspectorLoading = false;
+    state.repoStatuses = repoResult.ok ? repoResult.v : [];
+    const active = activeRepoStatus();
+    const git = active?.git ?? null;
+    state.git = git && state.git && JSON.stringify(git) === JSON.stringify(state.git) ? state.git : git;
+    state.gitError = !repoResult.ok ? errorText(repoResult.e) || 'Git status could not be loaded.' : active?.error ?? '';
+    state.files = state.rootFiles.get(p.path) ?? [];
+    state.filesError = rootListings.every(r => r.status === 'rejected') ? 'The workspace folders could not be read.' : '';
+    state.jj = jjResult.ok ? jjResult.v : null;
+    inspectorLoaded = repoResult.ok ? { key, at: Date.now() } : undefined;
+    noteChangedPaths(state.repoStatuses.flatMap(r => r.git.files.map(file => file.path)));
+    if (worktreeMissing(session(), state.gitError)) refreshCheckoutDesign(id);
+    renderInspector(); renderHeader(); fileTabs.reload();
+    return;
+  }
+  state.repoStatuses = []; state.selectedRepoRoot = ''; state.rootFiles.clear();
   const [results, children] = await Promise.all([
     Promise.allSettled([call<GitStatus>('git_status', { ...context, attended: true }), call<FileEntry[]>('list_files', { ...context, path: '' }), call<JjStatus>('jj_status', { ...context, attended: true })]),
-    Promise.allSettled(folders.map(path => call<FileEntry[]>('list_files', { ...context, path }))),
+    Promise.allSettled(folders.map(entry => { const s = splitFolderKey(entry); return call<FileEntry[]>('list_files', { ...context, path: s.path, ...(s.root ? { root: s.root } : {}) }); })),
   ]);
   if (request !== inspectorRequest || id !== state.projectId || key !== workspaceKey()) return;
   // Only folders still open take the new listing; a failed read keeps the last one rather than collapsing the folder.
   children.forEach((result, index) => {
-    const path = folders[index];
-    if (result.status === 'fulfilled' && state.openFolders.has(path)) state.folderFiles.set(path, result.value);
+    const fKey = folders[index];
+    if (result.status === 'fulfilled' && state.openFolders.has(fKey)) state.folderFiles.set(fKey, result.value);
   });
   state.inspectorLoading = false;
   // An unchanged status keeps its object, so the Changes view does not refetch every loaded diff for nothing.
@@ -9332,20 +9516,39 @@ function showChangesView(target: HTMLElement, key: string): void {
     return;
   }
   const { mountChangesView } = changesModule;
-  if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view')) {
+  if (!changesView || changesViewKey !== key || !target.querySelector(':scope>.changes-view,:scope>.changes-with-repos>.changes-view')) {
     disposeChangesView();
     const host = document.createElement('div');
-    target.replaceChildren(host);
-    const context = workspaceContext();
+    const repoRoot = activeRepoRoot();
+    if (state.repoStatuses.length > 1) {
+      const wrap = document.createElement('div');
+      wrap.className = 'changes-with-repos';
+      const bar = document.createElement('div');
+      bar.className = 'ds-seg repo-switcher';
+      bar.setAttribute('role', 'tablist');
+      bar.setAttribute('aria-label', 'Workspace repositories');
+      bar.innerHTML = state.repoStatuses.map(r => {
+        const selected = r.key === (activeRepoStatus()?.key ?? '');
+        const count = r.git.isRepo && r.git.files.length ? `<span class="repo-switcher-count">${r.git.files.length}</span>` : '';
+        return `<button type="button" role="tab" aria-selected="${selected}" data-action="select-repo-root" data-root="${escape(r.key)}" title="${escape(r.path)}">${escape(r.alias)}${count}</button>`;
+      }).join('');
+      trackSegment(bar, bar.querySelector<HTMLElement>('[aria-selected="true"]'));
+      wrap.append(bar, host);
+      target.replaceChildren(wrap);
+    } else {
+      target.replaceChildren(host);
+    }
+    const baseCtx = workspaceContext();
+    const context = repoRoot ? { ...baseCtx, root: repoRoot } : baseCtx;
     changesView = mountChangesView(host, {
       loadDiff: (path, staged) => call<string>('git_diff', { ...context, path, staged, attended: true }),
-      stage: (paths, staged) => stage(paths, staged),
+      stage: (paths, staged) => stage(paths, staged, repoRoot),
       commit: async message => { const result = await call<string>('git_commit', { ...context, message, attended: true }); await refreshInspector(); notify(result || 'Changes committed'); },
       generate: () => {
         const choice = commitMessageChoice();
         return call<string>('commit_message_generate', { ...context, provider: choice.provider, model: choice.model, staged: !includeUnstaged(), attended: true });
       },
-      openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file')); },
+      openFile: path => { state.inspectorTab = 'files'; run(openFile(path, 'file', false, repoRoot ? { ...baseCtx, root: repoRoot } : baseCtx)); },
       refresh: () => run(refreshInspector()),
       notify, notifyError,
       choose: (anchor, title, items, onSelect, live) => void showChoices(anchor, { title, width: 260, actions: !items.some(item => item.selected !== undefined), items, keepOpen: live?.keepOpen, onOpen: live?.onOpen, afterClose: live?.onClose, onSelect: id => { if (!live?.keepOpen?.(id)) closeChoiceMenu(); onSelect(id); } }),
@@ -9361,29 +9564,35 @@ function showChangesView(target: HTMLElement, key: string): void {
   changesView.update(state.git, undefined);
 }
 /** Files tab rows, VS Code style: open folders list their children inline, indented by depth. */
-function fileTree(files: FileEntry[], depth: number): string {
+function fileTree(files: FileEntry[], depth: number, root?: string): string {
+  const rootAttr = root ? ` data-root="${escape(root)}"` : '';
   return files.map(file => {
-    const open = file.isDir && state.openFolders.has(file.path), path = escape(file.path);
-    const row = `<div class="file-row" data-id="file:${path}" style="--depth:${depth}"><button data-action="${file.isDir ? 'toggle-file-folder' : 'open-file'}" data-path="${path}"${file.isDir ? ` aria-expanded="${open}"` : ''}>${file.isDir ? icon('chevron', 'file-twisty') : '<span class="file-twisty"></span>'}${fileIcon(file.name, file.isDir)}<span>${escape(file.name)}</span></button>${!file.isDir && /\.svg$/i.test(file.path) ? button('view-source', 'View source of ' + file.name, 'file', 'file-attach', `data-path="${path}"`) : ''}${!file.isDir ? button('attach-file', 'Attach ' + file.name, 'plus', 'file-attach', `data-path="${path}"`) : ''}${button('file-menu', 'Actions for ' + file.name, 'more', 'file-attach', `data-path="${path}" data-directory="${file.isDir}" aria-haspopup="menu"`)}</div>`;
-    return row + (open ? fileTree(state.folderFiles.get(file.path) ?? [], depth + 1) : '');
+    const fKey = folderKey(file.path, root);
+    const open = file.isDir && state.openFolders.has(fKey), path = escape(file.path);
+    const row = `<div class="file-row" data-id="file:${escape(fKey)}" style="--depth:${depth}"><button data-action="${file.isDir ? 'toggle-file-folder' : 'open-file'}" data-path="${path}"${rootAttr}${file.isDir ? ` aria-expanded="${open}"` : ''}>${file.isDir ? icon('chevron', 'file-twisty') : '<span class="file-twisty"></span>'}${fileIcon(file.name, file.isDir)}<span>${escape(file.name)}</span></button>${!file.isDir && /\.svg$/i.test(file.path) ? button('view-source', 'View source of ' + file.name, 'file', 'file-attach', `data-path="${path}"${rootAttr}`) : ''}${!file.isDir ? button('attach-file', 'Attach ' + file.name, 'plus', 'file-attach', `data-path="${path}"${rootAttr}`) : ''}${button('file-menu', 'Actions for ' + file.name, 'more', 'file-attach', `data-path="${path}"${rootAttr} data-directory="${file.isDir}" aria-haspopup="menu"`)}</div>`;
+    return row + (open ? fileTree(state.folderFiles.get(fKey) ?? [], depth + 1, root) : '');
   }).join('');
 }
-async function toggleFolder(path: string): Promise<void> {
+async function toggleFolder(path: string, root?: string): Promise<void> {
+  const fKey = folderKey(path, root);
   // The tree redraws from scratch, so keyboard focus returns to the folder row it was on.
   const render = () => {
-    const focused = (document.activeElement as HTMLElement | null)?.dataset.path === path;
+    const focused = (document.activeElement as HTMLElement | null)?.dataset.path === path && ((document.activeElement as HTMLElement | null)?.dataset.root || undefined) === root;
     renderInspector();
-    if (focused) document.querySelector<HTMLElement>(`#inspector-content [data-action="toggle-file-folder"][data-path="${CSS.escape(path)}"]`)?.focus();
+    if (focused) {
+      const rootSel = root ? `[data-root="${CSS.escape(root)}"]` : '';
+      document.querySelector<HTMLElement>(`#inspector-content [data-action="toggle-file-folder"][data-path="${CSS.escape(path)}"]${rootSel}`)?.focus();
+    }
   };
-  if (state.openFolders.delete(path)) { state.folderFiles.delete(path); render(); return; }
-  state.openFolders.add(path); render();
+  if (state.openFolders.delete(fKey)) { state.folderFiles.delete(fKey); render(); return; }
+  state.openFolders.add(fKey); render();
   const key = workspaceKey();
   try {
-    const files = await call<FileEntry[]>('list_files', { ...workspaceContext(), path });
-    if (key === workspaceKey() && state.openFolders.has(path)) state.folderFiles.set(path, files);
+    const files = await call<FileEntry[]>('list_files', { ...workspaceContext(), path, ...(root ? { root } : {}) });
+    if (key === workspaceKey() && state.openFolders.has(fKey)) state.folderFiles.set(fKey, files);
   } catch (error) {
     if (key !== workspaceKey()) return;
-    state.openFolders.delete(path); report(error);
+    state.openFolders.delete(fKey); report(error);
   }
   render();
 }
@@ -9458,11 +9667,13 @@ function drawInspector(): void {
   renderInspectorTabs(Boolean(pullTask));
   const pullTab = $('.inspector-tabs').querySelector<HTMLButtonElement>('[data-action="tab-pull"]')!;
   if (pullTask) { pullTab.title = `Pull request #${pullTask.pullRequest!.number}`; pullTab.setAttribute('aria-label', `Pull request #${pullTask.pullRequest!.number}`); }
-  const changeCount = state.git?.files.length ?? 0;
+  const changeCount = state.repoStatuses.length > 1
+    ? state.repoStatuses.reduce((sum, r) => sum + (r.git.isRepo ? r.git.files.length : 0), 0)
+    : (state.git?.files.length ?? 0);
   $('.inspector-tabs [data-action="tab-changes"]').setAttribute('aria-label', changeCount ? `Changes, ${changeCount} changed ${changeCount === 1 ? 'file' : 'files'}` : 'Changes');
   $('#inspector-title').textContent = INSPECTOR_TITLES[state.inspectorTab];
-  $('#changes-count').textContent = state.git?.files.length ? String(state.git.files.length) : '';
-  const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}`;
+  $('#changes-count').textContent = changeCount ? String(changeCount) : '';
+  const changesKey = `${state.projectId}\0${state.sessionId}\0${workspacePath()}\0${activeRepoRoot() ?? ''}`;
   const keepChanges = state.inspectorTab === 'changes' && !state.selectedKind && Boolean(project()) && !session()?.remoteDevice && !(state.jj?.isRepo && !state.jj.colocated) && changesViewKey === changesKey && (state.inspectorLoading || (!state.gitError && Boolean(state.git?.isRepo)));
   // Full View overlays a Changes panel without replacing it: the mounted view (and its loaded diffs) waits under the
   // Studio and is shown again as it was when Full View ends.
@@ -9513,25 +9724,81 @@ function drawInspector(): void {
     return;
   }
   if (state.inspectorTab === 'files') {
+    const p = project();
+    const roots = projectRoots(p);
     // Morphed once the tree is up, so a folder's chevron survives to turn.
-    const tree = `<section class="file-explorer" aria-label="File explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(projectTitle(project()))}</span><div class="file-explorer-tools">${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>'}</div></section>`;
+    const addBtn = p && !isChatProject(p) ? button('add-workspace-folder', 'Add Folder to Workspace…', 'plus') : '';
+    const listHtml = roots.length > 1
+      ? roots.map(r => {
+          const open = state.openRootFolders.has(r.key);
+          const rootKeyEsc = escape(r.key);
+          const children = open ? (fileTree(state.rootFiles.get(r.key) ?? [], 1, r.key) || '<div class="inspector-empty">This folder is empty.</div>') : '';
+          return `<div class="file-row file-root-row" data-id="root:${rootKeyEsc}" style="--depth:0"><button data-action="toggle-file-root" data-root="${rootKeyEsc}" data-path="" aria-expanded="${open}"${!r.isPrimary ? ' data-root-removable="true"' : ''} title="${escape(r.path)}">${icon('chevron', 'file-twisty')}${icon('folder')}<span>${escape(r.alias)}</span></button>${button('file-menu', 'Actions for ' + r.alias, 'more', 'file-attach', `data-path="" data-root="${rootKeyEsc}" data-directory="true"${!r.isPrimary ? ' data-root-removable="true"' : ''} aria-haspopup="menu"`)}</div>${children}`;
+        }).join('')
+      : (fileTree(state.files, 0) || '<div class="inspector-empty">This folder is empty.</div>');
+    const tree = `<section class="file-explorer" aria-label="File explorer"><div class="file-folder-path"><span title="${escape(workspacePath())}">${escape(projectTitle(p))}</span><div class="file-explorer-tools">${addBtn}${button('new-workspace-file', 'New file', 'file')}${button('new-workspace-folder', 'New folder', 'folder')}${button('file-menu', 'File actions', 'more', '', 'data-path="" data-directory="true" aria-haspopup="menu"')}${state.openFolders.size ? button('collapse-folders', 'Collapse folders', 'minimize') : ''}</div></div><div class="file-list">${listHtml}</div></section>`;
     if (target.querySelector(':scope>.file-explorer')) morph(target, tree, 6); else target.innerHTML = tree;
     filesViewKey = filesKey;
     return;
   }
   if (state.jj?.isRepo && !state.jj.colocated) {
     const jj = state.jj;
-    target.innerHTML = '<p class="inspector-hint" role="status">Loading changes…</p>';
+    const active = activeRepoStatus();
+    const mount = document.createElement('div');
+    mount.className = 'jj-panel-host';
+    mount.innerHTML = '<p class="inspector-hint" role="status">Loading changes…</p>';
+    if (state.repoStatuses.length > 1) {
+      const wrap = document.createElement('div');
+      wrap.className = 'changes-with-repos';
+      const bar = document.createElement('div');
+      bar.className = 'ds-seg repo-switcher';
+      bar.setAttribute('role', 'tablist');
+      bar.setAttribute('aria-label', 'Workspace repositories');
+      bar.innerHTML = state.repoStatuses.map(r => {
+        const selected = r.key === (active?.key ?? '');
+        const count = r.git.isRepo && r.git.files.length ? `<span class="repo-switcher-count">${r.git.files.length}</span>` : '';
+        return `<button type="button" role="tab" aria-selected="${selected}" data-action="select-repo-root" data-root="${escape(r.key)}" title="${escape(r.path)}">${escape(r.alias)}${count}</button>`;
+      }).join('');
+      trackSegment(bar, bar.querySelector<HTMLElement>('[aria-selected="true"]'));
+      wrap.append(bar, mount);
+      target.replaceChildren(wrap);
+    } else {
+      target.replaceChildren(mount);
+    }
+    const jjContext = () => ({ ...workspaceContext(), ...(active?.key ? { root: active.key } : {}) });
     void import('./jj').then(({ showJjPanel }) => {
       if (diffEpoch !== inspectorDiffEpoch || state.jj !== jj) return;
-      showJjPanel(target, jj, {
-        call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
-        openDiff: (path, patch) => { selectedFileContext = workspaceContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
+      showJjPanel(mount, jj, {
+        call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: jjContext, changed: status => { state.jj = status; },
+        openDiff: (path, patch) => { selectedFileContext = jjContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
       });
-    }).catch(error => { if (diffEpoch === inspectorDiffEpoch) target.textContent = errorText(error); });
+    }).catch(error => { if (diffEpoch === inspectorDiffEpoch) mount.textContent = errorText(error); });
     return;
   }
-  if (!state.git?.isRepo) { target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>'; return; }
+  if (!state.git?.isRepo) {
+    if (state.repoStatuses.length > 1) {
+      const wrap = document.createElement('div');
+      wrap.className = 'changes-with-repos';
+      const bar = document.createElement('div');
+      bar.className = 'ds-seg repo-switcher';
+      bar.setAttribute('role', 'tablist');
+      bar.setAttribute('aria-label', 'Workspace repositories');
+      bar.innerHTML = state.repoStatuses.map(r => {
+        const selected = r.key === (activeRepoStatus()?.key ?? '');
+        const count = r.git.isRepo && r.git.files.length ? `<span class="repo-switcher-count">${r.git.files.length}</span>` : '';
+        return `<button type="button" role="tab" aria-selected="${selected}" data-action="select-repo-root" data-root="${escape(r.key)}" title="${escape(r.path)}">${escape(r.alias)}${count}</button>`;
+      }).join('');
+      trackSegment(bar, bar.querySelector<HTMLElement>('[aria-selected="true"]'));
+      const empty = document.createElement('div');
+      empty.className = 'inspector-empty';
+      empty.innerHTML = icon('branch') + `<h3>Not a Git repository</h3><p>${escape(activeRepoStatus()?.alias ?? 'This folder')} is a plain directory without a Git repository.</p>`;
+      wrap.append(bar, empty);
+      target.replaceChildren(wrap);
+      return;
+    }
+    target.innerHTML = '<div class="inspector-empty">'+icon('branch')+'<h3>No Git repository</h3><p>Open a Git repository to review changes.</p></div>';
+    return;
+  }
   showChangesView(target, changesKey);
 }
 async function openRunPreview(url: string, context: { projectId: string; sessionId?: string }, canNavigate: () => boolean): Promise<void> {
@@ -9542,7 +9809,7 @@ async function openRunPreview(url: string, context: { projectId: string; session
   if (!current() || !canNavigate() || !browserPanel) return;
   await browserPanel.navigate(url);
 }
-async function previewFile(path: string, context = workspaceContext(), active?: () => Promise<void>, userInitiated = true): Promise<void> {
+async function previewFile(path: string, context: { projectId: string; sessionId?: string; root?: string } = workspaceContext(), active?: () => Promise<void>, userInitiated = true): Promise<void> {
   if (!context.projectId) return;
   const request = ++fileRequest, generation = state.generation;
   const file = await call<{ url: string; path: string; name: string }>('prepare_file_preview', { ...context, path });
@@ -9556,29 +9823,40 @@ async function previewFile(path: string, context = workspaceContext(), active?: 
   if (!browserPanel) throw new Error('Browser could not be opened.');
   await browserPanel.navigate(file.url);
 }
-async function openFile(path: string, kind: 'file' | 'diff', staged = false, context = workspaceContext(), source = false, userInitiated = true): Promise<void> {
+async function openFile(path: string, kind: 'file' | 'diff', staged = false, context: { projectId: string; sessionId?: string; root?: string } = workspaceContext(), source = false, userInitiated = true): Promise<void> {
   const p = project(); if (!p) return;
   if (kind === 'file') {
     if (context.sessionId && context.sessionId !== state.sessionId) await selectSession(context.sessionId);
     if (context.sessionId && context.sessionId !== state.sessionId) return;
     if (state.view !== 'conversation' && !state.boardPanel) setWorkspaceView('conversation');
-    await fileTabs.open(path, context, source);
+    await fileTabs.open(path, canonicalFileContext(context), source);
     ++fileRequest; state.selectedKind = ''; renderInspector(); return;
   }
   const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged, attended: true }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
   selectedFileContext = { ...context };
   state.selectedFile = path; state.selectedContent = content; state.selectedKind = kind; state.selectedStaged = staged; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; renderInspector();
 }
-function attachFile(path: string): void {
-  if (!session()) { notify('Start a task before attaching files.'); return; }
-  if (state.attachments.includes(path)) { notify('File already attached.'); return; }
+function attachFile(path: string, root?: string): void {
+  const s = session();
+  if (!s) { notify('Start a task before attaching files.'); return; }
+  const p = projectOf(s.projectId);
+  let token = path;
+  if (root && p && !isPrimaryRoot(root, p)) {
+    const key = workspaceRootKey(root);
+    const matched = projectRoots(p).find(r => !r.isPrimary && workspaceRootKey(r.key) === key);
+    if (matched) {
+      const joined = `${matched.alias}/${path}`;
+      token = /\s/.test(joined) ? `@"${joined}"` : `@${joined}`;
+    }
+  }
+  if (state.attachments.includes(token)) { notify('File already attached.'); return; }
   if (state.attachments.length >= 5) { notify('Attach up to 5 files per message.'); return; }
-  state.attachments.push(path); renderComposer(); notify('Attached ' + path.split('/').pop());
+  state.attachments.push(token); renderComposer(); notify('Attached ' + parseAttachedFile(s, token).label);
 }
-async function stage(paths: string[], staged: boolean): Promise<void> {
+async function stage(paths: string[], staged: boolean, root = activeRepoRoot()): Promise<void> {
   if (!project() || !paths.length) return;
   const generation = state.generation;
-  await call('git_stage', { ...workspaceContext(), paths, staged, attended: true });
+  await call('git_stage', { ...workspaceContext(), paths, staged, ...(root ? { root } : {}), attended: true });
   if (generation !== state.generation) return;
   state.selectedKind = ''; await refreshInspector();
 }
@@ -9755,6 +10033,8 @@ async function showProjectPicker(anchor: HTMLElement): Promise<void> {
     canRelocate: project => project.id !== NO_PROJECT && !isChatProject(project),
     // The picker closes first: the folder dialog takes the window's focus.
     onRelocate: async projectId => { await changeProjectFolder(projectId).catch(report); },
+    canAddFolder: project => project.id !== NO_PROJECT && !isChatProject(project),
+    onAddFolder: async projectId => { await addWorkspaceFolder(projectId).catch(report); },
   });
 }
 /** One line for the picker: the lead's model, then the worker count. */
@@ -10613,6 +10893,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
   const anchor = heading.parentElement?.querySelector<HTMLElement>('.folder-actions') ?? heading;
   await showChoices(anchor, { title: 'Project actions', point, actions: true, width: 280, items: [
     { id: 'new', label: 'New task', icon: 'plus' },
+    ...(isChatProject(project) ? [] : [{ id: 'add-folder', label: 'Add Folder to Workspace…', icon: 'folder' }]),
     { id: 'collapse', label: 'Collapse other projects', icon: 'folder' },
     // A browser tab cannot reveal a folder on the PandaCode machine.
     ...(webMode || unreadableFields(project).includes('path') ? [] : [{ id: 'reveal', label: REVEAL_LABEL, icon: 'folder', separator: true }]),
@@ -10620,6 +10901,7 @@ async function showFolderMenu(heading: HTMLElement, point?: { x: number; y: numb
   ], onSelect: async choice => {
     closeChoiceMenu();
     if (choice === 'new') { await createTask(id); return; }
+    if (choice === 'add-folder') { await addWorkspaceFolder(id).catch(report); return; }
     if (choice === 'reveal') { await call('reveal_path', { path: project.path }); return; }
     if (choice === 'remove') { showRemoveProject(project); return; }
     for (const other of userProjects()) if (other.id !== id) state.collapsedFolders.add(other.id);
@@ -10865,7 +11147,7 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
       providers: state.providers, defaultProvider: state.defaultProvider, defaultModel: defaultModelLabel(), activityExpanded: activityExpanded(),
       compact: document.body.classList.contains('compact'), wallpapers: wallpapers.preferences.enabled,
       theme: currentTheme(), preview, section, discover: discoverSettingsProviders, versionPending: providerVersionPending, listPending: providerListPending,
-      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder },
+      projects: { list: userProjects, remove: removeProject, rename: renameProject, relocate: changeProjectFolder, addFolder: addWorkspaceFolder, removeFolder: removeWorkspaceFolder, reorderFolders: reorderWorkspaceFolders },
       turnChecks: turnChecksEnabled(),
       github: target => github.mountSettings(target, project()?.id ?? state.projects[0]?.id ?? ''),
       teams: { loadModels, call },
@@ -12294,20 +12576,52 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'browser': openInspectorTab('browser'); break;
     case 'refresh-inspector': if (state.inspectorTab === 'btw') { await btwPanel.reload(); break; } if (state.inspectorTab === 'pull') { pullView.forget(state.sessionId); renderInspector(); break; } if (state.inspectorTab === 'search') searchPanel.refresh(); refreshFileLinks(workspaceContext()); await refreshInspector(); break;
     case 'locate-project-folder': await locateProjectFolder(); break;
-    case 'file-menu': fileExplorer.menu(element, workspaceContext(), element.dataset.path!, element.dataset.directory === 'true'); break;
+    case 'file-menu': {
+      const root = element.dataset.root || undefined;
+      const ctx = root ? { ...workspaceContext(), root } : workspaceContext();
+      fileExplorer.menu(element, ctx, element.dataset.path!, element.dataset.directory === 'true', undefined, element.dataset.rootRemovable === 'true' ? root : undefined);
+      break;
+    }
+    case 'add-workspace-folder': { const p = project(); if (p) await addWorkspaceFolder(p.id).catch(report); break; }
+    case 'select-repo-root': {
+      const next = element.dataset.root ?? '';
+      if (next && next !== state.selectedRepoRoot) {
+        state.selectedRepoRoot = next;
+        const active = activeRepoStatus();
+        state.git = active?.git ?? null;
+        state.gitError = active?.error ?? '';
+        state.jj = null;
+        disposeChangesView();
+        renderInspector();
+        const req = inspectorRequest, projId = state.projectId, ctx = workspaceContext();
+        void call<JjStatus>('jj_status', { ...ctx, root: next, attended: true }).then(jj => {
+          if (req !== inspectorRequest || state.selectedRepoRoot !== next || projId !== state.projectId) return;
+          state.jj = jj;
+          if (jj.isRepo) renderInspector();
+        }).catch(() => {});
+      }
+      break;
+    }
+    case 'toggle-file-root': {
+      const root = element.dataset.root ?? '';
+      if (!root) break;
+      if (!state.openRootFolders.delete(root)) state.openRootFolders.add(root);
+      renderInspector();
+      break;
+    }
     case 'new-workspace-file': case 'new-workspace-folder': fileExplorer.edit(workspaceContext(), name === 'new-workspace-file' ? 'new-file' : 'new-folder', '', true); break;
-    case 'toggle-file-folder': await toggleFolder(element.dataset.path!); break;
+    case 'toggle-file-folder': await toggleFolder(element.dataset.path!, element.dataset.root || undefined); break;
     case 'collapse-folders': state.openFolders = new Set(); state.folderFiles = new Map(); renderInspector(); document.querySelector<HTMLElement>('#inspector-content .file-row button')?.focus(); break;
     case 'run-project': if (!element.dataset.sessionId || element.dataset.sessionId === state.sessionId) await projectRunner.run(); break;
-    case 'preview-file': await previewFile(element.dataset.path!); break;
+    case 'preview-file': await previewFile(element.dataset.path!, element.dataset.root ? { ...workspaceContext(), root: element.dataset.root } : workspaceContext()); break;
     case 'preview-selected-file': await previewFile(state.selectedFile, selectedFileContext); break;
-    case 'open-file': await openFile(element.dataset.path!, 'file'); break;
+    case 'open-file': await openFile(element.dataset.path!, 'file', false, element.dataset.root ? { ...workspaceContext(), root: element.dataset.root } : workspaceContext()); break;
     case 'open-message-attachment': await openMessageAttachment(element); break;
-    case 'view-source': await openFile(element.dataset.path!, 'file', false, workspaceContext(), true); break;
+    case 'view-source': await openFile(element.dataset.path!, 'file', false, element.dataset.root ? { ...workspaceContext(), root: element.dataset.root } : workspaceContext(), true); break;
     case 'open-diff': await openFile(element.dataset.path!, 'diff', element.dataset.staged === 'true'); break;
     case 'back-inspector': state.selectedKind = ''; renderInspector(); break;
     case 'attach': await attachments.openMenu(element); break;
-    case 'attach-file': attachFile(element.dataset.path!); break;
+    case 'attach-file': attachFile(element.dataset.path!, element.dataset.root || undefined); break;
     case 'detach': state.attachments = state.attachments.filter(p => p !== element.dataset.path); renderComposer(); break;
     case 'detach-prompt': attachments.remove(state.sessionId, element.dataset.id!); break;
     case 'edit-sketch': { const image = attachments.find(state.sessionId, element.dataset.id!); if (image?.kind === 'image') await openSketch(state.sessionId, image); break; }

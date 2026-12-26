@@ -294,6 +294,8 @@ INSERT INTO task_schedule_runs(id,schedule_id,session_id,title,at,outcome,detail
 INSERT INTO scheduler_settings(id,content) VALUES(1,'{"paused":true,"maxConcurrent":2}');
 INSERT INTO machine_threads(parent_session_id,session_id,created_at,reported,reported_by)
     VALUES('lead','remote',152,1,5);
+INSERT INTO session_worktrees(session_id,folder_path,worktree_path,worktree_branch)
+    VALUES('lead','/work/pandacode','/work/pandacode-wt','task/migration');
 "#;
 
 fn install_legacy_team_status(db: &Connection) {
