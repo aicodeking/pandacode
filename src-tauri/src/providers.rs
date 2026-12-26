@@ -10386,6 +10386,9 @@ sleep 0.3; echo "$$" > "$1"; exit 0"#;
 
     #[tokio::test]
     async fn removing_a_folder_ends_only_the_agents_working_in_it() {
+        // `end_all_lingering` ends the agents of every other test too (those run on Unix only).
+        #[cfg(unix)]
+        let _serial = concurrent_process_tests::process_test_lock().lock().await;
         let root = std::env::temp_dir().join(format!("pandacode-linger-in-{}", uuid::Uuid::new_v4()));
         let (inside, other) = (root.join("gone/deep"), root.join("kept"));
         std::fs::create_dir_all(&inside).unwrap();
