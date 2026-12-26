@@ -1,6 +1,7 @@
 //! Starts not linked yet, beside `mirror.rs`: Stop while images upload (no row exists then), what a
 //! pending start blocks, the retries on a reachable host, and a started task this computer can't save.
-use super::{cancel_outcome, client, commit, failed, remote, resume_start, settle_cancel, Cancel, Committed, Launch, PendingStart, Viewer, START_POLL, START_TIMEOUT};
+use super::{cancel_outcome, client, commit, end_failed, failed, remote, resume_start, settle_cancel, Cancel, Committed, Launch, PendingStart, Viewer, START_POLL, START_TIMEOUT};
+use crate::remote::{grants::complete_list, routes, Inner};
 use crate::{AppState, Result};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -14,6 +15,17 @@ use tokio::sync::Notify;
 pub(super) const NOT_SAVED: &str = "not_saved";
 /// How both texts about such a task begin; a kept row shows them without "could not start".
 pub(super) const STARTED_ON: &str = "The task started on ";
+/// `reason` of a start this computer can't learn the end of: its task may be running there.
+pub(super) const MAY_HAVE_RUN: &str = "may_have_run";
+/// How that text ends; a kept row shows it without "could not start".
+pub(super) const CHECK_THERE: &str = "Check there before you send it again.";
+/// The host has no record of the start: it never heard of it, restarted, or forgot one that ended over
+/// an hour ago.
+pub(super) const LOST_TRACK: &str = "The other computer lost track of this start.";
+
+pub(super) fn may_have_run(host: &str, why: &str) -> String {
+    format!("{host} {why} and may already be working on it. {CHECK_THERE}")
+}
 
 /// A start whose mirror row is not made yet.
 pub(super) struct Upload {
@@ -129,8 +141,37 @@ pub(super) fn ask_again(online: bool, tries: u32, left: Duration) -> Option<Dura
     (online && !left.is_zero()).then(|| START_POLL * (1 << tries.min(3)))
 }
 
-pub(super) fn online(app: &tauri::AppHandle, device: &str) -> bool {
-    remote(app).lock().devices.iter().any(|d| d.id == device && d.online)
+/// Whether a call to `device` can leave now. Presence keeps saying "online" after this computer's own
+/// socket drops; a `direct` link still carries calls then.
+fn reachable(inner: &Inner, device: &str, direct: bool) -> bool {
+    (inner.connected || direct) && inner.devices.iter().any(|d| d.id == device && d.online)
+}
+
+/// The wait before asking about the start of `local` again ([`ask_again`]). None leaves it to the next
+/// round, under the same lock as the check, so a reconnect at that moment finds it.
+pub(in crate::remote) fn pause(inner: &mut Inner, local: &str, direct: bool, tries: u32, left: Duration) -> Option<Duration> {
+    let device = inner.viewer.starts.get(local)?.device.clone();
+    let wait = ask_again(reachable(inner, &device, direct), tries, left);
+    inner.viewer.starts.get_mut(local)?.busy = wait.is_some();
+    wait
+}
+
+/// The starts on computers that left the account: a whole presence list no longer names them, so
+/// nothing can be asked there any more.
+fn left(inner: &Inner) -> Vec<(String, PendingStart)> {
+    if !complete_list(inner.presence, &inner.devices, &inner.settings.device_id) {
+        return Vec::new();
+    }
+    inner.viewer.starts.iter().filter(|(_, start)| !inner.devices.iter().any(|d| d.id == start.device)).map(|(local, start)| (local.clone(), start.clone())).collect()
+}
+
+/// Ends them: the prompt comes back, with a note that the task may still run there.
+pub(super) fn end_left(app: &tauri::AppHandle) {
+    let gone = left(&remote(app).lock());
+    for (local, start) in gone {
+        let error = may_have_run(&crate::remote::device_label(&start.device), "left this account during this start");
+        end_failed(app, &app.state::<AppState>(), &local, &start, &error, Some(MAY_HAVE_RUN));
+    }
 }
 
 /// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
@@ -150,7 +191,8 @@ async fn cancel_until_heard(app: tauri::AppHandle, local: String) {
     let mut tries = 0;
     loop {
         let Some(PendingStart { device, start_id, .. }) = remote(&app).lock().viewer.starts.get(&local).filter(|start| start.cancelling).cloned() else { return };
-        let Some(pause) = ask_again(online(&app, &device), tries, deadline.saturating_duration_since(Instant::now())) else { return };
+        let direct = routes::direct(&device);
+        let Some(pause) = ask_again(reachable(&remote(&app).lock(), &device, direct), tries, deadline.saturating_duration_since(Instant::now())) else { return };
         tries += 1;
         tokio::time::sleep(pause).await;
         match cancel_outcome(&client::call(&app, &device, "task.cancelStart", json!({"startId": start_id})).await) {
@@ -262,9 +304,44 @@ mod tests {
         // Every unsettled answer goes through it: a lost status, a lost cancel, and Stop's own call.
         let source = include_str!("mirror.rs");
         let body = |name: &str| { let from = &source[source.find(name).unwrap()..]; &from[..from.find("\n}\n").unwrap()] };
-        assert!(body("async fn resume_start(").contains("starts::ask_again("));
+        assert!(body("async fn resume_start(").contains("starts::pause("));
         assert!(body("async fn resume_status(").contains("Asked::Unsettled") && body("async fn resume_cancel(").contains("Cancel::Pending => Asked::Unsettled"));
         assert!(body("async fn cancel_start(").contains("starts::follow_cancel(app, local)"));
+    }
+
+    #[test]
+    fn a_start_whose_host_left_the_account_ends_with_a_note() {
+        use crate::remote::{socket::MAX_PRESENCE_DEVICES, tests::device};
+        let mut inner = Inner { devices: vec![device("me", "Mac", ""), device("host", "Studio", "")], presence: true, ..Default::default() };
+        inner.settings.device_id = "me".into();
+        // One being stopped, or whose own call still waits, ends too.
+        inner.viewer.starts.insert("row".into(), PendingStart { cancelling: true, ..pending("s1", "draft") });
+        assert!(left(&inner).is_empty(), "still on the account");
+        inner.devices.pop();
+        assert_eq!(left(&inner).into_iter().map(|(local, start)| (local, start.start_id)).collect::<Vec<_>>(), [("row".to_string(), "s1".to_string())]);
+        // A list that hasn't come yet, is empty, or was cut says nothing.
+        inner.presence = false;
+        assert!(left(&inner).is_empty());
+        inner.presence = true;
+        let cut = std::iter::once(device("me", "Mac", "")).chain((1..MAX_PRESENCE_DEVICES).map(|n| device(&format!("d{n}"), "Other", ""))).collect();
+        for devices in [Vec::new(), vec![device("other", "Other", "")], cut] {
+            inner.devices = devices;
+            assert!(left(&inner).is_empty());
+        }
+        // Every round ends them before it asks about the rest.
+        let source = include_str!("mirror.rs");
+        assert!(source.contains("    starts::end_left(app);\n    resume_starts(app, &online);"));
+    }
+
+    #[test]
+    fn a_start_the_host_forgot_says_to_check_there() {
+        let forgotten = super::super::start_state(&Ok(json!({"state": "unknown"})));
+        assert_eq!(forgotten, super::super::StartState::Failed(LOST_TRACK.into()));
+        let (text, reason) = super::super::start_error("dev-unnamed", LOST_TRACK.into());
+        assert!(text.ends_with(" lost track of this start and may already be working on it. Check there before you send it again."), "{text}");
+        assert_eq!(reason, Some(MAY_HAVE_RUN));
+        // An older host's refusal is as before.
+        assert_eq!(super::super::start_error("dev-unnamed", "Unknown method.".into()), ("Unknown method.".into(), None));
     }
 
     #[tokio::test]

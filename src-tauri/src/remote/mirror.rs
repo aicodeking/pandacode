@@ -1311,6 +1311,7 @@ async fn subscribe_all(app: &tauri::AppHandle, reconnected: bool) -> bool {
     load_cursors(app);
     load_starts(app);
     let online: HashSet<String> = remote(app).lock().devices.iter().filter(|d| d.online).map(|d| d.id.clone()).collect();
+    starts::end_left(app);
     resume_starts(app, &online);
     let followed: HashSet<String> = hosts.keys().filter(|device| online.contains(*device)).cloned().collect();
     // A host held after `lagged` that is not asked this round shows what it holds now.
@@ -1604,17 +1605,18 @@ fn save_cursors(app: &tauri::AppHandle, force: bool) {
 
 /// Follows up, on each host that is online, every start whose reply was lost.
 fn resume_starts(app: &tauri::AppHandle, online: &HashSet<String>) {
-    let ready: Vec<String> = {
-        let state = remote(app);
-        let mut inner = state.lock();
-        inner.viewer.starts.iter_mut().filter(|(_, start)| !start.busy && online.contains(&start.device)).map(|(local, start)| {
-            start.busy = true;
-            local.clone()
-        }).collect()
-    };
+    let ready = ready_starts(&mut remote(app).lock().viewer, online);
     for local in ready {
         tauri::async_runtime::spawn(resume_start(app.clone(), local));
     }
+}
+
+/// The starts a round asks about: on an online host, with no call for them in flight (now one is).
+pub(super) fn ready_starts(viewer: &mut Viewer, online: &HashSet<String>) -> Vec<String> {
+    viewer.starts.iter_mut().filter(|(_, start)| !start.busy && online.contains(&start.device)).map(|(local, start)| {
+        start.busy = true;
+        local.clone()
+    }).collect()
 }
 
 /// How a start stands, from `task.startStatus` (or from its failure).
@@ -1639,14 +1641,14 @@ fn past_deadline(outcome: StartState, late: bool) -> StartState {
 
 pub(super) fn start_state(reply: &Result<Value>) -> StartState {
     match reply {
-        Err(error) if client::maybe_ran(error) || error == super::socket::OFFLINE => StartState::Unreachable,
+        Err(error) if client::unanswered(error) => StartState::Unreachable,
         // Older hosts refuse `task.startStatus` as an unknown method: the start can't be found.
         Err(error) => StartState::Failed(error.clone()),
         Ok(reply) => match reply["state"].as_str() {
             Some("running") => StartState::Running,
             Some("done") => started_session(reply).map_or_else(StartState::Failed, |session| StartState::Done(session, start_note(reply))),
             Some("failed") => StartState::Failed(reply["error"].as_str().unwrap_or("The other computer could not start the task.").chars().take(1000).collect()),
-            _ => StartState::Failed("The other computer lost track of this start.".into()),
+            _ => StartState::Failed(starts::LOST_TRACK.into()),
         },
     }
 }
@@ -1681,12 +1683,8 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
             }
             Asked::Unsettled => {}
         }
-        let Some(pause) = starts::ask_again(starts::online(&app, device), tries, deadline.saturating_duration_since(Instant::now())) else {
-            if let Some(start) = remote(&app).lock().viewer.starts.get_mut(&local) {
-                start.busy = false;
-            }
-            return;
-        };
+        let direct = super::routes::direct(device);
+        let Some(pause) = starts::pause(&mut remote(&app).lock(), &local, direct, tries, deadline.saturating_duration_since(Instant::now())) else { return };
         tries += 1;
         tokio::time::sleep(pause).await;
     }
@@ -1854,8 +1852,8 @@ fn end_start(app: &tauri::AppHandle, local: &str, start_id: &str, linked: bool) 
 fn end_failed(app: &tauri::AppHandle, state: &AppState, local: &str, start: &PendingStart, error: &str, reason: Option<&str>) {
     not_started(app, state, local, start.draft.as_deref(), start.created, error);
     end_start(app, local, &start.start_id, false);
-    start.cancel.notify_one();
     failed(app, &start.device, &start.start_id, error, reason);
+    start.cancel.notify_one();
     let _ = app.emit("sessions-changed", ());
 }
 
@@ -1869,8 +1867,8 @@ pub(super) enum Cancel {
     /// The host is making its task now: it can't be cancelled, so it is linked and stopped
     /// once its start reply (or `task.startStatus`) names it.
     TooLate,
-    /// The call may not have arrived (or the host is gone from the account): keep the start
-    /// and ask again when the host is back.
+    /// The call may not have arrived: keep the start and ask again when the host is back. One gone from
+    /// the account for good ends it ([`starts::end_left`]).
     Pending,
     /// An older host can't cancel: keep the start, follow it with `task.startStatus`, and
     /// stop it once it is made.
@@ -1885,7 +1883,7 @@ pub(super) fn cancel_outcome(reply: &Result<Value>) -> Cancel {
         Ok(reply) if reply["cancelled"] == false => started_session(reply).map_or_else(Cancel::Refused, Cancel::Started),
         Ok(_) => Cancel::Cancelled,
         // Only the host's own answer cancels: one that can't be reached stays pending.
-        Err(error) if client::maybe_ran(error) || error == super::socket::OFFLINE || error == super::UNKNOWN_DEVICE => Cancel::Pending,
+        Err(error) if client::unanswered(error) => Cancel::Pending,
         Err(error) if error == "Unknown method." => Cancel::Unsupported,
         Err(error) => Cancel::Refused(error.clone()),
     }
@@ -2220,8 +2218,12 @@ async fn run_start(app: tauri::AppHandle, local: String, start: PendingStart, re
 }
 
 /// A failed start's error as shown, and its `reason` when GitHub isn't signed in there: then the
-/// text is this app's own (`start::explain_gh`), never the host's.
+/// text is this app's own (`start::explain_gh`), never the host's. So it is for a start the host
+/// lost track of, whose task may have run.
 pub(super) fn start_error(device: &str, error: String) -> (String, Option<&'static str>) {
+    if error == starts::LOST_TRACK {
+        return (starts::may_have_run(&super::device_label(device), "lost track of this start"), Some(starts::MAY_HAVE_RUN));
+    }
     match super::start::explain_gh(&error, &super::device_label(device)) {
         Some((explained, reason)) => (explained, Some(reason)),
         None => (error, None),
@@ -3030,6 +3032,9 @@ mod tests {
         }
     }
 
+    /// A call's errors when its request never reached the host.
+    const NEVER_SENT: [&str; 4] = [super::super::socket::OFFLINE, super::super::socket::RATE_LIMITED, super::super::socket::NOT_CONNECTED, super::super::socket::BACKLOG];
+
     #[test]
     fn only_a_definite_answer_cancels_a_start() {
         assert_eq!(cancel_outcome(&Ok(json!({"cancelled": true}))), Cancel::Cancelled);
@@ -3037,7 +3042,7 @@ mod tests {
         assert_eq!(cancel_outcome(&Ok(json!({"cancelled": false, "pending": true}))), Cancel::TooLate, "the host is making the task: keep the start, stop it once linked");
         assert!(matches!(cancel_outcome(&Ok(json!({"cancelled": false}))), Cancel::Refused(_)));
         // The cancel may not have arrived: keep the start and ask again when the host is back.
-        for error in [client::TIMED_OUT, client::LOST, super::super::socket::OFFLINE] {
+        for error in [client::TIMED_OUT, client::LOST].into_iter().chain(NEVER_SENT) {
             assert_eq!(cancel_outcome(&Err(error.into())), Cancel::Pending, "{error}");
         }
         // Nothing but the host's own answer counts as cancelled.
@@ -3160,8 +3165,14 @@ mod tests {
         assert!(matches!(start_state(&Ok(json!({"state": "unknown"}))), StartState::Failed(_)));
         assert!(matches!(start_state(&Ok(json!({"state": "done"}))), StartState::Failed(_)));
         // A timeout or a lost socket: ask again when the host is back.
-        for error in [client::TIMED_OUT, client::LOST, super::super::socket::OFFLINE] {
+        for error in [client::TIMED_OUT, client::LOST, super::super::UNKNOWN_DEVICE].into_iter().chain(NEVER_SENT) {
             assert_eq!(start_state(&Err(error.into())), StartState::Unreachable, "{error}");
+        }
+        // The first request is different: one that never left this computer fails, and the prompt comes back.
+        for error in NEVER_SENT {
+            let mut viewer = Viewer::default();
+            viewer.starts.insert("local".into(), PendingStart { device: "host".into(), start_id: "s1".into(), draft: None, created: true, cancel: Default::default(), busy: true, cancelling: false });
+            assert_eq!(after_start(&mut viewer, "local", "s1", Err(error.into())), AfterStart::Failed(error.into()));
         }
         // An older host without task.startStatus.
         assert_eq!(start_state(&Err("Unknown method.".into())), StartState::Failed("Unknown method.".into()));

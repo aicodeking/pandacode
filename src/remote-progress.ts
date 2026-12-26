@@ -13,7 +13,7 @@ export type RemoteStartStage = 'connecting' | 'finding' | 'downloading' | 'prepa
 /** `remote://start-progress`, validated natively (`remote/start.rs` `progress_payload`). */
 export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null;
   /** Why it failed, when native code knows: `gh_signed_out`, `gh_host_outdated` (that computer is also too old to be
-   * signed in from here), or `not_saved` (it ran there, could not be saved here and was stopped); `detail` is then this
+   * signed in from here), `not_saved` (it ran there, could not be saved here and was stopped), or `may_have_run` (nobody can say how it ended); `detail` is then this
    * app's own text, never the host's. This window's own `gh_signed_in`: signed in since (`githubSignedIn`). */
   reason?: string | null;
   /** Made from a reply's bare text: a host's own frame that gave a reason wins (it can name the user to sign in as). */
@@ -95,7 +95,7 @@ export function startStageText(start: Pick<RemoteStart, 'stage' | 'repo' | 'perc
 }
 
 /** Reasons whose text is a whole sentence that names the computer: shown without "Could not start:". */
-const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_signed_in', 'not_saved'];
+const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_signed_in', 'not_saved', 'may_have_run'];
 
 /** GitHub was signed in on `deviceId` (Settings → Agent sign-in): its starts that failed on that only need Retry now. */
 export function githubSignedIn(deviceId: string): void {
@@ -152,7 +152,7 @@ function watch(): void {
  * unknown start id is another start's (a machine thread's, say) and changes nothing here. */
 export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (!event || !STAGES.includes(event.stage)) return;
-  if (event.startId && (event.attached || event.stage === 'error')) found.get(event.startId)?.(Boolean(event.attached));
+  if (event.startId && (event.attached || event.stage === 'error')) found.get(event.startId)?.(Boolean(event.attached), event.reason === 'may_have_run');
   const start = [...starts.values()].find(item => event.startId ? item.startId === event.startId : item.deviceId === event.deviceId && item.stage !== 'error');
   if (!start || start.deviceId !== event.deviceId) return;
   if (event.fromReply && start.stage === 'error' && start.reason) return;
@@ -204,8 +204,9 @@ export async function trackRemoteStart<T>(sessionId: string, target: { deviceId:
     return result;
   } catch (error) {
     if (starts.get(sessionId) === entry) {
-      if (entry.cancelling) starts.delete(sessionId);
-      else Object.assign(entry, { stage: 'error', percent: null, waiting: false, detail: entry.stage === 'error' && entry.detail ? entry.detail : message(error) });
+      // A stopped start says nothing more, unless its task may still run there.
+      if (entry.cancelling && entry.reason !== 'may_have_run') starts.delete(sessionId);
+      else Object.assign(entry, { stage: 'error', cancelling: false, percent: null, waiting: false, detail: entry.stage === 'error' && entry.detail ? entry.detail : message(error) });
     }
     throw error;
   } finally { entry.settle = undefined; syncRemoteStartStrip(); }

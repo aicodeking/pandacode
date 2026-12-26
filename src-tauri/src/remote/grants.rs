@@ -28,6 +28,7 @@ mod offers;
 #[cfg(test)]
 pub(crate) use offers::trusted as offers_trusted;
 mod revoked;
+pub(super) use revoked::complete_list;
 mod watch;
 pub(crate) use watch::{full_keys, watch_full, Watch};
 #[cfg(all(test, unix))]

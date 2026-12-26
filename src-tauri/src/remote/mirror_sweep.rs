@@ -24,8 +24,8 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str, error: &str) -> Resu
     let refused = match crate::task_deletion::delete_state_if(state, local, |store| store.unstarted_copy(local)) {
         Ok(Some(deleted)) => return Ok(deleted.deleted_session_ids),
         Ok(None) => {
-            // A task that ran there but could not be saved here says so itself.
-            let shown = if error.starts_with(super::starts::STARTED_ON) { error.to_owned() } else { format!("This task could not start on the other computer: {error}") };
+            // A task that ran there but could not be saved here, or may have run, says so itself.
+            let shown = if error.starts_with(super::starts::STARTED_ON) || error.ends_with(super::starts::CHECK_THERE) { error.to_owned() } else { format!("This task could not start on the other computer: {error}") };
             return lock(state)?.keep_unstarted(local, &shown).map(|()| Vec::new());
         }
         Err(refused) => refused,

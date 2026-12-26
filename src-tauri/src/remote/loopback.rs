@@ -5,7 +5,7 @@
 //! start are not run. `remote::bench::live_two_computers` covers those on real computers.
 use super::config::{Access, Link};
 use super::mirror::{self, AfterStart, Cancel, Launch, Reconcile, StartState};
-use super::{client, crypto, host, orchestrate, start, tests::device, Inner};
+use super::{client, crypto, host, orchestrate, socket, start, tests::device, Inner};
 use crate::storage::Store;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -249,6 +249,56 @@ async fn a_lost_reply_is_recovered_by_asking_how_the_start_went() {
     viewer.inner.viewer.starts.remove(&local);
     mirror::link(&viewer.store, &local, &session).unwrap();
     assert_eq!(mirror::of(&viewer.store, &local).unwrap().unwrap().session, session);
+}
+
+/// One resume round for the start of `local`, whose host is listed online: `task.startStatus` goes to
+/// the outbox and, if it got there, the host answers.
+fn resume_round(viewer: &mut Viewer, local: &str) {
+    let online = std::collections::HashSet::from(["studio".to_string()]);
+    assert_eq!(mirror::ready_starts(&mut viewer.inner.viewer, &online), [local], "a round asks about it");
+    let reply = socket::queue_frame(&viewer.inner, "task.startStatus".into()).map(|()| host::start_status_of(VIEWER, local));
+    match mirror::start_state(&reply) {
+        StartState::Unreachable => {
+            let wait = mirror::starts::pause(&mut viewer.inner, local, false, 0, std::time::Duration::from_secs(60));
+            assert_eq!(wait.is_some(), viewer.inner.connected, "without a socket it waits for the reconnect instead of asking on");
+        }
+        StartState::Done(session, _) => {
+            mirror::link(&viewer.store, local, &session).unwrap();
+            viewer.inner.viewer.starts.remove(local);
+        }
+        StartState::Failed(error) => {
+            mirror::record_not_started(&viewer.store, local, &error).unwrap();
+            viewer.inner.viewer.starts.remove(local);
+        }
+        StartState::Running => panic!("the host was let finish first"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_survives_this_computers_own_disconnect() {
+    let (mut viewer, computer) = (viewer(), host_computer());
+    let (local, params) = launch(&mut viewer);
+    let gate = Gate::new(At::AfterCommit);
+    let running = task_start(&computer, &params, Some(gate.clone()));
+    gate.reached.notified().await;
+    // This computer's socket drops: the reply is lost, and presence still says the host is online.
+    (viewer.inner.outbox, viewer.inner.connected) = (None, false);
+    assert_eq!(mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(client::LOST.to_string())), AfterStart::Lost);
+    assert!(viewer.inner.devices.iter().any(|d| d.id == "studio" && d.online));
+    resume_round(&mut viewer, &local);
+    assert!(viewer.inner.viewer.starts.contains_key(&local), "the start is kept");
+    assert_eq!(status(&viewer.store, &local), "running");
+    assert!(viewer.store.messages(&local, None).unwrap().is_empty(), "no error is shown");
+
+    // Reconnected; the host has finished making its task.
+    let (outbox, _frames) = tokio::sync::mpsc::channel(8);
+    (viewer.inner.outbox, viewer.inner.connected) = (Some(outbox), true);
+    gate.open.notify_one();
+    let session = running.await.unwrap().unwrap()["sessionId"].as_str().unwrap().to_owned();
+    resume_round(&mut viewer, &local);
+    assert_eq!(mirror::of(&viewer.store, &local).unwrap().unwrap().session, session, "linked to the first task");
+    assert!(!viewer.inner.viewer.starts.contains_key(&local));
+    assert_eq!(computer.tasks(), 1, "and no other was made");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

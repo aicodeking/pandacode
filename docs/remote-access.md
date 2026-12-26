@@ -1872,7 +1872,9 @@ stopped on the host. Older hosts refuse both methods (`Unknown method.`): the ro
 
 One status or cancel call that gets no answer from a host that is online is repeated after 3, 6, 12 and then
 every 24 s, within the start's own time limit; a host that went offline is asked again when it is back
-(`mirror_starts.rs` `ask_again`).
+(`mirror_starts.rs` `ask_again`). A call this computer couldn't send (its own socket is down, its outbox is
+full, or the relay refused the frame) is no answer from the host either (`client::unanswered`): the start is
+kept and asked about again after the reconnect. Only a first `task.start` that was never delivered fails at once.
 
 - Stop works from the moment the window sends the prompt. While the images are still uploading there is no
   row yet: the start is found by its `startId` (or its draft), the upload ends and no task is made.
@@ -1908,6 +1910,9 @@ stay on the viewer and never cross the relay:
 
 - `reason: "not_saved"`: the task ran there but could not be saved here, and was stopped (its text is this
   computer's own, shown without "Could not start:").
+- `reason: "may_have_run"`: the host lost track of the start (it forgets one an hour after it ended), or left
+  the account meanwhile (a whole presence list no longer names it). The prompt comes back and the text says
+  to check there before sending it again; it is shown after a Stop too.
 - `pending: true` in `remote_start_task`'s reply: the start's reply was lost and the row isn't linked
   yet, so the window keeps the prompt and waits.
 - `attached: true` in a `remote://start-progress` event: that row is linked to its host task now, so

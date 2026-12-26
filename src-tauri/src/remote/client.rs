@@ -16,6 +16,13 @@ pub(crate) fn maybe_ran(error: &str) -> bool {
     error == TIMED_OUT || error == LOST
 }
 
+/// Whether a failed call got no answer from the host: it may have run there, or never left this
+/// computer. Such an error says nothing about the host's task. A host that doesn't list this computer
+/// yet answers [`super::UNKNOWN_DEVICE`] too, which settles nothing either.
+pub(crate) fn unanswered(error: &str) -> bool {
+    maybe_ran(error) || [socket::OFFLINE, socket::RATE_LIMITED, socket::NOT_CONNECTED, socket::BACKLOG, super::UNKNOWN_DEVICE].contains(&error)
+}
+
 pub(crate) async fn call(app: &tauri::AppHandle, device_id: &str, method: &str, params: Value) -> Result<Value> {
     call_within(app, device_id, method, params, TIMEOUT).await
 }

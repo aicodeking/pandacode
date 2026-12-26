@@ -507,6 +507,25 @@ exit 1
         }
     }
 
+    /// The reply's own limit must not drop the read before its unknown answer is kept. On a paused clock the
+    /// two limits run out in order at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_gh_that_hangs_is_not_started_again_by_the_next_poll() {
+        let _one = one_at_a_time().await;
+        let gh = FakeGh::new("hang", "ok");
+        bump_github_status(None);
+        // The reply's limit starts a moment before gh's.
+        let read = async {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            cached_github_status().await
+        };
+        assert_eq!(tokio::time::timeout(STATUS_WAIT, read).await, Ok((None, None)), "gh's own limit comes first");
+        let polled = tokio::time::Instant::now();
+        assert_eq!(cached_github_status().await, (None, None));
+        assert!(polled.elapsed() < Duration::from_secs(1), "the next poll reuses it");
+        drop(gh);
+    }
+
     #[tokio::test]
     async fn setup_git_leaves_a_github_credential_helper_alone() {
         let _one = one_at_a_time().await;

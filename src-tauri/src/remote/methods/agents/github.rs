@@ -10,6 +10,9 @@ const GH_CACHE: Duration = Duration::from_secs(30);
 /// How long an unknown `gh auth status` (timed out, failed) is reused, so polls from several
 /// devices don't each start gh.
 const GH_UNKNOWN_CACHE: Duration = Duration::from_secs(5);
+/// How long [`github_status`] waits for gh: less than [`STATUS_WAIT`], which drops the whole check, so
+/// an answer that didn't come is still kept as unknown.
+const GH_STATUS_WAIT: Duration = Duration::from_secs(4);
 /// gh could not say which account is active, so a sign-out might remove another one.
 pub(super) const WHICH_ACCOUNT: &str = "Could not tell which GitHub account is active on that computer, so nothing was signed out. Try again in a moment.";
 /// Every gh call of a sign-out together (status, logout, a retried logout, status again): with the
@@ -95,10 +98,10 @@ async fn read_github_status(wait: Duration) -> Option<GhStatus> {
 
 /// GitHub's sign-in here, as `github::auth_status` reads `gh auth status`, asked afresh (and kept
 /// for [`cached_github_status`] unless a sign-in or sign-out finished meanwhile). `None` when gh
-/// didn't answer within [`STATUS_WAIT`].
+/// didn't answer within [`GH_STATUS_WAIT`].
 pub(super) async fn github_status() -> GithubState {
     let generation = github_cache().generation;
-    let state = read_github_status(STATUS_WAIT).await.map_or((None, None), |status| status.state);
+    let state = read_github_status(GH_STATUS_WAIT).await.map_or((None, None), |status| status.state);
     let mut cache = github_cache();
     if cache.generation == generation {
         cache.kept = Some((kept_until(&state), state.clone()));

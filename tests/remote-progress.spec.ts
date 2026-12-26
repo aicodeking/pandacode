@@ -371,6 +371,21 @@ test('follow-ups go to the row a start made, not to its draft', async ({ page })
   expect(await page.evaluate(async () => (await (await import('/src/preview.ts' as string)).invoke('queue_list', {})).map((entry: any) => entry.unattended))).toEqual([true]);
 });
 
+test('Stop on a start whose computer left the account ends with the prompt back and a note to check there', async ({ page }) => {
+  await sendAndLose(page, 'Lost for good');
+  await page.evaluate(() => { (window as any).__remoteCancelStartPending = true; });
+  await page.getByRole('button', { name: 'Stop task' }).click();
+  await page.waitForFunction(() => typeof (window as any).__remoteCancelStartFailLater === 'function');
+  const text = 'Studio iMac left this account during this start and may already be working on it. Check there before you send it again.';
+  await page.evaluate(async detail => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    (await import('/src/preview-remote.ts' as string)).cancelPreviewRemoteStart(start.sessionId);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail, reason: 'may_have_run' });
+  }, text);
+  await expect(page.locator('#composer-area .remote-start-strip').getByRole('alert')).toHaveText(text);
+  await expectPromptBack(page, 'Lost for good');
+});
+
 const startDrafts = (page: Page) => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('pandacode.draft:start:')).length);
 
 test('quitting mid-start brings the prompt back at the next launch, before newer text, and sends nothing', async ({ page }) => {
