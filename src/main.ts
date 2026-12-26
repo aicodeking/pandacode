@@ -9875,8 +9875,9 @@ async function configureComposerModel(
 
 /** `target`: the task whose composer holds `anchor` (the open thread's, or the By the way panel's side thread). */
 async function showModel(anchor: HTMLElement, target = session()): Promise<void> {
-  // Pressed while New task still waits for the harness list: the picker opens on the task it makes.
-  if (taskCreation && target?.id === state.sessionId && !anchor.closest('.btw-panel')) { await taskCreation; anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor; target = session(); }
+  // Pressed while New task still waits for the harness list: the picker opens on the task it makes. A pending draft
+  // waits below, where a switch to another thread cancels the click.
+  if (taskCreation && target?.id === state.sessionId && !isPendingDraft(state.sessionId) && !anchor.closest('.btw-panel')) { await taskCreation; anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor; target = session(); }
   if ((isPendingDraft(state.sessionId) || pendingDrafts.pendingDraftPaintActive(state.sessionId)) && !anchor.closest('.btw-panel')) {
     const generation = state.generation + Number(isPendingDraft(state.sessionId));
     if (!await awaitHydratedDraft(target?.id) || state.generation !== generation) return;
