@@ -237,7 +237,8 @@ test('a queued message waiting on a thread load that a switch left still goes on
   expect(await calls(page, 'send_message')).toHaveLength(0);
   await page.locator('.task-item[data-id="session-1"]').click();
   await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
-  expect(await calls(page, 'send_message')).toHaveLength(0);
+  // Away from the thread it may go before or after the details land (native routes a team thread's message to its team
+  // either way), but it goes once.
   await page.evaluate(() => (window as any).__releaseDetails());
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
 });
