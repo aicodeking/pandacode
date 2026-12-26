@@ -3,7 +3,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DiffHunksRenderer, parsePatchFiles, preloadHighlighter } from '@pierre/diffs';
 import { wordsWithSpaceDiff } from 'diff';
-import { diffRows, rowsLanguage, wordSpans } from '../src/changes-rows.ts';
+import { diffRows, mountDiffRows, rowsLanguage, wordSpans } from '../src/changes-rows.ts';
 
 // The Changes panel's light rows must say what the diff engine's rows say: same order, numbers, text and changed words.
 
@@ -102,6 +102,41 @@ test('only languages the native highlighter colors, and files today shows plain,
   for (const [name, language] of [['src/a.ts', 'ts'], ['a.mts', 'ts'], ['a.tsx', 'tsx'], ['a.mjs', 'js'], ['a.rs', 'rs'], ['a.py', 'py'], ['a.json', 'json'], ['a.css', 'css'], ['a.html', 'html'], ['a.sh', 'sh'], ['a.patch', 'diff']]) assert.equal(rowsLanguage(name), language, name);
   for (const name of ['LICENSE', 'notes/todo.txt', '.gitignore', 'data.unknownext']) assert.equal(rowsLanguage(name), '', name);
   for (const name of ['README.md', 'a.yaml', 'a.go', 'a.swift', 'Cargo.toml', 'Dockerfile', 'x.component.ts']) assert.equal(rowsLanguage(name), undefined, name);
+});
+
+test('queued highlights never touch hidden rows and paint a remounted row once', async t => {
+  let observe, staleReads = 0;
+  const blocks = [], painted = [], pending = Promise.withResolvers();
+  const element = () => ({
+    dataset: {}, style: { setProperty() {} }, children: [], setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    get isConnected() { if (this.hidden) staleReads++; return !this.hidden; },
+  });
+  globalThis.document = { createElement: element };
+  globalThis.getComputedStyle = () => ({ fontSize: '14px' });
+  globalThis.IntersectionObserver = class {
+    constructor(callback) { observe = callback; }
+    observe(target) { blocks.push(target); }
+  };
+  t.after(() => { delete globalThis.document; delete globalThis.getComputedStyle; delete globalThis.IntersectionObserver; });
+  const rows = Array.from({ length: 501 }, (_, i) => ({ kind: 'add', text: String(i) }));
+  mountDiffRows(element(), rows, 'ts', element(), {
+    compile: () => pending.promise,
+    forget(code) { code.hidden = true; },
+    paint(code) { painted.push(code); },
+  });
+  const toggle = (target, isIntersecting) => observe([{ target, isIntersecting }]);
+  toggle(blocks[0], true);
+  toggle(blocks[1], true);
+  await Promise.resolve();
+  toggle(blocks[0], false);
+  toggle(blocks[1], false);
+  toggle(blocks[0], true);
+  pending.resolve([]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(staleReads, 0);
+  assert.deepEqual(painted, blocks[0].children.slice(1).map(row => row.children[1]));
 });
 
 test('the light rows bundle none of the diff engine', async () => {

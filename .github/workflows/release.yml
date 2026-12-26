@@ -44,7 +44,7 @@ jobs:
             local name=$1 workflow=$2
             shift 2
             runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$GITHUB_SHA" \
-              "$@" --limit 20 --json databaseId,status,conclusion,event,url) || lookup_failed "$name" runs
+              "$@" --limit 1000 --json databaseId,status,conclusion,event,url) || lookup_failed "$name" runs
             if [ -z "$runs" ] || ! jq -e 'type == "array" and all(.[]; type == "object")' <<<"$runs" >/dev/null 2>&1; then
               lookup_failed "$name" runs
             fi

@@ -62,6 +62,7 @@ export interface QueueDeps {
   btwMainOf(sideId: string): { main: Session; link: BtwLink } | undefined;
   btwContext(main: Session, link: BtwLink): Promise<{ text: string; link: BtwLink } | undefined>;
   attachments: { contextFor(items: PromptAttachment[]): string; imageIds(items: PromptAttachment[]): string[] };
+  queueHoldVersion?(sessionId: string): number | undefined;
   noteQueueHold?(sessionId: string): void;
 }
 
@@ -147,6 +148,35 @@ export function createQueueOps(d: QueueDeps) {
     setQueue(id, fresh, true);
     d.renderComposer();
   }
+  // An event can clear the visible hold before the release call returns. `asked`: a dispatch came meanwhile and waits for it.
+  const releasing = new Map<string, { asked: boolean }>();
+  async function releaseQueue(id: string, previous: HoldReason, settled: boolean): Promise<void> {
+    const key = { asked: releasing.get(id)?.asked ?? false };
+    releasing.set(id, key);
+    try {
+      await call('set_queue_hold', { sessionId: id, held: false, ...(settled ? { settled } : {}) });
+      if (releasing.get(id) !== key || deletedSessions.has(id)) return;
+      // The command returns void even when Undo keeps the hold. A newer event wins over this read.
+      const version = d.queueHoldVersion?.(id);
+      const holds = await call<Record<string, HoldReason>>('queue_holds');
+      if (releasing.get(id) !== key || deletedSessions.has(id)) return;
+      if (version === d.queueHoldVersion?.(id)) {
+        d.noteQueueHold?.(id);
+        if (Object.hasOwn(holds, id)) state.queueHolds.set(id, holds[id]);
+        else state.queueHolds.delete(id);
+      }
+    } catch (error) {
+      if (releasing.get(id) !== key || deletedSessions.has(id)) return;
+      d.noteQueueHold?.(id);
+      if (!state.queueHolds.has(id)) state.queueHolds.set(id, previous);
+      d.notifyError(errorText(error));
+    } finally {
+      if (releasing.get(id) === key) releasing.delete(id);
+    }
+    const task = state.sessions.find(item => item.id === id);
+    if (task) refreshComposer(task);
+    if (key.asked && !state.queueHolds.has(id)) await dispatchQueue(id);
+  }
   /** Native team wakes only need to know whether the desktop is holding the queue. `settled`: no person freed it, its
    *  restart entries are gone. Native then keeps a hold that a phone's Undo made meanwhile, and says so. */
   function setQueueHold(sessionId: string, reason?: HoldReason, settled = false): void {
@@ -155,10 +185,15 @@ export function createQueueOps(d: QueueDeps) {
     const held = reason !== undefined && !deletedSessions.has(sessionId)
       && (reason !== 'restart' || restartQueueEntries.has(sessionId));
     d.noteQueueHold?.(sessionId);
-    if (held) state.queueHolds.set(sessionId, reason);
-    else { state.queueHolds.delete(sessionId); restartQueueEntries.delete(sessionId); }
-    if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
-    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false, ...(settled ? { settled } : {}) }).catch(() => undefined);
+    if (held) {
+      const pending = releasing.delete(sessionId);
+      state.queueHolds.set(sessionId, reason);
+      if (pending || prev !== reason) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
+    } else {
+      restartQueueEntries.delete(sessionId);
+      if (deletedSessions.has(sessionId)) state.queueHolds.delete(sessionId);
+      if (wasHeld) d.run(releaseQueue(sessionId, prev, settled));
+    }
   }
   /** Queues from an earlier launch wait for an explicit Resume. A browser tab only lists them: the host holds or sends its own. */
   function restoreRestartQueues(queued: unknown): void {
@@ -354,6 +389,8 @@ export function createQueueOps(d: QueueDeps) {
     // The open thread's team may not be known yet: like sendDraft, wait for its load (openThread dispatches again then),
     // so a team thread's message never goes out as a plain one.
     if (id === state.sessionId && d.threadLoading()) return;
+    const release = releasing.get(id);
+    if (release && next?.id !== first?.id) { release.asked = true; return; }
     if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
     if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) d.renderComposer(); return; }
     state.queueBusy.add(id);

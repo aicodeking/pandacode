@@ -340,7 +340,7 @@ fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
             Err(error) => return Err(error),
         };
         let prefix = format!("Work requested in #{name}:");
-        if !queue.iter().any(|item| prompt_matches(&item.text, &prefix, &text)) {
+        if !queue.iter().any(|item| item.id == id || prompt_matches(&item.text, &prefix, &text)) {
             store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }
@@ -456,8 +456,13 @@ pub(crate) fn recent_history(store: &Store, channel_id: &str, message_id: &str) 
 
 fn prompt_matches(content: &str, sender_prefix: &str, text: &str) -> bool {
     let Some((header, body)) = content.split_once("\n\n") else { return false };
-    if !header.starts_with(sender_prefix) { return false; }
-    body == text || body.strip_prefix(text).is_some_and(|suffix| suffix.starts_with("\n\n"))
+    if header != sender_prefix { return false; }
+    body == text || body.strip_prefix(text).and_then(|tail| tail.strip_prefix("\n\n")).is_some_and(|context| {
+        context.starts_with("Bot brief:\n")
+            || ["Attached image: ", "Document context: ", "Folder context: ", "File: "].iter().any(|prefix| context.starts_with(prefix))
+            || header.strip_prefix("Work requested in ").and_then(|name| name.strip_suffix(':'))
+                .is_some_and(|name| context == "Brief" || context.starts_with(&format!("Recent messages in {name} (context, oldest first):\n")))
+    })
 }
 
 /// `created_at` is shared by every delivery of one post or retry, so a failure early in a
@@ -480,7 +485,7 @@ async fn send_channel_assignment(app: &tauri::AppHandle, channel_id: &str, messa
         (channel, bot, history)
     };
     let inbound = gateway::Inbound { bot_id: bot.id.clone(), channel_id: DESKTOP.into(), thread: DESKTOP.into(), sender_id: format!("channel:{channel_id}"), sender_name: format!("#{}", channel.name), text: text_for_assignment(&channel, text, &history), trusted: true, image_ids: None, moodboard_ids: None };
-    if let Err(error) = gateway::deliver(app, inbound).await {
+    if let Err(error) = gateway::deliver_request(app, inbound, &delivery_id).await {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         store.db.execute("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status IN ('queued','in_progress')", params![delivery_id,crate::storage::now()]).map_err(|e|e.to_string())?;
         update_message_status(&store, message_id)?;
@@ -523,7 +528,7 @@ pub(crate) async fn deliver_bot_message(app: &tauri::AppHandle, source: &Bot, so
         store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'queued',?9,?10,?10)", params![id,source.id,target.id,source_thread.session_id,session_id,source_thread.channel_id,source_thread.external_id,text,depth as i64,crate::storage::now()]).map_err(|e| e.to_string())?;
     }
     let inbound = gateway::Inbound { bot_id: target.id.clone(), channel_id: DESKTOP.into(), thread: DESKTOP.into(), sender_id: format!("bot:{}", source.id), sender_name: format!("Message from {}", source.name), text: format!("Message from {}:\n\n{}", source.name, text), trusted: true, image_ids: None, moodboard_ids: None };
-    if let Err(error) = gateway::deliver(app, inbound).await {
+    if let Err(error) = gateway::deliver_request(app, inbound, &id).await {
         if let Ok(store) = state.store.lock() { let _ = store.db.execute("UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1", params![id,crate::storage::now()]); }
         let _=app.emit("bot-messages-changed", ());
         return Err(error);
@@ -560,9 +565,15 @@ pub(crate) fn markers(store: &Store, session_id: &str) -> Result<Vec<BotMessageM
     rows.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())
 }
 
-pub(crate) fn latest_reply(store: &Store, session_id: &str) -> Result<String> {
-    let mut statement=store.db.prepare("SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>COALESCE((SELECT MAX(id) FROM messages WHERE session_id=?1 AND role='user'),0) ORDER BY id").map_err(|e|e.to_string())?;
-    let rows=statement.query_map([session_id],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+pub(crate) fn latest_reply(store: &Store, session_id: &str, turn: i64) -> Result<String> {
+    // A steer is another user row, even while the same agent is running.
+    let mut statement = store.db.prepare(
+        "SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>?2
+         AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.role='user'
+                         AND u.id>?2 AND u.id<messages.id AND u.content<>?3 AND u.content NOT LIKE ?4)
+         ORDER BY id"
+    ).map_err(|e|e.to_string())?;
+    let rows = statement.query_map(params![session_id,turn,RESUME,MOVED],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?.join("\n\n").trim().to_owned())
 }
 
@@ -586,20 +597,26 @@ pub(crate) fn ended_request(store: &Store, session_id: &str, turn: i64, over: bo
     let Ok(mut map) = running().lock() else { return (None, Vec::new()) };
     // Nothing recorded for the session: only a saved request with the prompt's own words is this run's.
     let Some(list) = map.remove(session_id) else {
-        return (prompt.and_then(|prompt| find_request(store, session_id, &prompt, "in_progress", "updated_at DESC,created_at DESC,id DESC")), Vec::new());
+        return (prompt.and_then(|prompt| find_request(store, session_id, &prompt, None, "in_progress", "updated_at DESC,created_at DESC,id DESC")), Vec::new());
     };
     let mut ended = None;
     let mut superseded = Vec::new();
-    // Newest first, so of two requests with the same words the later one is running.
-    for request in list.into_iter().rev() {
-        let (sql, prefix, id) = match &request {
-            Running::Message(id) => ("SELECT text FROM bot_messages WHERE id=?1 AND status='in_progress'", "Message from ", id),
-            Running::Delivery(id) => ("SELECT m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.id=?1 AND d.status='in_progress'", "Work requested in #", id),
+    for mut claim in list.into_iter().rev() {
+        let (table, id) = match &claim.request {
+            Running::Message(id) => ("bot_messages", id),
+            Running::Delivery(id) => ("bot_shared_channel_deliveries", id),
         };
-        let Ok(words) = store.db.query_row(sql, [id], |r| r.get::<_,String>(0)) else { continue };
-        if ended.is_none() && prompt.as_deref().is_some_and(|prompt| prompt_matches(prompt, prefix, &words)) { ended = Some(request); } else { superseded.push(request); }
+        if store.db.query_row(&format!("SELECT 1 FROM {table} WHERE id=?1 AND status='in_progress'"), [id], |_| Ok(())).is_err() { continue; }
+        if ended.is_none() && prompt.as_deref().map(str::trim) == Some(claim.prompt.as_str()) {
+            ended = Some(claim.request.clone());
+            if !over {
+                claim.held = true;
+                map.insert(session_id.to_owned(), vec![claim]);
+            }
+        } else {
+            superseded.push(claim.request);
+        }
     }
-    if let Some(request) = ended.as_ref().filter(|_| !over) { map.insert(session_id.to_owned(), vec![request.clone()]); }
     (ended, superseded)
 }
 
@@ -657,11 +674,20 @@ pub(crate) async fn settle_ended(app: &tauri::AppHandle, session_id: &str, reque
     let running=crate::run_requests::lock_agents(&state.agents).map(|agents|agents.contains_key(session_id)).unwrap_or(false);
     if running {
         if let Ok(store)=state.store.lock() {
-            let current:Option<String>=store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1",[session_id],|r|r.get(0)).optional().ok().flatten();
-            if let Some(current)=current { promote_taken(&store,session_id,&current); }
+            promote_current(&store, session_id);
         }
     }
     let _=app.emit("bot-messages-changed",());
+}
+
+pub(super) fn promote_current(store: &Store, session_id: &str) {
+    // Only a window launch needs attribution here. Native launches already own their prompt.
+    let current: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [session_id], |r| r.get(0)).ok();
+    let Some(current) = current else { return };
+    if running().lock().is_ok_and(|map| map.get(session_id).is_some_and(|claims| {
+        claims.iter().any(|claim| !claim.held || claim.prompt == current.trim())
+    })) { return; }
+    promote_taken(store, session_id, &current);
 }
 
 #[tauri::command]
@@ -771,7 +797,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
         let mut stopped_messages=HashSet::new();
         for (delivery_id,message_id,session_id,status,text,bot_id) in deliveries {
             if bots.is_some_and(|bots| !bots.contains(&bot_id)) { continue; }
-            let queued = if status == "queued" { message_queue::list(&store,Some(&session_id))?.into_iter().find(|item| prompt_matches(&item.text,&assignment_prefix,&text)) } else { None };
+            let queued = if status == "queued" { message_queue::list(&store,Some(&session_id))?.into_iter().filter(|item| item.id == delivery_id || prompt_matches(&item.text,&assignment_prefix,&text)).min_by_key(|item| item.id != delivery_id) } else { None };
             if let Some(queued) = queued {
                 let _=message_queue::remove_delivered(&store,&queued.id);
                 changed_queues.insert(session_id.clone());
@@ -808,8 +834,17 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
 /// sees it queued with no queue row and a finished run is credited to the work it ran. Returns
 /// the request, also recorded as the session's next running request for [`ended_request`].
 pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Option<Running> {
-    let promoted = promote(store, session_id, text)?;
-    if let Ok(mut map) = running().lock() { map.entry(session_id.to_owned()).or_default().push(promoted.clone()); }
+    promote_entry(store, session_id, text, None)
+}
+
+pub(super) fn promote_entry(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {
+    let prompt = text.trim();
+    if running().lock().ok()?.get(session_id).is_some_and(|claims| claims.iter().any(|claim| !claim.held && claim.prompt == prompt)) {
+        return None;
+    }
+    let promoted = promote(store, session_id, text, entry)?;
+    let claim = Claim { request: promoted.clone(), prompt: prompt.to_owned(), held: false };
+    if let Ok(mut map) = running().lock() { map.entry(session_id.to_owned()).or_default().push(claim); }
     Some(promoted)
 }
 
@@ -817,15 +852,21 @@ pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Opti
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Running { Message(String), Delivery(String) }
 
+struct Claim {
+    request: Running,
+    prompt: String,
+    held: bool,
+}
+
 /// Requests promoted per session, oldest first; a finished run settles the one its prompt carries.
-fn running() -> &'static Mutex<HashMap<String, Vec<Running>>> {
-    static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, Vec<Running>>>> = std::sync::OnceLock::new();
+fn running() -> &'static Mutex<HashMap<String, Vec<Claim>>> {
+    static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, Vec<Claim>>>> = std::sync::OnceLock::new();
     RUNNING.get_or_init(Default::default)
 }
 
 fn forget(session_id: &str, request: &Running) {
     if let Ok(mut map) = running().lock() {
-        if let Some(list) = map.get_mut(session_id) { list.retain(|item| item != request); if list.is_empty() { map.remove(session_id); } }
+        if let Some(list) = map.get_mut(session_id) { list.retain(|item| &item.request != request); if list.is_empty() { map.remove(session_id); } }
     }
 }
 
@@ -846,37 +887,43 @@ pub(crate) fn launch_failed(store: &Store, session_id: &str, request: &Running) 
 
 /// A queue entry taken by a process that was killed before its turn started is back in its queue
 /// (`live_checkpoint`): the request [`promote_taken`] marked for it waits again too, or startup
-/// would fail it and the resumed entry's reply would not reach its channel or sender. Nothing
-/// stores which request an entry carries, so it is found by its words, as in [`promote`]: the one
-/// promoted last. Call it in the transaction that gives the entry back, before
-/// [`reconcile_in_progress`].
+/// would fail it and the resumed entry's reply would not reach its channel or sender. Recovery
+/// only supplies the prompt, so match the most recently promoted request with those words.
+/// Call it in the transaction that gives the entry back, before [`reconcile_in_progress`].
 pub(crate) fn requeue_taken(store: &Store, session_id: &str, text: &str) {
-    if let Some(request) = find_request(store, session_id, text, "in_progress", "updated_at DESC,created_at DESC,id DESC") {
+    if let Some(request) = find_request(store, session_id, text, None, "in_progress", "updated_at DESC,created_at DESC,id DESC") {
         launch_failed(store, session_id, &request);
     }
 }
 
 /// The bot message or channel delivery with this status whose words `text` carries.
-fn find_request(store: &Store, session_id: &str, text: &str, status: &str, order: &str) -> Option<Running> {
-    let direct: Vec<(String,String)> = store.db.prepare(&format!("SELECT id,text FROM bot_messages WHERE target_session_id=?1 AND status=?2 ORDER BY {order}")).ok()
-        .and_then(|mut statement| statement.query_map([session_id,status],|r|Ok((r.get(0)?,r.get(1)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
-    if let Some(id) = direct.into_iter().find_map(|(id,body)| prompt_matches(text,"Message from ",&body).then_some(id)) {
-        return Some(Running::Message(id));
-    }
-    let rows: Vec<(String,String,String)> = store.db.prepare(&format!("SELECT d.id,c.name,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2 ORDER BY {}", order.split(',').map(|column| format!("d.{column}")).collect::<Vec<_>>().join(","))).ok()
-        .and_then(|mut statement| statement.query_map([session_id,status],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
-    rows.into_iter().find_map(|(id,name,body)| prompt_matches(text,&format!("Work requested in #{name}:"),&body).then_some(Running::Delivery(id)))
+fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>, status: &str, order: &str) -> Option<Running> {
+    let (sql, direct) = if text.starts_with("Message from ") {
+        ("SELECT m.id,'Message from '||b.name||':',m.text FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status=?2", true)
+    } else if text.starts_with("Work requested in #") {
+        ("SELECT d.id,'Work requested in #'||c.name||':',m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2", false)
+    } else { return None };
+    let alias = if direct { "m" } else { "d" };
+    let order = order.split(',').map(|column| format!("{alias}.{column}")).collect::<Vec<_>>().join(",");
+    let mut statement = store.db.prepare(&format!("{sql} ORDER BY {order}")).ok()?;
+    let rows = statement.query_map([session_id,status], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).ok()?;
+    // Exact bodies win. Resolve appended context by queue id, then longest matching body.
+    let body_len = text.split_once("\n\n")?.1.len();
+    let (id, _, _) = rows.collect::<rusqlite::Result<Vec<_>>>().ok()?.into_iter()
+        .filter(|(_, header, body)| prompt_matches(text, header, body))
+        .min_by_key(|(id, _, body)| (body.len() != body_len, entry != Some(id.as_str()), std::cmp::Reverse(body.len())))?;
+    Some(if direct { Running::Message(id) } else { Running::Delivery(id) })
 }
 
-fn promote(store: &Store, session_id: &str, text: &str) -> Option<Running> {
-    let id = match find_request(store, session_id, text, "queued", "created_at,id")? {
+fn promote(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {
+    let id = match find_request(store, session_id, text, entry, "queued", "created_at,id")? {
         Running::Message(id) => {
-            let _ = store.db.execute("UPDATE bot_messages SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]);
+            if store.db.execute("UPDATE bot_messages SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]).ok()? != 1 { return None; }
             return Some(Running::Message(id));
         }
         Running::Delivery(id) => id,
     };
-    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]).ok()?;
+    if store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]).ok()? != 1 { return None; }
     let message_id: Option<String> = store.db.query_row("SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1",[&id],|r|r.get(0)).ok();
     if let Some(message_id) = message_id { let _ = update_message_status(store,&message_id); }
     Some(Running::Delivery(id))

@@ -274,7 +274,7 @@ test.describe('voice input', () => {
     expect(await page.evaluate(() => Boolean((window as any).__r13Sent))).toBe(false);
   });
 
-  test('a /plan whose preference saves before the transcript arrives sends nothing and keeps both texts', async ({ page }) => {
+  for (const phase of ['transcribing', 'review']) test(`a /plan resolving during ${phase} sends nothing and keeps both texts`, async ({ page }) => {
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch(), source = await response.text();
       await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `
@@ -291,13 +291,25 @@ test.describe('voice input', () => {
     await start(page);
     await pill(page).getByRole('button', { name: 'Stop and transcribe', exact: true }).click();
     await expect(pill(page)).toHaveAttribute('data-phase', 'transcribing');
+    if (phase === 'review') {
+      await prompt(page).fill('temporary'); await prompt(page).fill('');
+      await release(page);
+      await expect(pill(page)).toHaveAttribute('data-phase', 'review');
+    }
     await page.evaluate(() => (window as any).__planRelease());
     await expect(page.locator('#toast')).toContainText('Plan mode enabled');
-    await expect(pill(page)).toHaveAttribute('data-phase', 'transcribing');
-    // The text still waits only in memory, so storage holds it for a reload.
-    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('pandacode.draft:session-2') ?? 'null')?.text)).toBe('Ship the search fix');
-    await release(page);
-    await expect(prompt(page)).toHaveValue('Ship the search fix\nA dictated draft.');
+    if (phase === 'review') {
+      await expect(prompt(page)).toHaveValue('Ship the search fix');
+      await pill(page).getByRole('button', { name: 'Insert transcript at cursor', exact: true }).click();
+      await expect(prompt(page)).toHaveValue(/Ship the search fix/);
+      await expect(prompt(page)).toHaveValue(/A dictated draft\./);
+    } else {
+      await expect(pill(page)).toHaveAttribute('data-phase', 'transcribing');
+      // The text waits outside the visible draft, so storage holds it for a reload.
+      expect(await page.evaluate(() => JSON.parse(localStorage.getItem('pandacode.draft:session-2') ?? 'null')?.text)).toBe('Ship the search fix');
+      await release(page);
+      await expect(prompt(page)).toHaveValue('Ship the search fix\nA dictated draft.');
+    }
     expect(await page.evaluate(() => (window as any).__planSent ?? 0)).toBe(0);
   });
 

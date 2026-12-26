@@ -79,7 +79,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     import('@tauri-apps/api/app').then(app => app.getVersion()).then(value => { running = value; }, cause => { console.warn('Could not read the PandaCode version:', cause); }),
   ]).then(publish);
   /** The complete download that can install, kept until a newer one is complete. */
-  let ready: { version: string; rid: number } | null = null;
+  let ready: { state: Extract<UpdateState, { kind: 'ready' }>; rid: number } | null = null;
   /** The found update while it is offered or downloads. */
   let pending: Update | null = null;
   let lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
@@ -117,7 +117,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const failed = (what: string, cause: unknown) => {
     if (!ready) { set({ kind: 'error', message: message(cause) }); return; }
     console.warn(what, cause);
-    set({ kind: 'ready', version: ready.version });
+    set(ready.state);
   };
 
   /** Whether the update is complete and ready. */
@@ -129,7 +129,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
         if (state.kind === 'downloading' && pending === update) set({ ...state, percent });
       });
       const rid = await call<number>('app_update_download', { rid: update.rid, replaces: ready?.rid ?? null, progress });
-      ready = { version: update.version, rid };
+      ready = { state: { kind: 'ready', version: update.version }, rid };
     } catch (cause) {
       approved = null;
       failed('Could not download a newer PandaCode version:', cause);
@@ -138,7 +138,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       pending = null;
       release(update);
     }
-    set({ kind: 'ready', version: update.version });
+    set(ready.state);
     return true;
   }
 
@@ -165,10 +165,10 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     }
     // Asked to install, or installing, since the check began: nothing may replace that version.
     const taken = approved !== null || (state.kind !== 'checking' && state.kind !== 'ready');
-    if (taken || !update || (ready && !newerVersion(update.version, ready.version))) {
+    if (taken || !update || (ready && !newerVersion(update.version, ready.state.version))) {
       release(update);
       if (state.kind !== 'checking') syncTimers();
-      else set(ready ? { kind: 'ready', version: ready.version } : { kind: 'current', checkedAt: Date.now() });
+      else set(ready?.state ?? { kind: 'current', checkedAt: Date.now() });
       return;
     }
     pending = update;
@@ -189,12 +189,16 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     if (busy) host.notify('PandaCode will restart to update when your agents finish.');
     if (state.kind === 'available' && pending && !await download(pending)) return;
     if (busy || host.busy() || !ready) return;
-    const { version, rid } = ready;
+    const { state: { version }, rid } = ready;
     set({ kind: 'installing', version });
     try {
       // Keep the verified download and the normal 30 s timer if a phone won, or if the user refused
       // this version in the native dialog: only their own press, now or while agents worked, installs it.
-      if (!await call<boolean>('app_update_install', { rid, automatic: approved !== version })) set({ kind: 'ready', version });
+      const automatic = approved !== version;
+      if (!await call<boolean>('app_update_install', { rid, automatic })) {
+        if (automatic) ready.state = { kind: 'ready', version, manualRestart: true };
+        set(ready.state);
+      }
     } catch (cause) {
       // Native used the download up.
       ready = null;

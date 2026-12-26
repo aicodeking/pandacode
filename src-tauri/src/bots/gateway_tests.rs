@@ -643,3 +643,86 @@ fn a_stopped_run_reaches_only_its_requests_settlement() {
     // `gateway::run_finished` does the backup switch, the reply and the queue.
     assert!(end[..end.find("\n}\n").unwrap()].contains("if stopped || gateway::run_finished("));
 }
+
+#[test]
+fn attribution_promotes_only_the_launched_sender_in_either_order() {
+    let long = "status?\n\nFor the payroll project";
+    let short = "status?";
+    for (scout, analyst, launched, entry) in [
+        (long, short, "m", Some("m")),
+        (long, short, "n", Some("n")),
+        (short, long, "n", None),
+        (short, short, "n", None),
+    ] {
+        let (sender, body, waiting) = if launched == "m" { ("Scout", scout, "n") } else { ("Analyst", analyst, "m") };
+        let prompt = format!("Message from {sender}:\n\n{body}");
+        let (store, session, root) = collaboration();
+        let input = super::super::BotInput { name: "Analyst".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let other = super::super::create(&store, &input, &root).unwrap();
+        store.db.execute("UPDATE bot_messages SET text=?1 WHERE id='m'", [scout]).unwrap();
+        store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',?1,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?2,'queued',1,2,2 FROM bot_messages WHERE id='m'", [other.id.as_str(), analyst]).unwrap();
+        let expected = shared_channels::Running::Message(launched.into());
+        assert_eq!(shared_channels::promote_entry(&store, &session, &prompt, entry), Some(expected.clone()));
+        let turn = store.start_turn_message(&session, &prompt).unwrap();
+        shared_channels::promote_current(&store, &session);
+        let status = |id: &str| store.db.query_row("SELECT status FROM bot_messages WHERE id=?1", [id], |r| r.get::<_,String>(0)).unwrap();
+        assert_eq!(status(waiting), "queued");
+        assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(expected.clone()), vec![]));
+        shared_channels::settle(&store, &expected, "completed", "answer");
+        assert_eq!(status(launched), "completed");
+        assert_eq!(status(waiting), "queued");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn attribution_ends_at_the_first_private_steer() {
+    for public in ["public", ""] {
+        let (store, session, root) = collaboration();
+        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+        let turn = store.start_turn_message(&session, CHANNEL_WORK).unwrap();
+        if !public.is_empty() { store.message(&session, "assistant", public).unwrap(); }
+        store.message(&session, "user", PRIVATE).unwrap();
+        store.message(&session, "assistant", "private answer").unwrap();
+        let reply = shared_channels::latest_reply(&store, &session, turn).unwrap();
+        let request = shared_channels::ended_request(&store, &session, turn, true).0.unwrap();
+        shared_channels::settle(&store, &request, "completed", &reply);
+        assert_eq!(text_of(&store, REPLIES), public);
+        assert_eq!(text_of(&store, DELIVERY), "completed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn attribution_uses_the_queue_id_for_identical_requests_and_promotes_once() {
+    let (store, session, root) = collaboration();
+    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
+    let launched = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("n")).unwrap();
+    assert_eq!(launched, shared_channels::Running::Message("n".into()));
+    assert_eq!(shared_channels::promote_taken(&store, &session, BOT_WORK), None);
+    let turn = store.start_turn_message(&session, BOT_WORK).unwrap();
+    shared_channels::promote_current(&store, &session);
+    assert_eq!(text_of(&store, MESSAGE), "queued");
+    assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(launched), vec![]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn attribution_recognizes_context_but_prefers_the_complete_body() {
+    let (store, session, root) = collaboration();
+    assert_eq!(shared_channels::promote_taken(&store, &session, &format!("{BOT_WORK}\n\nFor the payroll project")), None);
+    let prompt = format!("{BOT_WORK}\n\nFile: report");
+    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?1,'queued',1,2,2 FROM bot_messages WHERE id='m'", ["do it\n\nFile: report"]).unwrap();
+    let request = shared_channels::promote_taken(&store, &session, &prompt).unwrap();
+    assert_eq!(request, shared_channels::Running::Message("n".into()));
+    let turn = store.start_turn_message(&session, &prompt).unwrap();
+    store.message(&session, "user", RESUME).unwrap();
+    store.message(&session, "assistant", "first").unwrap();
+    store.message(&session, "user", MOVED).unwrap();
+    store.message(&session, "assistant", "second").unwrap();
+    store.message(&session, "user", PRIVATE).unwrap();
+    store.message(&session, "assistant", "secret").unwrap();
+    assert_eq!(shared_channels::latest_reply(&store, &session, turn).unwrap(), "first\n\nsecond");
+    assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(request), vec![]));
+    let _ = std::fs::remove_dir_all(root);
+}

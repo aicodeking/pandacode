@@ -1442,6 +1442,7 @@ pub(crate) async fn person_bot_message(
             moodboard_ids,
         },
         force_queue.unwrap_or(false),
+        None,
     )
     .await
 }
@@ -1884,7 +1885,11 @@ pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, turn: i64, 
     // Read here, while the caller still holds the run registry: no next turn has started, so the
     // request and the reply are this run's.
     let ((request, superseded), reply) = app.state::<AppState>().store.lock()
-        .map(|store| (shared_channels::ended_request(&store, &session_id, turn, successful || stopped), shared_channels::latest_reply(&store, &session_id).unwrap_or_default()))
+        .map(|store| {
+            let ended = shared_channels::ended_request(&store, &session_id, turn, successful || stopped);
+            let reply = if successful && ended.0.is_some() { shared_channels::latest_reply(&store, &session_id, turn).unwrap_or_default() } else { String::new() };
+            (ended, reply)
+        })
         .unwrap_or_default();
     // Their hold's card could only send the newer prompt now.
     if !superseded.is_empty() { failover::superseded(&session_id); }

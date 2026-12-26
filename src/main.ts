@@ -1647,12 +1647,13 @@ async function instruction(task: Session, text: string, asked = overlayOpenReque
     // A recording owns the locked draft: leave it untouched and say how to send. The text joins the draft once dictation ends.
     // Speech still being written down belongs to this draft too, so nothing goes out before it.
     if (!voiceDictation.prepareSubmit() || voiceDictation.ownsThread(task.id)) {
+      const release = carryCommand(task.id, text);
       const dictation = await loadVoiceDictation();
-      if (dictation.dictating(task.id)) {
-        state.drafts.carry(task.id, text);
-        dictation.afterDictation(() => { if (!deletedSessions.has(task.id)) { state.drafts.carry(task.id); restoreComposerDraft(task, text); } });
-        return;
-      }
+      dictation.afterDictation(() => {
+        release();
+        if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
+      });
+      return;
     }
     // The command emptied the prompt. What is there now is newer, and a user who went elsewhere since then may not expect a send: the text waits as the draft.
     // So does a text whose thread gained or lost attachments since: only those it was given with go along.
@@ -2345,7 +2346,19 @@ function unreadableFields(row: Session | Project | undefined): readonly string[]
 /** Tasks shown in lists: a New task draft appears only after its first prompt. */
 function listedSessions(): Session[] { return state.sessions.filter(task => !task.draft); }
 /** Threads whose `/plan` text left the composer and waits for plan mode to turn on: a New task among them is kept. */
-const planningTasks = new Set<string>();
+const planningTasks = new Map<string, Map<symbol, string>>();
+function carryCommand(id: string, text: string): () => void {
+  const pending = planningTasks.get(id) ?? new Map<symbol, string>();
+  const key = Symbol();
+  pending.set(key, text);
+  planningTasks.set(id, pending);
+  state.drafts.carry(id, [...pending.values()].join('\n'));
+  return () => {
+    pending.delete(key);
+    if (!pending.size) planningTasks.delete(id);
+    if (!deletedSessions.has(id)) state.drafts.carry(id, pending.size ? [...pending.values()].join('\n') : undefined);
+  };
+}
 function draftKept(id: string): boolean {
   const prompt = promptField();
   const typed = prompt?.dataset.sessionId === id ? prompt.value : state.drafts.get(id) ?? '';
@@ -7563,9 +7576,9 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : Boolean(settings?.serviceTier);
       const enabled = argumentsText === 'off' ? false : argumentsText === 'on' || (action === 'plan' && Boolean(argumentsText)) ? true : !current;
       const planText = action === 'plan' && !['on', 'off'].includes(argumentsText) ? argumentsText : '';
-      if (planText) { planningTasks.add(task.id); state.drafts.carry(task.id, `/plan ${planText}`); }
+      const release = planText ? carryCommand(task.id, `/plan ${planText}`) : undefined;
       try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
-      finally { planningTasks.delete(task.id); state.drafts.carry(task.id); }
+      finally { release?.(); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
       if (planText) await instruction(task, planText, asked, intent);
       break;
@@ -7618,6 +7631,7 @@ const queueOps = createQueueOps({
   ensureBotProjects, run, report, notify: text => notify(text), notifyError, render, renderComposer, renderTranscript, renderNavigation,
   sentPrompt, dropMirrorPrompt, restoreComposer, remoteRefusal, actionTask, isRunning: id => isRunning(id), threadLoading, configuringSession,
   resetPrewarm, nextTransientId: () => transientId--, stream, deleteStream: setLiveStream, projectFileText, btwMainOf, btwContext,
+  queueHoldVersion: id => queueHoldVersion.get(id),
   noteQueueHold: id => { queueHoldVersion.set(id, ++queueClock); },
 });
 const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;

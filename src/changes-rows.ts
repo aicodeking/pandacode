@@ -131,7 +131,7 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
   host.append(table);
 
   let disposed = false;
-  const units = new Map<DiffRow, { unit: Unit; side: Side; line: number }>();
+  const units = new Map<DiffRow, { unit: Unit; side: Side; line: number; pending?: boolean }>();
   if (language) {
     let unit: Unit | undefined;
     for (const row of rows) {
@@ -145,17 +145,23 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
   }
   // One request at a time: visible blocks ask first, and a disposed diff asks for nothing more.
   let queue: Promise<unknown> = Promise.resolve();
-  function color(mounted: ReadonlyMap<DiffRow, HTMLElement>): void {
-    for (const [row, code] of mounted) {
+  type Block = { rows: DiffRow[]; codes?: Map<DiffRow, HTMLElement> };
+  function color(block: Block): void {
+    for (const row of block.rows) {
       const place = units.get(row);
-      if (!place) continue;
+      if (!place || place.pending) continue;
       const { unit, side, line } = place;
       if (!unit.runs[side]) {
         const runs = queue.then(() => disposed ? undefined : highlights.compile(language, unit.lines[side].join('\n')));
         unit.runs[side] = runs;
         queue = runs;
       }
-      void unit.runs[side].then(runs => { if (runs && !disposed && code.isConnected) highlights.paint(code, runs, line); });
+      place.pending = true;
+      void unit.runs[side].then(runs => {
+        place.pending = false;
+        const code = block.codes?.get(row);
+        if (runs && !disposed && code?.isConnected) highlights.paint(code, runs, line);
+      });
     }
   }
 
@@ -190,7 +196,7 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
     return el;
   }
 
-  const blocks = new Map<Element, { rows: DiffRow[]; codes?: Map<DiffRow, HTMLElement> }>();
+  const blocks = new Map<Element, Block>();
   function show(el: Element): void {
     const block = blocks.get(el)!;
     if (block.codes) return;
@@ -200,7 +206,7 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
     for (const [row, code] of codes) {
       if (row.pair && (row.kind === 'add' || row.kind === 'del')) highlights.mark(code, row.kind, wordSpans(row.pair, work)[row.kind]);
     }
-    color(codes);
+    color(block);
   }
   /** Keeps the drawn width before rows leave: only layout knows how wide a fallback font's characters are. Read from the
    *  scroller, as WebKit lets such rows run past the list; in `em`, so it follows the interface size. */

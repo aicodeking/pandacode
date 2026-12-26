@@ -243,12 +243,17 @@ fn allow_team_turn(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
     crate::local_models::require_saved_team_review(store, session_id)
 }
 
+#[cfg(test)]
+pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str) -> Result<(bool, Option<super::shared_channels::Running>)> {
+    claim_entry(store, bot, session_id, text, None)
+}
+
 /// Re-checks [`allow_team_turn`] under the lock that reads the team: a team saved since the early
 /// check must not start its full-access workers from a bot that is not Full. The store lock is not
 /// held through the launch, which awaits. Passing here means no team is saved, so the turn launches
 /// as a plain task; a team saved after this point is refused by that launch's own admission check
 /// (`architect::validate_admission`: "Start this task using its architect team controls.").
-pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str) -> Result<(bool, Option<super::shared_channels::Running>)> {
+fn claim_entry(store: &Store, bot: &Bot, session_id: &str, text: &str, entry: Option<&str>) -> Result<(bool, Option<super::shared_channels::Running>)> {
     // Both checks run before the promotion, so a refusal or an unreadable team leaves the bot
     // message or channel assignment queued and only the remembered images need clearing.
     let is_team = allow_team_turn(store, bot, session_id).and_then(|()| crate::architect::load(store, session_id));
@@ -260,7 +265,7 @@ pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str)
         }
     };
     // The bot message or channel assignment this turn carries is now the one running.
-    Ok((is_team, super::shared_channels::promote_taken(store, session_id, text)))
+    Ok((is_team, super::shared_channels::promote_entry(store, session_id, text, entry)))
 }
 
 struct TurnRequest<'a> {
@@ -273,7 +278,7 @@ struct TurnRequest<'a> {
     scheduled: bool,
 }
 
-async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Result<()> {
+async fn start_or_queue(app: &tauri::AppHandle, entry: Option<&str>, request: TurnRequest<'_>) -> Result<()> {
     let state = app.state::<AppState>();
     let bot = request.bot;
     let session_id = request.session_id;
@@ -292,7 +297,7 @@ async fn start_or_queue(app: &tauri::AppHandle, request: TurnRequest<'_>) -> Res
         || {
             let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
         },
-        |text, image_ids| launch_turn(app, bot, session_id, text, image_ids),
+        |text, image_ids| launch_turn(app, bot, session_id, text, image_ids, entry),
     )
     .await
 }
@@ -339,11 +344,11 @@ where
     launch(text, image_ids).await
 }
 
-async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Vec<String>) -> Result<()> {
+async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: String, image_ids: Vec<String>, entry: Option<&str>) -> Result<()> {
     let state = app.state::<AppState>();
     super::failover::remember_images(session_id, &image_ids);
     super::failover::before_turn(app, bot, session_id);
-    let (is_team, request) = claim_turn(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text)?;
+    let (is_team, request) = claim_entry(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text, entry)?;
     let launched = if is_team {
         crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
     } else {
@@ -372,12 +377,16 @@ fn restore_brief(store: &Store, session_id: &str, previous: i64, composed: i64) 
 }
 
 pub(crate) async fn deliver(app: &tauri::AppHandle, inbound: Inbound) -> Result<String> {
-    deliver_with_queue(app, inbound, false).await.map(|(session_id, _)| session_id)
+    deliver_with_queue(app, inbound, false, None).await.map(|(session_id, _)| session_id)
+}
+
+pub(super) async fn deliver_request(app: &tauri::AppHandle, inbound: Inbound, id: &str) -> Result<()> {
+    message_queue::queueing_as(Some(id.to_owned()), deliver_with_queue(app, inbound, false, Some(id))).await.map(|_| ())
 }
 
 /// The conversation's session, and whether this was a message for its agent: a command (stop, help,
 /// a fresh conversation) or an approval is handled here.
-pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound, force_queue: bool) -> Result<(String, bool)> {
+pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound, force_queue: bool, entry: Option<&str>) -> Result<(String, bool)> {
     let text = inbound.text.trim().chars().take(MAX_INBOUND).collect::<String>();
     if text.is_empty() && inbound.image_ids.as_ref().is_none_or(Vec::is_empty) && inbound.moodboard_ids.as_ref().is_none_or(Vec::is_empty) {
         return Err("Send some text.".into());
@@ -465,6 +474,7 @@ pub(crate) async fn deliver_with_queue(app: &tauri::AppHandle, inbound: Inbound,
     )?;
     if let Err(error) = start_or_queue(
         app,
+        entry,
         TurnRequest {
             bot: &bot,
             session_id: &session_id,
@@ -552,6 +562,7 @@ pub(crate) async fn run_scheduled(app: &tauri::AppHandle, bot_id: &str, label: &
     };
     let started = start_or_queue(
         app,
+        None,
         TurnRequest {
             bot: &bot,
             session_id: &session_id,
@@ -716,15 +727,16 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
         crate::turn_origin::delivered(Some(&entry.id));
         // This launch is unattended whatever the entry says: a bot's thread never gets
         // computer tools (`computer::tools`).
-        let delivery = super::shared_channels::promote_taken(&store, session_id, &entry.text);
-        Some((entry, delivery))
+        let (context, image_ids) = queued_prompt(&entry.attachments);
+        let prompt = format!("{}{context}", entry.text);
+        let delivery = super::shared_channels::promote_entry(&store, session_id, &prompt, Some(&entry.id));
+        Some((entry, delivery, prompt, image_ids))
     }));
-    if let Some((entry, delivery)) = taken {
+    if let Some((entry, delivery, prompt, image_ids)) = taken {
         let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
         super::failover::before_turn(app, bot, session_id);
-        let (context, image_ids) = queued_prompt(&entry.attachments);
         super::failover::remember_images(session_id, &image_ids);
-        let launch = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(format!("{}{context}", entry.text)), Some(image_ids), Some(bot.project_id.clone()));
+        let launch = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(prompt), Some(image_ids), Some(bot.project_id.clone()));
         let launched = crate::live_checkpoint::delivering(Some(entry.id.clone()), launch).await;
         // A channel Stop that landed between the take and the launch stops the turn it missed.
         let stopped = launched.is_ok() && delivery.as_ref().is_some_and(|request| state.store.lock().is_ok_and(|store| super::shared_channels::delivery_stopped(&store, request)));

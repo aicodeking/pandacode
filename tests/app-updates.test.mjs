@@ -77,6 +77,8 @@ test('refused automatic installs still wait for idle after new input', async t =
   await Promise.resolve();
   assert.equal(attempts, 1);
   assert.equal(updates.state.kind, 'ready');
+  assert.equal(updatePrompt(updates.state, true, null).title, 'PandaCode 2 is ready. Restart to finish.');
+  assert.equal(describeUpdate(updates.state, 'automatic'), '2 is ready. Restart to finish.');
   window.input();
   t.mock.timers.tick(30_000);
   assert.equal(attempts, 1);

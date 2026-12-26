@@ -961,7 +961,7 @@ for (const failed of [false, true]) {
   });
 }
 
-const sendCode = shippedSource(['planningTasks', 'sendCloud', 'sendRemote', 'performSlashAction', 'callForDialogOpen']);
+const sendCode = shippedSource(['planningTasks', 'carryCommand', 'sendCloud', 'sendRemote', 'performSlashAction', 'callForDialogOpen']);
 function sendMount() {
   const tray = mount({ known: ['C', 'S'], sessionId: 'C', shippedCode: sendCode });
   tray.state.attachments = []; tray.state.messages = [];
@@ -1069,9 +1069,9 @@ test('New task pressed again after its untouched draft was left and discarded op
   assert.ok(tray.state.sessions.some(task => task.id === tray.state.sessionId));
 });
 
-const launchCode = shippedSource(['planningTasks', 'launchPandaOsAgent', 'openPandaOsAgent', 'sendPandaOsPrompt', 'shownPrompt', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction', 'composerItems', 'sendIntent', 'intentHolds'])
+const launchCode = shippedSource(['planningTasks', 'carryCommand', 'launchPandaOsAgent', 'openPandaOsAgent', 'sendPandaOsPrompt', 'shownPrompt', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction', 'composerItems', 'sendIntent', 'intentHolds'])
   .replace("import('./deploy')", 'loadDeploy()');
-const planCode = shippedSource(['planningTasks', 'leaveDraft', 'discardDraft', 'draftKept', 'shownPrompt', 'instruction', 'performSlashAction'])
+const planCode = shippedSource(['planningTasks', 'carryCommand', 'leaveDraft', 'discardDraft', 'draftKept', 'shownPrompt', 'instruction', 'performSlashAction'])
   .replace("import('./deploy')", 'loadDeploy()');
 /** Records what is sent and where: `composer` through the open thread's prompt, `background` to a thread that is not open. */
 function launchMount() {
@@ -1525,3 +1525,50 @@ for (const [name, typed, end, kept] of [
     assert.deepEqual([h.prompt.value, sent], [kept, []]);
   });
 }
+
+for (const action of ['fast', 'plan']) test(`/${action} finishing leaves a pending /plan in its New task`, async () => {
+  const { tray, sent } = newTaskMount(), task = tray.state.sessions.find(item => item.id === 'D');
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), calls = [first, second];
+  onCall(tray, { set_task_preference: () => calls.shift().promise });
+  let carried;
+  tray.state.drafts.carry = (id, text) => { if (id === 'D') carried = text; };
+  tray.scope.restoreComposerDraft = (target, text) => tray.state.drafts.set(target.id, text);
+  tray.scope.send = async () => { sent.push('sent'); };
+  tray.scope.promptField = () => ({ dataset: { sessionId: tray.state.sessionId }, value: '' });
+  tray.scope.voiceDictation.prepareSubmit = () => true;
+  const command = tray.extra('performSlashAction');
+  const earlier = command(action, action === 'fast' ? 'on' : 'earlier', task, tray.request());
+  const planning = command('plan', 'first', task, tray.request());
+  first.resolve({}); await earlier;
+  const saved = carried;
+  await tray.manual('B');
+  second.resolve({}); await planning;
+  assert.ok(newTaskListed(tray));
+  assert.equal(tray.calls.includes('discard_draft'), false);
+  assert.equal(saved, '/plan first');
+  assert.equal(carried, undefined);
+  assert.deepEqual(sent, action === 'fast' ? [] : ['sent']);
+  assert.deepEqual([...tray.state.drafts], [['D', 'first']]);
+});
+
+for (const phase of ['review', 'error']) test(`/plan resolving during dictation ${phase} stays in the draft`, async () => {
+  const { tray, sent } = launchMount(), preference = Promise.withResolvers(), h = await controller({ thread: () => 'C' });
+  h.prompt.dataset.sessionId = 'C';
+  Object.assign(tray.scope, {
+    promptField: () => h.prompt, voiceDictation: h.voice, loadVoiceDictation: async () => h.voice,
+    restoreComposerDraft: (_task, text) => { h.prompt.value = text; },
+  });
+  onCall(tray, { set_task_preference: () => preference.promise });
+  const planning = tray.extra('performSlashAction')('plan', 'first', tray.state.sessions[0], tray.request());
+  await h.start(); h.event({ phase: 'recording' }); h.click('stop'); await settle();
+  h.voice.draftCleared();
+  if (phase === 'review') h.result.resolve({ captureId: 'c', text: 'speech' });
+  else h.result.reject(new Error('offline'));
+  await settle();
+  assert.equal(h.pill.dataset.phase, phase);
+  preference.resolve({}); await planning;
+  assert.deepEqual([sent, h.prompt.value], [[], 'first']);
+  h.prompt.setSelectionRange(5, 5);
+  h.click(phase === 'review' ? 'insert' : 'cancel'); await settle();
+  assert.equal(h.prompt.value, phase === 'review' ? 'first speech' : 'first');
+});

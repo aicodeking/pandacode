@@ -230,7 +230,7 @@ impl Host for Desktop {
 
     fn allowed(&self) -> bool {
         let updating = read(|state| state.restarting() || state.desktop_busy);
-        !self.quitting() && !updating && !self.setting.as_deref().is_some_and(updates_off) && install_supported_now()
+        !self.quitting() && !updating && self.setting.as_deref().is_some_and(|file| !updates_off(file)) && install_supported_now()
     }
 
     async fn check(&self) -> Result<Option<String>, String> {
@@ -370,9 +370,12 @@ fn save_setting(file: &Path, mode: &str) -> std::io::Result<()> {
     crate::secret_store::write_staged_atomic(dir, SETTING_FILE, mode.as_bytes())
 }
 
-/// Only a saved Off counts: with nothing saved the app's default, Automatic, holds.
+/// Only a missing file defaults to Automatic. A read error can hide a saved Off.
 fn updates_off(file: &Path) -> bool {
-    std::fs::read_to_string(file).is_ok_and(|mode| mode == "off")
+    match std::fs::read_to_string(file) {
+        Ok(mode) => !matches!(mode.as_str(), "automatic" | "notify"),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Desktop launch only; `serve` never calls this.
@@ -637,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_setting_is_read_back_and_unknown_means_the_default() {
+    fn only_a_missing_setting_uses_the_default() {
         let dir = std::env::temp_dir().join(format!("pandacode-update-mode-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(SETTING_FILE);
@@ -649,7 +652,13 @@ mod tests {
         save_setting(&file, "off").unwrap();
         assert!(save_setting(&file, "junk").is_err());
         assert!(updates_off(&file), "a value the page never sends changes nothing");
+        std::fs::write(&file, "of").unwrap();
+        let damaged = updates_off(&file);
+        std::fs::write(&file, [0xff]).unwrap();
+        let invalid_utf8 = updates_off(&file);
+        let unreadable = updates_off(&dir);
         std::fs::remove_dir_all(dir).unwrap();
+        assert!(damaged && invalid_utf8 && unreadable);
     }
 
     /// Native owns the installing phase: the page can go away and never end it.

@@ -69,7 +69,12 @@ test('the release gate needs green CI, a green smoke and a complete dry run of t
       *ci.yml*) answer=$CI ;; *release-smoke.yml*) answer=$SMOKE ;; *release.yml*) answer=$DRY ;;
       "api repos/o/r/actions/runs/"*) answer=$JOBS ;; *) answer=fail ;;
     esac
-    [ "$answer" != fail ] && printf '%s' "$answer"
+    [ "$answer" != fail ] || return 1
+    if [[ "$*" =~ --limit[[:space:]]+([0-9]+) && "$answer" == "["* ]]; then
+      jq -c ".[:\${BASH_REMATCH[1]}]" <<<"$answer"
+    else
+      printf '%s' "$answer"
+    fi
   }\n`;
   const run = (conclusion, databaseId = 1, status = 'completed') => ({ databaseId, status, conclusion, event: 'x', url: `https://run/${databaseId}` });
   const jobs = conclusion => ({ jobs: [{ name: 'publish', conclusion: 'skipped' }, { name: 'verify_preflight', conclusion }] });
@@ -92,6 +97,8 @@ test('the release gate needs green CI, a green smoke and a complete dry run of t
   assert.doesNotMatch(calls[1] + calls[2], /--branch/, 'smoke and dry runs come from scratch branches');
   assert.match(calls[2], /--event workflow_dispatch/);
   assert.equal(gate({ SMOKE: [run('failure', 4), run('success', 2)] }).status, 0, 'an earlier success of the same commit counts');
+  const newer = Array.from({ length: 100 }, (_, i) => run('failure', 200 - i));
+  assert.equal(gate({ SMOKE: [...newer, run('success', 2)], DRY: [...newer, run('success', 3)] }).status, 0, 'successes beyond the first page count');
   assert.equal(gate({ DRY: [run('', 99, 'in_progress'), run('success', 3)] }).status, 0, 'the publishing run ignores itself');
 
   for (const [name, overrides, message] of [

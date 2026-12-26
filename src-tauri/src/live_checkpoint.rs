@@ -303,8 +303,31 @@ pub(crate) fn stranded(db: &Connection, sid: &str) -> Result<Vec<String>> {
     // An in-memory database is this process's alone, and a newer schema may lack the table.
     let Some(dir) = folder(db) else { return Ok(Vec::new()) };
     let Ok(mut query) = db.prepare_cached("SELECT id,owner FROM queue_deliveries WHERE session_id=?1") else { return Ok(Vec::new()) };
-    let taken = query.query_map([sid], |row| Ok((row.get(0)?, row.get(1)?))).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(String, String)>>>()).map_err(text)?;
-    Ok(taken.into_iter().filter(|(_, owner)| !alive(Some(&dir), owner)).map(|(id, _)| id).collect())
+    let mut rows = query.query([sid]).map_err(text)?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().map_err(text)? {
+        // An unreadable key must not let the next message through.
+        let Some((id, owner)) = delivery_keys(row) else { return Err("unreadable queued message delivery".into()) };
+        if !alive(Some(&dir), &owner) { ids.push(id); }
+    }
+    Ok(ids)
+}
+
+fn delivery_keys(row: &rusqlite::Row<'_>) -> Option<(String, String)> {
+    readable(row.get(0).and_then(|id| Ok((id, row.get(1)?))))
+}
+
+/// Skip a bad value, never a failure to advance the query.
+fn readable<T>(value: rusqlite::Result<T>) -> Option<T> {
+    value.inspect_err(|error| eprintln!("PandaCode: unreadable recovery row: {error}")).ok()
+}
+
+fn recovery_rows<T>(mut rows: rusqlite::Rows<'_>, decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> rusqlite::Result<Vec<T>> {
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(value) = readable(decode(row)) { found.push(value); }
+    }
+    Ok(found)
 }
 
 /// Gives back what processes that no longer run left behind, each reply and message in a transaction
@@ -319,7 +342,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
     }
     let dir = folder(&store.db);
     let mut owners: Vec<String> = store.db.prepare("SELECT owner FROM live_replies UNION SELECT owner FROM queue_deliveries")
-        .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect()).map_err(text)?;
+        .and_then(|mut query| recovery_rows(query.query([])?, |row| row.get(0))).map_err(text)?;
     owners.retain(|owner| !alive(dir.as_deref(), owner));
     let replies = give_back_replies(store, &owners);
     let messages = give_back_messages(store, &owners);
@@ -343,11 +366,12 @@ fn give_back_replies(store: &Store, owners: &[String]) -> Result<()> {
     let mut result = Ok(());
     for owner in owners {
         let replies: Vec<(String, i64, i64)> = store.db.prepare("SELECT session_id,generation,MAX(saved_at) FROM live_replies WHERE owner=?1 GROUP BY session_id,generation ORDER BY session_id,generation")
-            .and_then(|mut query| query.query_map([owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()).map_err(text)?;
+            .and_then(|mut query| recovery_rows(query.query([owner])?, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))).map_err(text)?;
         for (sid, generation, saved_at) in replies {
             result = result.and(store.in_transaction_immediate(|| {
                 let parts: Vec<String> = store.db.prepare_cached("SELECT content FROM live_replies WHERE session_id=?1 AND owner=?2 AND generation=?3 ORDER BY end_at")
                     .and_then(|mut query| query.query_map(params![sid, owner, generation], |row| lossy(row, 0))?.collect()).map_err(text)?;
+                if parts.is_empty() { return Ok(()); }
                 let reply = parts.concat();
                 let kept = &reply[reply.ceil_char_boundary(reply.len().saturating_sub(LIVETAIL_MAX_BYTES))..];
                 store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant',?2,?3)", params![sid, kept, saved_at]).map_err(text)?;
@@ -360,12 +384,17 @@ fn give_back_replies(store: &Store, owners: &[String]) -> Result<()> {
 
 fn give_back_messages(store: &Store, owners: &[String]) -> Result<()> {
     // The last one taken goes back first, so the first one taken ends up in front.
-    let mut taken: Vec<(String, String, String)> = store.db.prepare("SELECT id,session_id,owner FROM queue_deliveries ORDER BY rowid DESC")
-        .and_then(|mut query| query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()).map_err(text)?;
-    taken.retain(|(_, _, owner)| owners.contains(owner));
+    let taken = store.db.prepare("SELECT id,owner,session_id FROM queue_deliveries ORDER BY rowid DESC")
+        .and_then(|mut query| recovery_rows(query.query([])?, |row| Ok((row.get::<_, String>(2)?, delivery_keys(row))))).map_err(text)?;
     let mut result = Ok(());
     let mut stuck = std::collections::HashSet::new();
-    for (id, sid, owner) in &taken {
+    for (sid, keys) in &taken {
+        let Some((id, owner)) = keys else {
+            stuck.insert(sid);
+            crate::message_queue::set_queue_held(sid, true);
+            continue;
+        };
+        if !owners.contains(owner) { continue; }
         // Those taken before one that cannot go back wait with it, or it would land in front of them later.
         if !stuck.contains(sid) {
             let given = store.in_transaction_immediate(|| give_back_message(store, id, sid, owner));
@@ -985,6 +1014,42 @@ mod tests {
             let refused = File::options().write(true).open(&lock).is_err();
             assert_eq!(another_process(&data.db()), refused);
         }
+    }
+
+    #[test]
+    fn unreadable_delivery_and_reply_keys_do_not_block_other_threads() {
+        let (data, store, bad) = Data::new();
+        let project = store.session(&bad).unwrap().project_id;
+        let good = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+        for sid in [&bad, &good] {
+            save(&store, sid, &Part { generation: 1, end: 2, text: "ok".into() }).unwrap();
+            for text in ["first", "second"] {
+                let entry = message_queue::add(&store, sid, text, &json!([])).unwrap();
+                message_queue::take(&store, &entry.id).unwrap();
+            }
+        }
+        store.db.execute("UPDATE live_replies SET generation=x'ff' WHERE session_id=?1", [&bad]).unwrap();
+        store.db.execute("UPDATE queue_deliveries SET owner=x'ff' WHERE session_id=?1 AND text='second'", [&bad]).unwrap();
+        drop(store);
+        let store = data.open();
+        assert_eq!(rows(&store, &good, "assistant"), ["ok"]);
+        assert_eq!(queued(&store, &good), ["first", "second"]);
+        assert_eq!(count(&store, "live_replies"), 1);
+        assert_eq!(count(&store, "queue_deliveries"), 2);
+        assert!(message_queue::is_queue_held(&bad));
+        assert!(!stranded(&store.db, &bad).is_ok_and(|ids| ids.is_empty()));
+    }
+
+    #[test]
+    fn a_reply_removed_after_listing_leaves_no_empty_message() {
+        let (data, store, sid) = Data::new();
+        for generation in [1, 2] {
+            save(&store, &sid, &Part { generation, end: 2, text: "ok".into() }).unwrap();
+        }
+        store.db.execute_batch("CREATE TRIGGER remove_next AFTER INSERT ON messages WHEN NEW.role='assistant'
+            BEGIN DELETE FROM live_replies WHERE generation=2; END").unwrap();
+        drop(store);
+        assert_eq!(rows(&data.open(), &sid, "assistant"), ["ok"]);
     }
 
     /// Three threads of one dead owner: damaged attachments, nothing wrong, and an entry that cannot

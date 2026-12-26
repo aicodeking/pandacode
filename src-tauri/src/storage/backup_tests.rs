@@ -139,7 +139,11 @@ fn low_space_skips_the_copy_and_leaves_nothing() {
     assert_eq!(try_with(RESERVE + wal - 1, &|_, _| panic!("cloned")), Outcome::LowSpace);
     assert_eq!(try_with(RESERVE + 2 * size(&db) - 1, &unsupported), Outcome::LowSpace);
     assert_eq!(names(&folder(&db)), ["lock"]);
-    assert!(matches!(try_with(RESERVE + wal, &copy_file), Outcome::Made(_)));
+    let partial = folder(&db).join(PARTIAL);
+    let free = |_: &Path| Ok(if partial.exists() { RESERVE } else { PLENTY });
+    assert_eq!(make(&store, &db, &Host { free: &free, ..ROOMY }, true).unwrap(), Outcome::LowSpace);
+    assert_eq!(names(&folder(&db)), ["lock"]);
+    assert!(matches!(try_with(RESERVE + wal + 2 * size(&db), &copy_file), Outcome::Made(_)));
     assert!(matches!(try_with(RESERVE + 2 * size(&db), &unsupported), Outcome::Made(_)));
 }
 
@@ -1420,6 +1424,20 @@ fn deleting_a_thread_leaves_nothing_in_copies_with_damaged_indexes() {
         assert!(!fs::read(&copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
     }
     assert_eq!(waiting(&temp.db()), 0);
+}
+
+#[test]
+fn unbuildable_daily_copies_never_replace_restorable_ones() {
+    let temp = Temp::new();
+    let (store, ids, originals) = copied(&temp);
+    let db = temp.db();
+    with_wrong_message_indexes(&db, |copy| (0..2).for_each(|_| add_tool_row(copy, &ids[1], "same")));
+    let attempts = [2, 3].map(|day| make(&store, &db, &Host { now: &|| NOW + day * DAY_MS, ..ROOMY }, true));
+    assert!(originals.iter().all(|path| path.exists()), "{attempts:?}");
+    for attempt in attempts { assert!(attempt.unwrap_err().contains("UNIQUE")); }
+    assert_eq!(names(&folder(&db)).len(), 3);
+    assert!(overdue(&copies(&db).unwrap(), NOW + 3 * DAY_MS));
+    settle_copy(&originals[1], NOW).unwrap();
 }
 
 /// Two rows a unique index should have kept apart: no index can be made of them again.

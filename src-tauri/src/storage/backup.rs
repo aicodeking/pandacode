@@ -2,7 +2,7 @@
 //! (docs/crash-recovery.md, "Database backups").
 //!
 //! Copies live in `<database>.backups/`, owner-only. Only a file named `<ms>.sqlite3` counts: it
-//! gets that name after its WAL is merged, `quick_check` passed and it reached the disk. Until
+//! gets that name after its WAL is merged, its indexes rebuilt, its checks passed and it reached the disk. Until
 //! then it is `partial.sqlite3`, which every pass sweeps. Content the user deletes for good is
 //! taken out of the copies too (`settle_deleted`).
 
@@ -241,9 +241,12 @@ fn mend(copy: &Connection) -> rusqlite::Result<bool> {
             return Ok(false);
         }
     }
-    // A copy that fails is thrown away, and one that passes is flushed by `seal`.
-    copy.execute_batch("PRAGMA synchronous=OFF; REINDEX")?;
-    check(copy).map(|()| true)
+    rebuild_indexes(copy)?;
+    check_copy(copy).map(|()| true)
+}
+
+fn rebuild_indexes(copy: &Connection) -> rusqlite::Result<()> {
+    copy.execute_batch("REINDEX")
 }
 
 /// `quick_check` tells of a page it could not read in words, like damage.
@@ -350,7 +353,24 @@ fn fill(store: &Mutex<Store>, db: &Path, partial: &Path, host: &Host, idle: bool
         if mode != "delete" {
             return Err("the copy's WAL could not be merged".into());
         }
-        check(&copy).or_else(|error| if mend(&copy).unwrap_or(false) { Ok(()) } else { Err(error) }).map_err(text)?;
+        // Allow for private pages of a clone and SQLite's temporary sort files.
+        if (host.free)(&folder(db)).map_err(text)? < RESERVE + 2 * size(partial) {
+            return Ok(Outcome::LowSpace);
+        }
+        // A failed partial is discarded. Only a finished copy needs flushing, in seal.
+        copy.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF").map_err(text)?;
+        match check(&copy) {
+            Ok(()) => {
+                // Even a matching entry count can hide duplicate keys that prevent restore.
+                rebuild_indexes(&copy).map_err(|error| format!("could not rebuild backup indexes: {error}"))?;
+                check_copy(&copy).map_err(text)?;
+            }
+            Err(error) => match mend(&copy) {
+                Ok(true) => {}
+                Ok(false) => return Err(text(error)),
+                Err(reason) => return Err(format!("{error}; could not repair backup: {reason}")),
+            },
+        }
     }
     seal(partial).map_err(text)?;
     // Later than every copy there is, also after the clock was set back.
@@ -794,7 +814,7 @@ fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
     check_copy(&db).map_err(text)?;
     let settle = db.unchecked_transaction().map_err(text)?;
-    settle.execute_batch("REINDEX").map_err(text)?;
+    rebuild_indexes(&settle).map_err(text)?;
     if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
         settle.execute_batch(RESTORED_QUEUE).map_err(text)?;
         settle.execute("INSERT OR IGNORE INTO restored_queue SELECT id FROM queued_messages", []).map_err(text)?;
