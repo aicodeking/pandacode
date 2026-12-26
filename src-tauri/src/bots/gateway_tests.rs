@@ -372,3 +372,53 @@ fn a_queue_freed_after_the_run_ended_is_sent_by_the_gateway() {
     assert!(deliver[message..].contains("Ok((session_id, true))"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A run's end and a freed queue wake one thread at the same moment.
+#[tokio::test]
+async fn one_drain_sends_a_threads_queue_in_order_and_remembers_the_other_wake() {
+    let (state, project) = crate::concurrent_task_tests::test_state();
+    let task = state.store.lock().unwrap().create_session(&project, "codex", "default", "ask").unwrap().id;
+    let ids = ["one", "two", "three"].map(|text| message_queue::add(&state.store.lock().unwrap(), &task, text, &json!([])).unwrap().id);
+    let started = std::cell::RefCell::new(Vec::new());
+    let launching = std::cell::Cell::new(0);
+    let gate = tokio::sync::Semaphore::new(0);
+    // Takes the first entry and is then held up in its launch, as `send_next`.
+    let send = |again: bool| {
+        let (state, task, started, launching, gate) = (&state, &task, &started, &launching, &gate);
+        async move {
+            let entry = {
+                let store = state.store.lock().unwrap();
+                let first = message_queue::list(&store, Some(task)).unwrap().remove(0);
+                message_queue::take(&store, &first.id).unwrap()
+            };
+            launching.set(launching.get() + 1);
+            assert_eq!(launching.get(), 1, "two launches at once");
+            gate.acquire().await.unwrap().forget();
+            started.borrow_mut().push((entry.id, again));
+            launching.set(launching.get() - 1);
+        }
+    };
+    let mut run_end = std::pin::pin!(drain_thread(&task, send));
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(run_end.as_mut(), cx).is_pending())).await;
+    assert!(first, "in its launch");
+    // Two more wakes meanwhile: neither takes an entry, and together they are one more look.
+    drain_thread(&task, send).await;
+    drain_thread(&task, send).await;
+    assert_eq!(message_queue::list(&state.store.lock().unwrap(), Some(&task)).unwrap().len(), 2);
+    gate.add_permits(2);
+    run_end.await;
+    assert_eq!(*started.borrow(), [(ids[0].clone(), false), (ids[1].clone(), true)]);
+    // The next wake drains again, and the headless drain of the same id is another one.
+    let _headless = crate::headless::try_begin_drain(&task).unwrap();
+    gate.add_permits(1);
+    drain_thread(&task, send).await;
+    assert_eq!(started.borrow().len(), 3);
+    // Looking again means the thread's state now, and a thread at work is left alone.
+    let source = include_str!("gateway.rs");
+    let body = |name: &str| { let at = &source[source.find(name).unwrap()..]; at[..at.find("\n}\n").unwrap()].to_owned() };
+    assert!(body("pub(crate) async fn run_finished(").contains("if again { left_behind("));
+    assert!(body("pub(crate) fn queue_released(").contains("drain_thread(&session_id, |_| send_found(&app, left_behind("));
+    let next = body("async fn send_next(");
+    assert!(next.find("busy_task(").unwrap() < next.find("message_queue::take(").unwrap());
+    assert_eq!(source.matches("send_next(").count(), 2, "only a drain sends");
+}

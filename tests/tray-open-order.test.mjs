@@ -1315,6 +1315,61 @@ for (const [action, text] of [['init', '/init'], ['recap', '/recap'], ['plan', '
   });
 }
 
+/** Runs a slash command in C and lets `meanwhile` act while its preference saves; `/init` and `/recap` save none. */
+async function planMeanwhile(meanwhile) {
+  const mounted = launchMount(), { tray } = mounted, preference = Promise.withResolvers(), drafted = [];
+  tray.scope.restoreComposerDraft = (task, text) => { drafted.push([task.id, text]); };
+  onCall(tray, { set_task_preference: () => preference.promise });
+  const planning = tray.extra('performSlashAction')('plan', 'map it out', tray.state.sessions[0], tray.request());
+  await meanwhile(mounted);
+  preference.resolve({});
+  await planning;
+  assert.equal(tray.state.sessionId, 'C');
+  return { ...mounted, drafted };
+}
+const leaveAndReturn = async ({ tray }) => { await tray.manual('B'); await tray.manual('C'); };
+for (const [name, meanwhile, typed] of [
+  ['left, reopened and typed in', async mounted => { await leaveAndReturn(mounted); mounted.prompt().value = 'newer'; }, 'newer'],
+  ['typed in', async ({ prompt }) => { prompt().value = 'newer'; }, 'newer'],
+  ['left and reopened', leaveAndReturn, ''],
+  ['covered by a shared channel and shown again', async ({ tray }) => {
+    const open = tray.scope.promptField;
+    await coverWithChannel(tray);
+    tray.scope.promptField = open;
+    tray.extra('closeSharedChannel')();
+  }, ''],
+]) {
+  test(`/plan with a message in a thread ${name} meanwhile waits as its draft beside newer text, sending nothing`, async () => {
+    const { sent, drafted, prompt } = await planMeanwhile(meanwhile);
+    assert.deepEqual([sent, drafted], [[], [['C', 'map it out']]]);
+    assert.equal(prompt().value, typed);
+  });
+}
+
+test('/plan with a message, /init and /recap in a thread left alone are sent at once', async () => {
+  const { sent, drafted } = await planMeanwhile(async () => {});
+  assert.deepEqual([sent, drafted], [['composer C: map it out'], []]);
+  for (const action of ['init', 'recap']) {
+    const { tray, sent } = launchMount();
+    tray.scope.slashInstruction = name => `/${name}`;
+    await tray.extra('performSlashAction')(action, '', tray.state.sessions[0], tray.request());
+    assert.deepEqual(sent, [`composer C: /${action}`]);
+  }
+});
+
+test('/fork with a message sends it in the fork that opened, and keeps it beside text already typed there', async () => {
+  for (const typed of ['', 'newer']) {
+    const { tray, sent, prompt } = launchMount(), drafted = [], select = tray.scope.openThreadRead;
+    tray.scope.restoreComposerDraft = (task, text) => { drafted.push([task.id, text]); };
+    tray.scope.openThreadRead = async id => { if (id === 'S') prompt().value = typed; return select(id); };
+    onCall(tray, { fork_codex_task: async () => ({ id: 'S' }) });
+    await tray.extra('performSlashAction')('fork', 'try again', tray.state.sessions[0], tray.request());
+    assert.equal(tray.state.sessionId, 'S');
+    assert.deepEqual([sent, drafted], typed ? [[], [['S', 'try again']]] : [['composer S: try again'], []]);
+    assert.equal(prompt().value, typed || 'try again');
+  }
+});
+
 /** An open New task D whose composer the slash command has just cleared, with the shipped leaveDraft. */
 function newTaskMount() {
   const tray = draftMount({ known: ['B'], sessionId: 'D', shippedCode: planCode });

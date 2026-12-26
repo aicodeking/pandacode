@@ -580,7 +580,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
   /** Draws the patch as light rows; false hands it to the diff engine: several files in one patch, a language only the
    *  engine colors, or a browser without CSS Custom Highlight. Throws on a patch the engine could not format either. */
   async function mountLight(): Promise<boolean> {
-    const { diffRows, mountDiffRows, parsePatchFiles, rowsLanguage } = await import('./changes-rows');
+    const { diffRows, mountDiffRows, parsePatchFiles, rowsLanguage, scrollRowsByKey } = await import('./changes-rows');
     if (disposed) return true;
     const files = parsePatchFiles(input.patch, undefined, true).flatMap(patch => patch.files);
     if (!files.length) { showFallback('No line changes in this patch.'); return true; }
@@ -593,6 +593,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     content.append(frame);
     const rows = mountDiffRows(frame, diffRows(file), language, scroller, paint);
     disposePreview = rows.dispose;
+    content.addEventListener('keydown', event => scrollRowsByKey(event, frame.querySelector<HTMLElement>('.cr')!), { signal: listeners.signal });
     if (!file.hunks.length) frame.append(element('p', 'diff-viewer-note', metadataNote(file)));
     root.dataset.diffEngine = 'rows';
     root.dataset.diffLayout = layout;

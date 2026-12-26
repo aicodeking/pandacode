@@ -2285,7 +2285,11 @@ pub async fn architect_start(
     // unattended. `from_task` can only make the origin stricter.
     let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
     let origin = if from_task == Some(true) { Origin::Unattended } else { origin };
-    architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+    crate::live_checkpoint::delivering(queue_entry_id.clone(), async {
+        architect_start_from(app, state, session_id, text, image_ids, None, origin).await?;
+        Ok::<_, String>(())
+    })
+    .await?;
     crate::turn_origin::delivered(queue_entry_id.as_deref());
     Ok(())
 }

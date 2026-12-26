@@ -26,7 +26,8 @@ pub(crate) mod send_command {
         attended: Option<bool>,
     ) -> Result<()> {
         let origin = crate::turn_origin::send_origin(&session_id, queue_entry_id.as_deref(), follow_up, attended);
-        crate::send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await?;
+        let send = crate::send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin);
+        crate::live_checkpoint::delivering(queue_entry_id.clone(), send).await?;
         crate::turn_origin::delivered(queue_entry_id.as_deref());
         Ok(())
     }

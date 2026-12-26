@@ -637,7 +637,11 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
     let _ = app.emit("bots-changed", ());
     // A failed run holds the queue until the next turn ends cleanly.
     if successful {
-        send_next(app, &bot, &thread, session_id).await;
+        drain_thread(session_id, |again| {
+            let found = if again { left_behind(&app.state::<AppState>(), session_id) } else { Some((bot.clone(), thread.clone())) };
+            send_found(app, found, session_id)
+        })
+        .await;
     }
     settled
 }
@@ -647,11 +651,31 @@ pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, succe
 pub(crate) fn queue_released(app: &tauri::AppHandle, session_id: &str) {
     let (app, session_id) = (app.clone(), session_id.to_owned());
     tauri::async_runtime::spawn(async move {
-        let left = left_behind(&app.state::<AppState>(), &session_id);
-        if let Some((bot, thread)) = left {
-            send_next(&app, &bot, &thread, &session_id).await;
-        }
+        drain_thread(&session_id, |_| send_found(&app, left_behind(&app.state::<AppState>(), &session_id), &session_id)).await;
     });
+}
+
+/// Runs `send` as the thread's only drain. A run's end and a freed queue can wake it at the same
+/// moment: two would take two entries, start them out of order, and the refused launch would clear
+/// the other one's images. The second wake is remembered and looks `again` once the first is done.
+/// Its own name keeps it apart from the headless drain, which skips bots' threads.
+async fn drain_thread<F: std::future::Future<Output = ()>>(session_id: &str, mut send: impl FnMut(bool) -> F) {
+    let name = format!("bot:{session_id}");
+    let Some(mut draining) = crate::headless::try_begin_drain(&name) else { return };
+    let mut again = false;
+    loop {
+        send(again).await;
+        if !draining.finish_or_continue() {
+            return;
+        }
+        again = true;
+    }
+}
+
+async fn send_found(app: &tauri::AppHandle, found: Option<(Bot, super::Thread)>, session_id: &str) {
+    if let Some((bot, thread)) = found {
+        send_next(app, &bot, &thread, session_id).await;
+    }
 }
 
 /// The bot of an idle thread whose last run ended cleanly. A working thread sends at its run's
@@ -681,7 +705,8 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
             let _ = super::log(&store, &bot.id, "error", "Queued message held: this thread leads a team and the bot isn't set to Full access", json!({"sessionId": session_id}));
         }
     }
-    let next = next.ok().flatten();
+    // A wake that comes after the one that started the next run finds the thread at work.
+    let next = next.ok().flatten().filter(|_| !crate::architect::busy_task(&state, session_id).unwrap_or(true));
     let taken = next.and_then(|entry| state.store.lock().ok().and_then(|store| {
         if message_queue::is_queue_held(session_id) {
             return None;
@@ -699,7 +724,8 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
         super::failover::before_turn(app, bot, session_id);
         let (context, image_ids) = queued_prompt(&entry.attachments);
         super::failover::remember_images(session_id, &image_ids);
-        let launched = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(format!("{}{context}", entry.text)), Some(image_ids), Some(bot.project_id.clone())).await;
+        let launch = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(format!("{}{context}", entry.text)), Some(image_ids), Some(bot.project_id.clone()));
+        let launched = crate::live_checkpoint::delivering(Some(entry.id.clone()), launch).await;
         // A channel Stop that landed between the take and the launch stops the turn it missed.
         let stopped = launched.is_ok() && delivery.as_ref().is_some_and(|request| state.store.lock().is_ok_and(|store| super::shared_channels::delivery_stopped(&store, request)));
         if stopped {

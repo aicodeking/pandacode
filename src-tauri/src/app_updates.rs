@@ -318,6 +318,8 @@ pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<boo
     if !install_supported_now() {
         return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
+    // The page keeps its download and tries again.
+    if page_fallback::asking() { return Ok(false); }
     let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
     let app = webview.app_handle().clone();
     crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;

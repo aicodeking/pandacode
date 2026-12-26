@@ -17,6 +17,7 @@ use crate::{
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::{
     fs::{self, File, TryLockError},
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -56,6 +57,24 @@ pub(crate) fn ensure_tables(db: &mut Connection) -> Result<()> {
 pub(crate) struct Owner {
     id: String,
     _lock: Option<File>,
+}
+
+/// Whether something other than a folder of our own is at `dir`: a link, or a file. No process can
+/// hold a lock there ([`claim`] refuses it), and what is behind it is not ours to read or clean.
+fn not_a_folder(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir())
+}
+
+/// The lock files in `dir`: regular files named like the ids [`claim`] makes. Nothing else counts.
+fn lock_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    if not_a_folder(dir) {
+        return Vec::new();
+    }
+    let ours = |name: &str| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name);
+    fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok().filter(|name| ours(name))?, entry.path())))
+        .collect()
 }
 
 /// None for an in-memory database, which no other process can open.
@@ -99,7 +118,11 @@ fn owner(store: &Store) -> Option<&str> {
 fn alive(dir: Option<&Path>, owner: &str) -> bool {
     // A restored copy renames its owners (`backup::settle_copy`): they never run.
     let Some(dir) = dir.filter(|_| uuid::Uuid::parse_str(owner).is_ok()) else { return false };
-    match File::options().write(true).open(dir.join(owner)) {
+    let lock = dir.join(owner);
+    if not_a_folder(dir) || fs::symlink_metadata(&lock).is_ok_and(|meta| !meta.is_file()) {
+        return true;
+    }
+    match File::options().write(true).open(lock) {
         Ok(file) => file.try_lock().is_err(),
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
@@ -117,17 +140,28 @@ pub(crate) fn claim_now(store: &Store) {
 /// Whether another process that runs on the database at `db` holds its lock now. A lock file
 /// nobody holds (left by a kill), one this process holds and one that cannot be checked do not count.
 pub(crate) fn another_process(db: &Path) -> bool {
-    // SQLite names the database by its real path, which can differ from `db`.
-    let real = db.parent().and_then(|dir| fs::canonicalize(dir).ok()).zip(db.file_name()).map(|(dir, name)| dir.join(name));
     let mut dirs = vec![db.with_added_extension("live")];
-    if let Some(real) = real.map(|real| real.with_added_extension("live")).filter(|real| *real != dirs[0]) {
-        dirs.push(real);
-    }
+    dirs.extend(real_path(db).map(|real| real.with_added_extension("live")).filter(|real| *real != dirs[0]));
     let own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    dirs.iter().filter_map(|dir| fs::read_dir(dir).ok()).flatten().flatten().any(|entry| {
-        !own.iter().any(|id| entry.file_name() == id.as_str())
-            && File::options().write(true).open(entry.path()).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    dirs.iter().flat_map(|dir| lock_files(dir)).any(|(id, path)| {
+        !own.contains(&id) && File::options().write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
     })
+}
+
+/// The path SQLite names the database by, whose lock folder is beside it ([`folder`]): every link
+/// followed, also when the file itself is missing (`fs::canonicalize` then fails).
+fn real_path(db: &Path) -> Option<PathBuf> {
+    let mut path = db.to_path_buf();
+    // As many links as systems follow before they call it a loop.
+    for _ in 0..40 {
+        let dir = fs::canonicalize(path.parent()?).ok()?;
+        path = dir.join(path.file_name()?);
+        match fs::read_link(&path) {
+            Ok(target) => path = dir.join(target),
+            Err(_) => return Some(path),
+        }
+    }
+    None
 }
 
 /// The text a reply gained since the last checkpoint; `end` counts the reply's bytes so far.
@@ -203,18 +237,35 @@ pub(crate) fn forget_delivery(store: &Store, id: &str) -> Result<()> {
     store.db.prepare_cached("DELETE FROM queue_deliveries WHERE id=?1").and_then(|mut delete| delete.execute([id])).map(drop).map_err(text)
 }
 
-/// Forgets the delivery that `prompt` completes. Call it in the transaction that saves `prompt`.
-// ponytail: matched by text, since senders put only context after an entry's text; the entry's id
-// would have to go through every launch path. A prompt typed while an entry is on its way that
-// starts with the entry's text (any prompt, for an attachment-only entry) also matches.
-pub(crate) fn prompt_saved(store: &Store, sid: &str, prompt: &str) -> Result<()> {
-    let Some(Some(owner)) = store.live_owner.get() else { return Ok(()) };
-    let mut query = store.db.prepare_cached("SELECT id,text FROM queue_deliveries WHERE session_id=?1 AND owner=?2 ORDER BY length(text) DESC,rowid").map_err(text)?;
-    let taken = query.query_map([sid, &owner.id], |row| Ok((row.get(0)?, row.get(1)?))).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(String, String)>>>()).map_err(text)?;
-    match taken.iter().find(|(_, sent)| prompt.trim_start().starts_with(sent.trim())) {
-        Some((id, _)) => forget_delivery(store, id),
-        None => Ok(()),
-    }
+tokio::task_local! {
+    /// The taken entry the current send carries ([`delivering`]).
+    static DELIVERING: Option<String>;
+}
+
+/// Runs `send` as the delivery of queue entry `entry`: the prompt it saves completes that entry's
+/// delivery and no other. Every sender of a taken entry goes through this. One that did not would
+/// leave the record, and the message would come back held at the next start, never be lost.
+pub(crate) async fn delivering<T>(entry: Option<String>, send: impl Future<Output = T>) -> T {
+    DELIVERING.scope(entry, Box::pin(send)).await
+}
+
+/// The entry the current send carries.
+pub(crate) fn delivered_entry() -> Option<String> {
+    DELIVERING.try_with(Clone::clone).ok().flatten()
+}
+
+/// `work` for another thread (`spawn_blocking`), still as the current send's delivery.
+pub(crate) fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let entry = delivered_entry();
+    move || DELIVERING.sync_scope(entry, work)
+}
+
+/// Forgets the delivery the current send completes. Call it in the transaction that saves its
+/// prompt. The page names the entry, so an id of another thread or process completes nothing.
+pub(crate) fn prompt_saved(store: &Store, sid: &str) -> Result<()> {
+    let (Some(Some(owner)), Some(id)) = (store.live_owner.get(), delivered_entry()) else { return Ok(()) };
+    store.db.prepare_cached("DELETE FROM queue_deliveries WHERE id=?1 AND session_id=?2 AND owner=?3")
+        .and_then(|mut delete| delete.execute([&id, sid, &owner.id])).map(drop).map_err(text)
 }
 
 /// Gives back what processes that no longer run left behind, each owner in one transaction, and
@@ -234,10 +285,10 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
             give_back_messages(store, owner)
         })?;
     }
-    for entry in dir.and_then(|dir| fs::read_dir(dir).ok()).into_iter().flatten().flatten() {
-        let Ok(file) = File::options().write(true).open(entry.path()) else { continue };
+    for (_, path) in dir.map(|dir| lock_files(&dir)).unwrap_or_default() {
+        let Ok(file) = File::options().write(true).open(&path) else { continue };
         match file.try_lock() {
-            Ok(()) => drop(fs::remove_file(entry.path())),
+            Ok(()) => drop(fs::remove_file(&path)),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => eprintln!("PandaCode: could not check a live lock file: {error}"),
         }
@@ -316,6 +367,11 @@ mod tests {
     }
     fn queued(store: &Store, sid: &str) -> Vec<String> {
         message_queue::list(store, Some(sid)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    /// Saves `prompt` as the delivery of `entry`.
+    fn deliver(store: &Store, entry: &str, sid: &str, prompt: &str) {
+        DELIVERING.sync_scope(Some(entry.into()), || store.begin_task_turn(sid, prompt)).unwrap();
     }
 
     /// One run: its store, buffer and cursor, driven as the event sink drives them.
@@ -524,13 +580,14 @@ mod tests {
         let take: Step = |store, _, entry| assert_eq!(message_queue::take(store, &entry.id).unwrap().text, entry.text);
         let restore: Step = |store, _, entry| drop(message_queue::restore(store, entry).unwrap());
         // The page and the native drains send the entry's text with its attachments' context after it.
-        let send: Step = |store, sid, _| { store.begin_task_turn(sid, "first\n\nAttached image: a.png (1 × 1)").unwrap(); };
+        let send: Step = |store, sid, entry| { deliver(store, &entry.id, sid, "first\n\nAttached image: a.png (1 × 1)"); };
         let refused: Step = |store, sid, _| {
             store.db.execute_batch("CREATE TEMP TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
             assert!(store.begin_task_turn(sid, "first").is_err());
             store.db.execute_batch("DROP TRIGGER refuse").unwrap();
         };
-        let other: Step = |store, sid, _| { store.begin_task_turn(sid, "typed instead").unwrap(); };
+        // Also when it starts with the entry's text.
+        let other: Step = |store, sid, _| { store.begin_task_turn(sid, "first of all").unwrap(); };
         let (both, second): (&[&str], &[&str]) = (&["first", "second"], &["second"]);
         // Steps, the queue afterwards, whether it is held, and the prompts in the thread.
         type Case<'a> = (&'a [Step], &'a [&'a str], bool, &'a [&'a str]);
@@ -539,7 +596,7 @@ mod tests {
             (&[take], both, true, &[]),
             (&[take, refused], both, true, &[]),
             (&[take, restore], both, false, &[]),
-            (&[take, other], both, true, &["typed instead"]),
+            (&[take, other], both, true, &["first of all"]),
             (&[take, send], second, false, &["first\n\nAttached image: a.png (1 × 1)"]),
             (&[take, restore, take, send], second, false, &["first\n\nAttached image: a.png (1 × 1)"]),
         ];
@@ -563,6 +620,137 @@ mod tests {
                     assert_eq!((&back.id, &back.attachments, back.created_at, back.unattended), (&first.id, &image, first.created_at, false), "{at}");
                 }
             }
+            message_queue::set_queue_held(&sid, false);
+        }
+    }
+
+    #[test]
+    fn only_the_prompt_that_carries_an_entry_completes_its_delivery() {
+        use crate::architect::internal_turns::CoordinationKind;
+        type Turn = fn(&Store, &str, &str);
+        let others: [(&str, Turn); 5] = [
+            ("typed", |store, sid, _| { store.begin_task_turn(sid, "go slower").unwrap(); }),
+            ("another entry's", |store, sid, _| deliver(store, "someone-else", sid, "go")),
+            ("a coordination turn", |store, sid, id| { DELIVERING.sync_scope(Some(id.into()), || store.begin_task_turn_with_kind(sid, "go", Some(CoordinationKind::Continue))).unwrap(); }),
+            ("another thread's", |store, sid, id| {
+                let other = store.create_session(&store.session(sid).unwrap().project_id, "claude", "sonnet", "full").unwrap().id;
+                deliver(store, id, &other, "go");
+            }),
+            ("another process's", |store, sid, id| {
+                store.db.execute("UPDATE queue_deliveries SET owner='another'", []).unwrap();
+                deliver(store, id, sid, "go");
+            }),
+        ];
+        // An attachment-only entry has no text to go by.
+        for text in ["go", ""] {
+            for (what, turn) in others {
+                let (data, store, sid) = Data::new();
+                let entry = message_queue::add(&store, &sid, text, &json!([{ "kind": "image", "id": "i", "name": "a.png" }])).unwrap();
+                message_queue::take(&store, &entry.id).unwrap();
+                turn(&store, &sid, &entry.id);
+                assert_eq!(count(&store, "queue_deliveries"), 1, "{what} completed {text:?}");
+                drop(store);
+                let store = data.open();
+                assert_eq!(message_queue::list(&store, Some(&sid)).unwrap()[0].id, entry.id, "{what}");
+                assert!(message_queue::is_queue_held(&sid), "{what}");
+                message_queue::set_queue_held(&sid, false);
+            }
+            let (data, store, sid) = Data::new();
+            let entry = message_queue::add(&store, &sid, text, &json!([{ "kind": "image", "id": "i", "name": "a.png" }])).unwrap();
+            message_queue::take(&store, &entry.id).unwrap();
+            deliver(&store, &entry.id, &sid, "Attached image: a.png");
+            drop(store);
+            assert!(queued(&data.open(), &sid).is_empty(), "its own prompt completes {text:?}");
+        }
+    }
+
+    /// `send_prompt` saves a plain turn on the blocking pool, where a task's own values are gone.
+    #[tokio::test]
+    async fn a_delivery_reaches_the_thread_that_saves_its_prompt() {
+        let id = delivering(Some("entry".into()), async {
+            tokio::task::spawn_blocking(carry(delivered_entry)).await.unwrap()
+        }).await;
+        assert_eq!((id.as_deref(), delivered_entry()), (Some("entry"), None));
+        // Every sender of a taken entry says which one it sends.
+        let squash = |source: &str| source.split_whitespace().collect::<String>();
+        for (file, source, send) in [
+            ("the page's send", include_str!("turn_launch.rs"), "letsend=crate::send_message_from(app,state,session_id,text,image_ids,moodboard_ids,origin);crate::live_checkpoint::delivering(queue_entry_id.clone(),send).await?;"),
+            ("the page's team send", include_str!("architect.rs"), "crate::live_checkpoint::delivering(queue_entry_id.clone(),async{architect_start_from("),
+            ("the page's steer", include_str!("message_queue.rs"), "crate::live_checkpoint::delivering(queue_entry_id,steer_task_from("),
+            ("serve", include_str!("headless.rs"), "crate::live_checkpoint::delivering(Some(entry.id.clone()),send).await"),
+            ("a bot", include_str!("bots/gateway.rs"), "crate::live_checkpoint::delivering(Some(entry.id.clone()),launch).await"),
+            ("a phone", include_str!("remote/host.rs"), "withdrawn=Some(entry.id);"),
+            ("a phone", include_str!("remote/host.rs"), "message_queue::send_withdrawn(&state,withdrawn,send).await"),
+            ("a recipe", include_str!("remote/methods/tools.rs"), "crate::message_queue::send_withdrawn(&state,withdrawn,send).await"),
+            ("a plain turn", include_str!("lib.rs"), "blocking(live_checkpoint::carry(move||{letroute=prepare_send_from("),
+            ("a mirrored thread", include_str!("lib.rs"), "live_checkpoint::prompt_saved(&store,&session_id)"),
+        ] {
+            assert!(squash(source).contains(send), "{file}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_folder_that_is_a_link_is_neither_read_nor_cleaned() {
+        use std::os::unix::fs::symlink;
+        let (data, store, sid) = Data::new();
+        let entry = message_queue::add(&store, &sid, "waits", &json!([])).unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        drop(store);
+        let (live, elsewhere) = (data.db().with_added_extension("live"), data.0.join("elsewhere"));
+        std::fs::remove_dir_all(&live).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let theirs = [elsewhere.join("notes.txt"), elsewhere.join(uuid::Uuid::new_v4().to_string())];
+        for file in &theirs { std::fs::write(file, "keep").unwrap(); }
+        symlink(&elsewhere, &live).unwrap();
+        let held = File::options().write(true).open(&theirs[1]).unwrap();
+        held.lock().unwrap();
+        assert!(!another_process(&data.db()), "not a lock of ours");
+        held.unlock().unwrap();
+        let store = data.open();
+        assert!(theirs.iter().all(|file| std::fs::read_to_string(file).unwrap() == "keep"));
+        assert!(queued(&store, &sid).is_empty(), "whether its process runs is not known");
+        drop(store);
+        // Without the link it is a leftover again.
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(queued(&data.open(), &sid), ["waits"]);
+        message_queue::set_queue_held(&sid, false);
+    }
+
+    #[test]
+    fn a_start_removes_only_lock_files_from_the_lock_folder() {
+        let (data, store, _) = Data::new();
+        drop(store);
+        let live = data.db().with_added_extension("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let (left, folder, notes) = (live.join(uuid::Uuid::new_v4().to_string()), live.join(uuid::Uuid::new_v4().to_string()), live.join("notes.txt"));
+        std::fs::write(&left, "").unwrap();
+        std::fs::write(&notes, "keep").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&notes, live.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        drop(data.open());
+        assert!(!left.exists() && folder.is_dir());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep");
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&live).unwrap().flatten().filter(|entry| entry.file_type().unwrap().is_symlink()).count(), 1);
+    }
+
+    #[test]
+    fn a_withdrawn_message_comes_back_after_a_kill_and_not_after_a_failed_send() {
+        for killed in [true, false] {
+            let (data, store, sid) = Data::new();
+            let entry = message_queue::add(&store, &sid, "from the phone", &json!([])).unwrap();
+            message_queue::withdraw(&store, &entry.id).unwrap();
+            let state = crate::concurrent_task_tests::test_state().0;
+            *state.store.lock().unwrap() = store;
+            if !killed {
+                let send = message_queue::send_withdrawn(&state, Some(entry.id), async { Err("refused".into()) });
+                assert_eq!(tauri::async_runtime::block_on(send), Err("refused".to_string()), "the phone still has it");
+            }
+            drop(state);
+            assert_eq!(queued(&data.open(), &sid).len(), usize::from(killed));
+            assert_eq!(message_queue::is_queue_held(&sid), killed);
             message_queue::set_queue_held(&sid, false);
         }
     }
@@ -595,7 +783,7 @@ mod tests {
         run.text("here");
         run.checkpoint();
         run.finish().unwrap();
-        run.store.lock().unwrap().begin_task_turn(&sid, "sending").unwrap();
+        deliver(&run.store.lock().unwrap(), &entry.id, &sid, "sending");
         let serve = data.open();
         assert_eq!((rows(&serve, &other, "assistant"), rows(&serve, &sid, "user")), (vec!["still here".into()], vec!["sending".into()]));
         assert!(queued(&serve, &sid).is_empty());

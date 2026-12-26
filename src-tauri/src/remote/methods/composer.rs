@@ -639,16 +639,29 @@ impl Run for QueueRemove {
     fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
         let QueueRemove { session_id, id } = *self;
         let (session, app) = (session_id.clone(), ctx.app.clone());
+        let full_access = ctx.full_access;
+        let device_full = super::files::device_from_has_full(ctx.app, ctx.from);
         Box::pin(on_queue(ctx, session_id, true, move |store| {
             let mut holding = QUEUE_HOLDING.lock().map_err(|e| e.to_string())?;
             remove_queued(store, &mut holding, &session, &id, std::time::Instant::now())?;
-            // `serve`: the last entry given back after a crash or restore takes its queue's hold along.
-            if let Some(seq) = message_queue::release_returned_on_remove(store, &session, crate::headless::active()) {
+            if let Some(seq) = release_on_remove(store, &session, device_full, full_access, crate::headless::active()) {
                 message_queue::emit_released(&app, &session, seq);
+                // A bot's thread drains only through its gateway, the others through `on_queue`.
+                crate::bots::gateway::queue_released(&app, &session);
             }
             Ok(())
         }))
     }
+}
+
+/// `serve`: the last entry given back after a crash or restore takes its queue's hold along, for a
+/// device that may start the task. Any other only removes: the free queue would send the rest at
+/// the next drain, whoever wakes it.
+fn release_on_remove(store: &crate::storage::Store, session_id: &str, device_full: bool, full_access: bool, serve: bool) -> Option<u64> {
+    if !may_drain(store, session_id, device_full, full_access) {
+        return None;
+    }
+    message_queue::release_returned_on_remove(store, session_id, serve)
 }
 
 /// Takes `id` out of the task's queue and holds it for `queue.restore`, so the phone's Undo
@@ -665,8 +678,9 @@ fn remove_queued(store: &crate::storage::Store, holding: &mut QueueHolding, sess
     };
     // Asked first: the removal takes its `restored_queue` row along.
     let returned = message_queue::is_returned(store, id);
+    let held = message_queue::is_queue_held(session_id);
     message_queue::remove(store, id)?;
-    holding.hold(Held { returned, ..Held::new(&entries, index, message_queue::deliveries(session_id), now) });
+    holding.hold(Held { returned, held, ..Held::new(&entries, index, message_queue::deliveries(session_id), now) });
     Ok(())
 }
 
@@ -690,11 +704,13 @@ struct Held {
     restored: bool,
     /// Given back after a crash or restore when it was removed (`restored_queue`).
     returned: bool,
+    /// Whether its queue was held then: one the user had resumed stays resumed.
+    held: bool,
 }
 
 impl Held {
     fn new(entries: &[message_queue::QueuedMessage], index: usize, deliveries: u64, at: std::time::Instant) -> Self {
-        Held { entry: entries[index].clone(), index, deliveries, at, restored: false, returned: false }
+        Held { entry: entries[index].clone(), index, deliveries, at, restored: false, returned: false, held: false }
     }
 }
 
@@ -745,8 +761,10 @@ static QUEUE_HOLDING: std::sync::LazyLock<std::sync::Mutex<QueueHolding>> = std:
 /// `restored` and the delivery count are recorded only after the reorder succeeds, so an
 /// entry restored and then sent reports that it can't be put back.
 /// A message given back after a crash or restore comes back as one, before anything can drain it:
-/// on `serve` its queue is held again unless it already was (the new hold's seq is returned).
-fn restore_held(store: &crate::storage::Store, holding: &mut QueueHolding, session_id: &str, id: &str, now: std::time::Instant, serve: bool) -> Result<Option<u64>> {
+/// its queue is held again (the new hold's seq is returned) unless it is held for another reason
+/// or the user had resumed it before the removal. The desktop page frees its own hold with the
+/// last such message, so this holds there too.
+fn restore_held(store: &crate::storage::Store, holding: &mut QueueHolding, session_id: &str, id: &str, now: std::time::Instant) -> Result<Option<u64>> {
     let entries = message_queue::list(store, Some(session_id))?;
     if entries.iter().any(|entry| entry.id == id) {
         return Ok(None);
@@ -768,7 +786,7 @@ fn restore_held(store: &crate::storage::Store, holding: &mut QueueHolding, sessi
     held.restored = true;
     held.deliveries = message_queue::deliveries(session_id);
     // Still under the caller's store lock, which every drain needs.
-    Ok(if held.returned && serve { message_queue::hold_returned(id, session_id) } else { None })
+    Ok(if held.returned && held.held { message_queue::hold_returned(id, session_id) } else { None })
 }
 
 #[derive(Debug, PartialEq)]
@@ -788,7 +806,7 @@ impl Run for QueueRestore {
         // No mode check: this only puts back an entry the task already had queued.
         Box::pin(on_queue(ctx, session_id, true, move |store| {
             let mut holding = QUEUE_HOLDING.lock().map_err(|e| e.to_string())?;
-            if let Some(seq) = restore_held(store, &mut holding, &session, &id, std::time::Instant::now(), crate::headless::active())? {
+            if let Some(seq) = restore_held(store, &mut holding, &session, &id, std::time::Instant::now())? {
                 crate::headless::emit_queue_hold(&app, &session, "stopped", seq);
             }
             Ok(())
@@ -1349,7 +1367,7 @@ mod tests {
         remove_queued(&store, &mut holding, &task, &a.id, now).unwrap();
         assert_eq!(queue_ids(&store, &task), vec![b.id.clone()]);
         remove_queued(&store, &mut holding, &task, &a.id, now).expect("the retry finds the hold");
-        restore_held(&store, &mut holding, &task, &a.id, now, false).expect("and Undo still works");
+        restore_held(&store, &mut holding, &task, &a.id, now).expect("and Undo still works");
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone(), b.id.clone()]);
         // Put back and then sent elsewhere: no longer this host's removal.
         message_queue::remove(&store, &a.id).unwrap();
@@ -1379,19 +1397,19 @@ mod tests {
         let now = std::time::Instant::now();
         remove_into(&store, &mut holding, &task, &b.id, now);
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone(), c.id.clone()]);
-        restore_held(&store, &mut holding, &task, &b.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &b.id, now).unwrap();
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone(), b.id.clone(), c.id.clone()]);
         let back = message_queue::list(&store, Some(&task)).unwrap().into_iter().find(|entry| entry.id == b.id).unwrap();
         assert_eq!((back.text, back.attachments, back.created_at), (b.text.clone(), b.attachments.clone(), b.created_at));
-        restore_held(&store, &mut holding, &task, &b.id, now, false).expect("idempotent while queued");
+        restore_held(&store, &mut holding, &task, &b.id, now).expect("idempotent while queued");
         // Removed again outside `queue.remove` (the desktop): `restored` alone is no success.
         message_queue::remove(&store, &b.id).unwrap();
-        assert_eq!(restore_held(&store, &mut holding, &task, &b.id, now, false).unwrap_err(), CANNOT_RESTORE, "gone again since the restore");
+        assert_eq!(restore_held(&store, &mut holding, &task, &b.id, now).unwrap_err(), CANNOT_RESTORE, "gone again since the restore");
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone(), c.id.clone()], "a retry never adds it twice");
         // The old index is clamped to the queue's length now.
         remove_into(&store, &mut holding, &task, &c.id, now);
         message_queue::remove(&store, &a.id).unwrap();
-        restore_held(&store, &mut holding, &task, &c.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &c.id, now).unwrap();
         assert_eq!(queue_ids(&store, &task), vec![c.id.clone()]);
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1404,15 +1422,15 @@ mod tests {
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         remove_into(&store, &mut holding, &task, &a.id, now);
-        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now + HOLD_FOR, false).unwrap_err(), CANNOT_RESTORE);
+        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now + HOLD_FOR).unwrap_err(), CANNOT_RESTORE);
         let c = message_queue::add(&store, &task, "third", &json!([])).unwrap();
         remove_into(&store, &mut holding, &task, &c.id, now);
         // The queue delivers `b`.
         message_queue::take(&store, &b.id).unwrap();
         store.start_turn_message(&task, "second").unwrap();
-        assert_eq!(restore_held(&store, &mut holding, &task, &c.id, now, false).unwrap_err(), CANNOT_RESTORE, "the queue moved on");
-        assert_eq!(restore_held(&store, &mut holding, &task, "unknown", now, false).unwrap_err(), CANNOT_RESTORE);
-        assert_eq!(restore_held(&store, &mut holding, "other-task", &c.id, now, false).unwrap_err(), CANNOT_RESTORE, "only the task it came from");
+        assert_eq!(restore_held(&store, &mut holding, &task, &c.id, now).unwrap_err(), CANNOT_RESTORE, "the queue moved on");
+        assert_eq!(restore_held(&store, &mut holding, &task, "unknown", now).unwrap_err(), CANNOT_RESTORE);
+        assert_eq!(restore_held(&store, &mut holding, "other-task", &c.id, now).unwrap_err(), CANNOT_RESTORE, "only the task it came from");
         assert!(queue_ids(&store, &task).is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1426,11 +1444,11 @@ mod tests {
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         remove_into(&store, &mut holding, &task, &a.id, now);
-        restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &a.id, now).unwrap();
         // Delivered by the queue.
         message_queue::take(&store, &a.id).unwrap();
         store.start_turn_message(&task, "first").unwrap();
-        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap_err(), CANNOT_RESTORE);
+        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now).unwrap_err(), CANNOT_RESTORE);
         assert!(queue_ids(&store, &task).is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1447,14 +1465,14 @@ mod tests {
         let now = std::time::Instant::now();
         remove_into(&store, &mut holding, &task, &b.id, now);
         store.start_turn_message(&task, "typed instead").unwrap();
-        restore_held(&store, &mut holding, &task, &b.id, now, false).expect("a direct send never blocks Undo");
+        restore_held(&store, &mut holding, &task, &b.id, now).expect("a direct send never blocks Undo");
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone(), b.id.clone(), c.id.clone()]);
         // Alone in the queue, a direct send leaves Undo available too.
         remove_into(&store, &mut holding, &task, &a.id, now);
         remove_into(&store, &mut holding, &task, &c.id, now);
         remove_into(&store, &mut holding, &task, &b.id, now);
         store.start_turn_message(&task, "another").unwrap();
-        restore_held(&store, &mut holding, &task, &b.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &b.id, now).unwrap();
         assert_eq!(queue_ids(&store, &task), vec![b.id.clone()]);
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1471,7 +1489,7 @@ mod tests {
         let b = message_queue::add(&store, &task, "added later", &json!([])).unwrap();
         message_queue::take(&store, &b.id).unwrap();
         store.start_turn_message(&task, "added later").unwrap();
-        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap_err(), CANNOT_RESTORE);
+        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now).unwrap_err(), CANNOT_RESTORE);
         assert!(queue_ids(&store, &task).is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1488,7 +1506,7 @@ mod tests {
         let now = std::time::Instant::now();
         remove_into(&store, &mut holding, &task, &a.id, now);
         message_queue::take(&store, &elsewhere.id).unwrap();
-        restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &a.id, now).unwrap();
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone()]);
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1501,17 +1519,17 @@ mod tests {
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         let ghost = message_queue::QueuedMessage { id: "q-ghost".into(), session_id: "no-such-task".into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false };
-        holding.hold(Held { entry: ghost, index: 0, deliveries: message_queue::deliveries("no-such-task"), at: now, restored: false, returned: false });
-        assert!(restore_held(&store, &mut holding, "no-such-task", "q-ghost", now, false).is_err());
+        holding.hold(Held { entry: ghost, index: 0, deliveries: message_queue::deliveries("no-such-task"), at: now, restored: false, returned: false, held: false });
+        assert!(restore_held(&store, &mut holding, "no-such-task", "q-ghost", now).is_err());
         assert!(!holding.find("no-such-task", "q-ghost", now).unwrap().restored, "a failed restore is not marked restored");
         let a = message_queue::add(&store, &task, "first", &json!([])).unwrap();
         remove_into(&store, &mut holding, &task, &a.id, now);
-        restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap();
+        restore_held(&store, &mut holding, &task, &a.id, now).unwrap();
         assert!(holding.find(&task, &a.id, now).unwrap().restored);
         assert_eq!(queue_ids(&store, &task), vec![a.id.clone()]);
-        restore_held(&store, &mut holding, &task, &a.id, now, false).expect("present again: success");
+        restore_held(&store, &mut holding, &task, &a.id, now).expect("present again: success");
         message_queue::remove(&store, &a.id).unwrap();
-        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now, false).unwrap_err(), CANNOT_RESTORE);
+        assert_eq!(restore_held(&store, &mut holding, &task, &a.id, now).unwrap_err(), CANNOT_RESTORE);
         assert!(queue_ids(&store, &task).is_empty());
         let _ = std::fs::remove_dir_all(base);
     }
@@ -1522,9 +1540,9 @@ mod tests {
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         for n in 0..HOLD_PER_TASK + 3 {
-            holding.hold(Held { entry: entry(n, "s1"), index: 0, deliveries: 0, at: now, restored: false, returned: false });
+            holding.hold(Held { entry: entry(n, "s1"), index: 0, deliveries: 0, at: now, restored: false, returned: false, held: false });
         }
-        holding.hold(Held { entry: entry(99, "s2"), index: 0, deliveries: 0, at: now, restored: false, returned: false });
+        holding.hold(Held { entry: entry(99, "s2"), index: 0, deliveries: 0, at: now, restored: false, returned: false, held: false });
         assert_eq!(holding.held.iter().filter(|held| held.entry.session_id == "s1").count(), HOLD_PER_TASK);
         assert!(holding.find("s1", "q0", now).is_none(), "the oldest goes first");
         assert!(holding.find("s1", &format!("q{}", HOLD_PER_TASK + 2), now).is_some());
@@ -1620,14 +1638,14 @@ mod tests {
         let (store, task, [one, two, ordinary], base) = returned_store();
         let mut holding = QueueHolding::default();
         assert_eq!(remove_and_release(&store, &mut holding, &task, &one.id, true, now), None, "two is still there");
-        assert!(restore_held(&store, &mut holding, &task, &one.id, now, true).unwrap().is_none(), "still held");
+        assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap().is_none(), "still held");
         assert!(marked(&store, &one.id));
         assert_eq!(remove_and_release(&store, &mut holding, &task, &two.id, true, now), None, "one was put back");
         assert!(message_queue::is_queue_held(&task));
         // The last one goes, frees the queue, and comes back.
         assert!(remove_and_release(&store, &mut holding, &task, &one.id, true, now).is_some());
         assert!(!message_queue::is_queue_held(&task));
-        assert!(restore_held(&store, &mut holding, &task, &one.id, now, true).unwrap().is_some());
+        assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap().is_some());
         assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("stopped"), "held before anything drains");
         assert!(marked(&store, &one.id));
         let drain = store.db.unchecked_transaction().unwrap();
@@ -1635,7 +1653,7 @@ mod tests {
         drop(drain);
         // An ordinary message's Undo is as before.
         remove_and_release(&store, &mut holding, &task, &ordinary.id, true, now);
-        restore_held(&store, &mut holding, &task, &ordinary.id, now, true).unwrap();
+        restore_held(&store, &mut holding, &task, &ordinary.id, now).unwrap();
         assert!(!marked(&store, &ordinary.id));
         // A later start holds it again.
         let db = std::path::PathBuf::from(store.db.path().unwrap());
@@ -1649,6 +1667,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A phone that may not start the task (a Full-access one, remote Full access off) must not free
+    /// the rest of its queue for the next drain either.
+    #[test]
+    fn only_a_device_that_may_start_the_task_frees_a_returned_hold() {
+        let now = std::time::Instant::now();
+        let (store, task, [one, two, ordinary], base) = returned_store();
+        let mut holding = QueueHolding::default();
+        assert!(!may_drain(&store, &task, true, false));
+        for entry in [&one, &two] {
+            remove_queued(&store, &mut holding, &task, &entry.id, now).unwrap();
+            assert_eq!(release_on_remove(&store, &task, true, false, true), None);
+        }
+        assert_eq!(queue_ids(&store, &task), std::slice::from_ref(&ordinary.id), "the removal works");
+        assert!(message_queue::is_queue_held(&task), "the hold stays");
+        assert!(release_on_remove(&store, &task, false, true, true).is_some(), "a device that may start it frees it");
+        assert!(!message_queue::is_queue_held(&task));
+        // Freed for a bot's thread too, which only its gateway drains.
+        let source = include_str!("composer.rs");
+        let remove = &source[source.find("impl Run for QueueRemove").unwrap()..];
+        let remove = &remove[..remove.find("\n}\n").unwrap()];
+        let released = &remove[remove.find("= release_on_remove(store, &session, device_full, full_access,").unwrap()..];
+        assert!(released[..released.find("\n            }").unwrap()].contains("crate::bots::gateway::queue_released(&app, &session);"));
+        assert!(!remove.contains("release_returned_on_remove("));
+        let page = include_str!("../../message_queue.rs");
+        let page = &page[page.find("pub async fn queue_remove(").unwrap()..];
+        assert!(page[..page.find("\n}\n").unwrap()].contains("crate::bots::gateway::queue_released(&app, &session_id);"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The desktop page holds a returned queue as "restart" and frees it with the last entry.
+    #[test]
+    fn an_undone_returned_message_is_held_again_on_the_desktop_too() {
+        let now = std::time::Instant::now();
+        let (store, task, [one, two, ordinary], base) = returned_store();
+        let mut holding = QueueHolding::default();
+        let page_frees = || message_queue::set_queue_hold_state(&task, false, None);
+        message_queue::set_queue_hold_state(&task, true, Some("restart"));
+        remove_queued(&store, &mut holding, &task, &one.id, now).unwrap();
+        remove_queued(&store, &mut holding, &task, &two.id, now).unwrap();
+        page_frees();
+        let seq = restore_held(&store, &mut holding, &task, &two.id, now).unwrap().expect("the page is told");
+        assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("stopped"));
+        // The page's own release was still on its way: it does not end the new hold.
+        assert!(message_queue::returned_hold_seq(&task).is_some_and(|again| again > seq));
+        let lib = include_str!("../../lib.rs");
+        let command = &lib[lib.find("fn set_queue_hold(").unwrap()..];
+        assert!(command.find("(!held && settled == Some(true)).then(|| message_queue::returned_hold_seq(&session_id))").unwrap() < command.find("set_queue_hold_state(").unwrap());
+        // Undone before the page freed it: the hold is no longer the page's to end.
+        message_queue::remove(&store, &two.id).unwrap();
+        message_queue::set_queue_hold_state(&task, true, Some("restart"));
+        assert_eq!(message_queue::returned_hold_seq(&task), None);
+        assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap().is_some());
+        assert!(message_queue::returned_hold_seq(&task).is_some());
+        // Resumed by the user: it stays resumed.
+        page_frees();
+        remove_queued(&store, &mut holding, &task, &one.id, now).unwrap();
+        assert_eq!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap(), None);
+        assert!(!message_queue::is_queue_held(&task) && marked(&store, &one.id));
+        // Held for a reason of its own: it keeps it.
+        for reason in ["stopped", "failed", "limited", "reset"] {
+            message_queue::set_queue_hold_state(&task, true, Some(reason));
+            remove_queued(&store, &mut holding, &task, &one.id, now).unwrap();
+            assert_eq!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap(), None);
+            assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some(reason));
+            assert_eq!(message_queue::returned_hold_seq(&task), None);
+        }
+        assert_eq!(queue_ids(&store, &task), [one.id.clone(), ordinary.id.clone()]);
+        page_frees();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// A mark that cannot be saved leaves nothing in the queue, and Undo works once it can.
     #[test]
     fn a_returned_message_never_comes_back_without_its_mark() {
@@ -1659,11 +1748,11 @@ mod tests {
             remove_and_release(&store, &mut holding, &task, &entry.id, true, now);
         }
         store.db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON restored_queue BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
-        assert!(restore_held(&store, &mut holding, &task, &one.id, now, true).unwrap_err().contains("refused"));
+        assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap_err().contains("refused"));
         assert_eq!(queue_ids(&store, &task), std::slice::from_ref(&ordinary.id));
         assert!(!message_queue::is_queue_held(&task));
         store.db.execute_batch("DROP TRIGGER refuse").unwrap();
-        assert!(restore_held(&store, &mut holding, &task, &one.id, now, true).unwrap().is_some());
+        assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap().is_some());
         assert_eq!(queue_ids(&store, &task), [one.id.clone(), ordinary.id.clone()]);
         assert!(marked(&store, &one.id));
         message_queue::set_queue_hold_state(&task, false, None);
@@ -1679,13 +1768,13 @@ mod tests {
         let mut holding = QueueHolding::default();
         for entry in [&one, &two] {
             assert_eq!(remove_and_release(&store, &mut holding, &task, &entry.id, false, now), None);
-            assert_eq!(restore_held(&store, &mut holding, &task, &entry.id, now, false).unwrap(), None);
+            assert_eq!(restore_held(&store, &mut holding, &task, &entry.id, now).unwrap(), None);
             assert!(marked(&store, &entry.id));
         }
         message_queue::set_queue_hold_state(&task, true, Some("stopped"));
         for entry in [&one, &two] {
             assert_eq!(remove_and_release(&store, &mut holding, &task, &entry.id, true, now), None);
-            assert_eq!(restore_held(&store, &mut holding, &task, &entry.id, now, true).unwrap(), None, "already held");
+            assert_eq!(restore_held(&store, &mut holding, &task, &entry.id, now).unwrap(), None, "already held");
         }
         [&one, &two].iter().for_each(|entry| message_queue::remove(&store, &entry.id).unwrap());
         assert_eq!(message_queue::release_returned_on_remove(&store, &task, true), None, "the user's stop is not released");

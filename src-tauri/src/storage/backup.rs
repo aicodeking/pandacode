@@ -146,10 +146,17 @@ pub(crate) fn private_folder(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Owner-only, then flushed to the disk.
-fn seal(file: &Path) -> io::Result<()> {
+fn owner_only(file: &Path) -> io::Result<()> {
     #[cfg(unix)]
     fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}
+
+/// Owner-only, then flushed to the disk.
+fn seal(file: &Path) -> io::Result<()> {
+    owner_only(file)?;
     File::options().read(true).write(true).open(file)?.sync_all()
 }
 
@@ -203,6 +210,18 @@ fn check(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA ignore_check_constraints=ON").map_err(text)?;
     let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(text)?;
     if verdict == "ok" { Ok(()) } else { Err(format!("quick_check: {verdict}")) }
+}
+
+/// [`check`], and that this is PandaCode's database at all: an empty file, or another program's
+/// database, passes `quick_check` too.
+fn check_copy(db: &Connection) -> Result<()> {
+    check(db)?;
+    let ours: bool = db.query_row(
+        "SELECT (SELECT user_version FROM pragma_user_version)>0 AND COUNT(*)=4 FROM sqlite_schema WHERE type='table' AND name IN ('projects','sessions','messages','queued_messages')",
+        [],
+        |row| row.get(0),
+    ).map_err(text)?;
+    if ours { Ok(()) } else { Err("it is not a PandaCode database".into()) }
 }
 
 fn open_copy(path: &Path) -> Result<Connection> {
@@ -357,7 +376,7 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
             clean.push(copy);
             continue;
         };
-        let replaced = clean.iter().any(|newer| open_copy(&newer.path).and_then(|newer| check(&newer)).is_ok());
+        let replaced = clean.iter().any(|newer| open_copy(&newer.path).and_then(|newer| check_copy(&newer)).is_ok());
         let error = match replaced.then(|| remove(&copy.path)) {
             Some(Err(gone)) => format!("{error}; {gone}"),
             _ => error,
@@ -532,10 +551,10 @@ pub(crate) fn is_damage(error: &str) -> bool {
     is_lost(error) || !error.starts_with(NOT_IN_PLACE) && ["database disk image is malformed", "file is not a database", "malformed database schema"].iter().any(|words| error.contains(words))
 }
 
-/// The newest copy that still passes its check.
+/// The newest copy that still passes its check and is PandaCode's.
 pub(crate) fn newest_good(db: &Path) -> Option<Backup> {
     copies(db).into_iter().find(|copy| {
-        let checked = open_copy(&copy.path).and_then(|opened| check(&opened));
+        let checked = open_copy(&copy.path).and_then(|opened| check_copy(&opened));
         if let Err(error) = &checked {
             eprintln!("PandaCode: the database backup from {} is not usable: {error}", copy.date());
         }
@@ -547,11 +566,32 @@ fn staged(db: &Path) -> PathBuf {
     beside(db, ".restoring")
 }
 
+fn staging(db: &Path) -> PathBuf {
+    beside(db, ".restoring-partial")
+}
+
+/// Removes what a killed backup or restore left half made: each can hold the full history. While
+/// another process holds the folder's lock it may be making one, so a later start looks again.
+/// Costs a normal open two `stat`s.
+pub(crate) fn sweep_left(db: &Path) {
+    let left = [folder(db).join(PARTIAL), staging(db)];
+    if left.iter().all(|partial| fs::symlink_metadata(partial).is_err()) {
+        return;
+    }
+    let swept = lock_folder(&folder(db)).and_then(|lock| match lock {
+        Some(_lock) => left.iter().try_for_each(|partial| sweep(partial)).map_err(text),
+        None => Ok(()),
+    });
+    if let Err(error) = swept {
+        eprintln!("PandaCode: could not remove an unfinished database copy: {error}");
+    }
+}
+
 /// Puts `backup` in the database's place. Once the complete copy is named `.restoring` the
 /// restore is decided; an interruption after that is finished by the next launch.
 pub(crate) fn restore(db: &Path, backup: &Backup) -> Result<()> {
     let _lock = lock_restore(db)?;
-    let (partial, ready) = (beside(db, ".restoring-partial"), staged(db));
+    let (partial, ready) = (staging(db), staged(db));
     let copy = || -> io::Result<()> {
         remove(&partial)?;
         fs::copy(&backup.path, &partial)?;
@@ -594,11 +634,25 @@ pub(crate) fn finish_restore(db: &Path) -> Result<()> {
     finish_locked(db)
 }
 
+/// The owner of a server puts `.restoring` there by hand. Settling writes to it, so it must be a
+/// file of its own (a write through a link would change the file behind it), and it holds the full
+/// history, so nobody else may read it from here on.
+fn own_file(ready: &Path, meta: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    let shared = std::os::unix::fs::MetadataExt::nlink(meta) > 1;
+    #[cfg(not(unix))]
+    let shared = false;
+    if !meta.is_file() || shared {
+        return Err("it is a link or not a plain file. What it leads to was not changed. Put a copy of the backup there instead".into());
+    }
+    owner_only(ready).map_err(text)
+}
+
 fn finish_locked(db: &Path) -> Result<()> {
     let ready = staged(db);
     // Another process may have finished it before this one got the lock.
     let Ok(meta) = fs::symlink_metadata(&ready) else { return Ok(()) };
-    if let Err(error) = settle_copy(&ready, super::now()) {
+    if let Err(error) = own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now())) {
         if absent(db) {
             // The damaged files are already aside: this may be the only history there is.
             let name = ready.file_name().unwrap_or_default().to_string_lossy();
@@ -639,11 +693,12 @@ pub(crate) const RESTORED_QUEUE: &str =
 /// schedules that came due are turned off (`settle_schedules` has the repeating ones). Waiting bot
 /// posts become interrupted ones, which bot startup recovery settles as failed. A reply or message
 /// that was under way (`live_checkpoint`) gets an owner that never runs, so the next open gives it
-/// back, the message held too. Older versions ignore the extra table, and a copy an older version
+/// back, the message held too. Bot channels are off and web chats get a new link: who may write to a
+/// bot, and through which link, may have been taken back since. Older versions ignore the extra table, and a copy an older version
 /// made may lack any table or column named here.
 fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
-    check(&db)?;
+    check_copy(&db)?;
     let settle = db.unchecked_transaction().map_err(text)?;
     if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
         settle.execute_batch(RESTORED_QUEUE).map_err(text)?;
@@ -665,6 +720,13 @@ fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     }
     settle_schedules(&settle, now)?;
     settle_wakes(&settle)?;
+    if has(&settle, "bot_channels", "enabled")? {
+        settle.execute("UPDATE bot_channels SET enabled=0", []).map_err(text)?;
+    }
+    if has(&settle, "bot_channels", "web_token")? {
+        // As `bots::channels::web::new_token`: 64 hexadecimal digits.
+        settle.execute("UPDATE bot_channels SET web_token=lower(hex(randomblob(32))) WHERE web_token IS NOT NULL", []).map_err(text)?;
+    }
     settle.commit().map_err(text)
 }
 

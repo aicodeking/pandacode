@@ -1639,11 +1639,14 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
 function shownPrompt(id: string): HTMLTextAreaElement | null {
   return id === state.sessionId && !state.sharedChannelId ? promptField() : null;
 }
-async function instruction(task: Session, text: string): Promise<void> {
+/** Sends a command's `text` in its thread. `asked` is the turn the command was given in (or opened its thread with). */
+async function instruction(task: Session, text: string, asked = overlayOpenRequest): Promise<void> {
   const prompt = shownPrompt(task.id);
   if (prompt) {
     // A recording owns the locked draft: leave it untouched and say how to send.
     if (!voiceDictation.prepareSubmit()) return;
+    // The command emptied the prompt. What is there now is newer, and a user who went elsewhere since then may not expect a send: the text waits as the draft.
+    if (prompt.value || asked !== overlayOpenRequest) { restoreComposerDraft(task, text); return; }
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
     prompt.value = text; state.drafts.set(task.id, text); await send();
   // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
@@ -7502,6 +7505,7 @@ function updateContextReadout(task: Session): void {
   if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
 }
 async function performSlashAction(action: string, argumentsText: string, task: Session, opening?: number): Promise<void> {
+  let asked = overlayOpenRequest;
   if (action.startsWith('console:')) { await openHarnessConsole(task, `/${action.slice(8)}${argumentsText ? ' ' + argumentsText : ''}`); return; }
   switch (action) {
     case 'console': await openHarnessConsole(task, argumentsText || undefined); break;
@@ -7512,11 +7516,12 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'usage': case 'hooks': case 'preferences': case 'imports': case 'conversations': case 'plugins': case 'jobs': openCommandPanel(task, action, argumentsText); break;
     case 'fork': {
       const fork = await takeTurn(async request => {
+        asked = request;
         const created = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); upsertSession(created);
         if (!await openOrHold(request, () => selectSession(created.id, true, undefined, 'pick'))) renderNavigation();
         return created;
       }, opening);
-      if (argumentsText) await instruction(fork, argumentsText); break;
+      if (argumentsText) await instruction(fork, argumentsText, asked); break;
     }
     case 'archive': {
       if (task.id === state.sessionId) design.discardPendingWrites();
@@ -7551,10 +7556,10 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
       finally { planningTasks.delete(task.id); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
-      if (planText) await instruction(task, planText);
+      if (planText) await instruction(task, planText, asked);
       break;
     }
-    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText)); break;
+    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText), asked); break;
     case 'new': await takeTurn(request => openOrHold(request, () => createTask(undefined, request)), opening); break;
     case 'model': await showModel($('#model-picker-trigger')); break;
     case 'permissions': await showMode($('#mode-picker-trigger')); break;
@@ -13219,7 +13224,9 @@ function showMissingHarness(s: Session): void {
   showComposerNote(s, 'This agent is not installed. Open Settings to check your installed agents.');
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
-const updates = startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
+let markFirstFrame = (): void => undefined;
+const firstFrame = new Promise<void>(resolve => { markFirstFrame = resolve; });
+const updates = startAppUpdates({ firstFrame, busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
 mountUpdatePill($('#update-status') as HTMLButtonElement, updates);
 const agentUpdates = initializeAgentUpdates({
   modal, closeModal, report, providers: () => state.providers,
@@ -13263,6 +13270,7 @@ async function openStartupWorkspace(threadId: string | undefined, newTaskProject
   if (!selecting) render();
   focusPromptOnBoot();
   markStartupFrame();
+  requestAnimationFrame(() => window.setTimeout(markFirstFrame, 0)); // With boot_painted, which ends the native update offer's wait.
   listenAfterBoot();
   scheduleBootWorkAfterPaint();
   showCrashNotice();

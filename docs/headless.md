@@ -555,7 +555,8 @@ seconds after startup, unless their task is archived or still inside a usage lim
 limit-resume send ends a run, which then delivers the queue). A message that was on its way
 to its agent when the server died, or one in a restored database copy, is given back to its
 queue and holds it instead: nothing sends it by itself. Remove it from a phone or the web
-page (removing the last one frees the queue, and putting one back with Undo holds it again),
+page (removing the last one frees the queue, unless the phone may not start that task, and
+putting one back with Undo holds it again),
 or send a message from a phone to that thread or its bot, also while a run is going on,
 after which the queue follows that run. Channel messages, schedules, bot check-ins and wakes
 never free such a queue, and a run that fails, is stopped or hits a usage limit (except a

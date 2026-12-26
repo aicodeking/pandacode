@@ -224,13 +224,16 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
     let mut failure = None;
     for text in messages {
         let step: Result<bool> = async {
+            let mut withdrawn = None;
             if busy()? {
                 let entry = crate::message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!([]))?;
                 if busy()? || crate::message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
                     return Ok(true);
                 }
+                withdrawn = Some(entry.id);
             }
-            crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended).await?;
+            let send = crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended);
+            crate::message_queue::send_withdrawn(&state, withdrawn, send).await?;
             Ok(false)
         }
         .await;

@@ -2084,6 +2084,7 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
     let state = app.state::<AppState>();
     let _turn = task_send_lock(&session_id).await;
     let busy = || crate::architect::busy_task(&state, &session_id);
+    let mut withdrawn = None;
     if busy()? {
         let queued: Vec<Value> = image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Image", "width": 0, "height": 0, "thumbnail": "", "source": "file"})).collect();
         let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
@@ -2094,9 +2095,11 @@ async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String
             message_queue::person_sent(app, &session_id);
             return Ok(json!({"queued": true}));
         }
+        withdrawn = Some(entry.id);
     }
     let before = newest_user_message(&state, &session_id)?;
-    if let Err(error) = crate::send_prompt(app.clone(), state.clone(), session_id.clone(), text, Some(image_ids), crate::turn_origin::Origin::Unattended).await {
+    let send = crate::send_prompt(app.clone(), state.clone(), session_id.clone(), text, Some(image_ids), crate::turn_origin::Origin::Unattended);
+    if let Err(error) = message_queue::send_withdrawn(&state, withdrawn, send).await {
         // Saved, then the harness failed to start: a retry must not save the prompt again.
         let saved = newest_user_message(&state, &session_id).is_ok_and(|after| after > before);
         let _ = app.emit("sessions-changed", ());

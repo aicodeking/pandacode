@@ -94,6 +94,35 @@ test('delivers the next message when a run finishes and holds after a failure or
   await expect(panel(page)).toHaveCount(0);
 });
 
+test('a returned message a phone removes and puts back with Undo waits for Resume again', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Came back');
+  await prompt(page).press('Enter');
+  await expect(rows(page)).toHaveCount(1);
+  await page.reload();
+  await expect(panel(page)).toContainText('Paused after restart');
+  // The phone removes it: the page frees its restart hold by itself, and tells the host that nobody asked for it.
+  await page.evaluate(() => {
+    (window as any).__entries = localStorage.getItem('pandacode.preview.queue');
+    localStorage.setItem('pandacode.preview.queue', '[]');
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(panel(page)).toHaveCount(0);
+  await expect.poll(async () => (await calls(page, 'set_queue_hold')).map(c => c.args).at(-1)).toEqual({ sessionId: 'session-1', held: false, settled: true });
+  // Undo: the host holds the queue again and says so with the entry.
+  await page.evaluate(() => {
+    localStorage.setItem('pandacode.preview.queue', (window as any).__entries);
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1', held: true, reason: 'stopped', holdSeq: 1e6 });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Came back']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect(panel(page).getByRole('button', { name: 'Resume' })).toBeVisible();
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await panel(page).getByRole('button', { name: 'Resume' }).click();
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Came back']);
+  expect((await calls(page, 'set_queue_hold')).at(-1).args).toEqual({ sessionId: 'session-1', held: false });
+});
+
 test('queues a steer the running turn rejects', async ({ page }) => {
   await startRun(page);
   await page.evaluate(() => { (window as any).__rejectSteer = true; });

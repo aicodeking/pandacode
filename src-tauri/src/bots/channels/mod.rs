@@ -432,8 +432,15 @@ pub(crate) async fn handle_inbound(app: &tauri::AppHandle, channel_id: &str, sen
     }
 }
 
+/// A channel that is off sends nothing either: after a restored backup its thread can belong to
+/// someone whose access was removed since.
+pub(crate) fn require_on(channel: &Channel) -> Result<()> {
+    if channel.enabled { Ok(()) } else { Err("This channel is off.".into()) }
+}
+
 pub(crate) async fn send(app: &tauri::AppHandle, channel_id: &str, thread: &str, text: &str) -> Result<()> {
     let channel = get(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, channel_id)?;
+    require_on(&channel)?;
     for part in chunks(text, limit(&channel.kind)) {
         match channel.kind.as_str() {
             "web" => web::send(&channel, thread, &part),

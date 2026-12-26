@@ -319,6 +319,122 @@ fn a_copy_that_went_bad_is_passed_over_for_the_older_one() {
 }
 
 #[test]
+fn a_copy_without_pandacodes_tables_is_passed_over_for_the_older_one() {
+    let temp = Temp::new();
+    let (store, _) = store(&temp);
+    let db = temp.db();
+    let old = make_at(&store, &db, NOW);
+    let new = folder(&db).join(format!("{}.sqlite3", NOW + DAY_MS));
+    for schema in [None, Some("VACUUM"), Some("PRAGMA user_version=37; CREATE TABLE sessions(id TEXT)")] {
+        let _ = fs::remove_file(&new);
+        match schema {
+            None => fs::write(&new, b"").unwrap(),
+            Some(sql) => Connection::open(&new).unwrap().execute_batch(sql).unwrap(),
+        }
+        check(&open_copy(&new).unwrap()).expect("SQLite finds nothing wrong with it");
+        assert_eq!(newest_good(&db).unwrap().path, old, "{schema:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_put_up_for_restore_must_be_a_private_file_of_its_own() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for lost in [false, true] {
+        let temp = Temp::new();
+        let (live, _) = store(&temp);
+        let db = temp.db();
+        let copy = make_at(&live, &db, NOW);
+        let before = rows(&db);
+        drop(live);
+        if lost {
+            FILE_SUFFIXES.iter().for_each(|suffix| remove(&beside(&db, suffix)).unwrap());
+        }
+        let target = temp.0.join("target.sqlite3");
+        fs::copy(&copy, &target).unwrap();
+        fs::set_permissions(&target, PermissionsExt::from_mode(0o644)).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        type Put = fn(&Path, &Path);
+        let puts: [Put; 3] = [|to, at| symlink(to, at).unwrap(), |to, at| fs::hard_link(to, at).unwrap(), |_, at| fs::create_dir(at).unwrap()];
+        for put in puts {
+            put(&target, &staged(&db));
+            let error = finish_restore(&db).unwrap_err();
+            assert!(error.contains("link") && error.contains("not changed") && !is_damage(&error), "{error}");
+            assert!(fs::read(&target).unwrap() == bytes && mode(&target) == 0o644, "the target is as it was");
+            assert_eq!(fs::symlink_metadata(staged(&db)).is_ok(), lost, "kept only while there is no database");
+            assert_eq!(db.exists(), !lost);
+            if lost {
+                let at = staged(&db);
+                if at.is_dir() { fs::remove_dir(at).unwrap() } else { fs::remove_file(at).unwrap() }
+            }
+        }
+        // A copy made by hand can be readable by everyone. It is private before it is opened.
+        fs::copy(&target, staged(&db)).unwrap();
+        assert_eq!(mode(&staged(&db)), 0o644);
+        finish_restore(&db).unwrap();
+        assert_eq!((rows(&db), mode(&db)), (before, 0o600));
+    }
+    let source = include_str!("backup.rs");
+    let own = &source[source.find("fn own_file(").unwrap()..];
+    assert!(own[..own.find("\n}\n").unwrap()].ends_with("owner_only(ready).map_err(text)"));
+    assert!(source.contains("own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now()))"));
+}
+
+#[test]
+fn a_start_removes_what_a_killed_backup_or_restore_left() {
+    let temp = Temp::new();
+    let (live, _) = store(&temp);
+    let db = temp.db();
+    make_at(&live, &db, NOW);
+    drop(live);
+    let left = ["-wal", "-journal", ""].iter().flat_map(|suffix| [beside(&folder(&db).join(PARTIAL), suffix), beside(&staging(&db), suffix)]).collect::<Vec<_>>();
+    let there = || left.iter().filter(|path| path.exists()).count();
+    left.iter().for_each(|path| fs::write(path, "history").unwrap());
+    // Another process is making one now.
+    let other = File::options().write(true).open(folder(&db).join("lock")).unwrap();
+    other.lock().unwrap();
+    drop(crate::early_startup::open_store(&db).unwrap());
+    assert_eq!(there(), left.len());
+    other.unlock().unwrap();
+    drop(crate::early_startup::open_store(&db).unwrap());
+    assert_eq!(there(), 0);
+    assert_eq!(copies(&db).len(), 1, "the good copy stays");
+}
+
+#[test]
+fn bot_channels_of_a_restored_copy_are_off_and_old_web_links_are_dead() {
+    let temp = Temp::new();
+    let (live, _) = store(&temp);
+    let db = temp.db();
+    {
+        let store = live.lock().unwrap();
+        let project = store.projects().unwrap()[0].id.clone();
+        store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('bot','b',?1,'codex','default','ask',1,1)", [project]).unwrap();
+        store.db.execute_batch("INSERT INTO bot_channels(id,bot_id,kind,enabled,web_token,created_at) VALUES('chat','bot','telegram',1,NULL,1),('page','bot','web',1,'old-link',1),('other','bot','web',1,'other-link',1);
+            INSERT INTO bot_pairings(channel_id,sender_id,sender_name,status,code,created_at) VALUES('chat','42','Sam','approved','1234',1)").unwrap();
+    }
+    make_at(&live, &db, NOW);
+    drop(live);
+    fs::write(&db, [0xAA; 8192]).unwrap();
+    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    let store = Store::open(&db).unwrap();
+    let channels = crate::bots::channels::list(&store, "bot").unwrap();
+    assert_eq!(channels.len(), 3);
+    assert!(channels.iter().all(|channel| !channel.enabled), "startup connects only channels that are on");
+    // Nor does a check-in or a finished run write to whoever was paired then.
+    assert!(channels.iter().all(|channel| crate::bots::channels::require_on(channel).is_err()));
+    assert!(crate::bots::channels::require_on(&crate::bots::channels::Channel { enabled: true, ..channels[0].clone() }).is_ok());
+    let source = include_str!("../bots/channels/mod.rs");
+    let send = &source[source.find("pub(crate) async fn send(").unwrap()..];
+    assert!(send.find("require_on(&channel)?;").unwrap() < send.find("chunks(").unwrap());
+    let token = |id: &str| crate::bots::channels::web_token(&store, id);
+    let (page, other) = (token("page").unwrap(), token("other").unwrap());
+    assert!(page.len() == 64 && other.len() == 64 && page != other, "each has a new link: {page} {other}");
+    assert_eq!(token("chat"), None);
+}
+
+#[test]
 fn an_interrupted_restore_is_finished_by_the_next_launch() {
     // Killed after each rename: the next launch must reach the same end.
     for moved in 0..3 {
@@ -1052,6 +1168,38 @@ fn only_a_lock_another_process_holds_counts() {
     assert!(crate::live_checkpoint::another_process(&db));
     other.unlock().unwrap();
     assert!(!crate::live_checkpoint::another_process(&db));
+}
+
+/// SQLite names the lock folder after the file a linked database leads to, whatever its name.
+#[cfg(unix)]
+#[test]
+fn a_process_on_a_database_behind_a_link_is_seen_under_the_files_own_name() {
+    use std::os::unix::fs::symlink;
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join("elsewhere")).unwrap();
+    let real = temp.0.join("elsewhere/real.sqlite3");
+    symlink("elsewhere/hop.sqlite3", temp.db()).unwrap();
+    symlink("real.sqlite3", temp.0.join("elsewhere/hop.sqlite3")).unwrap();
+    let (live, ids) = store_at(&temp, &real);
+    let copy = make_at(&live, &temp.db(), NOW);
+    {
+        let part = crate::live_checkpoint::Part { generation: 1, end: 2, text: "so".into() };
+        crate::live_checkpoint::save(&live.lock().unwrap(), &ids[0], &part).unwrap();
+    }
+    drop(live);
+    let locks = real.with_added_extension("live");
+    assert!(locks.is_dir(), "that is where SQLite's name for it puts them");
+    let serve = File::options().create_new(true).write(true).open(locks.join(uuid::Uuid::new_v4().to_string())).unwrap();
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(&real).unwrap();
+        }
+        serve.lock().unwrap();
+        assert!(crate::live_checkpoint::another_process(&temp.db()), "missing: {missing}");
+        assert!(restore(&temp.db(), &Backup { path: copy.clone(), at: NOW }).unwrap_err().contains("pandacode serve"));
+        serve.unlock().unwrap();
+        assert!(!crate::live_checkpoint::another_process(&temp.db()));
+    }
 }
 
 #[cfg(unix)]

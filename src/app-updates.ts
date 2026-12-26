@@ -1,5 +1,5 @@
 /* Automatic updates from GitHub Releases. The app checks the latest release's
- * latest.json (tauri.conf.json `plugins.updater`) shortly after launch and every six
+ * latest.json (tauri.conf.json `plugins.updater`) shortly after its first usable frame and every six
  * hours, downloads a newer version in the background, and installs it with a restart
  * once no agent is working and the window has been idle for a while, so a restart never
  * cuts a run short. Every download is verified against the public key built into the
@@ -7,7 +7,8 @@
  * then asks with Install and restart / Later in the header) or Off (no checks of its own).
  * A Linux copy not started from an AppImage (unpacked, or a distro package) is never
  * installed over in place: it only reports the update. The request carries no personal
- * data. The browser preview never checks. */
+ * data. The browser preview never checks. A page that draws no usable frame leaves the update to the
+ * native offer (app_updates/page_fallback.rs), so only one of the two acts on its own. */
 import { call, nativeDesktop, preview } from './bridge';
 import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './project-links';
@@ -15,6 +16,8 @@ import { errorText } from './error-text';
 export { describeUpdate, type UpdateMode, type UpdateState } from './app-updates-policy';
 
 export interface UpdatesHost {
+  /** Settles with the first usable frame; until then the page neither checks nor restarts by itself. */
+  readonly firstFrame: Promise<void>;
   /** True while any agent is working; installing waits for it to finish. */
   busy(): boolean;
   notify(text: string): void;
@@ -58,7 +61,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   let state: UpdateState = nativeDesktop ? { kind: 'idle' } : preview ? previewState() : { kind: 'off' };
   let mode: UpdateMode = (() => { try { return parseUpdateMode(localStorage.getItem(KEY)); } catch { return 'automatic' as const; } })();
   // Until the native answer arrives nothing has been checked, so nothing can install.
-  let installable = preview && state.kind !== 'off', approved = false, running = '';
+  let installable = preview && state.kind !== 'off', approved = false, running = '', drawn = false;
   /** Tells the Rust side (app_updates.rs, shared with a paired phone's host.updateStatus) what this
    * updater knows, so a phone sees a check the desktop already made without a second request. Only
    * the fields a phone reads are published; a failure here must never break the updater. */
@@ -79,7 +82,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   let checkTimer: number | undefined, restartTimer: number | undefined;
   function syncTimers(): void {
     if (!nativeDesktop) return;
-    const mayCheck = mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'ready' && state.kind !== 'installing';
+    const mayCheck = drawn && mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'ready' && state.kind !== 'installing';
     if (mayCheck && checkTimer === undefined) {
       checkTimer = window.setTimeout(() => {
         checkTimer = undefined;
@@ -91,7 +94,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     }
     if (state.kind === 'ready' && restartTimer === undefined) {
       restartTimer = window.setInterval(() => {
-        if (restartNow(mode, approved, host.busy(), lastInput)) void restart(false);
+        if ((drawn || approved) && restartNow(mode, approved, host.busy(), lastInput)) void restart(false);
       }, 30_000);
     } else if (state.kind !== 'ready' && restartTimer !== undefined) {
       window.clearInterval(restartTimer);
@@ -153,7 +156,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   if (nativeDesktop) {
     const input = () => { lastInput = Date.now(); };
     for (const name of ['pointerdown', 'keydown', 'wheel']) addEventListener(name, input, { passive: true, capture: true });
-    syncTimers();
+    void host.firstFrame.then(() => { drawn = true; syncTimers(); });
   }
 
   instance = {

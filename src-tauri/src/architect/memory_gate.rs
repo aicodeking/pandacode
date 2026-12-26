@@ -82,6 +82,7 @@ mod tests {
         let critical = gib(48, 20).map(|reading| Reading { critical: true, ..reading });
         assert_eq!(answers(&[critical, gib(48, 20)]), [true, false]);
         assert_eq!(answers(&[None, gib(48, 1), None]), [false, true, false]);
+        assert_eq!(answers(&[gib(48, 0)]), [true], "nothing available is the shortest reading");
     }
 
     #[test]

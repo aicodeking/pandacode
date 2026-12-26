@@ -433,13 +433,13 @@ pub(crate) fn hold_queue(app: &tauri::AppHandle, session_id: &str, reason: &str)
 
 static DRAINING: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
 
-struct DrainGuard<'a> {
+pub(crate) struct DrainGuard<'a> {
     session_id: &'a str,
     finished: bool,
 }
 
 impl DrainGuard<'_> {
-    fn finish_or_continue(&mut self) -> bool {
+    pub(crate) fn finish_or_continue(&mut self) -> bool {
         let mut draining = DRAINING.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pending) = draining.get_mut(self.session_id) {
             if std::mem::take(pending) {
@@ -460,7 +460,9 @@ impl Drop for DrainGuard<'_> {
     }
 }
 
-fn try_begin_drain(session_id: &str) -> Option<DrainGuard<'_>> {
+/// The one drain of `session_id`'s queue. None while it runs: it then looks once more at its end.
+/// The bot gateway uses it too, under its own name for the thread (`gateway::drain_thread`).
+pub(crate) fn try_begin_drain(session_id: &str) -> Option<DrainGuard<'_>> {
     let mut draining = DRAINING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pending) = draining.get_mut(session_id) {
         *pending = true;
@@ -484,7 +486,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                 let (context, image_ids) = crate::bots::gateway::queued_prompt(&entry.attachments);
                 let images = (!image_ids.is_empty()).then_some(image_ids);
                 println!("serve: sending the next queued message to {session_id}");
-                if let Err(error) = crate::send_message(
+                let send = crate::send_message(
                     app.clone(),
                     app.state::<AppState>(),
                     session_id.clone(),
@@ -492,9 +494,8 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                     images,
                     None,
                     crate::turn_origin::Origin::from_unattended(entry.unattended),
-                )
-                .await
-                {
+                );
+                if let Err(error) = crate::live_checkpoint::delivering(Some(entry.id.clone()), send).await {
                     // A failed launch puts the entry back first; no run ends, so the queue holds.
                     let state = app.state::<AppState>();
                     if let Ok(store) = state.store.lock() {

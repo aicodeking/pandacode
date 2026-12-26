@@ -291,6 +291,146 @@ test('changed lines keep visible + and - signs in forced colours', async ({ page
   expect(await contrast('del')).toBeGreaterThan(100);
 });
 
+/** Registered highlight ranges: changed words, and all of them. */
+const ranges = (page: Page) => page.evaluate(() => {
+  const groups = [...(CSS as any).highlights] as [string, Set<Range>][];
+  const count = (own: typeof groups) => own.reduce((sum, [, group]) => sum + group.size, 0);
+  return { words: count(groups.filter(([name]) => name.startsWith('pandacode-diff-word-'))), all: count(groups) };
+});
+
+test('light rows of a dense diff all stay, with bounded word marks that leave with the file', async ({ page }) => {
+  // 16 changed words a line: about 8,000 marks if every line had its own.
+  const pairs = 249, lines = (sign: string, word: string) => `${sign}${`${word}, `.repeat(16)}\n`.repeat(pairs);
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,${pairs} +1,${pairs} @@\n${lines('-', 'a')}${lines('+', 'b')}` });
+  await expect(page.locator('.cr-row')).toHaveCount(2 * pairs);
+  expect(await page.locator('.cr-row').evaluateAll(rows => rows.map(row => `${(row as HTMLElement).dataset.kind} ${row.querySelector('.cr-no')!.textContent} ${row.querySelector('.cr-code')!.textContent}`)))
+    .toEqual([['del', 'a'], ['add', 'b']].flatMap(([kind, word]) => Array.from({ length: pairs }, (_, i) => `${kind} ${i + 1} ${`${word}, `.repeat(16)}`)));
+  const { words, all } = await ranges(page);
+  expect(words).toBeGreaterThan(2_000);
+  expect(words).toBeLessThanOrEqual(4_096);
+  expect(all).toBeLessThanOrEqual(8_192);
+  await page.evaluate(() => (window as any).harness.view.update({ branch: 'main', isRepo: true, files: [] }));
+  await expect.poll(() => ranges(page)).toEqual({ words: 0, all: 0 });
+});
+
+test('light rows share one range budget between syntax colors and word marks', async ({ page }) => {
+  await mount(page, [], {});
+  await page.evaluate(async () => {
+    const { createRowHighlights } = await import(/* @vite-ignore */ '/src/diff-highlights.ts' as string);
+    const rows = 100, runs = 120, own = createRowHighlights(async () => undefined);
+    const host = document.body.appendChild(document.createElement('div'));
+    host.style.cssText = 'position:fixed;inset:0;font-size:1px;line-height:2px';
+    const spans = Array.from({ length: runs / 2 }, (_, i) => [i * 2, i * 2 + 1]);
+    const packed = { lineOffsets: Uint32Array.of(0, runs), runEnds: Uint32Array.from({ length: runs }, (_, i) => i + 1), palette: Uint8Array.from({ length: runs }, (_, i) => 1 + i % 2) };
+    for (let i = 0; i < rows; i++) {
+      const code = host.appendChild(document.createElement('div'));
+      code.textContent = 'x'.repeat(runs);
+      own.mark(code, i % 2 ? 'add' : 'del', spans);
+      own.paint(code, packed, 0);
+    }
+    (window as any).own = own;
+  });
+  await expect.poll(async () => { const { words, all } = await ranges(page); return all - words; }).toBeGreaterThan(2_000);
+  const { words, all } = await ranges(page);
+  expect(words).toBeGreaterThan(2_000);
+  expect(all).toBeLessThanOrEqual(8_192);
+  await page.evaluate(() => (window as any).own.dispose());
+  expect(await ranges(page)).toEqual({ words: 0, all: 0 });
+});
+
+const WIDE = `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -9,40 +9,41 @@ part\n${' keep\n'.repeat(39)}-const a = "${'W#'.repeat(150)}";\n+const b = "${'W#'.repeat(150)}";\n+${'W#'.repeat(150)}\n`;
+
+for (const dir of ['ltr', 'rtl']) test(`light rows scroll sideways with the arrow keys, Home and End from their one Tab stop (${dir})`, async ({ page }) => {
+  await page.setViewportSize({ width: 600, height: 400 });
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': WIDE });
+  await page.evaluate(dir => { document.documentElement.dir = dir; document.getElementById('host')!.style.height = '300px'; }, dir);
+  await expect(page.locator('.cr-row')).toHaveCount(43);
+  expect(await page.locator('.diff-viewer-content').evaluate(content => [content, ...content.querySelectorAll<HTMLElement>('*')].filter(el => (el as HTMLElement).tabIndex >= 0).length)).toBe(1);
+  await page.locator('.diff-viewer-content').focus();
+  const table = page.locator('.cr'), left = () => table.evaluate(el => el.scrollLeft), top = () => page.locator('.cv-body').evaluate(el => el.scrollTop);
+  const start = await top(), end = await table.evaluate(el => el.scrollWidth - el.clientWidth);
+  expect(end).toBeGreaterThan(200);
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  // At once, with no glide, so it also suits reduced motion. Code runs left to right in every interface direction.
+  expect(await left()).toBe(80);
+  await page.keyboard.press('ArrowLeft');
+  expect(await left()).toBe(40);
+  await page.keyboard.press('Shift+ArrowRight');
+  expect(await left()).toBe(40);
+  await page.keyboard.press('End');
+  expect(Math.abs(await left() - end)).toBeLessThanOrEqual(1);
+  await page.keyboard.press('Home');
+  expect(await left()).toBe(0);
+  expect(await top()).toBe(start);
+  // Held as a person would: WebKit's own key scrolling stops as the key comes up.
+  await page.keyboard.press('ArrowDown', { delay: 150 });
+  await expect.poll(top).toBeGreaterThan(start);
+  expect(await left()).toBe(0);
+});
+
+test('light rows keep the focus ring over their line numbers', async ({ page }) => {
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': WIDE });
+  await expect(page.locator('.cr-row')).toHaveCount(43);
+  await page.locator('.cv-toggle').last().focus();
+  await page.keyboard.press('Tab');
+  while (!await page.evaluate(() => document.activeElement!.matches('.diff-viewer-content'))) await page.keyboard.press('Tab');
+  const box = (await page.locator('.cv-file-body').boundingBox())!, y = Math.ceil(box.y) + 60;
+  const left = await pixels(page, { x: Math.ceil(box.x), y, width: 1, height: 20 });
+  expect(apart(left, await pixels(page, { x: Math.floor(box.x + box.width) - 1, y, width: 1, height: 20 }))).toBeLessThanOrEqual(1);
+  expect(apart(left, await pixels(page, { x: Math.ceil(box.x) + 5, y, width: 1, height: 20 }))).toBeGreaterThan(50);
+});
+
+/** Every pixel of a clip, as [r, g, b] triples in one array. */
+async function pixels(page: Page, clip: { x: number; y: number; width: number; height: number }): Promise<number[]> {
+  const shot = (await page.screenshot({ clip })).toString('base64');
+  return page.evaluate(async data => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+    const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
+    context.drawImage(bitmap, 0, 0);
+    return [...context.getImageData(0, 0, bitmap.width, bitmap.height).data].filter((_, i) => i % 4 !== 3);
+  }, shot);
+}
+const apart = (a: number[], b: number[]) => a.reduce((most, value, i) => Math.max(most, Math.abs(value - b[i])), a.length === b.length ? 0 : 255);
+
+for (const look of ['dark', 'light', 'imported dark', 'imported light', 'more contrast', 'forced colours']) test(`light rows never show code through their line numbers, whose fill looks as before (${look})`, async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit' && look === 'forced colours', 'Playwright cannot emulate forced colours in WebKit');
+  if (look === 'more contrast') await page.emulateMedia({ contrast: 'more' });
+  if (look === 'forced colours') await page.emulateMedia({ forcedColors: 'active' });
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': WIDE.replace(/( keep\n){39}/, ' keep\n').replace('-9,40 +9,41', '-9,2 +9,3') });
+  await page.evaluate(async look => {
+    // The harness page has only the base styles; in the app the cards and their colors come from these two.
+    await import(/* @vite-ignore */ '/src/design-system.css' as string);
+    await import(/* @vite-ignore */ '/src/redesign/inspector.css' as string);
+    const root = document.documentElement;
+    root.dataset.theme = look.endsWith('light') ? 'light' : 'dark';
+    if (look.startsWith('imported')) {
+      root.dataset.vsix = '';
+      for (const [name, value] of Object.entries(look.endsWith('light') ? { '--bg': '#fdf6e3', '--text': '#586e75' } : { '--bg': '#282a36', '--text': '#f8f8f2' })) root.style.setProperty(name, value);
+    }
+    // The inspector's own surface.
+    const host = document.getElementById('host')!, inspector = document.createElement('div');
+    inspector.id = 'inspector';
+    inspector.style.cssText = 'width:460px;background:var(--bg)';
+    host.style.background = 'none';
+    host.replaceWith(inspector);
+    inspector.append(host);
+  }, look);
+  await expect(page.locator('.cr-row')).toHaveCount(5);
+  await page.mouse.move(700, 800);
+  const box = (await page.locator('.cr-gutter').boundingBox())!;
+  // Clear of the card's rounded corners, whose edge pixels blend with whatever is inside.
+  const clip = { x: Math.ceil(box.x), y: Math.ceil(box.y) + 12, width: Math.floor(box.width) - 1, height: Math.floor(box.height) - 24 };
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+  const rest = await pixels(page, clip);
+  await page.locator('.cr').evaluate(el => { el.scrollLeft = 200; });
+  expect(apart(await pixels(page, clip), rest)).toBeLessThanOrEqual(1);
+  // The see-through fill it had, over the same rows.
+  await page.locator('.cr').evaluate(el => { el.scrollLeft = 0; });
+  await page.addStyleTag({ content: '.cr-gutter{background:color-mix(in srgb,var(--text) 5%,transparent)!important}.cr-gutter::before,.cr-gutter::after{content:none!important}.cr-gutter>*{background:none!important}' });
+  expect(apart(await pixels(page, clip), rest)).toBeLessThanOrEqual(2);
+});
+
 test('light rows take their colors from the native highlighter', async ({ page }) => {
   // The browser preview's highlighter only colors patches.
   const text = 'diff --git a/x.patch b/x.patch\n--- a/x.patch\n+++ b/x.patch\n@@ -1,2 +1,3 @@\n @@ -1 +1 @@\n++added\n+-removed\n plain\n'.replace('-1,2 +1,3', '-1,2 +1,4');

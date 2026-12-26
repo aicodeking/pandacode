@@ -4933,7 +4933,12 @@ async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(())
 }
 #[tauri::command]
-fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>) {
+fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>, settled: Option<bool>) {
+    // The page frees a queue by itself (`settled`) once its restart entries are gone. A phone's Undo
+    // may have put one back meanwhile: that newer hold stays, and the page hears of it again.
+    if let Some(seq) = (!held && settled == Some(true)).then(|| message_queue::returned_hold_seq(&session_id)).flatten() {
+        return headless::emit_queue_hold(&app, &session_id, "stopped", seq);
+    }
     let effective = message_queue::normalize_hold_reason(reason.as_deref());
     let seq = message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective));
     let event = if held {
@@ -7176,10 +7181,10 @@ pub(crate) async fn send_prompt(
     let route = {
         let (app, sid, stopped) = (app.clone(), session_id.clone(), io.stopped.clone());
         let has_images = image_ids.as_ref().is_some_and(|ids| !ids.is_empty());
-        blocking(move || {
+        blocking(live_checkpoint::carry(move || {
             let route = prepare_send_from(&app.state::<AppState>(), &sid, &text, has_images, tx, stopped, origin)?;
             Ok((route, text))
-        })
+        }))
         .await?
     };
     let (route, text) = route;
@@ -7189,9 +7194,9 @@ pub(crate) async fn send_prompt(
         }
         PreparedSend::Mirror => {
             // Screenshots and images are files on this computer: they are copied to the host first.
-            remote::mirror::send(&app, &state, &session_id, text.clone(), image_ids.as_deref().unwrap_or_default()).await?;
+            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await?;
             // Sent: the host saved the prompt, so no local turn removes the delivery record.
-            if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| live_checkpoint::prompt_saved(&store, &session_id, &text)) {
+            if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| live_checkpoint::prompt_saved(&store, &session_id)) {
                 eprintln!("PandaCode: could not settle a delivered message: {error}");
             }
             Ok(())

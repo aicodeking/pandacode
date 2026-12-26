@@ -119,7 +119,7 @@ export function createQueueOps(d: QueueDeps) {
     if (surviving.size) restartQueueEntries.set(id, surviving);
     else {
       restartQueueEntries.delete(id);
-      if (state.queueHolds.get(id) === 'restart') setQueueHold(id);
+      if (state.queueHolds.get(id) === 'restart') setQueueHold(id, undefined, true);
     }
   }
   function readQueue(id: string): Promise<QueuedMessage[]> {
@@ -147,8 +147,9 @@ export function createQueueOps(d: QueueDeps) {
     setQueue(id, fresh, true);
     d.renderComposer();
   }
-  /** Native team wakes only need to know whether the desktop is holding the queue. */
-  function setQueueHold(sessionId: string, reason?: HoldReason): void {
+  /** Native team wakes only need to know whether the desktop is holding the queue. `settled`: no person freed it, its
+   *  restart entries are gone. Native then keeps a hold that a phone's Undo made meanwhile, and says so. */
+  function setQueueHold(sessionId: string, reason?: HoldReason, settled = false): void {
     const prev = state.queueHolds.get(sessionId);
     const wasHeld = prev !== undefined;
     const held = reason !== undefined && !deletedSessions.has(sessionId)
@@ -157,7 +158,7 @@ export function createQueueOps(d: QueueDeps) {
     if (held) state.queueHolds.set(sessionId, reason);
     else { state.queueHolds.delete(sessionId); restartQueueEntries.delete(sessionId); }
     if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
-    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false }).catch(() => undefined);
+    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false, ...(settled ? { settled } : {}) }).catch(() => undefined);
   }
   /** Queues from an earlier launch wait for an explicit Resume. */
   function restoreRestartQueues(queued: unknown): void {

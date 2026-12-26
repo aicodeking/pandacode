@@ -93,6 +93,7 @@ pub(crate) fn take_early_store(file: &std::path::Path) -> Option<Result<Store>> 
 /// Opens the database, first finishing a restore the user chose that was cut short. A missing or
 /// empty file with copies beside it is an error for `recover_store`, not a first launch.
 pub(crate) fn open_store(file: &std::path::Path) -> Result<Store> {
+    storage::backup::sweep_left(file);
     storage::backup::finish_restore(file)?;
     storage::backup::refuse_lost(file)?;
     let store = Store::open(file)?;
@@ -143,7 +144,7 @@ fn recover_store_with(file: &std::path::Path, error: String, ask: impl FnOnce(&s
 const RESTORE_TITLE: &str = "PandaCode's database is damaged";
 
 fn restore_text(date: &str) -> String {
-    format!("Your history cannot be opened. PandaCode has a checked copy from {date}. Restoring it loses what changed after that and brings back the settings and access you had then. The damaged files are kept.")
+    format!("Your history cannot be opened. PandaCode has a checked copy from {date}. Restoring it loses what changed after that and brings back the settings and access you had then. Bot channels are off until you turn them on again, and web chats get a new link. The damaged files are kept.")
 }
 
 /// Runs on the main thread during setup, like `crash_guard::desktop_startup_failed`'s alert.
@@ -326,6 +327,7 @@ mod recover_tests {
     fn the_question_says_older_settings_and_access_come_back() {
         let text = restore_text("1 May 2026 at 10:00");
         assert!(text.contains("settings") && text.contains("access"), "{text}");
+        assert!(text.contains("Bot channels are off until you turn them on again") && text.contains("web chats get a new link"), "{text}");
     }
 
     /// An AppImage's library paths must not reach `zenity` or `kdialog`.

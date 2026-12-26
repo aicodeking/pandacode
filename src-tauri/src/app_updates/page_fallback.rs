@@ -2,13 +2,15 @@
 //! (`src/app-updates.ts`), so a release whose page never starts could never find its own fix.
 //! When the main page has not drawn its first usable frame (`boot_painted`) after two minutes in
 //! view, Rust checks the same endpoint once, asks in a native dialog and installs through
-//! [`InstallClaim`]. The page becoming ready ends the wait and the check for this launch; once the
-//! dialog is shown, the user's answer holds whatever the page does.
+//! [`InstallClaim`]. Until that frame the page's own updater does nothing by itself, and it installs
+//! nothing while the question is open, so one of the two acts at a time. The page becoming ready ends
+//! the wait and the check for this launch; once the dialog is shown, the user's answer holds
+//! whatever the page does.
 
 use super::{apply_check, checks, claim, install_supported_now, phone_download, read, update, InstallClaim, Owner};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tauri::Manager;
@@ -29,11 +31,41 @@ const UPDATING: &str = "PandaCode is already installing an update.";
 const TYPED: &str = "You typed a message after PandaCode asked about the update, so it was not installed: restarting would have lost that text. Copy it somewhere safe, then quit and open PandaCode to be asked again.";
 const NOTHING: &str = "The update is no longer available.";
 
+/// The question is on screen. The page can become ready behind it, and its updater waits for the answer.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn asking() -> bool {
+    ASKING.load(Ordering::SeqCst)
+}
+
 static READY: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
 /// The main page drew its first usable frame. Stays true for this launch, also after a reload.
 pub(crate) fn page_ready() {
     READY.send_replace(true);
+}
+
+/// The launch text a restart would lose. Compared with what the offer warned about, it tells
+/// whether the user typed since.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum Unsent {
+    Nothing,
+    Text(String),
+    /// What is being typed cannot be read here; true when there is known or assumed to be some.
+    Unreadable(bool),
+}
+
+impl Unsent {
+    pub(crate) fn any(&self) -> bool {
+        !matches!(self, Self::Nothing | Self::Unreadable(false))
+    }
+}
+
+/// What a download brought: the version the user accepted, or the name of the one that replaced it.
+enum Fetched<P> {
+    Offered(P),
+    Other(String),
 }
 
 /// What the check needs from the app, so tests can drive it without a window or a network.
@@ -45,18 +77,23 @@ trait Host: Sync {
     fn allowed(&self) -> bool;
     fn check(&self) -> impl Future<Output = Result<Option<String>, String>> + Send;
     fn ask(&self, message: &str) -> impl Future<Output = bool> + Send;
-    /// Whether the native launch editor or the page holds typed text that a restart would lose.
-    fn unsent(&self) -> impl Future<Output = bool> + Send;
+    /// The text in the native launch editor or the page that a restart would lose.
+    fn unsent(&self) -> impl Future<Output = Unsent> + Send;
     fn quitting(&self) -> bool;
     fn busy(&self) -> bool;
-    fn download(&self) -> impl Future<Output = Result<Self::Package, String>> + Send;
+    /// Downloads `version` and no other.
+    fn download(&self, version: &str) -> impl Future<Output = Result<Fetched<Self::Package>, String>> + Send;
     fn install(&self, package: Self::Package) -> impl Future<Output = Result<(), String>> + Send;
     /// Says why an install the user asked for did not happen.
     fn tell(&self, message: &str);
 }
 
-fn offer(version: &str, unsent: bool) -> String {
-    let warning = if unsent { " Your unsent text will be lost if you install it now." } else { "" };
+fn offer(version: &str, unsent: &Unsent) -> String {
+    let warning = match unsent {
+        Unsent::Nothing => "",
+        Unsent::Text(_) => " Your unsent text will be lost if you install it now.",
+        Unsent::Unreadable(_) => " Any text you have typed, or type until PandaCode restarts, will be lost if you install it now.",
+    };
     format!("PandaCode's window did not finish loading. Version {version} is available.{warning}")
 }
 
@@ -66,19 +103,27 @@ async fn watch_page(host: &impl Host, mut ready: watch::Receiver<bool>) {
         _ = ready.wait_for(|ready| *ready) => None,
         found = check_without_page(host) => found,
     };
-    let Some(version) = found else { return };
+    let Some(mut version) = found else { return };
     // The page can become ready just as the check ends. A statement of its own: the borrow locks
     // the channel, so it must not last while the dialog is open.
     if *ready.borrow() {
         return;
     }
-    let warned = host.unsent().await;
-    if !host.ask(&offer(&version, warned)).await {
-        return;
-    }
-    if let Err(message) = install_when_idle(host, warned).await {
-        eprintln!("PandaCode {version} was not installed: {message}");
-        host.tell(&message);
+    loop {
+        let warned = host.unsent().await;
+        if !host.ask(&offer(&version, &warned)).await {
+            return;
+        }
+        match install_when_idle(host, &version, &warned).await {
+            Ok(None) => return,
+            // A yes counts only for the version it was given to.
+            Ok(Some(other)) => version = other,
+            Err(message) => {
+                eprintln!("PandaCode {version} was not installed: {message}");
+                host.tell(&message);
+                return;
+            }
+        }
     }
 }
 
@@ -103,23 +148,28 @@ async fn check_without_page(host: &impl Host) -> Option<String> {
     })
 }
 
-/// `warned`: the user knows that unsent text goes. Text they were not told about stops the install.
-async fn install_when_idle(host: &impl Host, warned: bool) -> Result<(), String> {
+/// Installs `version`, or answers the version to offer in its place. `warned` is the text the user
+/// knows will go; any other text stops the install.
+async fn install_when_idle(host: &impl Host, version: &str, warned: &Unsent) -> Result<Option<String>, String> {
     if !may_install(host, warned).await? {
-        return Ok(());
+        return Ok(None);
     }
-    let package = host.download().await?;
+    let package = match host.download(version).await? {
+        Fetched::Offered(package) => package,
+        Fetched::Other(newest) => return Ok((!host.quitting()).then_some(newest)),
+    };
     // All of it can change during the download; dropping the package releases its claim.
     if !may_install(host, warned).await? {
-        return Ok(());
+        return Ok(None);
     }
-    host.install(package).await
+    host.install(package).await.map(|()| None)
 }
 
 /// False when the app is quitting, which needs no explanation. That and the agents are asked last,
 /// with no wait between the answer and what follows.
-async fn may_install(host: &impl Host, warned: bool) -> Result<bool, String> {
-    let typed = !warned && host.unsent().await;
+async fn may_install(host: &impl Host, warned: &Unsent) -> Result<bool, String> {
+    let unsent = host.unsent().await;
+    let typed = unsent.any() && unsent != *warned;
     if host.quitting() {
         return Ok(false);
     }
@@ -154,15 +204,18 @@ impl Desktop {
         updater.check().await.map_err(|e| e.to_string())
     }
 
-    async fn fetch(&self) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+    async fn fetch(&self, version: &str) -> Result<Fetched<(tauri_plugin_updater::Update, Vec<u8>)>, String> {
         // The dialog can stay open for hours: ask again for the release it installs.
         let update = self.manifest().await?.ok_or(NOTHING)?;
+        if update.version != version {
+            return Ok(Fetched::Other(update.version));
+        }
         let progress = tokio::sync::Notify::new();
         let transfer = async {
             update.download(|size, _| if size > 0 { progress.notify_one() }, || {}).await.map_err(|e| e.to_string())
         };
         let bytes = phone_download(&progress, transfer).await?;
-        Ok((update, bytes))
+        Ok(Fetched::Offered((update, bytes)))
     }
 }
 
@@ -199,6 +252,7 @@ impl Host for Desktop {
     async fn ask(&self, message: &str) -> bool {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         let (answer, answered) = tokio::sync::oneshot::channel();
+        ASKING.store(true, Ordering::SeqCst);
         self.app
             .dialog()
             .message(message)
@@ -208,26 +262,29 @@ impl Host for Desktop {
             .show(move |install| {
                 let _ = answer.send(install);
             });
-        answered.await.unwrap_or(false)
+        let install = answered.await.unwrap_or(false);
+        ASKING.store(false, Ordering::SeqCst);
+        install
     }
 
     /// Only macOS has the native launch editor. No answer from the main thread counts as text.
     #[cfg(target_os = "macos")]
-    async fn unsent(&self) -> bool {
+    async fn unsent(&self) -> Unsent {
         use crate::boot_composer::{kept_text, LAUNCH_DRAFT};
         let app = self.app.clone();
-        from_main_thread(true, |answer| {
+        from_main_thread(Unsent::Unreadable(true), |answer| {
             self.app.run_on_main_thread(move || {
-                let _ = answer.send(LAUNCH_DRAFT.unsent(|key| kept_text(key, || app.get_window("main"))));
+                let _ = answer.send(LAUNCH_DRAFT.unsent_text(|key| kept_text(key, || app.get_window("main"))));
             }).is_ok()
         }).await
     }
 
     /// Elsewhere the boot prompt's text cannot be read without the page: it may hold some, so the
-    /// offer warns that it goes, once, and the install still goes ahead when accepted.
+    /// offer warns that it goes, with all that is typed until the restart, and the install still
+    /// goes ahead when accepted.
     #[cfg(not(target_os = "macos"))]
-    async fn unsent(&self) -> bool {
-        true
+    async fn unsent(&self) -> Unsent {
+        Unsent::Unreadable(true)
     }
 
     fn quitting(&self) -> bool {
@@ -239,10 +296,11 @@ impl Host for Desktop {
         !crate::run_requests::lock_agents(&self.app.state::<crate::AppState>().agents).is_ok_and(|agents| agents.is_empty())
     }
 
-    async fn download(&self) -> Result<Self::Package, String> {
+    async fn download(&self, version: &str) -> Result<Fetched<Self::Package>, String> {
         let guard = claim(Owner::Desktop).ok_or(UPDATING)?;
-        match self.fetch().await {
-            Ok((update, bytes)) => Ok((guard, update, bytes)),
+        match self.fetch(version).await {
+            Ok(Fetched::Offered((update, bytes))) => Ok(Fetched::Offered((guard, update, bytes))),
+            Ok(Fetched::Other(newest)) => Ok(Fetched::Other(newest)),
             Err(error) => {
                 guard.fail(&error);
                 Err(error)
@@ -331,7 +389,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
     use tokio::time::{advance, Instant};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -357,6 +415,10 @@ mod tests {
         busy_from: usize,
         /// Text is typed from this many `unsent` questions on.
         unsent_from: usize,
+        /// More is typed from this many `unsent` questions on.
+        more_from: usize,
+        /// This system cannot read the text.
+        unreadable: bool,
         unsent_asked: AtomicUsize,
         /// The app starts to quit in this step.
         quits_in: Option<Step>,
@@ -365,6 +427,9 @@ mod tests {
         checks: AtomicUsize,
         prompts: Mutex<Vec<String>>,
         installs: AtomicUsize,
+        /// The versions released since the check, one for each download.
+        released: Mutex<Vec<String>>,
+        installed: Mutex<Vec<String>>,
         told: Mutex<Vec<String>>,
     }
 
@@ -380,6 +445,8 @@ mod tests {
                 answer: true,
                 busy_from: usize::MAX,
                 unsent_from: usize::MAX,
+                more_from: usize::MAX,
+                unreadable: false,
                 unsent_asked: AtomicUsize::new(0),
                 quits_in: None,
                 quitting: AtomicBool::new(false),
@@ -387,6 +454,8 @@ mod tests {
                 checks: AtomicUsize::new(0),
                 prompts: Mutex::default(),
                 installs: AtomicUsize::new(0),
+                released: Mutex::default(),
+                installed: Mutex::default(),
                 told: Mutex::default(),
             }
         }
@@ -410,7 +479,7 @@ mod tests {
     }
 
     impl Host for Fake {
-        type Package = ();
+        type Package = String;
         async fn in_view(&self) -> bool {
             self.step(Step::Wait).await;
             self.in_view.load(Ordering::SeqCst)
@@ -432,8 +501,14 @@ mod tests {
             self.step(Step::Ask).await;
             self.answer
         }
-        async fn unsent(&self) -> bool {
-            self.unsent_asked.fetch_add(1, Ordering::SeqCst) >= self.unsent_from
+        async fn unsent(&self) -> Unsent {
+            let asked = self.unsent_asked.fetch_add(1, Ordering::SeqCst);
+            match (self.unreadable, asked >= self.unsent_from, asked >= self.more_from) {
+                (true, ..) => Unsent::Unreadable(true),
+                (_, _, true) => Unsent::Text("typed more".into()),
+                (_, true, _) => Unsent::Text("typed".into()),
+                _ => Unsent::Nothing,
+            }
         }
         fn quitting(&self) -> bool {
             self.quitting.load(Ordering::SeqCst)
@@ -441,11 +516,13 @@ mod tests {
         fn busy(&self) -> bool {
             self.busy_asked.fetch_add(1, Ordering::SeqCst) >= self.busy_from
         }
-        async fn download(&self) -> Result<(), String> {
+        async fn download(&self, version: &str) -> Result<Fetched<String>, String> {
             self.step(Step::Download).await;
-            Ok(())
+            let newest = self.released.lock().unwrap().pop().unwrap_or_else(|| version.into());
+            Ok(if newest == version { Fetched::Offered(newest) } else { Fetched::Other(newest) })
         }
-        async fn install(&self, _: ()) -> Result<(), String> {
+        async fn install(&self, version: String) -> Result<(), String> {
+            self.installed.lock().unwrap().push(version);
             self.installs.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -618,6 +695,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn text_typed_after_the_warning_stops_the_install() {
+        // While the dialog was open, or during the download.
+        for more_from in [1, 2] {
+            let fake = never_ready(Fake { unsent_from: 0, more_from, ..Fake::default() }).await;
+            assert!(fake.prompts.lock().unwrap()[0].contains("unsent text will be lost"));
+            assert_eq!(fake.counts(), (1, 1, 0), "{more_from}");
+            assert_eq!(*fake.told.lock().unwrap(), [TYPED], "{more_from}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn where_text_cannot_be_read_the_offer_says_all_typed_text_goes_and_the_install_works() {
+        let fake = never_ready(Fake { unreadable: true, ..Fake::default() }).await;
+        assert!(fake.prompts.lock().unwrap()[0].ends_with("or type until PandaCode restarts, will be lost if you install it now."), "{:?}", fake.prompts);
+        assert_eq!(fake.counts(), (1, 1, 1));
+        assert!(fake.told.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_yes_installs_only_the_version_it_was_given_to() {
+        let newer = || Fake { released: Mutex::new(vec!["3".into()]), ..Fake::default() };
+        let fake = never_ready(newer()).await;
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert!(prompts.len() == 2 && prompts[0].contains("Version 2 ") && prompts[1].contains("Version 3 "), "{prompts:?}");
+        assert_eq!(*fake.installed.lock().unwrap(), ["3"]);
+        // The new question warns about the text there is by then.
+        let fake = never_ready(Fake { unsent_from: 2, ..newer() }).await;
+        assert!(fake.prompts.lock().unwrap()[1].contains("unsent text will be lost"));
+        assert_eq!(fake.counts(), (1, 2, 1));
+        // An app that quits meanwhile asks nothing more.
+        assert_eq!(never_ready(Fake { quits_in: Some(Step::Download), ..newer() }).await.counts(), (1, 1, 0));
+        // The desktop compares the manifest it downloads from with the accepted version.
+        let source = include_str!("page_fallback.rs");
+        let fetch = &source[source.find("async fn fetch(").unwrap()..];
+        let fetch = &fetch[..fetch.find("\n    }\n").unwrap()];
+        assert!(fetch.find("if update.version != version").unwrap() < fetch.find("update.download(").unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_app_that_quits_after_the_answer_installs_nothing() {
         for step in [Step::Ask, Step::Download] {
             let fake = never_ready(Fake { quits_in: Some(step), ..Fake::default() }).await;
@@ -657,16 +773,28 @@ mod tests {
         let desktop = &source[source.find("impl Host for Desktop").unwrap()..];
         let body = |name: &str| { let at = &desktop[desktop.find(name).unwrap()..]; at[..at.find("\n    }\n").unwrap()].to_owned() };
         assert!(body("async fn in_view(").contains("from_main_thread(false,"), "a window that does not answer is not in view");
-        assert!(body("#[cfg(target_os = \"macos\")]\n    async fn unsent(").contains("from_main_thread(true,"), "nor does its text count as sent");
+        assert!(body("#[cfg(target_os = \"macos\")]\n    async fn unsent(").contains("from_main_thread(Unsent::Unreadable(true),"), "nor does its text count as sent");
     }
 
-    /// Off macOS the text cannot be read, so it counts as unsent: the offer warns once
-    /// (`an_update_offer_warns_about_unsent_launch_text` shows that this still installs).
+    /// The page can become ready while the question is open: its updater must not restart under it.
+    #[test]
+    fn the_page_installs_nothing_while_the_question_is_open() {
+        let source = include_str!("page_fallback.rs");
+        let ask = &source[source.find("async fn ask(&self, message: &str) -> bool {\n        use").unwrap()..];
+        let ask = &ask[..ask.find("\n    }\n").unwrap()];
+        let at = |text: &str| ask.find(text).unwrap_or_else(|| panic!("{text}"));
+        assert!(at("ASKING.store(true") < at(".show(") && at("answered.await") < at("ASKING.store(false"));
+        let install = include_str!("../app_updates.rs").split_once("pub async fn app_update_install(").unwrap().1;
+        assert!(install.find("page_fallback::asking()").unwrap() < install.find("claim_download(").unwrap());
+    }
+
+    /// Off macOS the text cannot be read, so it counts as unsent: the offer warns
+    /// (`where_text_cannot_be_read_the_offer_says_all_typed_text_goes_and_the_install_works`).
     #[test]
     fn text_that_cannot_be_read_counts_as_unsent() {
         let source = include_str!("page_fallback.rs");
         let desktop = &source[source.find("impl Host for Desktop").unwrap()..];
         let other = &desktop[desktop.find("#[cfg(not(target_os = \"macos\"))]\n    async fn unsent(").unwrap()..];
-        assert!(other[..other.find("\n    }\n").unwrap()].ends_with("{\n        true"), "{other}");
+        assert!(other[..other.find("\n    }\n").unwrap()].ends_with("{\n        Unsent::Unreadable(true)"), "{other}");
     }
 }

@@ -4,6 +4,8 @@ import { decodeLgpFrame, type PackedHighlights } from './render-segment.ts';
 type Content = ThemedDiffResult['code']['additionLines'][number];
 type Line = { runs: PackedHighlights; line: number };
 const MAX_RANGES = 8192;
+// Light rows split that between their syntax colors and changed words, so neither can crowd out the other.
+const MAX_WORD_RANGES = MAX_RANGES / 2;
 const MAX_IN_FLIGHT = 2;
 
 // The first 12 IDs are the native LGP1 palette. Shiki's paired theme colors
@@ -139,7 +141,7 @@ function supported(): boolean {
 
 /** One observer and range budget per viewer, including split columns and all
  * hunk groups. The viewport observer also clips to nested scroll containers. */
-function createPainter() {
+function createPainter(maxRanges = MAX_RANGES) {
   const lines = new Map<Element, Line>();
   const active = new Map<Element, Paint>();
   const waiting = new Set<Element>();
@@ -154,12 +156,12 @@ function createPainter() {
   }
   function backfill(): void {
     for (const row of waiting) {
-      if (count >= MAX_RANGES) break;
+      if (count >= maxRanges) break;
       if (!(row.firstChild instanceof Text)) continue;
       const { runs, line } = lines.get(row)!;
       const paint = active.get(row) ?? { ranges: new Map(), next: runs.lineOffsets[line] };
       const before = paint.ranges.size;
-      paintLine(row.firstChild, runs, line, MAX_RANGES - count, paint);
+      paintLine(row.firstChild, runs, line, maxRanges - count, paint);
       active.set(row, paint);
       count += paint.ranges.size - before;
       if (paint.next === runs.lineOffsets[line + 1]) waiting.delete(row);
@@ -215,7 +217,8 @@ function installPreviewSheet(): void {
 export function createRowHighlights(compile: Compile) {
   if (!supported() || !('adoptedStyleSheets' in document)) return;
   try { installPreviewSheet(); } catch { return; }
-  const painter = createPainter();
+  const painter = createPainter(MAX_RANGES - MAX_WORD_RANGES);
+  let marked = 0;
   const marks = new Map<Element, { group: string; ranges: Range[] }>();
   let disposed = false;
   previews++;
@@ -223,6 +226,7 @@ export function createRowHighlights(compile: Compile) {
     const mark = marks.get(row);
     if (!mark) return;
     marks.delete(row);
+    marked -= mark.ranges.length;
     const group = CSS.highlights.get(mark.group);
     for (const range of mark.ranges) group?.delete(range);
     if (group && !group.size) CSS.highlights.delete(mark.group);
@@ -232,10 +236,11 @@ export function createRowHighlights(compile: Compile) {
     paint(row: Element, runs: PackedHighlights, line: number): void {
       if (!disposed) painter.observe(row, { runs, line });
     },
-    /** The rules for these two highlight names are in changes-rows.css. */
+    /** Marks a line's changed words, all or none: past the budget it stays plain. The rules for these two highlight names
+     *  are in changes-rows.css. */
     mark(row: Element, side: 'add' | 'del', spans: readonly (readonly [number, number])[]): void {
       const text = row.firstChild;
-      if (disposed || !spans.length || !(text instanceof Text)) return;
+      if (disposed || !spans.length || marked + spans.length > MAX_WORD_RANGES || !(text instanceof Text)) return;
       const group = `pandacode-diff-word-${side}`;
       if (!CSS.highlights.has(group)) CSS.highlights.set(group, new Highlight());
       const highlight = CSS.highlights.get(group)!;
@@ -247,6 +252,7 @@ export function createRowHighlights(compile: Compile) {
         return range;
       });
       marks.set(row, { group, ranges });
+      marked += ranges.length;
     },
     forget(row: Element): void { painter.forget(row); unmark(row); },
     dispose(): void {

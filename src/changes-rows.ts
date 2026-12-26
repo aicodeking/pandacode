@@ -60,10 +60,19 @@ export function diffRows(file: FileDiffMetadata): DiffRow[] {
 
 // The engine's limit (HIGHLIGHT.maxLineDiffLength in diff-viewer.ts).
 const MAX_WORD_DIFF = 1_000;
-/** Column ranges of the words that differ in each line of a pair. The two are compared once, when first drawn. */
-export function wordSpans(pair: LinePair): Readonly<Record<Side, Span[]>> {
+// The comparison's cost grows with the square of the words that differ (jsdiff's edit length). A pair past the limit shows
+// no word marks, nor do the pairs left once a block has spent its share: about 50 ms, or 250 lines of 32 changes each.
+const MAX_WORD_EDITS = 128;
+const MAX_BLOCK_WORK = 2 ** 18;
+/** Column ranges of the words that differ in each line of a pair. The two are compared once, when first drawn, and what
+ *  that cost is taken from `work`, which the block's pairs share. */
+export function wordSpans(pair: LinePair, work = { left: MAX_BLOCK_WORK }): Readonly<Record<Side, Span[]>> {
   if (!pair.spans) {
-    const parts = Math.max(pair.del.length, pair.add.length) > MAX_WORD_DIFF ? [] : diffWordsWithSpace(pair.del, pair.add);
+    const maxEditLength = Math.min(MAX_WORD_EDITS, Math.floor(Math.sqrt(work.left)));
+    const long = Math.max(pair.del.length, pair.add.length) > MAX_WORD_DIFF;
+    const found = long ? [] : diffWordsWithSpace(pair.del, pair.add, { maxEditLength });
+    if (!long) work.left -= (found?.reduce((edits, part) => edits + (part.added || part.removed ? part.count : 0), 0) ?? maxEditLength) ** 2;
+    const parts = found ?? [];
     pair.spans = { del: sideSpans('del', parts), add: sideSpans('add', parts) };
   }
   return pair.spans;
@@ -93,10 +102,22 @@ const UNIT_ROWS = 1_000;
 /** Each side's lines colored together, so a comment or string that spans rows keeps its color. */
 interface Unit { lines: Record<Side, string[]>; runs: Partial<Record<Side, ReturnType<RowHighlights['compile']>>> }
 
+const KEY_STEP = 40;
+/** Left, Right, Home and End scroll the focused diff sideways, at once. Code runs left to right in every interface
+ *  direction. A key with nowhere to go keeps its own meaning, so Home and End still reach the list's ends. */
+export function scrollRowsByKey(event: KeyboardEvent, table: HTMLElement): void {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const by = { ArrowLeft: -KEY_STEP, ArrowRight: KEY_STEP, Home: -table.scrollWidth, End: table.scrollWidth }[event.key];
+  if (!by) return;
+  const before = table.scrollLeft;
+  table.scrollLeft += by;
+  if (table.scrollLeft !== before) event.preventDefault();
+}
+
 export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: string, scroller: HTMLElement, highlights: RowHighlights): { ready: Promise<void>; dispose(): void } {
   const table = document.createElement('div');
   table.className = 'cr';
-  // Scrolled by pointer; the diff region around it is the one Tab stop.
+  // The diff region around it is the one Tab stop, and passes on its sideways keys (scrollRowsByKey).
   table.tabIndex = -1;
   const list = document.createElement('div');
   list.className = 'cr-list';
@@ -175,8 +196,9 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
     if (block.codes) return;
     const codes = block.codes = new Map<DiffRow, HTMLElement>();
     el.replaceChildren(gutter(block.rows), ...block.rows.map(row => { const made = element(row); codes.set(row, made.code); return made.el; }));
+    const work = { left: MAX_BLOCK_WORK };
     for (const [row, code] of codes) {
-      if (row.pair && (row.kind === 'add' || row.kind === 'del')) highlights.mark(code, row.kind, wordSpans(row.pair)[row.kind]);
+      if (row.pair && (row.kind === 'add' || row.kind === 'del')) highlights.mark(code, row.kind, wordSpans(row.pair, work)[row.kind]);
     }
     color(codes);
   }
@@ -213,7 +235,9 @@ export function mountDiffRows(host: HTMLElement, rows: DiffRow[], language: stri
     settle = resolve;
     observer = new IntersectionObserver(records => {
       if (records.some(({ target, isIntersecting }) => !isIntersecting && blocks.get(target)?.codes)) hold();
-      for (const { target, isIntersecting } of records) if (isIntersecting) show(target); else hide(target);
+      // Rows that leave first: they give back their highlight ranges.
+      for (const { target, isIntersecting } of records) if (!isIntersecting) hide(target);
+      for (const { target, isIntersecting } of records) if (isIntersecting) show(target);
       resolve();
     }, { root: scroller, rootMargin: OVERSCROLL });
     for (const el of blocks.keys()) observer.observe(el);

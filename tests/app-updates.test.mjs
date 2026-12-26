@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 // The pure parts of the updater: modes, when a downloaded update may restart the app, and what About says.
 const { readyToRestart, restartNow, downloadsOnItsOwn, parseUpdateMode, updatePrompt, describeUpdate, CHECK_EVERY, IDLE_BEFORE_RESTART } = await import('../src/app-updates-policy.ts');
 
-async function desktop(t, candidate = null, call = async () => false) {
+async function desktop(t, candidate = null, call = async () => false, firstFrame = Promise.resolve()) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
   const globals = {
     window: { setTimeout, clearTimeout, setInterval: t.mock.fn(setInterval), clearInterval },
@@ -35,7 +35,7 @@ async function desktop(t, candidate = null, call = async () => false) {
   });
   t.after(() => hooks.deregister());
   const { startAppUpdates } = await import('../src/app-updates.ts');
-  return startAppUpdates({ busy: () => false, notify: () => assert.fail('unexpected notification') });
+  return startAppUpdates({ firstFrame, busy: () => false, notify: () => assert.fail('unexpected notification') });
 }
 
 test('a phone claim leaves the desktop ready for the next regular retry', async t => {
@@ -106,6 +106,57 @@ test('the idle automatic updater sleeps between release checks', async t => {
   const last = updates.state;
   t.mock.timers.tick(CHECK_EVERY);
   assert.equal(updates.state, last);
+});
+
+test('a page without its first usable frame checks and restarts only on request', async t => {
+  const frame = Promise.withResolvers(), attempts = [];
+  const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') return 2;
+    if (command === 'app_update_install') { attempts.push(command); return false; }
+  }, frame.promise);
+  // Native owns the update of a page that never finishes loading (page_fallback.rs).
+  t.mock.timers.tick(CHECK_EVERY * 2);
+  assert.equal(updates.state.kind, 'idle');
+  // A check from Settings still works, but the page never restarts by itself.
+  await updates.check();
+  assert.equal(updates.state.kind, 'ready');
+  t.mock.timers.tick(IDLE_BEFORE_RESTART * 5);
+  assert.deepEqual(attempts, []);
+  await updates.restart();
+  assert.equal(attempts.length, 1);
+});
+
+test('automatic checks and restarts start with the first usable frame', async t => {
+  const frame = Promise.withResolvers();
+  let attempts = 0;
+  const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') return 2;
+    if (command === 'app_update_install') { attempts++; return false; }
+  }, frame.promise);
+  t.mock.timers.tick(IDLE_BEFORE_RESTART);
+  assert.equal(updates.state.kind, 'idle');
+  frame.resolve();
+  await frame.promise;
+  await Promise.resolve();
+  t.mock.timers.tick(29_999);
+  assert.equal(updates.state.kind, 'idle');
+  t.mock.timers.tick(1);
+  assert.equal(updates.state.kind, 'checking');
+  await updates.check();
+  assert.equal(updates.state.kind, 'ready');
+  t.mock.timers.tick(30_000);
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+});
+
+test('the page hands over its first frame where boot_painted is sent', async () => {
+  const { readFileSync } = await import('node:fs');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  assert.match(main, /startAppUpdates\(\{ firstFrame,/);
+  assert.match(main, /markStartupFrame\(\);\n[^\n]*requestAnimationFrame\(\(\) => window\.setTimeout\(markFirstFrame, 0\)\);/);
+  assert.equal(main.match(/setTimeout\(markFirstFrame/g).length, 1);
 });
 
 test('native learns the update setting at launch and on every change', async t => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DiffHunksRenderer, parsePatchFiles, preloadHighlighter } from '@pierre/diffs';
+import { wordsWithSpaceDiff } from 'diff';
 import { diffRows, rowsLanguage, wordSpans } from '../src/changes-rows.ts';
 
 // The Changes panel's light rows must say what the diff engine's rows say: same order, numbers, text and changed words.
@@ -67,6 +68,34 @@ for (const [name, patch] of Object.entries(PATCHES)) test(`light rows match the 
   const expected = await engineRows(parse());
   assert.ok(expected.length > 1);
   assert.deepEqual(lightRows(parse()), expected);
+});
+
+/** Compares every pair of a block of `pairs` equal changes; how many token comparisons that took, and the pairs marked. */
+function compareBlock(t, pairs, del, add) {
+  const equals = t.mock.method(wordsWithSpaceDiff, 'equals');
+  const rows = diffRows(parsePatchFiles(file('a.ts', `@@ -1,${pairs} +1,${pairs} @@\n${`-${del}\n`.repeat(pairs)}${`+${add}\n`.repeat(pairs)}`)).flatMap(p => p.files)[0]);
+  const work = { left: 2 ** 18 };
+  const marked = rows.filter(row => wordSpans(row.pair, work)[row.kind].length > 0).length;
+  assert.equal(rows.length, 2 * pairs);
+  return { compared: equals.mock.callCount(), marked: marked / 2 };
+}
+
+test('a pair with too many differing words stops early and shows no word marks', t => {
+  // Unbounded, this one pair takes about 500,000 comparisons, and 100 of them 8 to 20 s.
+  const { compared, marked } = compareBlock(t, 1, 'a,'.repeat(499), 'b;'.repeat(499));
+  assert.equal(marked, 0);
+  assert.ok(compared < 50_000, `${compared} comparisons`);
+});
+
+test('a block of dense pairs shares one comparison budget, and pairs past it show no word marks', t => {
+  // 120 differing words each: every pair is within its own limit.
+  const { compared, marked } = compareBlock(t, 250, 'a, '.repeat(60), 'b, '.repeat(60));
+  assert.ok(marked > 0 && marked < 250, `${marked} marked`);
+  assert.ok(compared < 1_000_000, `${compared} comparisons`);
+});
+
+test('a whole small diff of rewritten lines keeps every word mark', t => {
+  assert.equal(compareBlock(t, 249, 'const before = load(first, second);', 'return after.save(third).then(done);').marked, 249);
 });
 
 test('only languages the native highlighter colors, and files today shows plain, use light rows', () => {
