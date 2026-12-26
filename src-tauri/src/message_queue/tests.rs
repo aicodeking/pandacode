@@ -661,3 +661,26 @@ async fn a_running_computer_run_keeps_its_mark_until_it_ends() {
     assert_eq!(handle.await.unwrap(), Some(()));
     assert!(!turn_origin::has_computer_run(&task), "cleared when the run ends");
 }
+
+/// Each entry is in exactly one queue, whatever fails; moved ones follow the target's own.
+#[test]
+fn a_queue_move_that_fails_halfway_leaves_every_entry_once() {
+    let (store, from) = store();
+    let to = {
+        let project = store.session(&from).unwrap().project_id;
+        store.create_session(&project, "claude", "sonnet", "full").unwrap().id
+    };
+    for (task, text) in [(&to, "there"), (&from, "one"), (&from, "two")] {
+        insert(&store, task, text, &json!([]), Origin::Attended).unwrap();
+    }
+    let texts = |task: &str| list(&store, Some(task)).unwrap().into_iter().map(|entry| (entry.text, entry.unattended)).collect::<Vec<_>>();
+    let entry = |text: &str, unattended: bool| (text.to_string(), unattended);
+    assert!(move_to_mirror(&store, &from, &to).is_err(), "only to a task on another computer");
+    store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&to]).unwrap();
+    store.db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON queued_messages WHEN OLD.text='two' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert!(move_to_mirror(&store, &from, &to).unwrap_err().contains("injected"));
+    assert_eq!((texts(&from), texts(&to)), (vec![entry("one", false), entry("two", false)], vec![entry("there", false)]));
+    store.db.execute_batch("DROP TRIGGER refuse;").unwrap();
+    assert_eq!(move_to_mirror(&store, &from, &to).unwrap().len(), 3);
+    assert_eq!((texts(&from), texts(&to)), (vec![], vec![entry("there", false), entry("one", true), entry("two", true)]));
+}

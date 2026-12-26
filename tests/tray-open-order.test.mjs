@@ -33,7 +33,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     projects: [{ id: 'P' }], view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
     streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
   };
-  Object.assign(state.drafts, { flush() {}, reclaimAll() {} });
+  Object.assign(state.drafts, { flush() {}, reclaimAll() {}, setAttachments() {} });
   const lists = [Promise.withResolvers(), Promise.withResolvers()];
   let open, dock, queue;
   const started = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -935,9 +935,9 @@ function sendMount() {
   tray.state.attachments = []; tray.state.messages = [];
   Object.assign(tray.scope, {
     harnessRefusal: () => undefined, provider: () => undefined, stream: () => ({ tools: [] }), isRunning: () => false, behindText: () => undefined,
-    attachments: { imageIds: () => [], contextFor: () => '', consume() {} }, github: { contextFor: async () => '' }, tokenSaver: { contextFor: async () => '' },
+    attachments: { list: () => [], imageIds: () => [], contextFor: () => '', consume() {} }, github: { contextFor: async () => '' }, tokenSaver: { contextFor: async () => '' },
     voiceDictation: { beginSubmit: () => () => {} }, remoteChecks: new Set(), remoteStartCancels: new Set(), runEndings: new Map(), transientId: -1,
-    trackRemoteStart: (_id, _target, start) => start('start'), browserContextText: () => '', MAX_IMAGES: 4, project: () => undefined,
+    trackRemoteStart: (_id, _target, start) => start('start'), newStartId: id => `${id}.1`, browserContextText: () => '', MAX_IMAGES: 4, project: () => undefined,
     projectTitle: () => 'P', console: { warn() {}, error() {} },
   });
   return tray;

@@ -1,0 +1,337 @@
+//! Starts not linked yet, beside `mirror.rs`: Stop while images upload (no row exists then), what a
+//! pending start blocks, the retries on a reachable host, and a started task this computer can't save.
+use super::{cancel_outcome, client, commit, failed, remote, resume_start, settle_cancel, Cancel, Committed, Launch, PendingStart, Viewer, START_POLL, START_TIMEOUT};
+use crate::{AppState, Result};
+use serde_json::{json, Value};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::Manager;
+use tokio::sync::Notify;
+
+/// `reason` of a start whose task ran on the other computer but could not be saved here, sent once it
+/// is stopped there: the window shows the text as it is and offers Retry.
+pub(super) const NOT_SAVED: &str = "not_saved";
+/// How both texts about such a task begin; a kept row shows them without "could not start".
+pub(super) const STARTED_ON: &str = "The task started on ";
+
+/// A start whose mirror row is not made yet.
+pub(super) struct Upload {
+    draft: Option<String>,
+    cancel: Arc<Notify>,
+}
+
+impl Viewer {
+    /// Whether a start of `id`, the draft it was sent from or its own row, has not linked or failed yet.
+    pub(crate) fn starting(&self, id: &str) -> bool {
+        let sent_from = |draft: &Option<String>| draft.as_deref() == Some(id);
+        self.starts.contains_key(id) || self.starts.values().any(|start| sent_from(&start.draft)) || self.uploads.values().any(|upload| sent_from(&upload.draft))
+    }
+
+    /// Registers a start before anything of it runs, so Stop finds it from its first moment.
+    pub(super) fn begin_upload(&mut self, start_id: &str, draft: Option<String>) -> Arc<Notify> {
+        let cancel = Arc::new(Notify::new());
+        self.uploads.insert(start_id.to_owned(), Upload { draft, cancel: cancel.clone() });
+        cancel
+    }
+
+    /// The row is made next, under the same lock: refused when Stop ended the upload first.
+    pub(super) fn end_upload(&mut self, start_id: &str) -> Result<()> {
+        self.uploads.remove(start_id).map(|_| ()).ok_or_else(|| crate::remote::start::CANCELLED.to_string())
+    }
+
+    /// The start still uploading named by `start_id`, else sent from `local`: its id and draft.
+    pub(super) fn uploading(&self, local: &str, start_id: Option<&str>) -> Option<(String, Option<String>)> {
+        let named = start_id.and_then(|id| self.uploads.get_key_value(id));
+        named.or_else(|| self.uploads.iter().find(|(_, upload)| upload.draft.as_deref() == Some(local))).map(|(id, upload)| (id.clone(), upload.draft.clone()))
+    }
+
+    /// Stops an upload. False when its row was made meanwhile: that start is in `starts` now.
+    pub(super) fn stop_upload(&mut self, start_id: &str) -> bool {
+        self.uploads.remove(start_id).map(|upload| upload.cancel.notify_one()).is_some()
+    }
+
+    /// `remote_starts`' reply.
+    fn starts_reply(&self) -> Value {
+        let pending: Vec<&String> = self.starts.values().map(|start| &start.start_id).chain(self.uploads.keys()).collect();
+        let ended = |linked: bool| self.ended.iter().filter(|(_, was)| **was == linked).map(|(id, _)| id).collect::<Vec<_>>();
+        json!({"pending": pending, "linked": ended(true), "failed": ended(false)})
+    }
+}
+
+/// Whether a start of `id` is pending, so nothing queued under it may run yet.
+pub(crate) fn starting(app: &tauri::AppHandle, id: &str) -> bool {
+    remote(app).lock().viewer.starting(id)
+}
+
+/// This run's starts by `startId`: `pending`, `linked` and `failed`. A page that loads mid-start asks
+/// which stored prompts were never sent (src/remote-progress.ts).
+#[tauri::command]
+pub async fn remote_starts(app: tauri::AppHandle) -> Result<Value> {
+    Ok(remote(&app).lock().viewer.starts_reply())
+}
+
+/// Forgets an upload whose caller went away before it ended.
+struct Uploading<'a>(&'a tauri::AppHandle, &'a str);
+
+impl Drop for Uploading<'_> {
+    fn drop(&mut self) {
+        let state = remote(self.0);
+        let mut inner = state.lock();
+        if inner.viewer.uploads.remove(self.1).is_some() {
+            inner.viewer.ended.insert(self.1.to_owned(), false);
+        }
+    }
+}
+
+/// Runs `work` until it ends or the start is stopped.
+pub(super) async fn unless_stopped<T>(cancel: &Notify, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.notified() => Err(crate::remote::start::CANCELLED.into()),
+        outcome = work => outcome,
+    }
+}
+
+/// [`commit`] for the window's own start, which Stop can end while its images still upload.
+pub(super) async fn commit_stoppable(app: &tauri::AppHandle, request: Launch) -> Result<Committed> {
+    let (start_id, device, draft) = (request.start_id.clone().unwrap_or_default(), request.device.clone(), request.draft.clone());
+    let cancel = remote(app).lock().viewer.begin_upload(&start_id, draft.clone());
+    let uploading = Uploading(app, &start_id);
+    let outcome = unless_stopped(&cancel, commit(app, request)).await;
+    if let Err(error) = &outcome {
+        hold(app, draft.as_deref(), error);
+        remote(app).lock().viewer.ended.insert(start_id.clone(), false);
+        drop(uploading);
+        failed(app, &device, &start_id, error, None);
+    }
+    outcome
+}
+
+/// Holds the follow-ups typed while a start ran, before it stops counting as pending: they were
+/// meant for the other computer and never run here by themselves.
+fn hold(app: &tauri::AppHandle, draft: Option<&str>, error: &str) {
+    if let Some(draft) = draft {
+        crate::headless::hold_queue(app, draft, super::hold_reason(error));
+    }
+}
+
+/// Stops a start whose images are still uploading: there is no row or host task to end.
+pub(super) fn cancel_upload(app: &tauri::AppHandle, local: &str, start_id: Option<&str>) -> bool {
+    let Some((id, draft)) = remote(app).lock().viewer.uploading(local, start_id) else { return false };
+    hold(app, draft.as_deref(), crate::remote::start::CANCELLED);
+    remote(app).lock().viewer.stop_upload(&id)
+}
+
+/// The wait before asking an online host again after `tries` calls in a row that settled nothing:
+/// 3 s, doubling to 24 s, while `left` lasts. None: the next subscribe round asks (presence brings one).
+pub(super) fn ask_again(online: bool, tries: u32, left: Duration) -> Option<Duration> {
+    (online && !left.is_zero()).then(|| START_POLL * (1 << tries.min(3)))
+}
+
+pub(super) fn online(app: &tauri::AppHandle, device: &str) -> bool {
+    remote(app).lock().devices.iter().any(|d| d.id == device && d.online)
+}
+
+/// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
+/// own call still waits for its reply (`busy`) keeps waiting beside it.
+pub(super) fn follow_cancel(app: &tauri::AppHandle, local: &str) {
+    let busy = remote(app).lock().viewer.starts.get_mut(local).map(|start| std::mem::replace(&mut start.busy, true));
+    let (app, local) = (app.clone(), local.to_owned());
+    match busy {
+        Some(false) => drop(tauri::async_runtime::spawn(resume_start(app, local))),
+        Some(true) => drop(tauri::async_runtime::spawn(cancel_until_heard(app, local))),
+        None => {}
+    }
+}
+
+async fn cancel_until_heard(app: tauri::AppHandle, local: String) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut tries = 0;
+    loop {
+        let Some(PendingStart { device, start_id, .. }) = remote(&app).lock().viewer.starts.get(&local).filter(|start| start.cancelling).cloned() else { return };
+        let Some(pause) = ask_again(online(&app, &device), tries, deadline.saturating_duration_since(Instant::now())) else { return };
+        tries += 1;
+        tokio::time::sleep(pause).await;
+        match cancel_outcome(&client::call(&app, &device, "task.cancelStart", json!({"startId": start_id})).await) {
+            Cancel::Pending => {}
+            // The host is making the task: the start's own reply names it, and it is stopped then.
+            Cancel::Unsupported | Cancel::TooLate => return,
+            outcome => {
+                let settled = settle_cancel(&app, &app.state::<AppState>(), &local, outcome, true).await;
+                if !settled.is_ok_and(|reply| reply["pending"] == true) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// How saving a started task here ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum Linked {
+    Saved,
+    /// Not saved, and its host confirmed it is stopped there: it may be started again.
+    Stopped(String),
+    /// Not saved, and it may still run there: linked or stopped at a later try.
+    Running(String),
+}
+
+/// Links a started task ([`super::try_link`]); one that can't be saved here is stopped on its host, so
+/// it never runs on unseen and a Retry never starts a second one.
+pub(super) async fn link_or_stop<F: Future<Output = Result<Value>>>(host: &str, link: impl FnMut() -> Result<()>, pause: Duration, stop: impl FnOnce() -> F) -> Linked {
+    let Err(error) = super::try_link(link, pause).await else { return Linked::Saved };
+    match stop().await {
+        Err(refused) if refused != crate::storage::SESSION_NOT_FOUND => {
+            eprintln!("PandaCode Connect: could not stop an unsaved task on {host}: {refused}");
+            Linked::Running(format!("{STARTED_ON}{host}, but this computer could not save it ({error}), and {host} has not confirmed stopping it. Trying again…"))
+        }
+        _ => Linked::Stopped(format!("{STARTED_ON}{host}, but this computer could not save it ({error}), so it was stopped there.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{abandon, attach, failed_frame, link, sweep, LINK_TRIES};
+    use super::*;
+    use crate::remote::start::CANCELLED;
+    use crate::storage::Store;
+    use std::cell::RefCell;
+
+    fn pending(start_id: &str, draft: &str) -> PendingStart {
+        PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some(draft.into()), created: true, cancel: Default::default(), busy: true, cancelling: false }
+    }
+
+    fn queued(store: &Store, session: &str) -> Vec<String> {
+        crate::message_queue::list(store, Some(session)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    #[tokio::test]
+    async fn stop_during_an_image_upload_ends_the_start_before_it_makes_a_task() {
+        let viewer = RefCell::new(Viewer::default());
+        let cancel = viewer.borrow_mut().begin_upload("draft.1", Some("draft".into()));
+        assert!(viewer.borrow().starting("draft"));
+        let reached = Notify::new();
+        let upload = async {
+            reached.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        };
+        let stop = async {
+            reached.notified().await;
+            // The window may name only the draft, or the start.
+            assert_eq!(viewer.borrow().uploading("draft", None).unwrap().0, "draft.1");
+            let (id, draft) = viewer.borrow().uploading("another", Some("draft.1")).unwrap();
+            assert_eq!(draft.as_deref(), Some("draft"));
+            assert!(viewer.borrow_mut().stop_upload(&id));
+        };
+        let (outcome, ()) = tokio::join!(unless_stopped(&cancel, upload), stop);
+        assert_eq!(outcome, Err(CANCELLED.to_string()));
+        // An upload that ended at the same moment makes no row either.
+        assert_eq!(viewer.borrow_mut().end_upload("draft.1"), Err(CANCELLED.to_string()));
+        assert!(!viewer.borrow().starting("draft") && !viewer.borrow_mut().stop_upload("draft.1"));
+        // Registered before the upload, which `commit` runs; the row is made only while it still is.
+        let (source, mirror) = (include_str!("mirror_starts.rs"), include_str!("mirror.rs"));
+        assert!(source.find(".begin_upload(&start_id").unwrap() < source.find("unless_stopped(&cancel, commit(").unwrap());
+        assert!(mirror.find("images::send(app").unwrap() < mirror.find(".end_upload(start_id)?").unwrap() && mirror.find(".end_upload(start_id)?").unwrap() < mirror.find("commit_row(&mut inner, &store").unwrap());
+    }
+
+    #[test]
+    fn a_pending_start_covers_its_draft_and_its_row() {
+        let mut viewer = Viewer::default();
+        viewer.starts.insert("copy".into(), pending("s1", "draft"));
+        viewer.begin_upload("s2", Some("other".into()));
+        assert!(["copy", "draft", "other"].iter().all(|id| viewer.starting(id)) && !viewer.starting("task"));
+        viewer.ended.extend([("s3".to_string(), true), ("s4".to_string(), false)]);
+        let reply = viewer.starts_reply();
+        assert_eq!(reply, json!({"pending": ["s1", "s2"], "linked": ["s3"], "failed": ["s4"]}));
+        // A late answer to a start that ended, or to an earlier one of the same draft, settles nothing.
+        assert_eq!(super::super::after_start(&mut viewer, "copy", "s0", Ok("h1".into())), super::super::AfterStart::Settled);
+        assert_eq!(super::super::after_start(&mut viewer, "copy", "s1", Ok("h1".into())), super::super::AfterStart::Link("h1".into()));
+        assert!(viewer.starting("draft"), "pending until it is linked");
+    }
+
+    /// One call that timed out no longer waits for the next subscribe round, up to 9 minutes away.
+    #[test]
+    fn a_reachable_host_is_asked_again_soon_and_not_forever() {
+        let left = Duration::from_secs(60);
+        let waits: Vec<u64> = (0..6).map(|tries| ask_again(true, tries, left).unwrap().as_secs()).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 24, 24]);
+        assert_eq!(ask_again(true, 0, Duration::ZERO), None, "bounded");
+        assert_eq!(ask_again(false, 0, left), None, "its presence starts a round");
+        // Every unsettled answer goes through it: a lost status, a lost cancel, and Stop's own call.
+        let source = include_str!("mirror.rs");
+        let body = |name: &str| { let from = &source[source.find(name).unwrap()..]; &from[..from.find("\n}\n").unwrap()] };
+        assert!(body("async fn resume_start(").contains("starts::ask_again("));
+        assert!(body("async fn resume_status(").contains("Asked::Unsettled") && body("async fn resume_cancel(").contains("Cancel::Pending => Asked::Unsettled"));
+        assert!(body("async fn cancel_start(").contains("starts::follow_cancel(app, local)"));
+    }
+
+    #[tokio::test]
+    async fn a_started_task_that_cannot_be_linked_is_stopped_on_its_host() {
+        let refused = || Err::<Value, String>(client::TIMED_OUT.into());
+        for (failures, stopped, tries, stops) in [(0, Ok(json!({})), 1, 0), (2, Ok(json!({})), 3, 0), (99, Ok(json!({})), LINK_TRIES, 1), (99, refused(), LINK_TRIES, 1), (99, Err(crate::storage::SESSION_NOT_FOUND.to_string()), LINK_TRIES, 1)] {
+            let calls = RefCell::new(Vec::new());
+            let link = || {
+                calls.borrow_mut().push("link");
+                if calls.borrow().len() > failures { Ok(()) } else { Err("disk full".to_string()) }
+            };
+            let stop = || {
+                calls.borrow_mut().push("stop");
+                std::future::ready(stopped.clone())
+            };
+            let linked = link_or_stop("AX42", link, Duration::ZERO, stop).await;
+            let expected = [vec!["link"; tries as usize], vec!["stop"; stops]].concat();
+            assert_eq!(*calls.borrow(), expected);
+            match (linked, failures, stopped.as_ref().err().map(String::as_str)) {
+                (Linked::Saved, 0 | 2, _) => {}
+                // Not confirmed: no Retry yet, the start stays pending.
+                (Linked::Running(text), 99, Some(client::TIMED_OUT)) => assert!(text.starts_with("The task started on AX42, but this computer could not save it (disk full), and AX42 has not confirmed"), "{text}"),
+                (Linked::Stopped(text), 99, _) => {
+                    assert_eq!(text, "The task started on AX42, but this computer could not save it (disk full), so it was stopped there.");
+                    assert_eq!(failed_frame("host", "s1", &text, Some(NOT_SAVED))["reason"], "not_saved");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Both ways a started task becomes known, its own reply and a later status or cancel, share it.
+        let source = include_str!("mirror.rs");
+        assert_eq!(source.matches("link_or_stop(").count(), 1);
+        for name in ["async fn run_start(", "async fn resume_status(", "async fn settle_cancel("] {
+            let from = &source[source.find(name).unwrap()..];
+            assert!(from[..from.find("\n}\n").unwrap()].contains("link_started("), "{name}");
+        }
+    }
+
+    /// A link moves the draft's follow-ups with it, or changes nothing.
+    #[test]
+    fn a_link_and_its_follow_ups_move_together() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (draft, local) = {
+            let store = state.store.lock().unwrap();
+            let draft = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            let local = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.db.execute("UPDATE sessions SET remote_device='host',status='running' WHERE id=?1", [&local]).unwrap();
+            for text in ["one", "two"] {
+                crate::message_queue::add(&store, &draft, text, &json!([])).unwrap();
+            }
+            store.db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON queued_messages WHEN OLD.text='two' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+            (draft, local)
+        };
+        assert!(attach(&state, &local, "h1", Some(&draft)).unwrap_err().contains("injected"));
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.start_linked(&local).unwrap() && queued(&store, &local).is_empty());
+            assert_eq!(queued(&store, &draft), ["one", "two"]);
+            store.db.execute_batch("DROP TRIGGER refuse;").unwrap();
+        }
+        attach(&state, &local, "h1", Some(&draft)).unwrap();
+        let store = state.store.lock().unwrap();
+        assert!(store.start_linked(&local).unwrap() && queued(&store, &draft).is_empty() && sweep::has_queue(&store, &local));
+        assert_eq!(queued(&store, &local), ["one", "two"]);
+        // A row that was put back meanwhile is not a mirror: the caller stops the host task.
+        assert!(link(&store, &draft, "h2").is_err() && link(&store, "gone", "h2").is_err());
+        drop(store);
+        assert!(abandon(&state, &local, true, "late").is_empty());
+    }
+}

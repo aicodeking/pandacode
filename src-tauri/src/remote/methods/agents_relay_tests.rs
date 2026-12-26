@@ -84,10 +84,12 @@ async fn the_methods_answer_a_whole_sign_in_through_the_relay_path() {
     let saved = std::env::temp_dir().join(format!("pandacode-agent-login-{}", uuid::Uuid::new_v4()));
     let host = FakeHost { scope: Scope::Full, saved: saved.clone(), notices: Arc::default() };
     let first = ask(&host, "status", None, None).await.unwrap();
-    assert_eq!(first["agents"], json!([
+    // GitHub's row (third) is agents_github_tests.rs's: another test may be signing it in meanwhile.
+    assert_eq!(first["agents"].as_array().unwrap()[..2], json!([
         {"provider": "claude", "name": "Claude Code", "installed": true, "signedIn": false, "signIn": logins().get("claude").map(progress_json)},
         {"provider": "codex", "name": "Codex", "installed": false, "signedIn": null, "signIn": null},
-    ]));
+    ]).as_array().unwrap()[..]);
+    assert_eq!(first["agents"][2]["provider"], "github");
     // The first start starts the CLI and names its run, the one the status shows.
     let started = ask(&host, "start", None, None).await.unwrap();
     assert_eq!(started["startedNow"], true);

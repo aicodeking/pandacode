@@ -1,9 +1,14 @@
-//! PandaConnect methods that sign this computer's own Claude Code and Codex in from another
-//! computer (its Settings → Connections → Remote access → Agent sign-in), so a server never
-//! needs a terminal for it: `agents.signIn.status` (read) and `agents.signIn.start`, `.code` and
-//! `.cancel`.
+//! PandaConnect methods that sign this computer's own Claude Code, Codex and GitHub CLI (`gh`) in
+//! from another computer (its Settings → Connections → Remote access → Agent sign-in), so a server
+//! never needs a terminal for it: `agents.signIn.status` (read) and `agents.signIn.start`, `.code`,
+//! `.cancel` and `.signOut` (GitHub only).
 //!
-//! All four are Full only (no entry in `grants.rs`'s lists): a sign-in writes the credentials
+//! GitHub signs in with gh's device flow (`gh auth login --web`, which prints a one-time code and
+//! GitHub's device page when it has no terminal), as the OS user PandaCode runs as, the one whose
+//! `gh repo clone` a remote start runs; then `gh auth setup-git`. Its status is `gh auth status`,
+//! of which only the account's login is kept.
+//!
+//! All of them are Full only (no entry in `grants.rs`'s lists): a sign-in writes the credentials
 //! every agent here uses. They are deliberately not gated on the host's "Full access for remote
 //! tasks" switch (not in `SWITCH_METHODS`): that switch limits what remote *tasks* may do without
 //! approvals (shells, scripts, file writes, no-approval modes), while a sign-in runs no agent and
@@ -20,14 +25,19 @@
 //! passes back with `agents.signIn.code`. Replies carry only the login state, the sign-in state,
 //! the allowlisted link, Codex's one-time code and fixed reasons; the CLI's other output and the
 //! saved credentials stay here.
+mod github;
 mod handlers;
+mod provider;
+use github::*;
 pub(crate) use handlers::METHODS;
+use provider::{uses_gh, CODEX_NO_CODE, GITHUB_NO_CODE};
+pub(crate) use provider::{provider, Provider, PROVIDERS};
 // The relay-path tests drive shell-script CLIs, so they run on unix only.
 #[cfg(all(test, unix))]
 use handlers::{parse_call, serve, Host};
 #[cfg(test)]
 use super::{Access, Run};
-use crate::account_sign_in::{drive, prepare, valid_code, Control, Failure, Seen, CANCELLED, REMOTE, DEVICE_AUTH_OFF, TIMED_OUT, TIMEOUT};
+use crate::account_sign_in::{drive_cli, prepare, Cli, valid_code, Control, Failure, Seen, CANCELLED, REMOTE, DEVICE_AUTH_OFF, TIMED_OUT, TIMEOUT};
 use crate::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -35,10 +45,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-/// Harnesses that can be signed in from another computer, with their names.
-const AGENTS: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
+/// How long one harness's status check may take in a reply (`gh auth status` asks GitHub's API):
+/// the checks run at once, so a reply waits at most this, well under `client::TIMEOUT`.
+pub(super) const STATUS_WAIT: Duration = Duration::from_secs(5);
+/// `agents.signIn.signOut` for anything but GitHub.
+const ONLY_GITHUB_SIGN_OUT: &str = "Only GitHub can be signed out from another computer.";
 /// Shown with `needs-code` again when Claude Code refused a pasted code and waits for another.
 const PASTE_AGAIN: &str = "Claude didn't accept that code. Paste the code again.";
 /// A sign-in stopped because a watched device lost Full access or was re-keyed there.
@@ -64,9 +77,7 @@ const ALREADY_ENDED: &str = "That sign-in already ended.";
 /// A code while Claude Code's sign-in isn't asking for one.
 const NOT_WAITING: &str = "Claude Code isn't waiting for a code on that computer yet. Paste the code once its sign-in page shows one.";
 /// A parameter that names neither harness.
-const UNKNOWN_HARNESS: &str = "Sign-in from another computer is available for Claude Code and Codex.";
-/// A pasted code for Codex.
-const CODEX_NO_CODE: &str = "Only Claude Code takes a pasted code. Enter Codex's one-time code on its sign-in page.";
+const UNKNOWN_HARNESS: &str = "Sign-in from another computer is available for Claude Code, Codex and GitHub.";
 /// Longest device name in the log and notices.
 const MAX_LABEL: usize = 64;
 /// Every failure, for [`known_reason`].
@@ -180,13 +191,13 @@ fn logins() -> std::sync::MutexGuard<'static, BTreeMap<&'static str, Login>> {
     LOGINS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn name_of(provider: &str) -> &'static str {
-    AGENTS.iter().find(|(id, _)| *id == provider).map_or("The agent", |(_, name)| name)
+fn name_of(id: &str) -> &'static str {
+    provider(id).map_or("The agent", |provider| provider.name)
 }
 
-/// The login command's arguments: Codex's device-code flow, Claude Code's subscription login.
-fn login_args(provider: &str) -> &'static [&'static str] {
-    if provider == "codex" { &["login", "--device-auth"] } else { &["auth", "login", "--claudeai"] }
+/// The login command's arguments.
+fn login_args(id: &str) -> &'static [&'static str] {
+    provider(id).map_or(&[], |provider| provider.login_args)
 }
 
 /// A security stop (`reason`) that won only after the CLI had finished: the login may be saved.
@@ -203,7 +214,7 @@ fn saved_after(reason: &'static str) -> &'static str {
 /// (`agent_login.rs`) passes on only these, so a host can't put words of its own on screen there.
 pub(crate) fn known_reason(text: &str) -> bool {
     [PASTE_AGAIN, ACCESS_CHANGED, HOSTING_OFF, SIGNED_OUT, ACCESS_CHANGED_SAVED, HOSTING_OFF_SAVED, SIGNED_OUT_SAVED, NO_SAVED_LOGIN].contains(&text)
-        || AGENTS.iter().any(|(provider, _)| FAILURES.iter().any(|failure| remote_reason(provider, *failure) == text))
+        || PROVIDERS.iter().any(|provider| FAILURES.iter().any(|failure| remote_reason(provider.id, *failure) == text))
 }
 
 fn not_installed(name: &str) -> String {
@@ -225,8 +236,9 @@ fn not_signing_in(name: &str) -> String {
 /// Whether `text` is an error these methods answer with (`agent_login.rs` shows only these, the
 /// grant refusals and this computer's own transport errors; anything else as a generic line).
 pub(crate) fn known_error(text: &str) -> bool {
-    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, crate::account_sign_in::BAD_CODE].contains(&text)
-        || AGENTS.iter().any(|(_, name)| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
+    [ALREADY_ENDED, NOT_WAITING, STILL_CHECKING, UNKNOWN_HARNESS, CODEX_NO_CODE, GITHUB_NO_CODE, ONLY_GITHUB_SIGN_OUT, SIGN_OUT_FAILED, GITHUB_ENV, WHICH_ACCOUNT, SIGNING_IN, SIGNING_OUT, crate::account_sign_in::BAD_CODE].contains(&text)
+        || still_signed_in_login(text).is_some()
+        || PROVIDERS.iter().map(|provider| provider.name).any(|name| [not_installed(name), still_ending(name), could_not_start(name), not_signing_in(name)].iter().any(|known| known == text))
 }
 
 /// A device name from the relay as the log and notices show it: one line, without control or
@@ -241,18 +253,18 @@ fn safe_label(label: &str) -> String {
 }
 
 /// A failed sign-in's reason as the other computer shows it: nothing to run in a terminal here.
-fn remote_reason(provider: &str, failure: Failure) -> &'static str {
+fn remote_reason(id: &str, failure: Failure) -> &'static str {
+    // Only tests' made-up providers are not in the table; they read as Codex.
+    let provider = provider(id).or_else(|| provider("codex")).expect("Codex is in the table");
     match failure {
-        Failure::Rejected if provider == "claude" => "Claude didn't accept that code. Start again and paste the new code.",
-        Failure::Rejected => "The sign-in wasn't accepted. Start again to get a new code.",
+        Failure::Rejected => provider.rejected,
         Failure::DeviceAuthOff => DEVICE_AUTH_OFF,
         Failure::InUse => "Another sign-in is already running on that computer. Wait for it to end, then start again.",
         Failure::Unfinished => "The sign-in didn't finish. Start it again.",
         Failure::CodeNotPassed => "Could not pass the code to the sign-in. Start it again.",
         Failure::Cancelled => CANCELLED,
         Failure::TimedOut => TIMED_OUT,
-        Failure::Outdated if provider == "codex" => "Update Codex on that computer (on PandaOS: `sudo panda-update run`; on T3 boxes, update it in `/etc/pandaos/agents.nix` instead, see the PandaOS guide), then try again.",
-        Failure::Outdated => "Update Claude Code on that computer (on PandaOS: `sudo panda-update run`; on T3 boxes, update it in `/etc/pandaos/agents.nix` instead, see the PandaOS guide), then try again.",
+        Failure::Outdated => provider.outdated,
     }
 }
 
@@ -260,6 +272,9 @@ fn remote_reason(provider: &str, failure: Failure) -> &'static str {
 /// that is through credentials in its environment (Claude Code: an API key or token its connection
 /// mode uses), which keep taking precedence over a login a sign-in here saves.
 async fn login_state(provider: &str) -> (Option<bool>, bool) {
+    if uses_gh(provider) {
+        return (github_status().await.0, github_env_token(|name| std::env::var_os(name)));
+    }
     if provider == "codex" {
         return (crate::account_pool::default_signed_in("codex"), false);
     }
@@ -303,9 +318,16 @@ fn set(provider: &'static str, run: u64, progress: Progress) {
     CHANGED.send_modify(|n| *n += 1);
 }
 
+/// Whether `name` is the harness that keeps its earlier accounts (gh 2.40 and later).
+fn keeps_accounts(name: &str) -> bool {
+    PROVIDERS.iter().any(|provider| provider.name == name && uses_gh(provider.id))
+}
+
 /// The notice when `device` starts a sign-in here; `replacing` when the harness was signed in.
 fn started_text(name: &str, device: &str, replacing: bool) -> String {
-    if replacing {
+    if replacing && keeps_accounts(name) {
+        format!("{device} started signing {name} in again on this computer. If it finishes, the new account becomes the active one.")
+    } else if replacing {
         format!("{device} started signing {name} in again on this computer. If it finishes, it replaces the account {name} is signed in with.")
     } else {
         format!("{device} started signing {name} in on this computer.")
@@ -320,6 +342,7 @@ fn saved_text(name: &str, device: &str, because: &str) -> String {
 /// What ended a sign-in, as the notice on this computer says it.
 fn ended_text(name: &str, device: &str, progress: &Progress, replacing: bool) -> String {
     match progress.state {
+        "done" if replacing && keeps_accounts(name) => format!("{name} was signed in from {device}. That account is now the active one."),
         "done" if replacing => format!("{name} was signed in from {device}, replacing the account it was signed in with."),
         "done" => format!("{name} was signed in from {device}."),
         _ if progress.message == Some(CANCELLED) => format!("{device} cancelled signing {name} in on this computer."),
@@ -334,10 +357,10 @@ fn ended_text(name: &str, device: &str, progress: &Progress, replacing: bool) ->
 }
 
 /// No browser opens on this computer: the sign-in page opens on the other one. The CLIs open it
-/// through `BROWSER` where they honour it (unix); `true` does nothing.
+/// through `BROWSER` where they honour it (unix; gh reads `GH_BROWSER` first); `true` does nothing.
 fn quiet_browser(command: &mut tokio::process::Command) {
     #[cfg(unix)]
-    command.env("BROWSER", "true");
+    command.env("BROWSER", "true").env("GH_BROWSER", "true");
     #[cfg(not(unix))]
     let _ = command;
 }
@@ -420,10 +443,10 @@ fn check_now(provider: &str) {
     }
 }
 
-/// [`check_now`] for both harnesses.
+/// [`check_now`] for every harness.
 fn check_all_now() {
-    for (provider, _) in AGENTS {
-        check_now(provider);
+    for provider in &PROVIDERS {
+        check_now(provider.id);
     }
 }
 
@@ -488,86 +511,47 @@ impl Drop for GroupGuard {
     }
 }
 
+/// A sign-in whose CLI was just started and recorded in [`LOGINS`]: what its task runs on.
+struct Started {
+    run: u64,
+    child: tokio::process::Child,
+    control: UnboundedReceiver<Control>,
+    stopped: Arc<OnceLock<&'static str>>,
+    guard: GroupGuard,
+    keeper: Keeper,
+}
+
 /// Starts `provider`'s login with `command` (the CLI; a fake one in tests) and `verify` (whether a
-/// login is saved once it exits successfully), bounded by `hooks`; `ended` gets its last
-/// progress. A start while one runs leaves it alone (`None`); one while a cancelled CLI is still
-/// exiting says at once to try again (it never waits: starts run on the device's ordered lane).
-/// One whose CLI already exited (its login being checked) starts afresh at once. Returns the new
-/// sign-in's run id and task.
-///
-/// Just before a finished sign-in is recorded as done, a stop reason already set (signed out, access
-/// changed, hosting off; not a user's Cancel, which a finished sign-in outruns) wins, and
-/// `hooks.check` runs once more: if access changed (or hosting went off) meanwhile, it ends as
-/// failed with that reason, so a device that lost access isn't told it worked. The CLI may already
-/// have saved its credentials here by then.
-async fn begin<V, C>(
+/// login is saved once it exits successfully), bounded by `hooks`; `finish` runs once it passed
+/// every check ([`conclude`]) and `ended` gets its last progress. A start while one runs leaves it
+/// alone (`None`); one while a cancelled CLI is still exiting says at once to try again (it never
+/// waits: starts run on the device's ordered lane). One whose CLI already exited (its login being
+/// checked) starts afresh at once. Returns the new sign-in's run id and task.
+async fn begin_then<V, F, C>(
     provider: &'static str,
     hooks: Hooks<C>,
     command: impl FnOnce() -> Result<tokio::process::Command>,
     verify: impl FnOnce() -> V + Send + 'static,
+    finish: impl FnOnce() -> F + Send + 'static,
     ended: impl FnOnce(&Progress) + Send + 'static,
 ) -> Result<Option<(u64, tokio::task::JoinHandle<()>)>>
 where
     V: Future<Output = Option<bool>> + Send,
+    F: Future<Output = ()> + Send,
     C: FnMut() -> Option<&'static str> + Send + 'static,
 {
     let Hooks { timeout, every, check } = hooks;
     // Shared by the watcher, the agents calls and the final check before `done`.
     let check: Check = Arc::new(Mutex::new(check));
-    let name = name_of(provider);
     if logins().get(provider).is_some_and(Login::live) {
         return Ok(None);
     }
-    let mut command = command()?;
-    prepare(&mut command, REMOTE);
-    let (sender, control) = unbounded_channel();
-    let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    let stopped = Arc::new(OnceLock::new());
-    let (child, pid, keeper) = {
-        let mut logins = logins();
-        // Checked under the lock that the new sign-in is recorded under.
-        match logins.get(provider) {
-            Some(login) if login.live() => return Ok(None),
-            Some(login) if login.running() => {
-                return Err(still_ending(name));
-            }
-            _ => {}
-        }
-        let (child, keeper) = spawn_kept(command).map_err(|_| could_not_start(name))?;
-        let pid = child.id();
-        logins.insert(provider, Login { run, control: Some(sender.clone()), stopped: stopped.clone(), pid, check: check.clone(), progress: Progress::state("starting"), awaiting: None });
-        (child, pid, keeper)
-    };
-    // Ends with the sign-in: its control closes when the CLI has exited.
-    let watcher = check.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                () = sender.closed() => break,
-                () = tokio::time::sleep(every) => if let Some(reason) = run_check(&watcher) { revoke(provider, run, reason); break; },
-            }
-        }
-    });
+    let Some((started, sender)) = launch(provider, command()?, &check)? else { return Ok(None) };
+    let (run, stopped) = (started.run, started.stopped.clone());
+    watch_access(provider, run, sender, every, check.clone());
     let task = tokio::spawn(async move {
-        let guard = GroupGuard(pid);
-        // PandaCode opens no browser here: the caller opens the link.
-        let emit = |seen: Seen<'_>| set(provider, run, Progress::seen(seen));
-        let driven = drive(child, control, timeout, REMOTE, emit, |_| {}).await;
-        // The CLI has ended and drive stopped its group: nothing left for the guard or its thread.
-        std::mem::forget(guard);
-        drop(keeper);
-        let outcome = match driven {
-            Ok(()) if verify().await == Some(false) => Err(NO_SAVED_LOGIN),
-            // A security stop that won after the CLI finished: say its login may be saved.
-            Ok(()) => stopped.get().copied().filter(|reason| *reason != CANCELLED).or_else(|| run_check(&check)).map_or(Ok(()), |reason| Err(saved_after(reason))),
-            // A stopped one keeps the reason it was stopped with, even once a newer start replaced it.
-            Err(failure) => Err(stopped.get().copied().unwrap_or_else(|| remote_reason(provider, failure))),
-        };
-        // A Cancel that crossed the CLI finishing by itself doesn't undo the sign-in.
-        let last = match outcome {
-            Ok(()) => Progress::state("done"),
-            Err(reason) => Progress::failed(reason),
-        };
+        let driven = drive_started(provider, started, timeout).await;
+        let last = conclude(provider, driven, &stopped, &check, verify, finish).await;
         if let Some(login) = logins().get_mut(provider).filter(|login| login.run == run) {
             login.control = None;
             login.progress = last.clone();
@@ -577,6 +561,79 @@ where
         CHANGED.send_modify(|n| *n += 1);
     });
     Ok(Some((run, task)))
+}
+
+/// Starts the CLI and records it as `provider`'s sign-in, both under the lock that every check
+/// (one already runs or is still ending, GitHub is signing out) is made under. `None` when one runs.
+fn launch(provider: &'static str, mut command: tokio::process::Command, check: &Check) -> Result<Option<(Started, UnboundedSender<Control>)>> {
+    prepare(&mut command, REMOTE);
+    let name = name_of(provider);
+    let (sender, control) = unbounded_channel();
+    let mut logins = logins();
+    match logins.get(provider) {
+        Some(login) if login.live() => return Ok(None),
+        Some(login) if login.running() => return Err(still_ending(name)),
+        _ => {}
+    }
+    if uses_gh(provider) && GITHUB_SIGNING_OUT.load(Ordering::SeqCst) {
+        return Err(SIGNING_OUT.into());
+    }
+    let (child, keeper) = spawn_kept(command).map_err(|_| could_not_start(name))?;
+    let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+    let (pid, stopped) = (child.id(), Arc::new(OnceLock::new()));
+    logins.insert(provider, Login { run, control: Some(sender.clone()), stopped: stopped.clone(), pid, check: check.clone(), progress: Progress::state("starting"), awaiting: None });
+    Ok(Some((Started { run, child, control, stopped, guard: GroupGuard(pid), keeper }, sender)))
+}
+
+/// Runs the grants check `every` so often and stops run `run` with its reason. Ends with the
+/// sign-in: its control closes when the CLI has exited.
+fn watch_access(provider: &'static str, run: u64, sender: UnboundedSender<Control>, every: Duration, check: Check) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = sender.closed() => break,
+                () = tokio::time::sleep(every) => if let Some(reason) = run_check(&check) { revoke(provider, run, reason); break; },
+            }
+        }
+    });
+}
+
+/// Follows the CLI to its end, showing its progress. PandaCode opens no browser here: the caller
+/// opens the link.
+async fn drive_started(id: &'static str, started: Started, timeout: Duration) -> std::result::Result<(), Failure> {
+    let Started { run, child, control, guard, keeper, .. } = started;
+    let emit = |seen: Seen<'_>| set(id, run, Progress::seen(seen));
+    let cli = provider(id).map_or(Cli::Agent, |provider| provider.cli);
+    let driven = drive_cli(cli, child, control, timeout, REMOTE, emit, |_| {}).await;
+    // The CLI has ended and drive stopped its group: nothing left for the guard or its thread.
+    std::mem::forget(guard);
+    drop(keeper);
+    driven
+}
+
+/// How a sign-in ended. Just before a finished one counts as done, a stop reason already set (signed
+/// out, access changed, hosting off; not a user's Cancel, which a finished sign-in outruns) wins,
+/// and `check` runs once more: if access changed (or hosting went off) meanwhile, it ends as failed
+/// with that reason, so a device that lost access isn't told it worked. The CLI may already have
+/// saved its credentials here by then. `finish` runs only past all of that.
+async fn conclude<V, F>(provider: &str, driven: std::result::Result<(), Failure>, stopped: &OnceLock<&'static str>, check: &Check, verify: impl FnOnce() -> V, finish: impl FnOnce() -> F) -> Progress
+where
+    V: Future<Output = Option<bool>>,
+    F: Future<Output = ()>,
+{
+    if let Err(failure) = driven {
+        // A stopped one keeps the reason it was stopped with, even once a newer start replaced it.
+        return Progress::failed(stopped.get().copied().unwrap_or_else(|| remote_reason(provider, failure)));
+    }
+    if verify().await == Some(false) {
+        return Progress::failed(NO_SAVED_LOGIN);
+    }
+    // A security stop that won after the CLI finished: say its login may be saved.
+    if let Some(reason) = stopped.get().copied().filter(|reason| *reason != CANCELLED).or_else(|| run_check(check)) {
+        return Progress::failed(saved_after(reason));
+    }
+    finish().await;
+    Progress::state("done")
 }
 
 /// Passes a code to run `run` (else the current run) once it can take one: it asks for a code, or
@@ -610,7 +667,7 @@ fn pass_code(provider: &str, run: Option<u64>, code: String) -> Result<()> {
 
 /// Cancels run `run` (else the current run), which shows as cancelled at once; refuses a run that
 /// isn't the current one and changes nothing. Until its CLI has exited, a start is refused with
-/// "… is still ending its last sign-in" (see [`begin`]).
+/// "… is still ending its last sign-in" (see [`begin_then`]).
 fn cancel(provider: &str, run: Option<u64>) -> Result<()> {
     if let Some(login) = logins().get_mut(provider) {
         if run.is_some_and(|run| run != login.run) {
@@ -621,9 +678,8 @@ fn cancel(provider: &str, run: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn provider_param(p: &Value) -> Result<&'static str> {
-    let provider = p.get("provider").and_then(Value::as_str).unwrap_or_default();
-    AGENTS.iter().map(|(id, _)| *id).find(|id| *id == provider).ok_or_else(|| UNKNOWN_HARNESS.into())
+fn provider_param(p: &Value) -> Result<&'static Provider> {
+    provider(p.get("provider").and_then(Value::as_str).unwrap_or_default()).ok_or_else(|| UNKNOWN_HARNESS.into())
 }
 
 /// The run a code or cancel is for: absent (an older caller) means the current run. One that is no

@@ -40,7 +40,12 @@ html[data-theme] .settings-page-root .settings-group .remote-code :is(button,.pr
 .remote-agent-panel :is(a,button,input):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .remote-agent-status{display:block;margin-top:2px;color:var(--muted);font-size:var(--type-meta)}
 .remote-agent-status:empty,.remote-agent-alert:empty,.remote-agent-warning:empty,[data-agent-error]:empty{display:none}
-.remote-agent-status:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+/* A long computer name wraps in the row's text and its buttons, never over each other or past the row. */
+.settings-page-root .remote-agent-login .setting-row{grid-template-columns:minmax(0,1fr) fit-content(60%)}
+.settings-page-root .remote-agent-login .setting-row :is(strong,small),.remote-agent-computer-name{white-space:normal;overflow-wrap:anywhere}
+.settings-page-root .remote-agent-login .setting-row .remote-code-row{flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-block:0}
+.settings-page-root .remote-agent-login .secondary-button,.settings-page-root .remote-agent-login .primary-button{min-width:0;max-width:100%;padding-block:4px;white-space:normal;overflow-wrap:anywhere}
+:is(.remote-agent-status,.remote-agent-login-text):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .remote-agent-alert{color:var(--text);font-size:var(--type-body)}
 .remote-agent-warning{margin-block:8px 0}
 .remote-agent-error{display:block;margin-block:4px 8px;color:var(--text)}

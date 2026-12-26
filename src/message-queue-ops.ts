@@ -113,6 +113,11 @@ export function createQueueOps(d: QueueDeps) {
     return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
       entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
   }
+  /** Follow-ups typed while a start ran go to the task it made (a worktree draft's start makes a row of its own), all in
+   * one native step. Native moved those it knew when the start linked; this takes any typed since. */
+  async function moveQueue(from: string, to: string): Promise<void> {
+    await mutateQueue(from, () => mutateQueue(to, () => call<QueuedMessage[]>('queue_move', { from, to }), moved => moved), () => []);
+  }
   function reconcileRestartQueue(id: string, entries: QueuedMessage[]): void {
     const saved = restartQueueEntries.get(id); if (!saved) return;
     const surviving = new Set(entries.filter(entry => saved.has(entry.id)).map(entry => entry.id));
@@ -417,7 +422,7 @@ export function createQueueOps(d: QueueDeps) {
   }
   return {
     steeringQueued, notSteered,
-    queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, reloadOpenQueue, setQueueHold,
+    queueOf, setQueue, mutateQueue, addQueueEntry, moveQueue, refreshChangedQueue, reloadOpenQueue, setQueueHold,
     restoreRestartQueues, finishBootQueues,
     steers, steer, steerEvent, forgetSteers, steerOrQueue, saveQueueEdit, refreshComposer, queueAction,
     dispatchQueue, deliverQueued,

@@ -231,6 +231,31 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
     list(store, Some(session_id))
 }
 
+/// Gives `to` everything `from` has queued, after its own entries, so each is in exactly one queue
+/// whatever fails. They become unattended: `to` runs on another computer, where nothing sent from here
+/// may count as typed at this one. Call it inside a transaction.
+pub(crate) fn move_entries(store: &Store, from: &str, to: &str) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let position = |sql: &str, id: &str| store.db.query_row(sql, [id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+    let next = position("SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?1", to)?;
+    let first = position("SELECT COALESCE(MIN(position),0) FROM queued_messages WHERE session_id=?1", from)?;
+    store.db.execute("UPDATE queued_messages SET session_id=?2,position=position+?3,unattended=1 WHERE session_id=?1", params![from, to, next - first]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// [`move_entries`] for the window: only to a task on another computer. `to`'s queue afterwards.
+pub(crate) fn move_to_mirror(store: &Store, from: &str, to: &str) -> Result<Vec<QueuedMessage>> {
+    store.in_transaction_immediate(|| {
+        if store.session(to)?.remote_device.is_none() {
+            return Err("Queued messages only move to a task on another computer.".into());
+        }
+        move_entries(store, from, to)?;
+        list(store, Some(to))
+    })
+}
+
 /// Removes and returns an entry for delivery, so it can only ever be sent once.
 /// The entry's id and origin are recorded, so the `send_message` that delivers it (naming the
 /// entry) keeps that origin (`turn_origin::send_origin`): the webview delivers queued entries
@@ -518,8 +543,27 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(entries)
 }
 
+/// Moves the follow-ups typed while a start ran to the row it made, in one transaction.
+#[tauri::command]
+pub async fn queue_move(app: tauri::AppHandle, state: State<'_, AppState>, from: String, to: String) -> Result<Vec<QueuedMessage>> {
+    let entries = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        move_to_mirror(&store, &from, &to)?
+    };
+    for id in [&from, &to] {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": id }));
+    }
+    crate::headless::queue_changed(&app, &to);
+    Ok(entries)
+}
+
 #[tauri::command]
 pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+    let session_id = get(&*state.store.lock().map_err(|e| e.to_string())?, &id)?.session_id;
+    // Another page may not know the start: its follow-ups are for the other computer.
+    if crate::remote::mirror::starts::starting(&app, &session_id) {
+        return Err("This task is still starting on another computer; the message stays queued.".into());
+    }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         take(&store, &id)?

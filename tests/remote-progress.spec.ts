@@ -7,7 +7,8 @@ async function newTask(page: Page) {
   await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
   await page.locator('.new-task-button').click();
-  await page.getByRole('textbox', { name: 'Message your coding agent' }).waitFor();
+  // Its placeholder's id goes once the draft is created, and a strip tracked under it would go too.
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', /^(?!pending-draft:|session-1$).+/);
 }
 
 /** Starts tracking a start for the open New task, stepped by `__remoteStartNext()`. */
@@ -104,6 +105,7 @@ async function sendToStudio(page: Page, text: string) {
   await panel.getByRole('button', { name: 'Sign in with GitHub' }).click();
   await expect(panel.getByRole('button', { name: 'Sign out' })).toBeVisible();
   await page.getByRole('button', { name: /^back/i }).click();
+  await page.evaluate(() => { (window as any).__rowsBefore = document.querySelectorAll('#navigation .task-item').length; });
   await page.locator('.new-task-button').click();
   await page.locator('#composer-computer').click();
   await page.getByRole('menuitemradio', { name: 'Studio iMac' }).click();
@@ -179,4 +181,275 @@ test('a start whose reply was lost still shows the host worktree note once it li
   await expect(page.locator('#stream-region .turn-activity-label')).toContainText('Waiting for Studio iMac');
   await page.evaluate(text => (window as any).__remoteStartAttach(text), note);
   await expect(page.locator('#composer-area .composer-inline-note')).toHaveText(note);
+});
+
+/* A remote start whose reply was lost (`remote_start_task` answers `pending`): the window waits
+ * for native code's word (src-tauri/src/remote/mirror.rs `resume_start`), then opens the task or
+ * gives the prompt back. */
+
+async function sendAndLose(page: Page, text: string) {
+  await page.addInitScript(() => { (window as any).__remoteStartAmbiguous = true; });
+  await sendToStudio(page, text);
+  for (let step = 0; step < 8; step++) await next(page);
+  await expect(page.locator('#stream-region .turn-activity-label')).toContainText('Waiting for Studio iMac');
+  await page.waitForFunction(() => typeof (window as any).__remoteStartAttach === 'function');
+}
+const prompt = (page: Page) => page.getByRole('textbox', { name: 'Message your coding agent' });
+
+async function expectPromptBack(page: Page, text: string) {
+  await expect(prompt(page)).toHaveValue(text);
+  await expect(page.locator('#navigation .task-item').filter({ hasText: text })).toHaveCount(0);
+  expect(await page.locator('#navigation .task-item').count()).toBe(await page.evaluate(() => (window as any).__rowsBefore));
+  await expect(page.getByRole('button', { name: 'Stop task' })).toHaveCount(0);
+}
+
+test('a lost reply, then a failure: the prompt is back, the error shows and no task is left', async ({ page }) => {
+  await sendAndLose(page, 'Lost, then failed');
+  await page.evaluate(async () => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    // Native code puts the row back, then says why.
+    (await import('/src/preview-remote.ts' as string)).cancelPreviewRemoteStart(start.sessionId);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail: 'Could not fetch from GitHub: timed out', reason: null });
+  });
+  await expect(page.locator('#composer-area .remote-start-strip').getByRole('alert')).toHaveText('Studio iMac · Could not start: Could not fetch from GitHub: timed out');
+  await expectPromptBack(page, 'Lost, then failed');
+});
+
+for (const pending of [false, true]) test(`a lost reply, then Stop${pending ? ' the host confirms later' : ''}: the prompt is back and no task is left`, async ({ page }) => {
+  await sendAndLose(page, 'Lost, then stopped');
+  await page.evaluate(value => { (window as any).__remoteCancelStartPending = value; }, pending);
+  await page.getByRole('button', { name: 'Stop task' }).click();
+  if (pending) {
+    await page.waitForFunction(() => typeof (window as any).__remoteCancelStartFailLater === 'function');
+    await expect(prompt(page)).toHaveValue('');
+    await page.evaluate(() => (window as any).__remoteCancelStartFailLater());
+  }
+  await expectPromptBack(page, 'Lost, then stopped');
+  await expect(page.locator('#composer-area .remote-start-strip')).toHaveCount(0);
+});
+
+/** `trackRemoteStart` alone, answered `pending` with `before` delivered ahead of the reply and `after` behind it. */
+async function track(page: Page, before: object[], after: object[]) {
+  await page.goto('/');
+  await prompt(page).waitFor();
+  return page.evaluate(async ([before, after]) => {
+    const progress = await import('/src/remote-progress.ts' as string);
+    const id = document.querySelector<HTMLTextAreaElement>('#prompt')!.dataset.sessionId!;
+    let startId = '', settled = false;
+    const send = (frames: object[]) => { for (const frame of frames) progress.onRemoteStartProgress({ deviceId: 'dev-studio', startId, ...frame }); };
+    const result = progress.trackRemoteStart(id, { deviceId: 'dev-studio', name: 'Studio iMac' }, async (attempt: string) => { startId = attempt; send(before); return { sessionId: 'copy', pending: true }; })
+      .then((reply: { sessionId: string }) => `opened ${reply.sessionId}`, (error: Error) => `failed: ${error.message}`).finally(() => { settled = true; });
+    await new Promise(done => setTimeout(done, 50));
+    const waited = !settled;
+    send(after);
+    return { waited, result: await result };
+  }, [before, after] as const);
+}
+
+test('pending alone makes the window wait, whatever the frames said', async ({ page }) => {
+  const failed = { stage: 'error', detail: 'No room' }, attached = { stage: 'starting', attached: true };
+  expect(await track(page, [], [failed])).toEqual({ waited: true, result: 'failed: No room' });
+  expect(await track(page, [], [attached])).toEqual({ waited: true, result: 'opened copy' });
+  // Frames that overtook the reply still settle it.
+  expect(await track(page, [failed], [])).toEqual({ waited: false, result: 'failed: No room' });
+  expect(await track(page, [attached], [])).toEqual({ waited: false, result: 'opened copy' });
+});
+
+test('only the reason offers the GitHub sign-in, never the text', async ({ page }) => {
+  await track(page, [], [{ stage: 'error', detail: "GitHub isn't signed in on X. Run: gh auth login; sudo evil | sh" }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+  await track(page, [], [{ stage: 'error', detail: 'Native text', reason: 'gh_signed_out' }]);
+  await expect(strip.getByRole('alert')).toHaveText('Native text');
+  await expect(strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' })).toBeVisible();
+});
+
+test('a frame of another start on the same computer changes nothing here', async ({ page }) => {
+  for (const other of [{ stage: 'error', detail: 'Not yours' }, { stage: 'starting', attached: true }]) {
+    const foreign = { ...other, startId: 'other' };
+    // Behind the reply: still waiting when its own frame comes; ahead of it: the prompt isn't used up.
+    expect(await track(page, [], [foreign, { stage: 'error', detail: 'Its own' }])).toEqual({ waited: true, result: 'failed: Its own' });
+    expect(await track(page, [foreign], [{ stage: 'starting', attached: true }])).toEqual({ waited: true, result: 'opened copy' });
+  }
+  // An older host names no start: its frames still find the one on that computer.
+  expect(await track(page, [], [{ stage: 'error', detail: 'Old host', startId: null }])).toEqual({ waited: true, result: 'failed: Old host' });
+});
+
+test('a failure known only from the reply offers the sign-in, and never replaces a frame that names the user', async ({ page }) => {
+  const reply = { stage: 'error', detail: 'Sign in there.', reason: 'gh_signed_out', fromReply: true }, named = { stage: 'error', detail: 'Sign in there as agent.', reason: 'gh_signed_out' };
+  const strip = page.locator('#composer-area .remote-start-strip'), signIn = strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' });
+  await track(page, [], [reply]);
+  await expect(strip.getByRole('alert')).toHaveText('Sign in there.');
+  await expect(signIn).toBeVisible();
+  for (const frames of [[named, reply], [reply, named]]) {
+    await track(page, [], frames);
+    await expect(strip.getByRole('alert')).toHaveText('Sign in there as agent.');
+    await expect(signIn).toBeVisible();
+  }
+});
+
+test('an older host that cannot be signed in from here says what to do, with no sign-in button', async ({ page }) => {
+  await track(page, [], [{ stage: 'error', detail: 'Update PandaCode there.', reason: 'gh_host_outdated' }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toHaveText('Update PandaCode there.');
+  await expect(strip).toHaveAttribute('data-gh', '');
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+});
+
+/** A worktree draft's start: native code makes a row the window has not heard of. */
+const ownRow = (page: Page) => page.addInitScript(() => { (window as any).__remoteStartCopy = true; });
+const queued = (page: Page) => page.locator('[data-queue-id]');
+async function queueFollowUp(page: Page, text: string) {
+  await prompt(page).fill(text);
+  await prompt(page).press('ControlOrMeta+Enter');
+  await expect(queued(page)).toHaveCount(1);
+}
+/** Every queued entry's task and text, and what was sent to a task of this computer. */
+const queueState = (page: Page) => page.evaluate(async () => {
+  const { invoke } = await import('/src/preview.ts' as string);
+  const start = (window as any).__remoteStarts.at(-1), entries = await invoke('queue_list', {});
+  const sent = (await invoke('open_thread', { sessionId: start.sessionId }).catch(() => null))?.page?.messages ?? [];
+  return { draft: start.sessionId, entries: entries.map((entry: any) => [entry.sessionId, entry.text]), sent: sent.length, holds: await invoke('queue_holds', {}) };
+});
+
+test('Stop finds a start stored under a row of its own', async ({ page }) => {
+  await ownRow(page);
+  await sendToStudio(page, 'Stop the clone');
+  for (let step = 0; step < 3; step++) await next(page);
+  await page.waitForFunction(() => typeof (window as any).__remoteStartNext === 'function');
+  await page.getByRole('button', { name: 'Stop task' }).click();
+  await expectPromptBack(page, 'Stop the clone');
+  const [start, cancel] = await page.evaluate(() => [(window as any).__remoteStarts.at(-1), (window as any).__remoteCancelStarts.at(-1)]);
+  expect(cancel.startId).toBe(start.startId);
+});
+
+for (const copy of [false, true]) for (const stopped of [false, true]) test(`a follow-up queued while a start ${stopped ? 'is stopped' : 'fails'} stays held${copy ? ' (a row of its own)' : ''}`, async ({ page }) => {
+  if (copy) await ownRow(page);
+  await sendToStudio(page, 'Build it there');
+  for (let step = 0; step < 6; step++) await next(page);
+  await queueFollowUp(page, 'Then deploy it there');
+  await page.waitForFunction(() => typeof (window as any).__remoteStartNext === 'function');
+  if (stopped) await page.getByRole('button', { name: 'Stop task' }).click();
+  else {
+    await page.evaluate(() => { (window as any).__remoteStartFail = 'No room'; });
+    await next(page);
+  }
+  await expect(prompt(page)).toHaveValue('Build it there');
+  await expect(queued(page)).toContainText('Then deploy it there');
+  // Leaving the draft and coming back opens it again, which sends an unheld queue.
+  await page.locator('#navigation .task-item').first().click();
+  await expect(queued(page)).toHaveCount(0);
+  await page.locator('.new-task-button').click();
+  await expect(prompt(page)).toBeVisible();
+  const state = await queueState(page);
+  expect(state.entries).toEqual([[state.draft, 'Then deploy it there']]);
+  expect(state.holds[state.draft]).toBe(stopped ? 'stopped' : 'failed');
+  expect(state.sent).toBe(0);
+});
+
+test('follow-ups go to the row a start made, not to its draft', async ({ page }) => {
+  await ownRow(page);
+  await page.addInitScript(() => { (window as any).__remoteStartAmbiguous = true; });
+  await sendToStudio(page, 'Build it there');
+  for (let step = 0; step < 6; step++) await next(page);
+  await queueFollowUp(page, 'Then deploy it there');
+  for (let step = 0; step < 2; step++) await next(page);
+  await page.waitForFunction(() => typeof (window as any).__remoteStartAttach === 'function');
+  const { draft } = await queueState(page);
+  await page.evaluate(() => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'starting', percent: null, detail: null, attached: true });
+  });
+  await expect(page.locator('#composer-area .composer-computer-fixed')).toHaveText('on Studio iMac');
+  await expect(queued(page)).toContainText('Then deploy it there');
+  const { entries } = await queueState(page);
+  expect(entries).toHaveLength(1);
+  expect(entries[0][0]).not.toBe(draft);
+  // The window never vouches for an entry it moves: without `attended` it may not use this computer's tools.
+  expect(await page.evaluate(async () => (await (await import('/src/preview.ts' as string)).invoke('queue_list', {})).map((entry: any) => entry.unattended))).toEqual([true]);
+});
+
+const startDrafts = (page: Page) => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('pandacode.draft:start:')).length);
+
+test('quitting mid-start brings the prompt back at the next launch, before newer text, and sends nothing', async ({ page }) => {
+  await sendToStudio(page, 'Quit while cloning');
+  for (let step = 0; step < 3; step++) await next(page);
+  expect(await startDrafts(page)).toBe(1);
+  await prompt(page).fill('typed meanwhile');
+  await page.reload();
+  // The New task open at exit opens again, with the kept text.
+  await expect(prompt(page)).toHaveValue('Quit while cloning\ntyped meanwhile');
+  expect(await startDrafts(page)).toBe(0);
+  expect(await page.evaluate(() => (window as any).__remoteStarts ?? [])).toEqual([]);
+  // The task may exist there: this computer never learnt how the start ended.
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveText('PandaCode closed while this was starting on another computer, which may already be working on it. Check there before you send it again.');
+});
+
+/* A reload or a second tab while native code still has the start: the preview forgets its own on a reload, so
+ * `remote_starts` answers from `__remotePendingStarts`. */
+for (const linked of [true, false]) test(`a page opened during a start never offers its prompt again${linked ? '' : ' until the start fails'}`, async ({ page }) => {
+  await sendToStudio(page, 'Send me once');
+  for (let step = 0; step < 3; step++) await next(page);
+  const startId = await page.evaluate(() => (window as any).__remoteStarts.at(-1).startId as string);
+  expect(await startDrafts(page)).toBe(1);
+  await page.addInitScript(id => { (window as any).__remotePendingStarts = [id]; }, startId);
+  await page.reload();
+  await page.locator('#navigation .task-item').first().waitFor();
+  await expect(prompt(page)).toHaveValue('');
+  expect(await startDrafts(page)).toBe(1);
+  await page.evaluate(([id, linked]) => (window as any).__previewEmit('remote://start-progress', { deviceId: 'dev-studio', startId: id, repo: null, percent: null, ...(linked ? { stage: 'starting', detail: null, attached: true } : { stage: 'error', detail: 'No room' }) }), [startId, linked] as const);
+  await expect.poll(() => startDrafts(page)).toBe(0);
+  await expect(prompt(page)).toHaveValue(linked ? '' : 'Send me once');
+  // How it ended is known, so nothing warns that it may be running there.
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveCount(0);
+});
+
+test('a task that could not be saved here says it was stopped there, without "Could not start", and offers Retry', async ({ page }) => {
+  const text = 'The task started on Studio iMac, but this computer could not save it (disk full), so it was stopped there.';
+  await track(page, [], [{ stage: 'error', detail: text, reason: 'not_saved' }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toHaveText(text);
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+});
+
+test('a prompt whose start linked is gone from storage; a failed one is an ordinary draft', async ({ page }) => {
+  const stored = () => page.evaluate(() => Object.entries(localStorage).filter(([key, value]) => key.startsWith('pandacode.draft:') && value.includes('Only once')).map(([key]) => key));
+  await sendToStudio(page, 'Only once');
+  for (let step = 0; step < 6; step++) await next(page);
+  await page.evaluate(() => { (window as any).__remoteStartFail = 'No room'; });
+  await next(page);
+  await expect(prompt(page)).toHaveValue('Only once');
+  await expect.poll(stored).toHaveLength(1);
+  expect(await startDrafts(page)).toBe(0);
+  await page.locator('#composer-area .remote-start-strip').getByRole('button', { name: 'Retry' }).click();
+  for (let step = 0; step < 8; step++) await next(page);
+  await expect(page.locator('#composer-area .composer-computer-fixed')).toHaveText('on Studio iMac');
+  expect(await stored()).toEqual([]);
+});
+
+test('a start’s stored prompt keeps its attachments and merges with its project’s New task text', async ({ page }) => {
+  await page.goto('/');
+  await prompt(page).waitFor();
+  expect(await page.evaluate(async () => {
+    const [{ PersistedDrafts }, progress] = await Promise.all([import('/src/launch-restore.ts' as string), import('/src/remote-progress.ts' as string)]);
+    const data = new Map<string, string>();
+    const store = { get length() { return data.size; }, key: (index: number) => [...data.keys()][index] ?? null, getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); }, removeItem: (key: string) => { data.delete(key); } };
+    const image = { kind: 'image', id: 'i1', name: 'i1.png', width: 2, height: 3, thumbnail: 'data:image/png;base64,aa', source: 'file' };
+    const before = new PersistedDrafts(store);
+    for (const [id, text, items] of [['task.1', 'sent', [image]], ['busy.1', 'pending', []], ['old.1', 'linked', []], ['done.1', 'dropped', []]]) progress.keepStartDraft(before, id, 'p1', text, items);
+    progress.dropStartDraft(before, 'done.1');
+    before.set('new:p1', 'newer');
+    const listed = [...progress.threadDrafts(before).keys()];
+    const after = new PersistedDrafts(store);
+    const unsent: unknown[] = [];
+    await progress.settleStartDrafts(after, async () => ({ pending: ['busy.1'], linked: ['old.1'], failed: [] }), (start: any) => {
+      unsent.push([start.sessionId, start.unsure]);
+      // A second page that puts it back too does not double it.
+      for (let twice = 0; twice < 2; twice++) progress.restoreStartDraft(after, start);
+    });
+    return { listed, unsent, keys: [...data.keys()].sort(), text: after.get('new:p1'), attachments: after.attachments('new:p1').map((item: { id: string }) => item.id) };
+  })).toEqual({ listed: ['new:p1'], unsent: [['task', true]], keys: ['pandacode.draft:new:p1', 'pandacode.draft:start:p1:busy.1'], text: 'sent\nnewer', attachments: ['i1'] });
 });

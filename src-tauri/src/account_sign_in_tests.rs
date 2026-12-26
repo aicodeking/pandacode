@@ -371,3 +371,67 @@ async fn claude_codes_current_sign_in_output_shows_its_page_and_asks_for_the_cod
     assert_eq!(log.last().unwrap().0, "needs-code");
 }
 
+
+/// What `gh auth login --web` prints without a terminal (cli/cli internal/authflow/flow.go).
+const GH_DEVICE: &str = "! First copy your one-time code: 1A2B-C3D4\nOpen this URL to continue in your web browser: https://github.com/login/device\n";
+
+#[test]
+fn gh_device_sign_in_yields_githubs_device_page_and_its_code() {
+    let (url, code) = (|text: &str| Cli::Github.url(text), |text: &str| Cli::Github.code(text));
+    assert_eq!(url(GH_DEVICE).as_deref(), Some(GITHUB_DEVICE));
+    assert_eq!(code(GH_DEVICE).as_deref(), Some("1A2B-C3D4"));
+    // Not printed in full yet.
+    assert_eq!(code("! First copy your one-time code: 1A2B-C3D4"), None);
+    assert_eq!(url("Open this URL: https://github.com/login/device"), None);
+    // Only that exact page: no other GitHub link, host or scheme.
+    for bad in ["https://github.com/login/device?next=x ", "https://github.com/login/device/ ", "https://github.com/login/oauth/authorize ", "https://github.com/evil/repo ", "https://github.com.evil.com/login/device ", "http://github.com/login/device ", "https://gist.github.com/login/device ", "https://user@github.com/login/device "] {
+        assert_eq!(url(bad), None, "{bad}");
+    }
+    // Only GitHub's code shape.
+    for bad in ["one-time code: 1A2B-C3D45\n", "one-time code: 1a2b-c3d4\n", "one-time code: 1A2B_C3D4\n", "one-time code: ABC-1234\n", "one-time code: rm -rf /\n"] {
+        assert_eq!(code(bad), None, "{bad}");
+    }
+    // gh reads no other CLI's link or code, and Claude Code and Codex never take GitHub's.
+    assert_eq!(code(&strip_ansi(CODEX_DEVICE)), None);
+    assert_eq!(Cli::Agent.url(GH_DEVICE), None);
+    assert_eq!(Cli::Agent.code("! First copy your one-time code: 1A2B-C3D4 \n"), None);
+    assert_eq!(Cli::Agent.code(&strip_ansi(CODEX_DEVICE)).as_deref(), Some("K7QD-3MZPX"));
+}
+
+#[test]
+fn an_old_gh_without_a_flag_is_outdated() {
+    assert_eq!(Failure::from_output("unknown flag: --web\nUsage:  gh auth login [flags]", None), Failure::Outdated);
+}
+
+#[tokio::test]
+async fn drive_reports_gh_device_code_and_page_and_finishes_when_gh_exits() {
+    let (sender, control) = unbounded_channel();
+    type Logged = (String, Option<String>, Option<String>);
+    let seen: Arc<std::sync::Mutex<Vec<Logged>>> = Default::default();
+    // The fake gh exits once it reads a line, sent only after its code was reported (GitHub approved it).
+    let script = format!("printf '%b' '{}'; read x; exit 0", GH_DEVICE.replace('\n', "\\n"));
+    let emit = {
+        let seen = seen.clone();
+        move |s: Seen<'_>| {
+            seen.lock().unwrap().push((s.state.into(), s.url.map(Into::into), s.user_code.map(Into::into)));
+            if s.user_code.is_some() && s.url.is_some() {
+                let _ = sender.send(Control::Code("approved".into()));
+            }
+        }
+    };
+    assert_eq!(drive_cli(Cli::Github, fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Ok(()));
+    let last = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last, ("waiting".into(), Some(GITHUB_DEVICE.into()), Some("1A2B-C3D4".into())));
+}
+
+#[tokio::test]
+async fn a_cancelled_gh_sign_in_is_stopped() {
+    let (sender, control) = unbounded_channel();
+    let script = format!("printf '%b' '{}'; read x; read y", GH_DEVICE.replace('\n', "\\n"));
+    let emit = move |s: Seen<'_>| {
+        if s.user_code.is_some() && s.url.is_some() {
+            let _ = sender.send(Control::Cancel);
+        }
+    };
+    assert_eq!(drive_cli(Cli::Github, fake_in(&script, Group::Whole), control, Duration::from_secs(10), Group::Whole, emit, |_| {}).await, Err(Failure::Cancelled));
+}

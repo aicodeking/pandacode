@@ -479,7 +479,8 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
     tauri::async_runtime::spawn(async move {
         let Some(mut draining) = try_begin_drain(&session_id) else { return };
         loop {
-            if let Some(entry) = claim_next_queued(&app.state::<AppState>(), &session_id) {
+            let starting = crate::remote::mirror::starts::starting(&app, &session_id);
+            if let Some(entry) = claim_next_queued(&app.state::<AppState>(), &session_id, starting) {
                 let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
                 let (context, image_ids) = crate::bots::gateway::queued_prompt(&entry.attachments);
                 let images = (!image_ids.is_empty()).then_some(image_ids);
@@ -514,8 +515,10 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
     });
 }
 
-fn claim_next_queued(state: &AppState, session_id: &str) -> Option<message_queue::QueuedMessage> {
-    if crate::architect::busy_task(state, session_id).ok()? {
+/// `starting`: a start of this task, or of the draft it is, on another computer is pending. Its
+/// follow-ups are for that computer: they move to its task or are held, and never run here.
+fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Option<message_queue::QueuedMessage> {
+    if starting || crate::architect::busy_task(state, session_id).ok()? {
         return None;
     }
     let store = state.store.lock().ok()?;
@@ -981,23 +984,37 @@ mod tests {
     #[test]
     fn queue_drain_waits_for_saved_team_and_worker_agents() {
         let (state, session) = queued_task(Some("running"));
-        assert!(claim_next_queued(&state, &session).is_none());
+        assert!(claim_next_queued(&state, &session, false).is_none());
         {
             let store = state.store.lock().unwrap();
             let mut team = crate::architect::load(&store, &session).unwrap().unwrap();
             team.status = "completed".into();
             crate::architect::save(&store, &mut team).unwrap();
         }
-        let entry = claim_next_queued(&state, &session).unwrap();
+        let entry = claim_next_queued(&state, &session, false).unwrap();
         assert!(message_queue::list(&state.store.lock().unwrap(), Some(&session)).unwrap().is_empty());
         assert_eq!(entry.text, "queued prompt");
 
         let (state, session) = queued_task(Some("completed"));
         state.agents.lock().unwrap().insert(session.clone(), crate::RunningAgent::new(tokio::sync::mpsc::unbounded_channel().0, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))));
-        assert!(claim_next_queued(&state, &session).is_none());
+        assert!(claim_next_queued(&state, &session, false).is_none());
 
         let (state, session) = queued_task(None);
-        assert!(claim_next_queued(&state, &session).is_some());
+        assert!(claim_next_queued(&state, &session, false).is_some());
+    }
+
+    #[test]
+    fn nothing_is_claimed_while_a_start_is_pending() {
+        let (state, session) = queued_task(None);
+        assert!(claim_next_queued(&state, &session, true).is_none());
+        assert_eq!(message_queue::list(&state.store.lock().unwrap(), Some(&session)).unwrap().len(), 1, "it stays queued");
+        assert!(claim_next_queued(&state, &session, false).is_some());
+        // Both drainers ask the pending starts first.
+        let drain = include_str!("headless.rs");
+        assert!(drain.contains("starts::starting(&app, &session_id);\n            if let Some(entry) = claim_next_queued"));
+        let queue = include_str!("message_queue.rs");
+        let take = &queue[queue.find("pub async fn queue_take(").unwrap()..];
+        assert!(take.find("starts::starting(&app, &session_id)").unwrap() < take.find("take(&store, &id)?").unwrap());
     }
 
     #[test]

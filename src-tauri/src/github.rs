@@ -118,21 +118,86 @@ fn gh_base(root: &Path) -> Result<Command, String> {
     let program = crate::providers::tool_path("gh").unwrap_or_else(|| "gh".into());
     let mut command = crate::workspace::isolated_command(program.into(), Vec::new(), "the GitHub CLI")?;
     command.current_dir(root);
+    gh_env(&mut command);
+    Ok(command)
+}
+/// What every `gh` PandaCode runs gets (here, for a remote start's clone and for Agent sign-in):
+/// the coding CLIs' PATH, and no prompts, pager, colours or update notices.
+pub(crate) fn gh_env(command: &mut Command) -> &mut Command {
     if let Ok(path) = crate::providers::executable_path() {
         command.env("PATH", path);
     }
-    Ok(command)
-}
-fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
-    let mut command = gh_base(root)?;
     command
-        .args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PAGER", "cat")
         .env("NO_COLOR", "1")
-        .env("CLICOLOR", "0");
+        .env("CLICOLOR", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+}
+fn gh_command(root: &Path, args: &[&str]) -> Result<Command, String> {
+    let mut command = gh_base(root)?;
+    command.args(args);
     Ok(command)
+}
+/// A GitHub login: 1 to 39 letters, digits, single hyphens or underscores, starting and ending with
+/// a letter or digit. Underscores are Enterprise Managed Users' (`octo_acme`).
+pub(crate) fn valid_github_login(text: &str) -> bool {
+    (1..=39).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) && !text.starts_with(['-', '_']) && !text.ends_with(['-', '_']) && !text.contains("--")
+}
+
+/// The line that opens an account in `gh auth status`, with its login when gh names it. The last
+/// two are how gh before 2.40 shows a credential it couldn't use.
+static AUTH_HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?:Logged in to|Failed to log in to|Timeout trying to log in to) github\.com (?:(?:account|as) (\S+)|using token)|(?:^|\s)github\.com: (?:authentication|api call) failed").unwrap()
+});
+
+/// Every github.com credential `gh auth status` lists, active or not, valid or not: its login, or
+/// `None` for one without a (login-shaped) name. Empty: gh holds none, or said nothing about them.
+pub(crate) fn auth_accounts(text: &str) -> Vec<Option<String>> {
+    text.lines().filter_map(|line| AUTH_HEADER.captures(line)).map(|found| found.get(1).map(|login| login.as_str().to_owned()).filter(|login| valid_github_login(login))).collect()
+}
+
+/// What `gh auth status` printed (`ok`: it exited 0): signed in (`None` when that can't be told)
+/// and the active account's login. Signed out only when gh says no account is logged in, or that
+/// the token in its environment doesn't work. gh prints `Failed to log in… The token in … is
+/// invalid` for any error but a timeout, a DNS failure or a 5xx too, so an account saved there that
+/// it couldn't check is unknown, with its login. gh 2.40 and later list every account signed in to
+/// github.com, each with `Active account: true|false`; only the active one counts, never another
+/// account's state. Nothing else is kept: gh shows a masked token and its scopes.
+pub(crate) fn auth_status(ok: bool, text: &str) -> (Option<bool>, Option<String>) {
+    // One block per account: its header line and the lines up to the next header, or to the next
+    // unindented line (another host's section, `mycorp.ghe.com` say, whose lines are not github.com's).
+    let mut blocks: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in text.lines() {
+        if AUTH_HEADER.is_match(line) {
+            blocks.push(line.to_owned());
+            open = true;
+        } else if !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            open = false;
+        } else if let Some(block) = blocks.last_mut().filter(|_| open) {
+            block.push('\n');
+            block.push_str(line);
+        }
+    }
+    // gh 2.40+ marks the active account: only that one. An older gh lists one account per host.
+    let modern = blocks.iter().any(|block| block.contains("Active account:"));
+    let active = if modern { blocks.iter().find(|block| block.contains("Active account: true")) } else { blocks.first() };
+    let login = |block: &str| auth_accounts(block).into_iter().next().flatten();
+    let unchecked = |block: &str| ["Failed to log in", "is invalid", "no longer valid", "authentication failed", "api call failed"].iter().any(|sign| block.contains(sign));
+    match active {
+        Some(block) if block.contains("Timeout trying to log in") => (None, login(block)),
+        // A token from the environment (gh gives no name): not a saved login a sign-out could remove.
+        Some(block) if unchecked(block) && ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|name| block.contains(name)) => (Some(false), None),
+        Some(block) if unchecked(block) => (None, login(block)),
+        Some(block) => (Some(true), login(block)),
+        // Accounts listed, none of them active: can't be told.
+        None if modern => (None, None),
+        None if text.contains("not logged in") => (Some(false), None),
+        None if ok => (Some(true), None),
+        None => (None, None),
+    }
 }
 pub(crate) fn run_gh(root: &Path, args: &[&str], timeout: Duration) -> Result<Capture, String> {
     run_gh_as(root, args, timeout, Trust::Desktop)
@@ -285,11 +350,7 @@ pub fn status(root: &Path) -> GithubStatus {
             return status;
         }
     };
-    command
-        .args(["auth", "status"])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env("NO_COLOR", "1");
+    command.args(["auth", "status"]);
     match run_process(command, "GitHub CLI", 64 * 1024, Duration::from_secs(20)) {
         Ok(output) => {
             let report = format!(
@@ -297,11 +358,9 @@ pub fn status(root: &Path) -> GithubStatus {
                 String::from_utf8_lossy(&output.stdout.bytes),
                 String::from_utf8_lossy(&output.stderr.bytes)
             );
-            status.authenticated = output.status.success();
-            status.login = report.lines().find_map(|line| {
-                let (_, rest) = line.split_once(" account ")?;
-                rest.split_whitespace().next().map(str::to_string)
-            });
+            let (signed_in, login) = auth_status(output.status.success(), &report);
+            status.authenticated = signed_in == Some(true);
+            status.login = login.filter(|_| status.authenticated);
             if !status.authenticated {
                 status.error = Some("Sign in with `gh auth login` to connect GitHub.".into());
                 return status;
