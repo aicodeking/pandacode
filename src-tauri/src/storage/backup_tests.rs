@@ -117,16 +117,16 @@ fn the_newest_two_copies_are_kept_and_one_is_due_a_day() {
     let temp = Temp::new();
     let (store, _) = store(&temp);
     let db = temp.db();
-    assert!(due(&copies(&db), NOW));
+    assert!(due(&copies(&db).unwrap(), NOW));
     for day in 0..4 {
         make_at(&store, &db, NOW + day * DAY_MS);
     }
-    assert_eq!(copies(&db).iter().map(|copy| copy.at).collect::<Vec<_>>(), [NOW + 3 * DAY_MS, NOW + 2 * DAY_MS]);
-    assert!(!due(&copies(&db), NOW + 4 * DAY_MS - 1));
-    assert!(due(&copies(&db), NOW + 4 * DAY_MS));
+    assert_eq!(copies(&db).unwrap().iter().map(|copy| copy.at).collect::<Vec<_>>(), [NOW + 3 * DAY_MS, NOW + 2 * DAY_MS]);
+    assert!(!due(&copies(&db).unwrap(), NOW + 4 * DAY_MS - 1));
+    assert!(due(&copies(&db).unwrap(), NOW + 4 * DAY_MS));
     // The clock was set back: the new copy still sorts as the newest.
     make_at(&store, &db, NOW);
-    assert_eq!(copies(&db).iter().map(|copy| copy.at).collect::<Vec<_>>(), [NOW + 3 * DAY_MS + 1, NOW + 3 * DAY_MS]);
+    assert_eq!(copies(&db).unwrap().iter().map(|copy| copy.at).collect::<Vec<_>>(), [NOW + 3 * DAY_MS + 1, NOW + 3 * DAY_MS]);
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn a_kill_between_the_two_clone_steps_leaves_no_good_copy() {
     child.wait().unwrap();
     assert!(reached, "the child never got between the steps");
     assert_eq!(names(&folder(&db)), ["lock", PARTIAL]);
-    assert!(copies(&db).is_empty() && newest_good(&db).is_none());
+    assert!(copies(&db).unwrap().is_empty() && newest_good(&db).unwrap().is_none());
     // The next launch opens the database, takes the dead process's lock and sweeps its partial.
     let store = Mutex::new(Store::open(&db).unwrap());
     let made = make_at(&store, &db, NOW);
@@ -203,7 +203,7 @@ fn a_copy_that_fails_its_check_is_dropped_and_the_older_one_stays() {
         Ok(())
     };
     assert!(make(&store, &db, &Host { now: &|| NOW + DAY_MS, free: &|_| Ok(PLENTY), clone: &broken }, true).is_err());
-    assert_eq!(copies(&db), [Backup { path: good, at: NOW }]);
+    assert_eq!(copies(&db).unwrap(), [Backup { path: good, at: NOW }]);
     assert!(!folder(&db).join(PARTIAL).exists());
 }
 
@@ -290,7 +290,7 @@ fn a_damaged_header_page_or_wal_is_recognised_and_restored_row_for_row() {
         let damaged = [fs::read(&db).unwrap(), fs::read(&wal).unwrap_or_default()];
         let error = Store::open(&db).err().unwrap_or_else(|| panic!("{case} opened"));
         assert!(is_damage(&error), "{case}: {error}");
-        let backup = newest_good(&db).unwrap();
+        let backup = newest_good(&db).unwrap().unwrap();
         assert_eq!(backup, Backup { path: copy.clone(), at: NOW });
 
         restore(&db, &backup).unwrap();
@@ -315,7 +315,23 @@ fn a_copy_that_went_bad_is_passed_over_for_the_older_one() {
     let old = make_at(&store, &temp.db(), NOW);
     let new = make_at(&store, &temp.db(), NOW + DAY_MS);
     damage(&new, page_of(&store.lock().unwrap(), "messages"));
-    assert_eq!(newest_good(&temp.db()).unwrap().path, old);
+    assert_eq!(newest_good(&temp.db()).unwrap().unwrap().path, old);
+}
+
+#[test]
+fn only_what_is_wrong_with_the_copy_itself_makes_it_bad() {
+    let bad = |code| is_bad(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+    for code in [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB, ffi::SQLITE_ERROR] {
+        assert!(bad(code), "{code}");
+    }
+    for code in [ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED, ffi::SQLITE_IOERR, ffi::SQLITE_IOERR_READ, ffi::SQLITE_CANTOPEN, ffi::SQLITE_PERM, ffi::SQLITE_READONLY, ffi::SQLITE_AUTH, ffi::SQLITE_NOMEM, ffi::SQLITE_FULL] {
+        assert!(!bad(code), "{code}");
+    }
+    // The bundled SQLite's words for a page it could not read.
+    assert!(!is_bad(&failed_check("Tree 5 page 7: unable to get the page. error code=266")));
+    assert!(!is_bad(&failed_check("Tree 5 page 7 cell 0: failed to get page 9")));
+    assert!(is_bad(&failed_check("Tree 5 page 7: unable to get the page. error code=11")));
+    assert!(is_bad(&failed_check("Tree 5 page 7: btreeInitPage() returns error code 11")));
 }
 
 #[test]
@@ -332,15 +348,20 @@ fn a_copy_without_pandacodes_tables_is_passed_over_for_the_older_one() {
             Some(sql) => Connection::open(&new).unwrap().execute_batch(sql).unwrap(),
         }
         check(&open_copy(&new).unwrap()).expect("SQLite finds nothing wrong with it");
-        assert_eq!(newest_good(&db).unwrap().path, old, "{schema:?}");
+        assert_eq!(newest_good(&db).unwrap().unwrap().path, old, "{schema:?}");
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_file_put_up_for_restore_must_be_a_private_file_of_its_own() {
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
+    #[cfg(unix)]
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // Windows has no such modes.
+    #[cfg(not(unix))]
+    let mode = |_: &Path| 0_u32;
+    let expected = |bits: u32| if cfg!(unix) { bits } else { 0 };
     for lost in [false, true] {
         let temp = Temp::new();
         let (live, _) = store(&temp);
@@ -353,15 +374,22 @@ fn a_file_put_up_for_restore_must_be_a_private_file_of_its_own() {
         }
         let target = temp.0.join("target.sqlite3");
         fs::copy(&copy, &target).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&target, PermissionsExt::from_mode(0o644)).unwrap();
         let bytes = fs::read(&target).unwrap();
         type Put = fn(&Path, &Path);
-        let puts: [Put; 3] = [|to, at| symlink(to, at).unwrap(), |to, at| fs::hard_link(to, at).unwrap(), |_, at| fs::create_dir(at).unwrap()];
+        let puts: &[Put] = &[
+            // Windows lets only some users make one.
+            #[cfg(unix)]
+            |to, at| symlink(to, at).unwrap(),
+            |to, at| fs::hard_link(to, at).unwrap(),
+            |_, at| fs::create_dir(at).unwrap(),
+        ];
         for put in puts {
             put(&target, &staged(&db));
             let error = finish_restore(&db).unwrap_err();
             assert!(error.contains("link") && error.contains("not changed") && !is_damage(&error), "{error}");
-            assert!(fs::read(&target).unwrap() == bytes && mode(&target) == 0o644, "the target is as it was");
+            assert!(fs::read(&target).unwrap() == bytes && mode(&target) == expected(0o644), "the target is as it was");
             assert_eq!(fs::symlink_metadata(staged(&db)).is_ok(), lost, "kept only while there is no database");
             assert_eq!(db.exists(), !lost);
             if lost {
@@ -371,14 +399,14 @@ fn a_file_put_up_for_restore_must_be_a_private_file_of_its_own() {
         }
         // A copy made by hand can be readable by everyone. It is private before it is opened.
         fs::copy(&target, staged(&db)).unwrap();
-        assert_eq!(mode(&staged(&db)), 0o644);
+        assert_eq!(mode(&staged(&db)), expected(0o644));
         finish_restore(&db).unwrap();
-        assert_eq!((rows(&db), mode(&db)), (before, 0o600));
+        assert_eq!((rows(&db), mode(&db)), (before, expected(0o600)));
     }
     let source = include_str!("backup.rs");
     let own = &source[source.find("fn own_file(").unwrap()..];
     assert!(own[..own.find("\n}\n").unwrap()].ends_with("owner_only(ready).map_err(text)"));
-    assert!(source.contains("own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now()))"));
+    assert!(source.contains("own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now())"));
 }
 
 #[test]
@@ -399,7 +427,7 @@ fn a_start_removes_what_a_killed_backup_or_restore_left() {
     other.unlock().unwrap();
     drop(crate::early_startup::open_store(&db).unwrap());
     assert_eq!(there(), 0);
-    assert_eq!(copies(&db).len(), 1, "the good copy stays");
+    assert_eq!(copies(&db).unwrap().len(), 1, "the good copy stays");
 }
 
 #[test]
@@ -417,7 +445,7 @@ fn bot_channels_of_a_restored_copy_are_off_and_old_web_links_are_dead() {
     make_at(&live, &db, NOW);
     drop(live);
     fs::write(&db, [0xAA; 8192]).unwrap();
-    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
     let store = Store::open(&db).unwrap();
     let channels = crate::bots::channels::list(&store, "bot").unwrap();
     assert_eq!(channels.len(), 3);
@@ -447,7 +475,7 @@ fn an_interrupted_restore_is_finished_by_the_next_launch() {
         fs::write(&db, b"damaged").unwrap();
         fs::write(beside(&db, "-wal"), b"old wal").unwrap();
         fs::copy(&copy, staged(&db)).unwrap();
-        for suffix in ["-wal", ""].iter().take(moved) {
+        for suffix in ["", "-wal"].iter().take(moved) {
             fs::rename(beside(&db, suffix), temp.0.join(format!("moved{suffix}"))).unwrap();
         }
         finish_restore(&db).unwrap();
@@ -459,12 +487,20 @@ fn an_interrupted_restore_is_finished_by_the_next_launch() {
 }
 
 thread_local! {
-    /// Ends the next `finish_locked` after its next rename, as a kill there would.
-    static KILL_AFTER_A_MOVE: Cell<bool> = const { Cell::new(false) };
+    /// Ends `finish_locked` after this many renames, as a kill there would. 0: never.
+    static KILL_AFTER_MOVES: Cell<usize> = const { Cell::new(0) };
+    /// The next `copies` finds a folder that cannot be read.
+    static UNREADABLE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn killed_after_a_move() -> io::Result<()> {
-    if KILL_AFTER_A_MOVE.with(Cell::take) { Err(io::Error::other("killed")) } else { Ok(()) }
+    let left = KILL_AFTER_MOVES.get();
+    KILL_AFTER_MOVES.set(left.saturating_sub(1));
+    if left == 1 { Err(io::Error::other("killed")) } else { Ok(()) }
+}
+
+pub(super) fn unreadable() -> io::Result<()> {
+    if UNREADABLE.take() { Err(io::Error::other("cannot be read now")) } else { Ok(()) }
 }
 
 /// The times in the names of the files set aside, each once.
@@ -491,15 +527,87 @@ fn a_retry_after_an_interrupted_move_names_every_damaged_file_after_one_time() {
     // Chosen an hour ago, so that the time the check writes it differs.
     let chosen = SystemTime::now() - std::time::Duration::from_secs(3600);
     File::options().write(true).open(staged(&db)).unwrap().set_modified(chosen).unwrap();
-    KILL_AFTER_A_MOVE.with(|kill| kill.set(true));
+    KILL_AFTER_MOVES.set(1);
     assert!(finish_restore(&db).unwrap_err().contains("killed"));
-    assert!(staged(&db).exists() && db.exists(), "the WAL alone moved");
+    assert!(staged(&db).exists() && !db.exists() && beside(&db, "-wal").exists(), "the database alone moved");
     finish_restore(&db).unwrap();
     let after = rows(&db);
     assert_eq!(after.iter().filter(|row| row.starts_with("restored_queue ")).count(), 1);
     assert_eq!(after.into_iter().filter(|row| !row.starts_with("restored_queue ")).collect::<Vec<_>>(), before);
     let at: chrono::DateTime<chrono::Utc> = chosen.into();
     assert_eq!(damaged_times(&temp.0), [at.format("%Y%m%d-%H%M%S").to_string()]);
+}
+
+/// Killed after each of the moves, then the disk is full for two starts: the copy stays up for
+/// restore, the old database is never opened without its WAL, and in the end everything is there.
+#[test]
+fn a_restore_cut_short_after_any_move_is_kept_until_it_can_finish() {
+    let temp = Temp::new();
+    let (live, ids) = store(&temp);
+    {
+        let store = live.lock().unwrap();
+        let part = crate::live_checkpoint::Part { generation: 1, end: 2, text: "so".into() };
+        crate::live_checkpoint::save(&store, &ids[1], &part).unwrap();
+        // More than SQLite's page cache holds, so a check that fails has written to the copy too.
+        store.db.execute("WITH RECURSIVE n(n) AS (SELECT 10 UNION ALL SELECT n+1 FROM n WHERE n<40)
+            INSERT INTO live_replies SELECT ?1,'gone-'||n,1,n,0,hex(zeroblob(50000)) FROM n", [&ids[1]]).unwrap();
+    }
+    let copy = make_at(&live, &temp.db(), NOW);
+    drop(live);
+    // Every try renames the owners once more.
+    let all = |db: &Path| {
+        Connection::open(db).unwrap().execute("UPDATE live_replies SET owner=replace(owner,'restored-','')", []).unwrap();
+        rows(db)
+    };
+    let whole = {
+        let temp = Temp::new();
+        fs::copy(&copy, staged(&temp.db())).unwrap();
+        finish_restore(&temp.db()).unwrap();
+        all(&temp.db())
+    };
+    let chosen = SystemTime::now() - Duration::from_secs(3600);
+    let name = chrono::DateTime::<chrono::Utc>::from(chosen).format("kingcode.sqlite3.damaged-%Y%m%d-%H%M%S").to_string();
+    let parts = ["", "-wal", "-shm", "-journal"];
+    for moves in 1..=parts.len() {
+        let temp = Temp::new();
+        let db = temp.db();
+        parts.iter().for_each(|part| fs::write(beside(&db, part), format!("damaged{part}")).unwrap());
+        fs::copy(&copy, staged(&db)).unwrap();
+        let date = || File::options().write(true).open(staged(&db)).unwrap().set_modified(chosen).unwrap();
+        date();
+        KILL_AFTER_MOVES.set(moves);
+        assert!(finish_restore(&db).unwrap_err().contains("killed"));
+        let disk = |sql: &str| {
+            Connection::open(staged(&db)).unwrap().execute_batch(sql).unwrap();
+            date();
+        };
+        // At the last reply, so what was changed before it no longer fits in the cache.
+        disk("CREATE TRIGGER disk BEFORE UPDATE ON live_replies WHEN OLD.end_at=40 BEGIN SELECT RAISE(ABORT,'database or disk is full'); END");
+        for _ in 0..2 {
+            let error = crate::early_startup::open_store(&db).err().expect("the old database is not opened");
+            assert!(error.contains("disk is full") && error.contains(".restoring") && !is_damage(&error), "{moves}: {error}");
+            assert!(staged(&db).exists() && !db.exists(), "{moves}: {:?}", names(&temp.0));
+            assert!(fs::metadata(staged(&db)).unwrap().modified().unwrap() < chosen + Duration::from_secs(1), "still dated when it was chosen");
+        }
+        disk("DROP TRIGGER disk");
+        finish_restore(&db).unwrap();
+        assert!(all(&db) == whole, "{moves}: the whole copy");
+        for part in parts {
+            assert_eq!(fs::read_to_string(temp.0.join(format!("{name}{part}"))).unwrap(), format!("damaged{part}"), "{moves}");
+        }
+        assert_eq!(names(&temp.0).len(), 2 + parts.len(), "{moves}: {:?}", names(&temp.0));
+    }
+}
+
+/// A start looks for the unfinished file itself, so its WAL must never be what is left alone.
+#[test]
+fn a_sweep_that_stops_halfway_leaves_the_file_the_next_start_looks_for() {
+    let temp = Temp::new();
+    let partial = temp.0.join(PARTIAL);
+    fs::write(&partial, "history").unwrap();
+    fs::create_dir(beside(&partial, "-wal")).unwrap();
+    sweep(&partial).unwrap_err();
+    assert!(partial.exists());
 }
 
 /// Windows cannot rename a file another connection keeps open: nothing is lost, and once it is
@@ -592,7 +700,7 @@ fn thread_one_goes_after(delete: impl Fn(&Store, &[String; 2])) -> bool {
     delete(&store.lock().unwrap(), &ids);
     settle(&store, &db);
     assert_eq!(waiting(&db), 0);
-    assert_eq!(copies(&db).len(), 2, "the copies themselves stay");
+    assert_eq!(copies(&db).unwrap().len(), 2, "the copies themselves stay");
     assert_eq!(names(&folder(&db)).len(), 3, "nothing but the copies and the lock");
     let held = made.each_ref().map(|copy| {
         check(&open_copy(copy).unwrap()).unwrap();
@@ -709,7 +817,7 @@ fn a_deletion_in_a_damaged_live_database_leaves_a_good_copy() {
     delete(&store, "moodboards", "board");
     settle(&store, &db);
     assert!(make(&store, &db, &Host { now: &|| NOW + DAY_MS, ..ROOMY }, true).is_err(), "no new copy can be made");
-    assert_eq!(newest_good(&db).unwrap().path, copy);
+    assert_eq!(newest_good(&db).unwrap().unwrap().path, copy);
     assert!(!has(&copy, "moodboards", "board"));
     rows(&copy);
 }
@@ -761,7 +869,7 @@ fn without_disk_space_a_copy_waits_unless_a_newer_good_one_exists() {
     // Once it is good, the older one goes without needing any space.
     fs::write(&newer, good).unwrap();
     assert!(settle_deleted(&store, &db, &full).is_err(), "still reported");
-    assert_eq!(copies(&db).iter().map(|copy| copy.path.clone()).collect::<Vec<_>>(), [newer]);
+    assert_eq!(copies(&db).unwrap().iter().map(|copy| copy.path.clone()).collect::<Vec<_>>(), [newer]);
     settle_deleted(&store, &db, &full).unwrap();
     assert_eq!(waiting(&db), 0);
 }
@@ -777,6 +885,21 @@ fn an_unreadable_copy_does_not_keep_deleted_content_in_the_others() {
     assert!(!has(&made[0], "sessions", &ids[0]));
     assert!(made[1].exists());
     assert_eq!(waiting(&db), 1, "and tried again");
+}
+
+#[test]
+fn copies_that_cannot_be_listed_keep_the_deletion_for_the_next_pass() {
+    let temp = Temp::new();
+    let (store, ids, made) = copied(&temp);
+    let db = temp.db();
+    delete(&store, "sessions", &ids[0]);
+    UNREADABLE.set(true);
+    assert!(settle_deleted(&store, &db, &ROOMY).is_err(), "reported");
+    assert_eq!(waiting(&db), 1, "and tried again");
+    assert!(made.iter().all(|copy| has(copy, "sessions", &ids[0])));
+    settle(&store, &db);
+    assert!(made.iter().all(|copy| !has(copy, "sessions", &ids[0])));
+    assert_eq!(waiting(&db), 0);
 }
 
 #[test]
@@ -870,7 +993,7 @@ fn nothing_in_a_restored_copy_sends_itself() {
     drop(live);
     fs::write(&db, [0xAA; 8192]).unwrap();
     let restored_at = super::super::now();
-    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
 
     let open = || {
         let store = Store::open(&db).unwrap();
@@ -988,7 +1111,7 @@ fn a_restored_copy_wakes_no_task_for_what_had_settled_and_keeps_waiting_for_what
         assert_eq!(team(&store), "ready");
     }
     fs::write(&db, [0xAA; 8192]).unwrap();
-    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
 
     let store = Store::open(&db).unwrap();
     for name in ["settled", "claimed", "detached"] {
@@ -1029,7 +1152,7 @@ fn an_after_schedule_on_a_run_still_under_way_in_the_copy_does_not_fire_again() 
     make_at(&live, &db, NOW);
     drop(live);
     fs::write(&db, [0xAA; 8192]).unwrap();
-    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
 
     let store = Store::open(&db).unwrap();
     assert_eq!(crate::cloud_agents::active_runs(&store).unwrap(), [watched[1].clone()], "the cloud run is attached again");
@@ -1081,7 +1204,7 @@ fn a_restore_waits_for_the_process_that_holds_the_backups() {
     let other = File::options().write(true).open(folder(&db).join("lock")).unwrap();
     for lost in [false, true] {
         other.lock().unwrap();
-        let backup = newest_good(&db).unwrap();
+        let backup = newest_good(&db).unwrap().unwrap();
         if lost {
             FILE_SUFFIXES.iter().for_each(|suffix| remove(&beside(&db, suffix)).unwrap());
         } else {
@@ -1120,7 +1243,7 @@ fn a_restore_refuses_while_another_process_runs_on_the_data_folder() {
     let serve = File::options().create_new(true).write(true).open(locks.join(uuid::Uuid::new_v4().to_string())).unwrap();
     serve.lock().unwrap();
     let (there, damaged) = (names(&temp.0), fs::read(&db).unwrap());
-    let error = restore(&db, &newest_good(&db).unwrap()).unwrap_err();
+    let error = restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap_err();
     assert!(error.contains("pandacode serve") && error.contains("Nothing was changed") && error.contains("Stop it"), "{error}");
     assert!(!is_damage(&error), "{error}");
     assert_eq!((names(&temp.0), fs::read(&db).unwrap()), (there.clone(), damaged.clone()), "nothing is created or moved");
@@ -1131,7 +1254,7 @@ fn a_restore_refuses_while_another_process_runs_on_the_data_folder() {
     assert_eq!(fs::read(&db).unwrap(), damaged);
     fs::remove_file(staged(&db)).unwrap();
     serve.unlock().unwrap();
-    restore(&db, &newest_good(&db).unwrap()).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
     assert_eq!(rows(&db), before, "the stale lock does not block it");
 }
 
@@ -1231,7 +1354,7 @@ fn a_restored_copy_gives_back_what_was_under_way_and_holds_the_message() {
         crate::live_checkpoint::save(&store, &ids[1], &part).unwrap();
     }
     make_at(&live, &db, NOW);
-    fs::write(staged(&db), fs::read(&newest_good(&db).unwrap().path).unwrap()).unwrap();
+    fs::write(staged(&db), fs::read(&newest_good(&db).unwrap().unwrap().path).unwrap()).unwrap();
     // The process whose rows these are still runs: a restored copy's rows are leftovers anyway.
     // Windows cannot move a database that is open.
     #[cfg(windows)]

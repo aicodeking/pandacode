@@ -711,7 +711,7 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
         if message_queue::is_queue_held(session_id) {
             return None;
         }
-        let entry = message_queue::take(&store, &entry.id).ok()?;
+        let entry = message_queue::take(&store, &entry.id).map_err(|error| log_unsent(&store, bot, session_id, &error)).ok()?;
         // Launched here, never by the webview: no origin record to keep.
         crate::turn_origin::delivered(Some(&entry.id));
         // This launch is unattended whatever the entry says: a bot's thread never gets
@@ -739,12 +739,17 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
                     eprintln!("bot {}: queued message lost after failed launch: {lost}", bot.id);
                 }
                 if let Some(request) = &delivery { super::shared_channels::launch_failed(&store, session_id, request); }
-                let _ = super::log(&store, &bot.id, "error", &format!("Couldn't send a queued message: {}", error.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
+                log_unsent(&store, bot, session_id, &error);
             }
             let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
             let _ = app.emit("bots-changed", ());
         }
     }
+}
+
+/// A queued message that could not be taken or launched is still queued: the bot's activity says why.
+fn log_unsent(store: &Store, bot: &Bot, session_id: &str, error: &str) {
+    let _ = super::log(store, &bot.id, "error", &format!("Couldn't send a queued message: {}", error.chars().take(160).collect::<String>()), json!({"sessionId": session_id}));
 }
 
 /// The queued message to send next, if any; `TEAM_NEEDS_FULL_BOT` when one waits but the thread

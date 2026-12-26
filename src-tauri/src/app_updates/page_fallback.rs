@@ -7,10 +7,11 @@
 //! the wait and the check for this launch; once the dialog is shown, the user's answer holds
 //! whatever the page does.
 
+use super::question::{question_answered, question_opens};
 use super::{apply_check, checks, claim, install_supported_now, phone_download, read, update, InstallClaim, Owner};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tauri::Manager;
@@ -30,13 +31,6 @@ const BUSY: &str = "Agents are still running, so PandaCode did not install the u
 const UPDATING: &str = "PandaCode is already installing an update.";
 const TYPED: &str = "You typed a message after PandaCode asked about the update, so it was not installed: restarting would have lost that text. Copy it somewhere safe, then quit and open PandaCode to be asked again.";
 const NOTHING: &str = "The update is no longer available.";
-
-/// The question is on screen. The page can become ready behind it, and its updater waits for the answer.
-static ASKING: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn asking() -> bool {
-    ASKING.load(Ordering::SeqCst)
-}
 
 static READY: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
@@ -76,7 +70,7 @@ trait Host: Sync {
     /// Whether the user's setting and this copy allow a check.
     fn allowed(&self) -> bool;
     fn check(&self) -> impl Future<Output = Result<Option<String>, String>> + Send;
-    fn ask(&self, message: &str) -> impl Future<Output = bool> + Send;
+    fn ask(&self, version: &str, message: &str) -> impl Future<Output = bool> + Send;
     /// The text in the native launch editor or the page that a restart would lose.
     fn unsent(&self) -> impl Future<Output = Unsent> + Send;
     fn quitting(&self) -> bool;
@@ -111,7 +105,7 @@ async fn watch_page(host: &impl Host, mut ready: watch::Receiver<bool>) {
     }
     loop {
         let warned = host.unsent().await;
-        if !host.ask(&offer(&version, &warned)).await {
+        if !host.ask(&version, &offer(&version, &warned)).await {
             return;
         }
         match install_when_idle(host, &version, &warned).await {
@@ -249,10 +243,10 @@ impl Host for Desktop {
         }
     }
 
-    async fn ask(&self, message: &str) -> bool {
+    async fn ask(&self, version: &str, message: &str) -> bool {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         let (answer, answered) = tokio::sync::oneshot::channel();
-        ASKING.store(true, Ordering::SeqCst);
+        question_opens();
         self.app
             .dialog()
             .message(message)
@@ -263,7 +257,7 @@ impl Host for Desktop {
                 let _ = answer.send(install);
             });
         let install = answered.await.unwrap_or(false);
-        ASKING.store(false, Ordering::SeqCst);
+        question_answered(version, install);
         install
     }
 
@@ -389,7 +383,7 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::time::{advance, Instant};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -496,7 +490,7 @@ mod tests {
             }
             self.found.clone()
         }
-        async fn ask(&self, message: &str) -> bool {
+        async fn ask(&self, _version: &str, message: &str) -> bool {
             self.prompts.lock().unwrap().push(message.into());
             self.step(Step::Ask).await;
             self.answer
@@ -780,12 +774,12 @@ mod tests {
     #[test]
     fn the_page_installs_nothing_while_the_question_is_open() {
         let source = include_str!("page_fallback.rs");
-        let ask = &source[source.find("async fn ask(&self, message: &str) -> bool {\n        use").unwrap()..];
+        let ask = &source[source.find("async fn ask(&self, version: &str, message: &str) -> bool {\n        use").unwrap()..];
         let ask = &ask[..ask.find("\n    }\n").unwrap()];
         let at = |text: &str| ask.find(text).unwrap_or_else(|| panic!("{text}"));
-        assert!(at("ASKING.store(true") < at(".show(") && at("answered.await") < at("ASKING.store(false"));
+        assert!(at("question_opens()") < at(".show(") && at("answered.await") < at("question_answered(version, install)"));
         let install = include_str!("../app_updates.rs").split_once("pub async fn app_update_install(").unwrap().1;
-        assert!(install.find("page_fallback::asking()").unwrap() < install.find("claim_download(").unwrap());
+        assert!(install.find("question::held_back(").unwrap() < install.find("claim_download(").unwrap());
     }
 
     /// Off macOS the text cannot be read, so it counts as unsent: the offer warns

@@ -572,6 +572,7 @@ fn may_drain(store: &crate::storage::Store, session_id: &str, device_full: bool,
 /// Rewriting a queued message is a prompt: the task's own mode rule, and a team lead (whose
 /// workers run in full access) needs the switch.
 fn queue_edit_allowed(store: &crate::storage::Store, task: &crate::storage::Session, full_access: bool) -> Result<()> {
+    crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
     allow_task_mode(&task.mode, None, full_access)?;
     allow_remote_team(store, &task.id, full_access)
 }
@@ -1696,6 +1697,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A Local Models task with Full access runs only from the desktop, as `task.send` says.
+    #[test]
+    fn a_phones_queue_edit_never_starts_a_local_full_task() {
+        let now = std::time::Instant::now();
+        let (store, task, [one, two, ordinary], base) = returned_store();
+        store.db.execute("UPDATE sessions SET provider='local' WHERE id=?1", [&task]).unwrap();
+        message_queue::remove(&store, &two.id).unwrap();
+        assert!(!may_drain(&store, &task, true, true));
+        remove_queued(&store, &mut QueueHolding::default(), &task, &one.id, now).unwrap();
+        assert_eq!(release_on_remove(&store, &task, true, true, true), None);
+        assert!(message_queue::is_queue_held(&task));
+        assert_eq!(queue_ids(&store, &task), [ordinary.id]);
+        assert_eq!(queue_edit_allowed(&store, &store.session(&task).unwrap(), true), Err(crate::local_models::DESKTOP_REVIEW_REQUIRED.into()));
+        message_queue::set_queue_hold_state(&task, false, None);
+        let _ = std::fs::remove_dir_all(base);
+        let tools = include_str!("tools.rs");
+        let recipe = &tools[tools.find("async fn run_recipe(").unwrap()..];
+        assert!(recipe.find("require_desktop_review(&task.provider, Some(&task.mode))?").unwrap() < recipe.find("plan_for(").unwrap());
+    }
+
     /// The desktop page holds a returned queue as "restart" and frees it with the last entry.
     #[test]
     fn an_undone_returned_message_is_held_again_on_the_desktop_too() {
@@ -1710,16 +1731,12 @@ mod tests {
         let seq = restore_held(&store, &mut holding, &task, &two.id, now).unwrap().expect("the page is told");
         assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some("stopped"));
         // The page's own release was still on its way: it does not end the new hold.
-        assert!(message_queue::returned_hold_seq(&task).is_some_and(|again| again > seq));
-        let lib = include_str!("../../lib.rs");
-        let command = &lib[lib.find("fn set_queue_hold(").unwrap()..];
-        assert!(command.find("(!held && settled == Some(true)).then(|| message_queue::returned_hold_seq(&session_id))").unwrap() < command.find("set_queue_hold_state(").unwrap());
+        assert!(message_queue::release_settled(&task).is_err_and(|again| again > seq));
         // Undone before the page freed it: the hold is no longer the page's to end.
         message_queue::remove(&store, &two.id).unwrap();
         message_queue::set_queue_hold_state(&task, true, Some("restart"));
-        assert_eq!(message_queue::returned_hold_seq(&task), None);
         assert!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap().is_some());
-        assert!(message_queue::returned_hold_seq(&task).is_some());
+        assert!(message_queue::release_settled(&task).is_err());
         // Resumed by the user: it stays resumed.
         page_frees();
         remove_queued(&store, &mut holding, &task, &one.id, now).unwrap();
@@ -1731,7 +1748,6 @@ mod tests {
             remove_queued(&store, &mut holding, &task, &one.id, now).unwrap();
             assert_eq!(restore_held(&store, &mut holding, &task, &one.id, now).unwrap(), None);
             assert_eq!(message_queue::queue_hold_reason(&task).as_deref(), Some(reason));
-            assert_eq!(message_queue::returned_hold_seq(&task), None);
         }
         assert_eq!(queue_ids(&store, &task), [one.id.clone(), ordinary.id.clone()]);
         page_frees();

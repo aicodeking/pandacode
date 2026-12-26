@@ -1639,14 +1639,19 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
 function shownPrompt(id: string): HTMLTextAreaElement | null {
   return id === state.sessionId && !state.sharedChannelId ? promptField() : null;
 }
-/** Sends a command's `text` in its thread. `asked` is the turn the command was given in (or opened its thread with). */
-async function instruction(task: Session, text: string, asked = overlayOpenRequest): Promise<void> {
+/** Sends a command's `text` in its thread. `asked` is the turn the command was given in (or opened its thread with);
+ *  `intent` is what its Enter submitted. */
+async function instruction(task: Session, text: string, asked = overlayOpenRequest, intent?: SendIntent): Promise<void> {
   const prompt = shownPrompt(task.id);
   if (prompt) {
-    // A recording owns the locked draft: leave it untouched and say how to send.
-    if (!voiceDictation.prepareSubmit()) return;
+    // A recording owns the locked draft: leave it untouched and say how to send. The text joins the draft once dictation ends.
+    if (!voiceDictation.prepareSubmit()) {
+      (await loadVoiceDictation()).afterDictation(() => { if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text); });
+      return;
+    }
     // The command emptied the prompt. What is there now is newer, and a user who went elsewhere since then may not expect a send: the text waits as the draft.
-    if (prompt.value || asked !== overlayOpenRequest) { restoreComposerDraft(task, text); return; }
+    // So does a text whose thread gained or lost attachments since: only those it was given with go along.
+    if (prompt.value || asked !== overlayOpenRequest || (intent && (attachments.hasPending(task.id) || !intentHolds({ ...intent, draft: '' })))) { restoreComposerDraft(task, text); return; }
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
     prompt.value = text; state.drafts.set(task.id, text); await send();
   // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
@@ -7504,8 +7509,9 @@ function updateContextReadout(task: Session): void {
   ring.querySelector('.context-ring-fill')!.setAttribute('stroke-dashoffset', offset);
   if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
 }
-async function performSlashAction(action: string, argumentsText: string, task: Session, opening?: number): Promise<void> {
-  let asked = overlayOpenRequest;
+async function performSlashAction(action: string, argumentsText: string, task: Session, opening?: number, intent?: SendIntent): Promise<void> {
+  // The turn Enter was pressed in: resolving the command may have taken a while.
+  let asked = opening ?? overlayOpenRequest;
   if (action.startsWith('console:')) { await openHarnessConsole(task, `/${action.slice(8)}${argumentsText ? ' ' + argumentsText : ''}`); return; }
   switch (action) {
     case 'console': await openHarnessConsole(task, argumentsText || undefined); break;
@@ -7556,10 +7562,10 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
       finally { planningTasks.delete(task.id); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
-      if (planText) await instruction(task, planText, asked);
+      if (planText) await instruction(task, planText, asked, intent);
       break;
     }
-    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText), asked); break;
+    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText), asked, intent); break;
     case 'new': await takeTurn(request => openOrHold(request, () => createTask(undefined, request)), opening); break;
     case 'model': await showModel($('#model-picker-trigger')); break;
     case 'permissions': await showMode($('#mode-picker-trigger')); break;
@@ -8046,8 +8052,8 @@ function intentHolds(intent: SendIntent, allowExtraPromptItems = false): boolean
   const items = composerItems(intent.sessionId);
   if (items.length !== intent.items.length || !items.every((item, index) => item === intent.items[index])) return false;
   const promptItems = attachments.list(intent.sessionId);
-  return allowExtraPromptItems ? intent.promptItems.every(item => promptItems.includes(item))
-    : promptItems.length === intent.promptItems.length && promptItems.every((item, index) => item === intent.promptItems[index]);
+  // In any order: imports that settle together can be listed in another order than the send that awaited them noted.
+  return (allowExtraPromptItems || promptItems.length === intent.promptItems.length) && intent.promptItems.every(item => promptItems.includes(item));
 }
 function saveExplicitHarness(id: string, save: () => Promise<void>): Promise<void> {
   const pending = Promise.resolve().then(save);
@@ -8184,7 +8190,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
         if (prompt?.value !== draft) throw new Error('Your message changed while commands were loading. Send it again.');
         const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
         prompt.value = ''; caretPark.schedule(); state.drafts.delete(s.id); resizePrompt();
-        try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening); }
+        try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening, intent); }
         catch (error) {
           restoreComposerDraft(s, draft);
           throw error;

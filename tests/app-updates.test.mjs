@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 // The pure parts of the updater: modes, when a downloaded update may restart the app, and what About says.
 const { readyToRestart, restartNow, downloadsOnItsOwn, parseUpdateMode, updatePrompt, describeUpdate, CHECK_EVERY, IDLE_BEFORE_RESTART } = await import('../src/app-updates-policy.ts');
 
-async function desktop(t, candidate = null, call = async () => false, firstFrame = Promise.resolve()) {
+async function desktop(t, candidate = null, call = async () => false, firstFrame = Promise.resolve(), host = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
   const globals = {
     window: { setTimeout, clearTimeout, setInterval: t.mock.fn(setInterval), clearInterval },
@@ -14,7 +14,7 @@ async function desktop(t, candidate = null, call = async () => false, firstFrame
   };
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true });
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
     t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
   }
   const stubs = {
@@ -35,7 +35,7 @@ async function desktop(t, candidate = null, call = async () => false, firstFrame
   });
   t.after(() => hooks.deregister());
   const { startAppUpdates } = await import('../src/app-updates.ts');
-  return startAppUpdates({ firstFrame, busy: () => false, notify: () => assert.fail('unexpected notification') });
+  return startAppUpdates({ firstFrame, busy: () => false, notify: () => assert.fail('unexpected notification'), ...host });
 }
 
 test('a phone claim leaves the desktop ready for the next regular retry', async t => {
@@ -80,6 +80,80 @@ test('refused automatic installs still wait for idle after new input', async t =
   window.input();
   t.mock.timers.tick(30_000);
   assert.equal(attempts, 1);
+});
+
+test('an install says whether the user asked for it', async t => {
+  const automatic = [];
+  const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') return 2;
+    if (command === 'app_update_install') { automatic.push(args.automatic); return false; }
+  });
+  await updates.check();
+  t.mock.timers.tick(IDLE_BEFORE_RESTART + 30_000);
+  await Promise.resolve();
+  assert.deepEqual(automatic, [true]);
+  await updates.restart();
+  assert.deepEqual(automatic, [true, false]);
+});
+
+test('a press while agents work still counts as the user\'s own when the timer installs', async t => {
+  const automatic = [];
+  let busy = true;
+  const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') return 2;
+    if (command === 'app_update_install') { automatic.push(args.automatic); return true; }
+  }, Promise.resolve(), { busy: () => busy, notify() {} });
+  await updates.check();
+  await updates.restart();
+  assert.deepEqual(automatic, []);
+  busy = false;
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(automatic, [false]);
+});
+
+test('a refused download stays ready while the page looks for a newer version', async t => {
+  const downloads = [], installs = [];
+  const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') { downloads.push([args.rid, args.replaces]); return args.rid * 10; }
+    if (command === 'app_update_install') { installs.push(args.rid); return args.rid !== 10; }
+  });
+  await updates.check();
+  const seen = [];
+  updates.subscribe(() => seen.push(updates.state.kind));
+  await updates.check();
+  assert.deepEqual([seen, downloads], [[], [[1, null]]], 'the same version changes nothing');
+  globalThis.candidate = null;
+  await updates.check();
+  assert.equal(updates.state.kind, 'ready');
+  globalThis.candidate = { rid: 3, version: '3' };
+  t.mock.timers.tick(CHECK_EVERY);
+  await Promise.resolve(); // the refused attempt of the same tick
+  await Promise.resolve();
+  t.mock.timers.tick(1);
+  assert.equal(updates.state.kind, 'ready');
+  await updates.check();
+  assert.deepEqual(updates.state, { kind: 'ready', version: '3' });
+  assert.deepEqual(downloads, [[1, null], [3, 10]], 'the new download frees the old one');
+  t.mock.timers.tick(30_000);
+  assert.equal(installs.at(-1), 30);
+});
+
+test('a check never replaces the download the user asked to install', async t => {
+  let downloads = 0;
+  const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') { downloads++; return 2; }
+    if (command === 'app_update_install') return false;
+  });
+  await updates.check();
+  globalThis.candidate = { rid: 3, version: '3' };
+  const check = updates.check();
+  await updates.restart();
+  await check;
+  assert.deepEqual([updates.state, downloads], [{ kind: 'ready', version: '2' }, 1]);
 });
 
 test('the idle automatic updater sleeps between release checks', async t => {

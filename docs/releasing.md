@@ -128,7 +128,7 @@ commit SHA; keep it that way. Run the helper's tests with `npm run test:release`
 `packages/npx` is the `pandacode` npm package: it downloads the latest release asset
 (the updater file and its `.sig`), verifies the signature against the public key in
 `tauri.conf.json` and installs it; on macOS it then runs the app with `--local-sign`.
-The `npm` job in `release.yml` publishes it on tag runs with the release version, using
+The `npm` job in `release.yml` publishes it on tag runs that publish, with the release version, using
 the repository secret `NPM_TOKEN` (an npm automation token); without it the job warns
 and skips. If the update key is ever rotated, update `PUBKEY` in
 `packages/npx/installer.mjs` (a test compares it with `tauri.conf.json`).
@@ -329,7 +329,7 @@ runners are available. Never move a published tag; fix problems in a higher
 version.
 
 To try the build without publishing, run the workflow manually (Actions →
-Release → Run workflow) and leave **publish** unchecked: the installers are kept
+Release → Run workflow), on a branch or a tag, and leave **publish** unchecked: the installers are kept
 as workflow artifacts for 14 days, and the CI check is skipped. Its
 `verify_preflight` job downloads all six platform artifacts and the SBOM artifact
 and checks the installer checksums and, when an updater signing key is set, the

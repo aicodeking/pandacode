@@ -78,6 +78,7 @@
       "endpoints": [
         "https://github.com/aicodeking/pandacode/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }

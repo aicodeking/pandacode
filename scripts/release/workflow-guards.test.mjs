@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { releaseCreateProblems, skipCiProblems, workflowProblems } from './workflow-guards.mjs';
@@ -34,4 +35,24 @@ test('flags [skip ci] commits pushed to main but allows PR branches', () => {
     'run: |\n  git commit -m "chore: refresh"\n  git push origin main\n',
     'run: |\n  git commit -m "x [skip ci]"\n  git push origin HEAD:refs/heads/main-backup\n',
   ]) assert.deepEqual(skipCiProblems('w.yml', good), [], good);
+});
+
+test('release.yml publishes on a tag push or a checked publish, and otherwise only builds', () => {
+  const release = readFileSync(`${WORKFLOWS}release.yml`, 'utf8');
+  assert.match(release, /^on:\n {2}push:\n {4}tags: \['v\*'\]\n {2}workflow_dispatch:/m, 'only tags are pushed here');
+  const condition = start => new RegExp(`${start}[\\s\\S]*?\\n +if: (.+)`).exec(release)[1];
+  const runs = (start, event, ref, publish) =>
+    Function('github', 'inputs', `return Boolean(${condition(start)})`)({ event_name: event, ref_type: ref }, { publish });
+  const gate = 'Require a green CI run', preflight = '\n {2}verify_preflight:', publish = '\n {2}publish:', npm = '\n {2}npm:';
+  for (const [event, ref, checked, publishes, publishesNpm] of [
+    ['push', 'tag', undefined, true, true],
+    ['workflow_dispatch', 'tag', false, false, false],
+    ['workflow_dispatch', 'tag', true, true, true],
+    ['workflow_dispatch', 'branch', false, false, false],
+    ['workflow_dispatch', 'branch', true, true, false],
+  ]) {
+    const run = [event, ref, checked];
+    assert.deepEqual([gate, preflight, publish, npm].map(start => runs(start, ...run)), [publishes, !publishes, publishes, publishesNpm], String(run));
+  }
+  assert.match(readFileSync(`${WORKFLOWS}mobile-release.yml`, 'utf8'), /\n {2}publish:\n {4}needs: ipa\n {4}if: github\.event_name == 'push' \|\| inputs\.publish\n/);
 });

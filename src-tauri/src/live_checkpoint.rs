@@ -66,15 +66,24 @@ fn not_a_folder(dir: &Path) -> bool {
 }
 
 /// The lock files in `dir`: regular files named like the ids [`claim`] makes. Nothing else counts.
-fn lock_files(dir: &Path) -> Vec<(String, PathBuf)> {
-    if not_a_folder(dir) {
-        return Vec::new();
+/// None behind a link or without a folder; an error when the folder cannot be read.
+fn lock_files(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_symlink() => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => {}
     }
     let ours = |name: &str| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name);
-    fs::read_dir(dir).into_iter().flatten().flatten()
+    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(entries.iter()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| Some((entry.file_name().into_string().ok().filter(|name| ours(name))?, entry.path())))
-        .collect()
+        .collect())
+}
+
+/// Whether the file system has no locks at all, so that no retry can help.
+fn never_locks(error: &TryLockError) -> bool {
+    matches!(error, TryLockError::Error(error) if error.kind() == std::io::ErrorKind::Unsupported)
 }
 
 /// None for an in-memory database, which no other process can open.
@@ -83,9 +92,10 @@ fn folder(store: &Store) -> Option<PathBuf> {
     Some(Path::new(path).with_added_extension("live"))
 }
 
-fn claim(store: &Store) -> Result<Owner> {
+/// None on a file system that cannot lock.
+fn claim(store: &Store) -> Result<Option<Owner>> {
     let Some(dir) = folder(store) else {
-        return Ok(Owner { id: crate::storage::id(), _lock: None });
+        return Ok(Some(Owner { id: crate::storage::id(), _lock: None }));
     };
     backup::private_folder(&dir).map_err(text)?;
     // A starting process may remove the file between its creation and the lock (`recover`).
@@ -93,24 +103,32 @@ fn claim(store: &Store) -> Result<Owner> {
         let id = crate::storage::id();
         let file = dir.join(&id);
         let lock = File::options().create_new(true).write(true).open(&file).map_err(text)?;
-        if lock.try_lock().is_ok() && file.exists() {
+        let locked = lock.try_lock();
+        if locked.is_ok() && file.exists() {
             OWN.lock().unwrap_or_else(|e| e.into_inner()).push(id.clone());
-            return Ok(Owner { id, _lock: Some(lock) });
+            return Ok(Some(Owner { id, _lock: Some(lock) }));
+        }
+        let _ = fs::remove_file(&file);
+        if locked.is_err_and(|error| never_locks(&error)) {
+            eprintln!("PandaCode: replies and queued messages are not protected against a kill: this file system has no locks");
+            return Ok(None);
         }
     }
     Err("its lock file could not be locked".into())
 }
 
-/// Claimed at the first write, or at start by [`claim_now`]. None (logged once) turns this off for
-/// the process: runs and the queue work without it.
-fn owner(store: &Store) -> Option<&str> {
-    let claimed = store.live_owner.get_or_init(|| {
-        if !store.trackers_usable {
-            return None;
-        }
-        claim(store).map_err(|error| eprintln!("PandaCode: replies and queued messages are not protected against a kill: {error}")).ok()
-    });
-    claimed.as_ref().map(|owner| owner.id.as_str())
+/// Claimed at the first write, or at start by [`claim_now`]. An error is not kept: the next write
+/// tries again. None turns this off for the process, where no retry can help and refusing would end
+/// the queue for good: a newer schema without these tables, and a file system without locks. An
+/// in-memory database, which ends with its process, needs no lock at all ([`claim`]).
+fn owner(store: &Store) -> Result<Option<&str>> {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if store.live_owner.get().is_none() {
+        let claimed = if store.trackers_usable { claim(store) } else { Ok(None) };
+        let claimed = claimed.inspect_err(|error| LOGGED.call_once(|| eprintln!("PandaCode: replies are not protected against a kill, and queued messages wait: {error}")))?;
+        let _ = store.live_owner.set(claimed);
+    }
+    Ok(store.live_owner.get().and_then(Option::as_ref).map(|owner| owner.id.as_str()))
 }
 
 /// Whether the process that wrote `owner`'s rows still runs. Unsure counts as running: its rows
@@ -134,18 +152,21 @@ static OWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// Takes this process's lock now rather than at the first write, so that a restore by another
 /// process sees it run ([`another_process`]). For the desktop and `serve`, once their store is open.
 pub(crate) fn claim_now(store: &Store) {
-    owner(store);
+    // Logged there, and tried again at the first write.
+    let _ = owner(store);
 }
 
 /// Whether another process that runs on the database at `db` holds its lock now. A lock file
 /// nobody holds (left by a kill), one this process holds and one that cannot be checked do not count.
+/// A folder that cannot be read, or a file in its place, does: who runs is then not known.
 pub(crate) fn another_process(db: &Path) -> bool {
     let mut dirs = vec![db.with_added_extension("live")];
     dirs.extend(real_path(db).map(|real| real.with_added_extension("live")).filter(|real| *real != dirs[0]));
     let own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    dirs.iter().flat_map(|dir| lock_files(dir)).any(|(id, path)| {
-        !own.contains(&id) && File::options().write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
-    })
+    let held = |(id, path): &(String, PathBuf)| {
+        !own.contains(id) && File::options().write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    };
+    dirs.iter().any(|dir| lock_files(dir).map_or(true, |files| files.iter().any(held)))
 }
 
 /// The path SQLite names the database by, whose lock folder is beside it ([`folder`]): every link
@@ -198,7 +219,8 @@ pub(crate) fn watch(changed: Arc<Notify>, save: impl Fn() + Send + Sync + 'stati
 
 /// Adds a part, and drops the parts older than the newest text a saved reply keeps.
 pub(crate) fn save(store: &Store, sid: &str, part: &Part) -> Result<()> {
-    let Some(owner) = owner(store) else { return Ok(()) };
+    // Without its lock a reply goes on unprotected: it is still in memory and saved at its end.
+    let Ok(Some(owner)) = owner(store) else { return Ok(()) };
     // Replies are numbered by one counter for the whole process (`LiveCursor::try_append`), so
     // this never touches what an earlier run in this thread could not save.
     let old = if part.end == part.text.len() { i64::MAX } else { part.end as i64 - LIVETAIL_MAX_BYTES as i64 };
@@ -223,9 +245,11 @@ pub(crate) fn save_reply(store: &Store, sid: &str, generation: u64, reply: &str)
     })
 }
 
-/// Keeps a taken entry until its prompt is saved. Call it in the transaction that takes it.
+/// Keeps a taken entry until its prompt is saved. Call it in the transaction that takes it: an
+/// error undoes the take, so the message is never out of its queue without this record.
 pub(crate) fn record_delivery(store: &Store, entry: &QueuedMessage) -> Result<()> {
-    let Some(owner) = owner(store) else { return Ok(()) };
+    let owner = owner(store).map_err(|error| format!("The message was not sent and stays queued, because PandaCode could not protect it against a crash: {error}"))?;
+    let Some(owner) = owner else { return Ok(()) };
     store.db.prepare_cached("INSERT OR REPLACE INTO queue_deliveries(id,session_id,owner,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
         .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, owner, entry.text, entry.attachments.to_string(), entry.created_at, entry.updated_at, entry.unattended]))
         .map(drop).map_err(text)
@@ -285,7 +309,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
             give_back_messages(store, owner)
         })?;
     }
-    for (_, path) in dir.map(|dir| lock_files(&dir)).unwrap_or_default() {
+    for (_, path) in dir.and_then(|dir| lock_files(&dir).ok()).unwrap_or_default() {
         let Ok(file) = File::options().write(true).open(&path) else { continue };
         match file.try_lock() {
             Ok(()) => drop(fs::remove_file(&path)),
@@ -317,12 +341,18 @@ fn give_back_messages(store: &Store, owner: &str) -> Result<()> {
         return Ok(());
     }
     store.db.execute_batch(backup::RESTORED_QUEUE).map_err(text)?;
+    // The bot work of a restored copy may have been done since: startup marks it failed.
+    let copied = uuid::Uuid::parse_str(owner).is_err();
     for id in ids {
         store.db.execute(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended)
              SELECT id,session_id,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages q WHERE q.session_id=d.session_id),text,attachments,created_at,updated_at,unattended
              FROM queue_deliveries d WHERE id=?1 ON CONFLICT(id) DO NOTHING", [&id]).map_err(text)?;
         store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [&id]).map_err(text)?;
+        if !copied {
+            let (session, prompt): (String, String) = store.db.query_row("SELECT session_id,text FROM queue_deliveries WHERE id=?1", [&id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(text)?;
+            crate::bots::shared_channels::requeue_taken(store, &session, &prompt);
+        }
         store.db.execute("DELETE FROM queue_deliveries WHERE id=?1", [&id]).map_err(text)?;
     }
     Ok(())
@@ -835,6 +865,119 @@ mod tests {
         assert_eq!((queued(&store, &sid), rows(&store, &sid, "assistant")), (vec!["from before".into()], vec!["partial".into()]));
         assert!(message_queue::is_queue_held(&sid));
         message_queue::set_queue_held(&sid, false);
+    }
+
+    /// Something sits where the lock folder belongs, so nobody can lock a file there.
+    #[test]
+    fn a_message_that_cannot_be_protected_stays_queued_until_it_can_be() {
+        let (data, store, sid) = Data::new();
+        let live = data.db().with_added_extension("live");
+        std::fs::write(&live, "in the way").unwrap();
+        let entry = message_queue::add(&store, &sid, "waits", &json!([])).unwrap();
+        for take in [message_queue::take, message_queue::withdraw] {
+            assert!(take(&store, &entry.id).unwrap_err().contains("stays queued"));
+            assert_eq!(queued(&store, &sid), ["waits"]);
+            assert_eq!((count(&store, "queue_deliveries"), message_queue::deliveries(&sid), message_queue::is_queue_held(&sid)), (0, 0, false));
+        }
+        // A reply goes on without its checkpoint, and is saved as always.
+        let other = store.create_session(&store.session(&sid).unwrap().project_id, "claude", "sonnet", "full").unwrap().id;
+        let run = Run::new(store, &other);
+        run.text("reply");
+        run.checkpoint();
+        run.finish().unwrap();
+        assert_eq!(run.replies(), ["reply"]);
+        // The next take tries again.
+        std::fs::remove_file(&live).unwrap();
+        let store = run.store.lock().unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        assert_eq!(count(&store, "queue_deliveries"), 1);
+    }
+
+    #[test]
+    fn the_queue_goes_on_unprotected_where_protection_is_impossible() {
+        let memory = Store::open(Path::new(":memory:")).unwrap();
+        let project = memory.add_project(&std::env::temp_dir()).unwrap();
+        let sid = memory.create_session(&project.id, "claude", "sonnet", "full").unwrap().id;
+        let entry = message_queue::add(&memory, &sid, "goes", &json!([])).unwrap();
+        message_queue::take(&memory, &entry.id).unwrap();
+        // A newer schema.
+        let (_data, mut store, sid) = Data::new();
+        store.trackers_usable = false;
+        let entry = message_queue::add(&store, &sid, "goes", &json!([])).unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        assert_eq!(count(&store, "queue_deliveries"), 0);
+        // A file system without locks.
+        assert!(never_locks(&TryLockError::Error(std::io::ErrorKind::Unsupported.into())));
+        #[cfg(unix)]
+        assert!(never_locks(&TryLockError::Error(std::io::Error::from_raw_os_error(libc::ENOTSUP))), "what the system says");
+        assert!(!never_locks(&TryLockError::WouldBlock) && !never_locks(&TryLockError::Error(std::io::ErrorKind::PermissionDenied.into())));
+    }
+
+    #[test]
+    fn a_lock_folder_that_cannot_be_read_counts_as_another_process() {
+        let (data, store, _) = Data::new();
+        drop(store);
+        let live = data.db().with_added_extension("live");
+        assert!(!another_process(&data.db()), "no folder, nobody");
+        std::fs::write(&live, "").unwrap();
+        assert!(another_process(&data.db()), "a file is in its place");
+        std::fs::remove_file(&live).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&live).unwrap();
+            std::fs::set_permissions(&live, PermissionsExt::from_mode(0o000)).unwrap();
+            // Root reads it all the same.
+            let refused = std::fs::read_dir(&live).is_err();
+            assert_eq!(another_process(&data.db()), refused);
+            std::fs::set_permissions(&live, PermissionsExt::from_mode(0o700)).unwrap();
+            assert!(!another_process(&data.db()));
+        }
+    }
+
+    /// Killed after the gateway marked a bot's work as running and before its prompt was saved.
+    #[test]
+    fn given_back_bot_work_waits_again_and_that_of_a_copy_fails() {
+        use crate::bots::shared_channels::{self, Running};
+        for copy in [false, true] {
+            let (data, store, sid) = Data::new();
+            let project = store.session(&sid).unwrap().project_id;
+            let from = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            for bot in ["a", "b"] {
+                store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES(?1,?1,?2,'claude','default','ask',1,1)", [bot, &project]).unwrap();
+            }
+            let channel = shared_channels::create(&store, "launch", &["b".into()]).unwrap();
+            store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('post',?1,'user','draft it','queued',1)", [&channel.id]).unwrap();
+            // An older run of the same words that a usage limit holds stays as it is until startup ends it.
+            for (id, status, at) in [("old", "in_progress", 1), ("new", "queued", 2)] {
+                store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES(?1,?2,'post','b',?3,?4,?5,?5)", params![id, channel.id, sid, status, at]).unwrap();
+            }
+            store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES('direct','a','b',?1,?2,'desktop','desktop','help','queued',1,1,1)", [&from, &sid]).unwrap();
+            let work = [("Work requested in #launch:\n\ndraft it", Running::Delivery("new".into())), ("Message from a:\n\nhelp", Running::Message("direct".into()))];
+            for (text, request) in &work {
+                let entry = message_queue::add(&store, &sid, text, &json!([])).unwrap();
+                message_queue::take(&store, &entry.id).unwrap();
+                assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), Some(request));
+            }
+            if copy {
+                store.db.execute("UPDATE queue_deliveries SET owner='restored-'||owner", []).unwrap();
+            }
+            drop(store);
+
+            let store = data.open();
+            crate::bots::recover_at_startup(&store).unwrap();
+            let status = |table: &str, id: &str| store.db.query_row(&format!("SELECT status FROM {table} WHERE id=?1"), [id], |row| row.get::<_, String>(0)).unwrap();
+            let expected = if copy { "failed" } else { "queued" };
+            assert_eq!([status("bot_shared_channel_deliveries", "new"), status("bot_messages", "direct"), status("bot_shared_channel_messages", "post")], [expected; 3], "copy: {copy}");
+            assert_eq!(status("bot_shared_channel_deliveries", "old"), "failed");
+            assert!(message_queue::is_queue_held(&sid));
+            // Resumed, each takes its request along again.
+            message_queue::set_queue_held(&sid, false);
+            for ((text, request), entry) in work.iter().zip(message_queue::list(&store, Some(&sid)).unwrap()) {
+                assert_eq!(&message_queue::take(&store, &entry.id).unwrap().text, text);
+                assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), (!copy).then_some(request));
+            }
+        }
     }
 
     /// The process the next test kills.

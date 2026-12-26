@@ -269,15 +269,18 @@ test('light rows compare each changed pair once, also when its rows leave the pa
   expect(counts.drawn).toBeGreaterThan(2 * pairs);
 });
 
-test('changed lines keep visible + and - signs in forced colours', async ({ page, browserName }) => {
+test('changed lines keep visible + and - signs in forced colours, also scrolled sideways', async ({ page, browserName }) => {
   test.skip(browserName === 'webkit', 'Playwright cannot emulate forced colours in WebKit');
   await page.emulateMedia({ forcedColors: 'active' });
-  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH });
+  await mount(page, [{ path: 'x.ts', index: ' ', working: 'M' }], { 'x.ts': RICH.replaceAll('(1)', `(${'1'.repeat(400)})`) });
   await expect(page.locator('.cr-row')).toHaveCount(6);
-  // How far the brightest and darkest pixels of the sign's column are apart, 0 to 255.
+  // How far the brightest and darkest pixels right of the line number (the gutter's end padding) are apart, 0 to 255.
   const contrast = async (kind: string) => {
-    const code = (await page.locator(`.cr-row[data-kind="${kind}"] .cr-code`).first().boundingBox())!;
-    const shot = await page.screenshot({ clip: { x: code.x + 1, y: code.y + 2, width: 9, height: code.height - 4 } });
+    const clip = await page.locator(`.cr-gutter > [data-kind="${kind}"]`).first().evaluate(line => {
+      const box = line.getBoundingClientRect(), width = parseFloat(getComputedStyle(line).paddingRight);
+      return { x: box.right - width, y: box.top + 2, width, height: box.height - 4 };
+    });
+    const shot = await page.screenshot({ clip });
     return page.evaluate(async data => {
       const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
       const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
@@ -286,9 +289,16 @@ test('changed lines keep visible + and - signs in forced colours', async ({ page
       return Math.max(...green) - Math.min(...green);
     }, shot.toString('base64'));
   };
-  expect(await contrast('context')).toBeLessThan(10);
-  expect(await contrast('add')).toBeGreaterThan(100);
-  expect(await contrast('del')).toBeGreaterThan(100);
+  for (const left of [0, 200]) {
+    expect(await page.locator('.cr').evaluate((table, value) => { table.scrollLeft = value; return table.scrollLeft; }, left)).toBe(left);
+    expect(await contrast('context')).toBeLessThan(10);
+    expect(await contrast('add')).toBeGreaterThan(100);
+    expect(await contrast('del')).toBeGreaterThan(100);
+  }
+  // The row's own sign is still what a screen reader gets, once, and is not drawn a second time.
+  const read = (await page.locator('.cr').ariaSnapshot()).replace(/\s+/g, ' ');
+  expect([read.match(/10 - const a/g)?.length, read.match(/10 \+ const a/g)?.length, read.match(/ \+ /g)?.length], read).toEqual([1, 1, 2]);
+  expect(await page.locator('.cr-row:is([data-kind="add"],[data-kind="del"]) .cr-code').evaluateAll(codes => codes.map(code => getComputedStyle(code, '::before').color))).toEqual(Array(3).fill('rgba(0, 0, 0, 0)'));
 });
 
 /** Registered highlight ranges: changed words, and all of them. */

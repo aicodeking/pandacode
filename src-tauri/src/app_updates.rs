@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
 
 pub(crate) mod page_fallback;
+mod question;
 pub(crate) mod targets;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
@@ -286,7 +287,9 @@ struct Download {
 impl tauri::Resource for Download {}
 
 #[tauri::command]
-pub async fn app_update_download(webview: tauri::Webview, rid: u32, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
+pub async fn app_update_download(webview: tauri::Webview, rid: u32, replaces: Option<u32>, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
+    // Free the older version's bytes first. It may be gone already.
+    if let Some(old) = replaces { let _ = webview.resources_table().take::<Download>(old); }
     download(&webview, rid, |percent| { let _ = progress.send(percent); }).await
 }
 
@@ -313,13 +316,15 @@ fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> R
     Ok(Some((guard, download)))
 }
 
+/// `automatic` is false when the user asked the page for this install.
 #[tauri::command]
-pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
+pub async fn app_update_install(webview: tauri::Webview, rid: u32, automatic: bool) -> Result<bool, String> {
     if !install_supported_now() {
         return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
     // The page keeps its download and tries again.
-    if page_fallback::asking() { return Ok(false); }
+    let version = webview.resources_table().get::<Download>(rid).map_err(|e| e.to_string())?.update.version.clone();
+    if question::held_back(&version, automatic) { return Ok(false); }
     let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
     let app = webview.app_handle().clone();
     crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
@@ -435,6 +440,7 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 mod tests {
     #[cfg(all(target_os = "macos", updater_loopback))]
     mod loopback;
+    mod refused;
 
     use super::*;
     use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};

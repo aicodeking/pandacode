@@ -804,16 +804,38 @@ pub(crate) fn launch_failed(store: &Store, session_id: &str, request: &Running) 
     }
 }
 
-fn promote(store: &Store, session_id: &str, text: &str) -> Option<Running> {
-    let direct: Vec<(String,String)> = store.db.prepare("SELECT id,text FROM bot_messages WHERE target_session_id=?1 AND status='queued' ORDER BY created_at,id").ok()
-        .and_then(|mut statement| statement.query_map([session_id],|r|Ok((r.get(0)?,r.get(1)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
+/// A queue entry taken by a process that was killed before its turn started is back in its queue
+/// (`live_checkpoint`): the request [`promote_taken`] marked for it waits again too, or startup
+/// would fail it and the resumed entry's reply would not reach its channel or sender. Nothing
+/// stores which request an entry carries, so it is found by its words, as in [`promote`]: the one
+/// promoted last. Call it in the transaction that gives the entry back, before
+/// [`reconcile_in_progress`].
+pub(crate) fn requeue_taken(store: &Store, session_id: &str, text: &str) {
+    if let Some(request) = find_request(store, session_id, text, "in_progress", "updated_at DESC,created_at DESC,id DESC") {
+        launch_failed(store, session_id, &request);
+    }
+}
+
+/// The bot message or channel delivery with this status whose words `text` carries.
+fn find_request(store: &Store, session_id: &str, text: &str, status: &str, order: &str) -> Option<Running> {
+    let direct: Vec<(String,String)> = store.db.prepare(&format!("SELECT id,text FROM bot_messages WHERE target_session_id=?1 AND status=?2 ORDER BY {order}")).ok()
+        .and_then(|mut statement| statement.query_map([session_id,status],|r|Ok((r.get(0)?,r.get(1)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
     if let Some(id) = direct.into_iter().find_map(|(id,body)| prompt_matches(text,"Message from ",&body).then_some(id)) {
-        let _ = store.db.execute("UPDATE bot_messages SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]);
         return Some(Running::Message(id));
     }
-    let rows: Vec<(String,String,String)> = store.db.prepare("SELECT d.id,c.name,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status='queued' ORDER BY d.created_at,d.id").ok()
-        .and_then(|mut statement| statement.query_map([session_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
-    let id = rows.into_iter().find_map(|(id,name,body)| prompt_matches(text,&format!("Work requested in #{name}:"),&body).then_some(id))?;
+    let rows: Vec<(String,String,String)> = store.db.prepare(&format!("SELECT d.id,c.name,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2 ORDER BY {}", order.split(',').map(|column| format!("d.{column}")).collect::<Vec<_>>().join(","))).ok()
+        .and_then(|mut statement| statement.query_map([session_id,status],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok().and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>().ok())).unwrap_or_default();
+    rows.into_iter().find_map(|(id,name,body)| prompt_matches(text,&format!("Work requested in #{name}:"),&body).then_some(Running::Delivery(id)))
+}
+
+fn promote(store: &Store, session_id: &str, text: &str) -> Option<Running> {
+    let id = match find_request(store, session_id, text, "queued", "created_at,id")? {
+        Running::Message(id) => {
+            let _ = store.db.execute("UPDATE bot_messages SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]);
+            return Some(Running::Message(id));
+        }
+        Running::Delivery(id) => id,
+    };
     store.db.execute("UPDATE bot_shared_channel_deliveries SET status='in_progress',updated_at=?2 WHERE id=?1 AND status='queued'",params![id,crate::storage::now()]).ok()?;
     let message_id: Option<String> = store.db.query_row("SELECT message_id FROM bot_shared_channel_deliveries WHERE id=?1",[&id],|r|r.get(0)).ok();
     if let Some(message_id) = message_id { let _ = update_message_status(store,&message_id); }

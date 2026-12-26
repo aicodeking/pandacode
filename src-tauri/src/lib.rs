@@ -4934,13 +4934,17 @@ async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, se
 }
 #[tauri::command]
 fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>, settled: Option<bool>) {
-    // The page frees a queue by itself (`settled`) once its restart entries are gone. A phone's Undo
-    // may have put one back meanwhile: that newer hold stays, and the page hears of it again.
-    if let Some(seq) = (!held && settled == Some(true)).then(|| message_queue::returned_hold_seq(&session_id)).flatten() {
-        return headless::emit_queue_hold(&app, &session_id, "stopped", seq);
-    }
     let effective = message_queue::normalize_hold_reason(reason.as_deref());
-    let seq = message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective));
+    let seq = if !held && settled == Some(true) {
+        // The page frees a queue by itself (`settled`) once its restart entries are gone. A phone's Undo
+        // may have put one back meanwhile: that newer hold stays, and the page hears of it again.
+        match message_queue::release_settled(&session_id) {
+            Ok(seq) => seq,
+            Err(seq) => return headless::emit_queue_hold(&app, &session_id, "stopped", seq),
+        }
+    } else {
+        message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective))
+    };
     let event = if held {
         serde_json::json!({ "sessionId": session_id, "held": true, "reason": effective, "holdSeq": seq })
     } else {

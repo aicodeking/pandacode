@@ -194,6 +194,17 @@ class VoiceDictation {
     const visible = this.visible();
     this.pill.paint(visible ? this.captures.value : null, this.prompt, Boolean(this.captures.value && !visible));
     this.syncComposerFocus(visible);
+    // After the current task: a finished capture is dropped just before its transcript goes in.
+    if (this.waiting.length) queueMicrotask(() => this.runWaiting());
+  }
+  /** Work that changes the draft, held while a dictation still owns it: run once its speech is in, up for review or gone. */
+  private waiting: readonly (() => void)[] = [];
+  afterDictation(work: () => void) { this.waiting = [...this.waiting, work]; this.runWaiting(); }
+  private runWaiting() {
+    const phase = this.captures.value?.phase;
+    if (phase === 'starting' || phase === 'recording' || phase === 'transcribing') return;
+    const ready = this.waiting; this.waiting = [];
+    for (const work of ready) work();
   }
   /** The form takes focus (Enter/Space stop from it) only while dictation or its card owns the composer. */
   private syncComposerFocus(visible: boolean) {

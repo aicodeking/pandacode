@@ -82,7 +82,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   let checkTimer: number | undefined, restartTimer: number | undefined;
   function syncTimers(): void {
     if (!nativeDesktop) return;
-    const mayCheck = drawn && mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'ready' && state.kind !== 'installing';
+    const mayCheck = drawn && mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'installing' && !(state.kind === 'ready' && approved);
     if (mayCheck && checkTimer === undefined) {
       checkTimer = window.setTimeout(() => {
         checkTimer = undefined;
@@ -110,22 +110,33 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     const progress = new Channel<number>(percent => {
       if (state.kind === 'downloading' && pending === update) set({ ...state, percent });
     });
-    downloaded = await call<number>('app_update_download', { rid: update.rid, progress });
+    const replaces = downloaded ?? null;
+    downloaded = undefined;
+    downloaded = await call<number>('app_update_download', { rid: update.rid, replaces, progress });
     set({ kind: 'ready', version: update.version });
   }
 
   async function run(): Promise<void> {
-    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing') return;
+    // A download can wait for days, or for good once refused in the native dialog: keep it ready and
+    // look for a newer one behind it, unless the user already asked to install it.
+    const kept = state.kind === 'ready' ? state.version : null;
+    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'installing' || (kept !== null && approved)) return;
     lastCheck = Date.now();
-    set({ kind: 'checking' });
+    if (kept === null) set({ kind: 'checking' });
     await known;
     try {
       const { check } = await import('@tauri-apps/plugin-updater');
       const update = await check() as Pending | null;
+      if (kept !== null && (approved || state.kind !== 'ready' || !update || update.version === kept)) { syncTimers(); return; }
       if (!update) { set({ kind: 'current', checkedAt: Date.now() }); return; }
       pending = update;
       if (downloadsOnItsOwn(mode, installable)) await download(update); else set({ kind: 'available', version: update.version });
     } catch (cause) {
+      if (kept !== null && pending?.version === kept) {
+        console.warn('Could not look for a newer PandaCode version:', cause);
+        syncTimers();
+        return;
+      }
       // Offline, rate-limited or a release without a manifest: say so in About, never interrupt.
       set({ kind: 'error', message: message(cause) });
     }
@@ -148,8 +159,9 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     const version = pending.version;
     set({ kind: 'installing', version });
     try {
-      // Keep the verified download and the normal 30 s timer if a phone won.
-      if (!await call<boolean>('app_update_install', { rid: downloaded })) set({ kind: 'ready', version });
+      // Keep the verified download and the normal 30 s timer if a phone won, or if the user refused
+      // this version in the native dialog: only their own press, now or while agents worked, installs it.
+      if (!await call<boolean>('app_update_install', { rid: downloaded, automatic: !approved })) set({ kind: 'ready', version });
     } catch (cause) { set({ kind: 'error', message: message(cause) }); }
   }
 

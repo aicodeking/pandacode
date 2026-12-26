@@ -103,7 +103,7 @@ pub(crate) fn open_store(file: &std::path::Path) -> Result<Store> {
 
 /// After a failed open: when the file is damaged or lost and a checked copy exists, the desktop offers
 /// to put it back and goes on with it; Quit ends the process. `serve` only says where it is.
-/// Every other error is returned as it came.
+/// Every other error is returned as it came, and copies that cannot be read now are an error too.
 pub(crate) fn recover_store(file: &std::path::Path, error: String) -> Result<Store> {
     recover_store_with(file, error, |date| if headless::active() { None } else { ask_to_restore(date) })?.ok_or_else(|| {
         crash_guard::notify_exit();
@@ -117,11 +117,11 @@ fn recover_store_with(file: &std::path::Path, error: String, ask: impl FnOnce(&s
     if !backup::is_damage(&error) {
         return Err(error);
     }
-    let Some(copy) = backup::newest_good(file) else {
+    eprintln!("PandaCode: the database is damaged: {error}");
+    let Some(copy) = backup::newest_good(file)? else {
         // Nothing to lose and nothing to offer: a lost database starts new, as before copies.
         return if backup::is_lost(&error) { Store::open(file).map(Some) } else { Err(error) };
     };
-    eprintln!("PandaCode: the database is damaged: {error}");
     match ask(&copy.date()) {
         Some(true) => {
             backup::restore(file, &copy)?;
@@ -251,7 +251,7 @@ mod recover_tests {
         let (dir, file) = damaged();
         let before = std::fs::read(&file).unwrap();
         let error = recover_store_with(&file, DAMAGE.into(), |_| None).err().unwrap();
-        let copy = backup::copies(&file).remove(0);
+        let copy = backup::copies(&file).unwrap().remove(0);
         assert!(error.contains(DAMAGE) && error.contains(&copy.date()), "{error}");
         assert!(error.contains("1800000000000.sqlite3") && !error.contains(&*dir.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -290,7 +290,7 @@ mod recover_tests {
 
             // Without a usable copy it is a first launch, as before.
             lose();
-            let copy = backup::copies(&file).remove(0).path;
+            let copy = backup::copies(&file).unwrap().remove(0).path;
             std::fs::write(&copy, [0xAA; 8192]).unwrap();
             let error = open_store(&file).err().unwrap();
             assert!(recover_store_with(&file, error, |_| panic!("asked")).unwrap().unwrap().projects().unwrap().is_empty());
@@ -301,11 +301,60 @@ mod recover_tests {
         }
     }
 
+    /// The copies are there but cannot be read for a moment. Nothing starts empty, nothing is offered.
+    #[test]
+    fn copies_that_cannot_be_read_now_stop_the_start_and_change_nothing() {
+        let (dir, file) = damaged();
+        let refused = |error: String| {
+            assert_eq!(recover_store_with(&file, error.clone(), |_| panic!("asked")).err().unwrap(), error);
+            assert!(error.contains("Nothing was changed") && error.contains("again") && !error.contains(&*dir.to_string_lossy()), "{error}");
+        };
+        let (folder, away) = (backup::folder(&file), dir.join("away"));
+        let hide = |hidden: bool| {
+            if hidden {
+                // Listing a file as a folder fails on every system, and not with "not found".
+                std::fs::rename(&folder, &away).unwrap();
+                std::fs::write(&folder, b"").unwrap();
+            } else {
+                std::fs::remove_file(&folder).unwrap();
+                std::fs::rename(&away, &folder).unwrap();
+            }
+        };
+        hide(true);
+        refused(recover_store_with(&file, DAMAGE.into(), |_| panic!("asked")).err().unwrap());
+        std::fs::remove_file(&file).unwrap();
+        refused(open_store(&file).err().expect("not opened as new"));
+        assert!(!file.exists());
+        hide(false);
+
+        // The folder can be listed, the copy cannot be opened.
+        let lost = open_store(&file).err().unwrap();
+        let copy = backup::copies(&file).unwrap().remove(0).path;
+        #[cfg(unix)]
+        let mode = |mode| std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        mode(0);
+        #[cfg(windows)]
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true), 0).open(&copy).unwrap();
+        let error = recover_store_with(&file, lost.clone(), |_| panic!("asked")).err().expect("not opened as new");
+        assert!(error.contains("1800000000000.sqlite3"), "{error}");
+        refused(error);
+        assert!(!file.exists());
+        #[cfg(unix)]
+        mode(0o600);
+        #[cfg(windows)]
+        drop(held);
+        let store = recover_store_with(&file, lost, |_| Some(true)).unwrap().unwrap();
+        assert_eq!(store.projects().unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_bad_file_put_up_for_restore_is_not_damage_to_a_healthy_database() {
         let (dir, file) = damaged();
         std::fs::remove_file(&file).unwrap();
-        std::fs::copy(backup::copies(&file).remove(0).path, &file).unwrap();
+        std::fs::copy(backup::copies(&file).unwrap().remove(0).path, &file).unwrap();
         let mut staged = file.clone().into_os_string();
         staged.push(".restoring");
         std::fs::write(&staged, [0xAA; 8192]).unwrap();

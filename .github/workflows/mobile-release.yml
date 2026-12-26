@@ -135,7 +135,7 @@ jobs:
           retention-days: 14
   publish:
     needs: ipa
-    if: github.ref_type == 'tag' || inputs.publish
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The only job that writes: the release, and a branch plus PR for appstore/source.json.

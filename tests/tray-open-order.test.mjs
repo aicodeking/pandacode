@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import ts from 'typescript';
+import { controller, settle } from './voice-dictation-harness.mjs';
 
 // Runs the shipped menu bar listener, launcher/dock open, project switches and thread removal (src/main.ts) without starting the full app in Node.
 const source = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
@@ -1068,7 +1069,7 @@ test('New task pressed again after its untouched draft was left and discarded op
   assert.ok(tray.state.sessions.some(task => task.id === tray.state.sessionId));
 });
 
-const launchCode = shippedSource(['planningTasks', 'launchPandaOsAgent', 'openPandaOsAgent', 'sendPandaOsPrompt', 'shownPrompt', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction'])
+const launchCode = shippedSource(['planningTasks', 'launchPandaOsAgent', 'openPandaOsAgent', 'sendPandaOsPrompt', 'shownPrompt', 'instruction', 'startHubTask', 'showDeploy', 'openedDraft', 'performSlashAction', 'composerItems', 'sendIntent', 'intentHolds'])
   .replace("import('./deploy')", 'loadDeploy()');
 const planCode = shippedSource(['planningTasks', 'leaveDraft', 'discardDraft', 'draftKept', 'shownPrompt', 'instruction', 'performSlashAction'])
   .replace("import('./deploy')", 'loadDeploy()');
@@ -1357,6 +1358,45 @@ test('/plan with a message, /init and /recap in a thread left alone are sent at 
   }
 });
 
+for (const [action, text] of [['plan', 'map it out'], ['init', '/init'], ['recap', '/recap']]) {
+  test(`/${action} whose thread was covered and shown again before the command started waits as its draft, sending nothing`, async () => {
+    const { tray, sent } = launchMount(), drafted = [], opening = tray.request(), open = tray.scope.promptField;
+    Object.assign(tray.scope, { slashInstruction: name => `/${name}`, restoreComposerDraft: (task, kept) => { drafted.push([task.id, kept]); } });
+    onCall(tray, { set_task_preference: async () => ({}) });
+    await coverWithChannel(tray);
+    tray.scope.promptField = open;
+    tray.extra('closeSharedChannel')();
+    await tray.extra('performSlashAction')(action, action === 'plan' ? text : '', tray.state.sessions[0], opening);
+    assert.deepEqual([sent, drafted], [[], [['C', text]]]);
+  });
+}
+
+for (const [name, change, goes] of [
+  ['nothing newer', () => {}, true],
+  ['the same files in another order', files => { files.list = [...files.list].reverse(); }, true],
+  ['a newer image', files => { files.list = [...files.list, { id: 'new' }]; }, false],
+  ['a newer image still importing', files => { files.pending = true; }, false],
+  ['a newer project file', (_files, state) => { state.attachments = [...state.attachments, 'new.ts']; }, false],
+  ['a newer screenshot', (_files, state) => { state.browserAttachments.set('C', [{ id: 'shot' }]); }, false],
+  ['a file taken away', files => { files.list = files.list.slice(1); }, false],
+]) {
+  test(`/plan with files attached before it and ${name} meanwhile ${goes ? 'is sent' : 'waits as the draft beside them'}`, async () => {
+    const { tray, sent } = launchMount(), preference = Promise.withResolvers(), drafted = [], files = { list: [{ id: 'a' }, { id: 'b' }], pending: false };
+    Object.assign(tray.scope, {
+      attachments: { list: () => files.list, hasPending: () => files.pending },
+      restoreComposerDraft: (task, text) => { drafted.push([task.id, text]); },
+    });
+    Object.assign(tray.state, { attachments: ['old.ts'], browserAttachments: new Map(), moodboardAttachments: new Map() });
+    onCall(tray, { set_task_preference: () => preference.promise });
+    const intent = { ...tray.extra('sendIntent')('C'), draft: '/plan map it out' };
+    const planning = tray.extra('performSlashAction')('plan', 'map it out', tray.state.sessions[0], intent.opening, intent);
+    change(files, tray.state);
+    preference.resolve({});
+    await planning;
+    assert.deepEqual([sent, drafted], goes ? [['composer C: map it out'], []] : [[], [['C', 'map it out']]]);
+  });
+}
+
 test('/fork with a message sends it in the fork that opened, and keeps it beside text already typed there', async () => {
   for (const typed of ['', 'newer']) {
     const { tray, sent, prompt } = launchMount(), drafted = [], select = tray.scope.openThreadRead;
@@ -1396,9 +1436,8 @@ test('/plan that fails in a New task left meanwhile keeps the task for its resto
 
 test('an untouched New task is still discarded when left, also after a /plan there finished', async () => {
   const { tray } = newTaskMount();
-  Object.assign(tray.scope, { voiceDictation: { ...tray.scope.voiceDictation, prepareSubmit: () => false } });
   onCall(tray, { set_task_preference: async () => ({}) });
-  await tray.extra('performSlashAction')('plan', 'map it out', tray.state.sessions.find(task => task.id === 'D'), tray.request());
+  await tray.extra('performSlashAction')('plan', 'on', tray.state.sessions.find(task => task.id === 'D'), tray.request());
   await tray.manual('B');
   assert.equal(newTaskListed(tray), false);
 });
@@ -1451,5 +1490,37 @@ for (const live of [true, false]) {
     tray.list(0, 'A', 'C', 'W');
     await tray.drained();
     assert.deepEqual(tray.selected, [live ? 'W' : 'A']);
+  });
+}
+
+// Last: the controller replaces the global document.
+for (const [name, typed, end, kept] of [
+  ['is transcribed', '', 'speech', 'map it out\nA dictated draft.'],
+  ['is transcribed after typed text', 'Then', 'speech', 'map it out\nThen A dictated draft.'],
+  ['is cancelled', '', 'cancel', 'map it out'],
+  ['fails', '', 'error', 'map it out'],
+]) {
+  test(`/plan with a message that resolves while dictation records waits for it, and is the draft once it ${name}`, async () => {
+    const { tray, sent } = launchMount(), preference = Promise.withResolvers(), h = await controller({ thread: () => 'C' });
+    h.prompt.dataset.sessionId = 'C';
+    Object.assign(tray.scope, {
+      promptField: () => h.prompt, voiceDictation: h.voice, loadVoiceDictation: async () => h.voice,
+      restoreComposerDraft: (_task, text) => { h.prompt.value = [text, h.prompt.value].filter(Boolean).join('\n'); },
+    });
+    onCall(tray, { set_task_preference: () => preference.promise });
+    const planning = tray.extra('performSlashAction')('plan', 'map it out', tray.state.sessions[0], tray.request());
+    h.prompt.value = typed; h.prompt.setSelectionRange(typed.length, typed.length);
+    await h.start(); h.event({ phase: 'recording' });
+    preference.resolve({});
+    await planning; await settle();
+    assert.equal(h.prompt.value, typed, 'the locked field is untouched');
+    if (end === 'cancel') h.click('cancel');
+    else {
+      h.click('stop'); await settle();
+      assert.equal(h.prompt.value, typed, 'the transcript goes in first');
+      if (end === 'error') h.result.reject(new Error('offline')); else h.result.resolve({ captureId: 'c', text: 'A dictated draft.' });
+    }
+    await settle();
+    assert.deepEqual([h.prompt.value, sent], [kept, []]);
   });
 }

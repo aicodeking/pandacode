@@ -75,6 +75,14 @@ html[data-theme="light"] .cr { --cr-keep: 88%; }
 .cr::-webkit-scrollbar { height: 10px; background: transparent; }
 .cr::-webkit-scrollbar-thumb { background: color-mix(in srgb, currentColor 35%, transparent); border-radius: var(--radius-chip); border: 2px solid transparent; background-clip: content-box; }
 .cr::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 55%, transparent); background-clip: content-box; }
+/* Without the fills only the sign tells a changed line apart, so it is drawn in the gutter, which stays put sideways. The
+   row keeps its own unseen, for screen readers. */
+@media (forced-colors: active) {
+  .cr-row:is([data-kind="add"], [data-kind="del"]) .cr-code::before { color: transparent; forced-color-adjust: none; }
+  .cr-gutter > :is([data-kind="add"], [data-kind="del"])::after { display: inline-block; width: calc(1ch + 2px); margin-inline-end: calc(-1ch - 2px); }
+  .cr-gutter > [data-kind="add"]::after { content: "+"; }
+  .cr-gutter > [data-kind="del"]::after { content: "-"; }
+}
 /* Words that differ from the line's other side; forced colors would paint them as selected text. */
 @media not (forced-colors: active) {
   .cr-code::highlight(pandacode-diff-word-add) { background-color: color-mix(in srgb, var(--success) 24%, transparent); }

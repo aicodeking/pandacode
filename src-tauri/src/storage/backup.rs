@@ -8,7 +8,7 @@
 
 use super::helpers::ImmediateTxError;
 use super::{schema_v38, Result, Store};
-use rusqlite::{types::Value, Connection, OpenFlags};
+use rusqlite::{ffi, types::Value, Connection, ErrorCode, OpenFlags};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,8 @@ const DELETED_RETRY_TICKS: u32 = 12;
 /// Without runs for this many ticks counts as idle even when background services still write.
 const MAX_NOISY_TICKS: u32 = 6;
 const PARTIAL: &str = "partial.sqlite3";
-/// What sits beside a database file. The database itself comes last: see `finish_restore`.
-const FILE_SUFFIXES: [&str; 4] = ["-wal", "-shm", "-journal", ""];
+/// A database and what sits beside it. The database itself comes first: see `finish_restore`.
+const FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 /// Rows a user deletes for good, and which rows of a copy count as holding their content.
 /// Threads go through `sessions` on every path (task, bot, project cascade, mirror); a
@@ -116,20 +116,32 @@ pub(crate) fn folder(db: &Path) -> PathBuf {
     beside(db, ".backups")
 }
 
-/// The good copies, newest first.
-pub(crate) fn copies(db: &Path) -> Vec<Backup> {
-    let mut found: Vec<Backup> = fs::read_dir(folder(db))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let at = entry.file_name().to_str()?.strip_suffix(".sqlite3")?.parse().ok()?;
-            Some(Backup { path: entry.path(), at })
-        })
-        .collect();
+fn missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+/// The good copies, newest first. None without the folder. When it cannot be read that is an
+/// error, never "no copies": a start would go on empty, and a deletion would count as done.
+pub(crate) fn copies(db: &Path) -> io::Result<Vec<Backup>> {
+    #[cfg(test)]
+    tests::unreadable()?;
+    let entries = match fs::read_dir(folder(db)) {
+        Err(error) if missing(&error) => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(at) = entry.file_name().to_str().and_then(|name| name.strip_suffix(".sqlite3")?.parse().ok()) else { continue };
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => found.push(Backup { path: entry.path(), at }),
+            // Another process dropped it meanwhile.
+            Err(error) if !missing(&error) => return Err(error),
+            _ => {}
+        }
+    }
     found.sort_by_key(|copy| std::cmp::Reverse(copy.at));
-    found
+    Ok(found)
 }
 
 pub(crate) fn private_folder(dir: &Path) -> io::Result<()> {
@@ -190,13 +202,14 @@ fn sync_folder(dir: Option<&Path>) -> io::Result<()> {
 
 fn remove(file: &Path) -> io::Result<()> {
     match fs::remove_file(file) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Err(error) if !missing(&error) => Err(error),
         _ => Ok(()),
     }
 }
 
+/// The file itself goes last: `sweep_left` looks for that one only.
 fn sweep(partial: &Path) -> io::Result<()> {
-    FILE_SUFFIXES.iter().try_for_each(|suffix| remove(&beside(partial, suffix)))
+    FILE_SUFFIXES.iter().rev().try_for_each(|suffix| remove(&beside(partial, suffix)))
 }
 
 fn size(file: &Path) -> u64 {
@@ -205,27 +218,41 @@ fn size(file: &Path) -> u64 {
 
 /// `quick_check` without CHECK constraints: rows whose saved JSON is damaged are repaired or
 /// tolerated one by one, and are no reason to go without a backup.
-fn check(db: &Connection) -> Result<()> {
-    schema_v38::register_recovery_utf8(db).map_err(text)?;
-    db.execute_batch("PRAGMA ignore_check_constraints=ON").map_err(text)?;
-    let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(text)?;
-    if verdict == "ok" { Ok(()) } else { Err(format!("quick_check: {verdict}")) }
+fn check(db: &Connection) -> rusqlite::Result<()> {
+    schema_v38::register_recovery_utf8(db)?;
+    db.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+    let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if verdict == "ok" { Ok(()) } else { Err(failed_check(&verdict)) }
+}
+
+/// `quick_check` tells of a page it could not read in words, like damage.
+fn failed_check(verdict: &str) -> rusqlite::Error {
+    let unread = verdict.contains("failed to get page") || verdict.contains("unable to get the page") && !verdict.ends_with("error code=11");
+    let code = if unread { ffi::SQLITE_IOERR } else { ffi::SQLITE_CORRUPT };
+    rusqlite::Error::SqliteFailure(ffi::Error::new(code), Some(format!("quick_check: {verdict}")))
+}
+
+/// Whether a failed check says something about the copy itself. Anything else (locked, an I/O
+/// error, no permission) can be over at the next try.
+fn is_bad(error: &rusqlite::Error) -> bool {
+    // `Unknown` is SQLITE_ERROR: a schema or format this SQLite cannot use.
+    matches!(error.sqlite_error_code(), None | Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::Unknown))
 }
 
 /// [`check`], and that this is PandaCode's database at all: an empty file, or another program's
 /// database, passes `quick_check` too.
-fn check_copy(db: &Connection) -> Result<()> {
+fn check_copy(db: &Connection) -> rusqlite::Result<()> {
     check(db)?;
     let ours: bool = db.query_row(
         "SELECT (SELECT user_version FROM pragma_user_version)>0 AND COUNT(*)=4 FROM sqlite_schema WHERE type='table' AND name IN ('projects','sessions','messages','queued_messages')",
         [],
         |row| row.get(0),
-    ).map_err(text)?;
-    if ours { Ok(()) } else { Err("it is not a PandaCode database".into()) }
+    )?;
+    if ours { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_NOTADB), Some("it is not a PandaCode database".into()))) }
 }
 
-fn open_copy(path: &Path) -> Result<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(text)
+fn open_copy(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
 /// The files SQLite uses: behind a link the WAL is beside the real file, not beside the link.
@@ -243,7 +270,7 @@ fn clone_under_lock(store: &Mutex<Store>, partial: &Path, host: &Host) -> Result
     store.db.busy_timeout(Duration::ZERO).map_err(text)?;
     let cloned = store.try_in_transaction_immediate(|| {
         Ok((host.clone)(&db, partial).and_then(|()| match (host.clone)(&beside(&db, "-wal"), &beside(partial, "-wal")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if missing(&error) => Ok(()),
             result => result,
         }))
     });
@@ -256,7 +283,7 @@ fn clone_under_lock(store: &Mutex<Store>, partial: &Path, host: &Host) -> Result
 }
 
 fn vacuum_into(db: &Path, partial: &Path) -> Result<()> {
-    let reader = open_copy(db)?;
+    let reader = open_copy(db).map_err(text)?;
     schema_v38::register_recovery_utf8(&reader).map_err(text)?;
     reader.execute("VACUUM INTO ?1", [partial.to_string_lossy()]).map(drop).map_err(text)
 }
@@ -302,14 +329,14 @@ fn fill(store: &Mutex<Store>, db: &Path, partial: &Path, host: &Host, idle: bool
         if mode != "delete" {
             return Err("the copy's WAL could not be merged".into());
         }
-        check(&copy)?;
+        check(&copy).map_err(text)?;
     }
     seal(partial).map_err(text)?;
     // Later than every copy there is, also after the clock was set back.
-    let at = copies(db).first().map_or(0, |newest| newest.at + 1).max((host.now)());
+    let at = copies(db).map_err(text)?.first().map_or(0, |newest| newest.at + 1).max((host.now)());
     let path = folder(db).join(format!("{at}.sqlite3"));
     fs::rename(partial, &path).and_then(|()| sync_folder(path.parent())).map_err(text)?;
-    for old in copies(db).iter().skip(KEEP) {
+    for old in copies(db).map_err(text)?.iter().skip(KEEP) {
         remove(&old.path).map_err(text)?;
     }
     Ok(Outcome::Made(path))
@@ -371,7 +398,7 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     let deleted = deleted_rows(&store.lock().map_err(text)?.db).map_err(text)?;
     let _background = crate::crash_guard::os_exec::ScopedBackgroundQoS::enter().ok();
     let (mut clean, mut failed) = (Vec::new(), None);
-    for copy in copies(db) {
+    for copy in copies(db).map_err(text)? {
         let Err(error) = take_out(&copy.path, &deleted, host) else {
             clean.push(copy);
             continue;
@@ -390,7 +417,7 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
 }
 
 fn holds(copy: &Path, deleted: &[Deleted]) -> Result<bool> {
-    let copy = open_copy(copy)?;
+    let copy = open_copy(copy).map_err(text)?;
     for ((table, counts), ids) in deleted {
         let mut query = copy.prepare(&format!("SELECT 1 FROM main.{table} o WHERE o.id=?1 AND {counts}")).map_err(text)?;
         for id in ids {
@@ -438,7 +465,7 @@ fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Res
                 delete.execute([id]).map_err(text)?;
             }
         }
-        check(&db)?;
+        check(&db).map_err(text)?;
     }
     seal(partial).and_then(|()| fs::rename(partial, copy)).and_then(|()| sync_folder(copy.parent())).map_err(text)
 }
@@ -496,12 +523,17 @@ pub(crate) fn start(store: std::sync::Arc<Mutex<Store>>, activity: impl Fn() -> 
             }
             let Some(changes) = store.try_lock().ok().map(|store| store.db.total_changes()) else { continue };
             let now = super::now();
+            let idle = quiet.tick(activity, changes);
             // The lower bound frees a wait set before the clock was moved back.
-            let (idle, copies) = (quiet.tick(activity, changes), copies(&db));
-            if !(idle && due(&copies, now) || overdue(&copies, now)) || (not_before - DAY_MS..not_before).contains(&now) {
+            if (not_before - DAY_MS..not_before).contains(&now) {
                 continue;
             }
-            let wait = match make(&store, &db, &SYSTEM, idle) {
+            let made = match copies(&db) {
+                Ok(copies) if !(idle && due(&copies, now) || overdue(&copies, now)) => continue,
+                Ok(_) => make(&store, &db, &SYSTEM, idle),
+                Err(error) => Err(text(error)),
+            };
+            let wait = match made {
                 Ok(Outcome::Made(_)) => DAY_MS,
                 Ok(Outcome::Busy) => 0,
                 Ok(Outcome::LowSpace) => {
@@ -526,18 +558,22 @@ const NOT_IN_PLACE: &str = "The database backup could not be put in place";
 
 /// No database file, or one without a byte in it. SQLite would start a new database there.
 fn absent(db: &Path) -> bool {
-    let missing = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
     match fs::metadata(db) {
         Ok(meta) => meta.len() == 0,
         // A link to a file that is not there (an unmounted disk) is for SQLite to refuse.
-        Err(error) => missing(error) && fs::symlink_metadata(db).is_err_and(missing),
+        Err(error) => missing(&error) && fs::symlink_metadata(db).is_err_and(|error| missing(&error)),
     }
+}
+
+/// The copies are there or may be, but cannot be read now.
+fn unread(error: impl std::fmt::Display) -> String {
+    format!("PandaCode's database backups could not be read: {error}. Nothing was changed. Start PandaCode again to try again")
 }
 
 /// Fails before a lost database is replaced by an empty one whose copies would push out the
 /// good ones. Without any copy it is a first launch. Costs a normal open one `stat`.
 pub(crate) fn refuse_lost(db: &Path) -> Result<()> {
-    if absent(db) && !copies(db).is_empty() { Err(LOST.into()) } else { Ok(()) }
+    if absent(db) && !copies(db).map_err(unread)?.is_empty() { Err(LOST.into()) } else { Ok(()) }
 }
 
 pub(crate) fn is_lost(error: &str) -> bool {
@@ -551,15 +587,21 @@ pub(crate) fn is_damage(error: &str) -> bool {
     is_lost(error) || !error.starts_with(NOT_IN_PLACE) && ["database disk image is malformed", "file is not a database", "malformed database schema"].iter().any(|words| error.contains(words))
 }
 
-/// The newest copy that still passes its check and is PandaCode's.
-pub(crate) fn newest_good(db: &Path) -> Option<Backup> {
-    copies(db).into_iter().find(|copy| {
-        let checked = open_copy(&copy.path).and_then(|opened| check_copy(&opened));
-        if let Err(error) = &checked {
-            eprintln!("PandaCode: the database backup from {} is not usable: {error}", copy.date());
+/// The newest copy that still passes its check and is PandaCode's. Only a bad copy is passed over:
+/// one that cannot be read now is an error, or an older copy, or none, would be used in its place.
+pub(crate) fn newest_good(db: &Path) -> Result<Option<Backup>> {
+    for copy in copies(db).map_err(unread)? {
+        match open_copy(&copy.path).and_then(|opened| check_copy(&opened)) {
+            Ok(()) => return Ok(Some(copy)),
+            Err(error) if is_bad(&error) => eprintln!("PandaCode: the database backup from {} is not usable: {error}", copy.date()),
+            Err(error) => {
+                // SQLite's own text can hold the full path (see `recover_store_with`).
+                let (name, error) = (copy.path.file_name().unwrap_or_default().to_string_lossy(), error.sqlite_error().map(text).unwrap_or_default());
+                return Err(unread(format!("{name}: {error}")));
+            }
         }
-        checked.is_ok()
-    })
+    }
+    Ok(None)
 }
 
 fn staged(db: &Path) -> PathBuf {
@@ -623,11 +665,13 @@ fn lock_restore(db: &Path) -> Result<FolderLock> {
 }
 
 /// Finishes a decided restore: the damaged files move aside, never deleted, then the copy takes
-/// the name in one rename. The WAL goes first, since it must never meet the restored file.
+/// the name in one rename. The database goes first: from then on there is none, so a start that
+/// cannot finish keeps the copy and never opens the old database without its WAL. The WAL never
+/// meets the restored file either, since that comes last.
 /// Also how a server's owner restores: any copy put at `.restoring` is taken at the next start.
 /// Costs a normal open one `stat`.
 pub(crate) fn finish_restore(db: &Path) -> Result<()> {
-    if fs::symlink_metadata(staged(db)).is_err() {
+    if fs::symlink_metadata(staged(db)).is_err_and(|error| missing(&error)) {
         return Ok(());
     }
     let _lock = lock_restore(db)?;
@@ -639,10 +683,13 @@ pub(crate) fn finish_restore(db: &Path) -> Result<()> {
 /// history, so nobody else may read it from here on.
 fn own_file(ready: &Path, meta: &fs::Metadata) -> Result<()> {
     #[cfg(unix)]
-    let shared = std::os::unix::fs::MetadataExt::nlink(meta) > 1;
-    #[cfg(not(unix))]
-    let shared = false;
-    if !meta.is_file() || shared {
+    let shared = || -> Result<bool> { Ok(std::os::unix::fs::MetadataExt::nlink(meta) > 1) };
+    #[cfg(windows)]
+    let shared = || -> Result<bool> {
+        let file = crate::checkout::open_no_follow(ready).map_err(text)?;
+        Ok(crate::checkout::windows_file_info(&file)?.links != 1)
+    };
+    if !meta.is_file() || shared()? {
         return Err("it is a link or not a plain file. What it leads to was not changed. Put a copy of the backup there instead".into());
     }
     owner_only(ready).map_err(text)
@@ -651,10 +698,21 @@ fn own_file(ready: &Path, meta: &fs::Metadata) -> Result<()> {
 fn finish_locked(db: &Path) -> Result<()> {
     let ready = staged(db);
     // Another process may have finished it before this one got the lock.
-    let Ok(meta) = fs::symlink_metadata(&ready) else { return Ok(()) };
-    if let Err(error) = own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now())) {
+    let meta = match fs::symlink_metadata(&ready) {
+        Err(error) if missing(&error) => return Ok(()),
+        meta => meta.map_err(|error| format!("{NOT_IN_PLACE}: {error}"))?,
+    };
+    // `settle_copy` writes to it, also when it fails: a retry after an interrupted move must find
+    // the same time, which names the damaged files.
+    let keep_time = || -> io::Result<SystemTime> {
+        let modified = meta.modified()?;
+        File::options().write(true).open(&ready)?.set_modified(modified)?;
+        Ok(modified)
+    };
+    let settled = own_file(&ready, &meta).and_then(|()| settle_copy(&ready, super::now()).inspect_err(|_| drop(keep_time())));
+    if let Err(error) = settled {
         if absent(db) {
-            // The damaged files are already aside: this may be the only history there is.
+            // The damaged database is already aside: this may be the only history there is.
             let name = ready.file_name().unwrap_or_default().to_string_lossy();
             return Err(format!("{NOT_IN_PLACE}: {error}. It is kept as {name} in PandaCode's data folder and tried again at the next start"));
         }
@@ -663,18 +721,15 @@ fn finish_locked(db: &Path) -> Result<()> {
         return Err(format!("{NOT_IN_PLACE}: {error}"));
     }
     let finish = || -> io::Result<()> {
-        let modified = meta.modified()?;
-        // `settle_copy` wrote to it: a retry after an interrupted move must find the same time.
-        File::options().write(true).open(&ready)?.set_modified(modified)?;
-        let at: chrono::DateTime<chrono::Utc> = modified.into();
+        let at: chrono::DateTime<chrono::Utc> = keep_time()?.into();
         let aside = beside(db, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
         for suffix in FILE_SUFFIXES {
-            let from = beside(db, suffix);
-            if fs::symlink_metadata(&from).is_ok() {
-                fs::rename(&from, unused(beside(&aside, suffix)))?;
-                #[cfg(test)]
-                tests::killed_after_a_move()?;
+            match fs::rename(beside(db, suffix), unused(beside(&aside, suffix))) {
+                Err(error) if missing(&error) => continue,
+                moved => moved?,
             }
+            #[cfg(test)]
+            tests::killed_after_a_move()?;
         }
         fs::rename(&ready, db)?;
         sync_folder(db.parent())
@@ -698,7 +753,7 @@ pub(crate) const RESTORED_QUEUE: &str =
 /// made may lack any table or column named here.
 fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
-    check_copy(&db)?;
+    check_copy(&db).map_err(text)?;
     let settle = db.unchecked_transaction().map_err(text)?;
     if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
         settle.execute_batch(RESTORED_QUEUE).map_err(text)?;

@@ -1799,7 +1799,8 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         Call::PutImage(chunk) => images::put(app, from, chunk).await,
         Call::Send { session_id, text, image_ids, send_id } => {
             let key = send_key(from, &session_id, send_id.as_deref());
-            once_per_send(key, send_prompt(app, from, session_id, text, image_ids, full_access)).await
+            let entry_id = key.as_deref().map(message_queue::entry_id);
+            once_per_send(key, send_prompt(app, from, session_id, text, image_ids, full_access, entry_id)).await
         }
         Call::Stop { session_id } => {
             local_task(&state, &session_id).await?;
@@ -2027,17 +2028,23 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
         }
         Call::BotMessage { bot_id, text, send_id } => {
             let key = send_key(from, &format!("bot:{bot_id}"), send_id.as_deref());
+            let entry_id = key.as_deref().map(message_queue::entry_id);
             let store = state.store.clone();
             once_per_send(key, async move {
-                let id = bot_id.clone();
-                tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || {
+                let (id, entry) = (bot_id.clone(), entry_id.clone());
+                let waiting = tauri::async_runtime::spawn_blocking(crate::disclaim::carry(move || {
                     let store = store.lock().map_err(|e| e.to_string())?;
                     super::methods::admin::allow_bot_mode(&store, &id, full_access)?;
-                    allow_remote_bot_team(&store, &id, crate::bots::DESKTOP, full_access)
+                    allow_remote_bot_team(&store, &id, crate::bots::DESKTOP, full_access)?;
+                    entry.map_or(Ok(None), |entry| message_queue::queued_session(&store, &entry))
                 }))
                 .await
                     .map_err(|e| e.to_string())??;
-                let (session_id, message) = crate::bots::person_bot_message(app.clone(), bot_id, text, None, None, None).await?;
+                // A retry after a restart whose message is still queued, as in `send_prompt`.
+                if let Some(session_id) = waiting {
+                    return Ok(json!({"sessionId": session_id}));
+                }
+                let (session_id, message) = message_queue::queueing_as(entry_id, crate::bots::person_bot_message(app.clone(), bot_id, text, None, None, None)).await?;
                 if message {
                     message_queue::person_sent(app, &session_id);
                 }
@@ -2064,15 +2071,22 @@ async fn run_one(app: &tauri::AppHandle, from: &str, call: Call, full_access: bo
 }
 
 /// `task.send`: like Enter in the composer, a running task queues the message.
-async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, text: String, image_ids: Vec<String>, full_access: bool) -> Result<Value> {
+async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, text: String, image_ids: Vec<String>, full_access: bool, entry_id: Option<String>) -> Result<Value> {
     let task = drivable_task(app, from, &session_id, full_access).await?;
     crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
     allow_task_mode(&task.mode, None, full_access)?;
     allow_remote_team_for(&app.state::<AppState>(), &session_id, full_access).await?;
+    // A retry after a restart, which forgot the `sendId`: the message is still queued, maybe held
+    // since the restart, with the images it came with. It is not sent beside that, and frees no hold.
+    if let Some(id) = &entry_id {
+        if message_queue::queued_session(&*app.state::<AppState>().store.lock().map_err(|e| e.to_string())?, id)?.is_some() {
+            return Ok(json!({"queued": true}));
+        }
+    }
     // Only images this caller just sent; they are now this task's. If the message is neither
     // sent nor queued they go back to the caller, so a retry with the same sendId finds them.
     images::claim(app, from, &image_ids)?;
-    let sent = deliver_prompt(app, session_id, text, image_ids.clone()).await;
+    let sent = deliver_prompt(app, session_id, text, image_ids.clone(), entry_id).await;
     if sent.is_err() {
         images::restore(app, from, &image_ids);
     }
@@ -2080,19 +2094,21 @@ async fn send_prompt(app: &tauri::AppHandle, from: &str, session_id: String, tex
 }
 
 /// The part of [`send_prompt`] after the images are claimed: queue behind a running turn, or send.
-async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String, image_ids: Vec<String>) -> Result<Value> {
+async fn deliver_prompt(app: &tauri::AppHandle, session_id: String, text: String, image_ids: Vec<String>, entry_id: Option<String>) -> Result<Value> {
     let state = app.state::<AppState>();
     let _turn = task_send_lock(&session_id).await;
     let busy = || crate::architect::busy_task(&state, &session_id);
     let mut withdrawn = None;
     if busy()? {
         let queued: Vec<Value> = image_ids.iter().map(|id| json!({"kind": "image", "id": id, "name": "Image", "width": 0, "height": 0, "thumbnail": "", "source": "file"})).collect();
-        let entry = message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!(queued))?;
+        let entry = message_queue::add_as(&*state.store.lock().map_err(|e| e.to_string())?, entry_id.as_deref(), &session_id, &text, &json!(queued))?;
         // If the run ended between the check and the add, nothing would deliver the
         // entry: take it back (unless a run end already did) and send it now.
-        if busy()? || message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
+        if busy()? || message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).inspect_err(|error| eprintln!("PandaCode: a phone's message stays in its queue: {error}")).is_err() {
             let _ = app.emit("queue-changed", json!({"sessionId": session_id}));
             message_queue::person_sent(app, &session_id);
+            // One that could not be taken back has no run end to wait for.
+            crate::headless::queue_changed(app, &session_id);
             return Ok(json!({"queued": true}));
         }
         withdrawn = Some(entry.id);
