@@ -9,8 +9,9 @@
  * installed over in place: it only reports the update. The request carries no personal
  * data. The browser preview never checks. A page that draws no usable frame leaves the update to the
  * native offer (app_updates/page_fallback.rs), so only one of the two acts on its own. */
+import type { Update } from '@tauri-apps/plugin-updater';
 import { call, nativeDesktop, preview } from './bridge';
-import { CHECK_EVERY, downloadsOnItsOwn, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
+import { CHECK_EVERY, downloadsOnItsOwn, newerVersion, parseUpdateMode, restartNow, updatePrompt, type UpdateMode, type UpdateState } from './app-updates-policy';
 import { PROJECT_LINKS } from './project-links';
 import { errorText } from './error-text';
 export { describeUpdate, type UpdateMode, type UpdateState } from './app-updates-policy';
@@ -41,8 +42,6 @@ export interface AppUpdates {
 const KEY = 'pandacode.autoUpdate';
 const FIRST_CHECK = 30_000;
 
-type Pending = { version: string; rid: number };
-
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
 
@@ -61,13 +60,15 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   let state: UpdateState = nativeDesktop ? { kind: 'idle' } : preview ? previewState() : { kind: 'off' };
   let mode: UpdateMode = (() => { try { return parseUpdateMode(localStorage.getItem(KEY)); } catch { return 'automatic' as const; } })();
   // Until the native answer arrives nothing has been checked, so nothing can install.
-  let installable = preview && state.kind !== 'off', approved = false, running = '', drawn = false;
+  let installable = preview && state.kind !== 'off', running = '', drawn = false;
+  /** The version the user asked to install. Ends when its download or install fails. */
+  let approved: string | null = null;
   /** Tells the Rust side (app_updates.rs, shared with a paired phone's host.updateStatus) what this
    * updater knows, so a phone sees a check the desktop already made without a second request. Only
    * the fields a phone reads are published; a failure here must never break the updater. */
   const publish = () => {
-    // Native owns the installing phase even if the page goes away.
-    if (!nativeDesktop || state.kind === 'installing') return;
+    // Native owns the installing phase, even if the page goes away: it then takes only the setting.
+    if (!nativeDesktop) return;
     const update = state.kind === 'available' || state.kind === 'downloading' || state.kind === 'ready' ? state.version : null;
     void call('app_update_publish', { current: running, pending: update, error: state.kind === 'error' ? state.message : null, phase: state.kind, mode }).catch(() => { /* A phone's view, and the setting for a launch whose page never starts. */ });
   };
@@ -77,12 +78,15 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     call<boolean>('app_update_install_supported').then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); }),
     import('@tauri-apps/api/app').then(app => app.getVersion()).then(value => { running = value; }, cause => { console.warn('Could not read the PandaCode version:', cause); }),
   ]).then(publish);
-  let downloaded: number | undefined;
-  let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
+  /** The complete download that can install, kept until a newer one is complete. */
+  let ready: { version: string; rid: number } | null = null;
+  /** The found update while it is offered or downloads. */
+  let pending: Update | null = null;
+  let lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
   let checkTimer: number | undefined, restartTimer: number | undefined;
   function syncTimers(): void {
     if (!nativeDesktop) return;
-    const mayCheck = drawn && mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'installing' && !(state.kind === 'ready' && approved);
+    const mayCheck = drawn && mode !== 'off' && state.kind !== 'checking' && state.kind !== 'downloading' && state.kind !== 'installing' && !(state.kind === 'ready' && approved !== null);
     if (mayCheck && checkTimer === undefined) {
       checkTimer = window.setTimeout(() => {
         checkTimer = undefined;
@@ -94,7 +98,8 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     }
     if (state.kind === 'ready' && restartTimer === undefined) {
       restartTimer = window.setInterval(() => {
-        if ((drawn || approved) && restartNow(mode, approved, host.busy(), lastInput)) void restart(false);
+        const asked = approved !== null;
+        if ((drawn || asked) && restartNow(mode, asked, host.busy(), lastInput)) void restart(false);
       }, 30_000);
     } else if (state.kind !== 'ready' && restartTimer !== undefined) {
       window.clearInterval(restartTimer);
@@ -104,42 +109,70 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const set = (next: UpdateState) => { state = next; syncTimers(); listeners.forEach(listener => listener()); publish(); };
   const message = (cause: unknown) => errorText(cause, 'An unexpected error occurred.');
 
-  async function download(update: Pending): Promise<void> {
+  /** Frees the native side of an update that is no longer needed. */
+  const release = (update: Update | null) => {
+    void update?.close().catch(cause => { console.warn('Could not close an unused PandaCode update:', cause); });
+  };
+  /** A newer version could not be found or downloaded: the one that is ready stays, else About says why. */
+  const failed = (what: string, cause: unknown) => {
+    if (!ready) { set({ kind: 'error', message: message(cause) }); return; }
+    console.warn(what, cause);
+    set({ kind: 'ready', version: ready.version });
+  };
+
+  /** Whether the update is complete and ready. */
+  async function download(update: Update): Promise<boolean> {
     set({ kind: 'downloading', version: update.version, percent: null });
-    const { Channel } = await import('@tauri-apps/api/core');
-    const progress = new Channel<number>(percent => {
-      if (state.kind === 'downloading' && pending === update) set({ ...state, percent });
-    });
-    const replaces = downloaded ?? null;
-    downloaded = undefined;
-    downloaded = await call<number>('app_update_download', { rid: update.rid, replaces, progress });
+    try {
+      const { Channel } = await import('@tauri-apps/api/core');
+      const progress = new Channel<number>(percent => {
+        if (state.kind === 'downloading' && pending === update) set({ ...state, percent });
+      });
+      const rid = await call<number>('app_update_download', { rid: update.rid, replaces: ready?.rid ?? null, progress });
+      ready = { version: update.version, rid };
+    } catch (cause) {
+      approved = null;
+      failed('Could not download a newer PandaCode version:', cause);
+      return false;
+    } finally {
+      pending = null;
+      release(update);
+    }
     set({ kind: 'ready', version: update.version });
+    return true;
   }
 
   async function run(): Promise<void> {
     // A download can wait for days, or for good once refused in the native dialog: keep it ready and
     // look for a newer one behind it, unless the user already asked to install it.
-    const kept = state.kind === 'ready' ? state.version : null;
-    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'installing' || (kept !== null && approved)) return;
+    if (!nativeDesktop || state.kind === 'downloading' || state.kind === 'installing' || (state.kind === 'ready' && approved !== null)) return;
     lastCheck = Date.now();
-    if (kept === null) set({ kind: 'checking' });
+    if (state.kind !== 'ready') {
+      release(pending);
+      pending = null;
+      set({ kind: 'checking' });
+    }
     await known;
+    let update: Update | null;
     try {
       const { check } = await import('@tauri-apps/plugin-updater');
-      const update = await check() as Pending | null;
-      if (kept !== null && (approved || state.kind !== 'ready' || !update || update.version === kept)) { syncTimers(); return; }
-      if (!update) { set({ kind: 'current', checkedAt: Date.now() }); return; }
-      pending = update;
-      if (downloadsOnItsOwn(mode, installable)) await download(update); else set({ kind: 'available', version: update.version });
+      update = await check();
     } catch (cause) {
-      if (kept !== null && pending?.version === kept) {
-        console.warn('Could not look for a newer PandaCode version:', cause);
-        syncTimers();
-        return;
-      }
-      // Offline, rate-limited or a release without a manifest: say so in About, never interrupt.
-      set({ kind: 'error', message: message(cause) });
+      // Offline, rate-limited or a release without a manifest: say so in About, never interrupt. The
+      // user may have started an install of the ready version meanwhile: that one speaks for itself.
+      if (state.kind === 'checking' || state.kind === 'ready') failed('Could not look for a newer PandaCode version:', cause);
+      return;
     }
+    // Asked to install, or installing, since the check began: nothing may replace that version.
+    const taken = approved !== null || (state.kind !== 'checking' && state.kind !== 'ready');
+    if (taken || !update || (ready && !newerVersion(update.version, ready.version))) {
+      release(update);
+      if (state.kind !== 'checking') syncTimers();
+      else set(ready ? { kind: 'ready', version: ready.version } : { kind: 'current', checkedAt: Date.now() });
+      return;
+    }
+    pending = update;
+    if (downloadsOnItsOwn(mode, installable)) await download(update); else set({ kind: 'available', version: update.version });
   }
   const check = () => (checking ??= run().finally(() => { checking = null; }));
 
@@ -149,20 +182,25 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   }
 
   async function restart(requested = true): Promise<void> {
-    if (!pending || !installable || (state.kind !== 'available' && state.kind !== 'ready')) return;
+    if (!installable || (state.kind !== 'available' && state.kind !== 'ready') || !(state.kind === 'available' ? pending : ready)) return;
     // The user asked for it: restart as soon as no agent is working, idle or not.
-    if (requested) approved = true;
+    if (requested) approved = state.version;
     const busy = host.busy();
     if (busy) host.notify('PandaCode will restart to update when your agents finish.');
-    if (state.kind === 'available') { try { await download(pending); } catch (cause) { set({ kind: 'error', message: message(cause) }); return; } }
-    if (busy || host.busy() || downloaded === undefined) return;
-    const version = pending.version;
+    if (state.kind === 'available' && pending && !await download(pending)) return;
+    if (busy || host.busy() || !ready) return;
+    const { version, rid } = ready;
     set({ kind: 'installing', version });
     try {
       // Keep the verified download and the normal 30 s timer if a phone won, or if the user refused
       // this version in the native dialog: only their own press, now or while agents worked, installs it.
-      if (!await call<boolean>('app_update_install', { rid: downloaded, automatic: !approved })) set({ kind: 'ready', version });
-    } catch (cause) { set({ kind: 'error', message: message(cause) }); }
+      if (!await call<boolean>('app_update_install', { rid, automatic: approved !== version })) set({ kind: 'ready', version });
+    } catch (cause) {
+      // Native used the download up.
+      ready = null;
+      approved = null;
+      set({ kind: 'error', message: message(cause) });
+    }
   }
 
   if (nativeDesktop) {

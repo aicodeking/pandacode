@@ -9018,8 +9018,9 @@ async fn start_prepared_run(
         // Settled machine threads wake this task now that it is idle.
         remote::orchestrate::parent_finished(&app, &session_id, was_stopped, restored);
         // Bot conversations reply on their channel and send their next queued message.
+        // A stopped run only settles the request it carried.
+        bots::run_finished(&app, &session_id, turn_message_id, successful, was_stopped);
         if !was_stopped {
-            bots::run_finished(&app, &session_id, successful);
             schedules::run_finished(&app, &session_id, successful);
         }
         // Serve has no window: link pull requests and send the next queued message natively

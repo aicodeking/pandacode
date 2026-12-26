@@ -98,20 +98,23 @@ async fn watch_page(host: &impl Host, mut ready: watch::Receiver<bool>) {
         found = check_without_page(host) => found,
     };
     let Some(mut version) = found else { return };
-    // The page can become ready just as the check ends. A statement of its own: the borrow locks
-    // the channel, so it must not last while the dialog is open.
+    let mut warned = host.unsent().await;
+    // The page can become ready as the check ends or while the text is read. A statement of its own:
+    // the borrow locks the channel, so it must not last while the dialog is open.
     if *ready.borrow() {
         return;
     }
     loop {
-        let warned = host.unsent().await;
         if !host.ask(&version, &offer(&version, &warned)).await {
             return;
         }
         match install_when_idle(host, &version, &warned).await {
             Ok(None) => return,
             // A yes counts only for the version it was given to.
-            Ok(Some(other)) => version = other,
+            Ok(Some(other)) => {
+                version = other;
+                warned = host.unsent().await;
+            }
             Err(message) => {
                 eprintln!("PandaCode {version} was not installed: {message}");
                 host.tell(&message);
@@ -392,6 +395,8 @@ mod tests {
         Check,
         /// The check has its answer; the dialog is not shown yet.
         Checked,
+        /// The text is read for the question; the dialog is not shown yet.
+        Unsent,
         Ask,
         Download,
     }
@@ -497,6 +502,7 @@ mod tests {
         }
         async fn unsent(&self) -> Unsent {
             let asked = self.unsent_asked.fetch_add(1, Ordering::SeqCst);
+            self.step(Step::Unsent).await;
             match (self.unreadable, asked >= self.unsent_from, asked >= self.more_from) {
                 (true, ..) => Unsent::Unreadable(true),
                 (_, _, true) => Unsent::Text("typed more".into()),
@@ -541,7 +547,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_page_ready_before_the_dialog_ends_the_wait_and_the_check() {
-        for (step, checks) in [(Step::Wait, 0), (Step::Check, 1), (Step::Checked, 1)] {
+        for (step, checks) in [(Step::Wait, 0), (Step::Check, 1), (Step::Checked, 1), (Step::Unsent, 1)] {
             let fake = ready_in(step, Fake::default()).await;
             assert_eq!(fake.counts(), (checks, 0, 0), "{step:?}");
             assert!(fake.told.lock().unwrap().is_empty(), "{step:?}");
@@ -643,6 +649,26 @@ mod tests {
         save_setting(&file, "off").unwrap();
         assert!(save_setting(&file, "junk").is_err());
         assert!(updates_off(&file), "a value the page never sends changes nothing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Native owns the installing phase: the page can go away and never end it.
+    #[test]
+    fn a_setting_changed_during_an_install_is_saved_and_nothing_else() {
+        let _tests = crate::app_updates::test_lock();
+        let dir = std::env::temp_dir().join(format!("pandacode-update-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(SETTING_FILE);
+        let publish = |pending: &str, phase: &str, mode: &str| {
+            crate::app_updates::app_update_publish("1".into(), Some(pending.into()), None, Some(phase.into()), Some(mode.into()));
+        };
+        *SETTING.lock().unwrap() = Some(file.clone());
+        publish("2", "ready", "automatic");
+        publish("3", "installing", "off");
+        *SETTING.lock().unwrap() = None;
+        *SAVED.lock().unwrap() = None;
+        assert!(updates_off(&file));
+        assert!(read(|state| !state.desktop_busy && state.pending.as_deref() == Some("2")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

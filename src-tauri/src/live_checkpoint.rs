@@ -87,14 +87,14 @@ fn never_locks(error: &TryLockError) -> bool {
 }
 
 /// None for an in-memory database, which no other process can open.
-fn folder(store: &Store) -> Option<PathBuf> {
-    let path = store.db.path().filter(|path| !path.is_empty())?;
+fn folder(db: &Connection) -> Option<PathBuf> {
+    let path = db.path().filter(|path| !path.is_empty())?;
     Some(Path::new(path).with_added_extension("live"))
 }
 
 /// None on a file system that cannot lock.
 fn claim(store: &Store) -> Result<Option<Owner>> {
-    let Some(dir) = folder(store) else {
+    let Some(dir) = folder(&store.db) else {
         return Ok(Some(Owner { id: crate::storage::id(), _lock: None }));
     };
     backup::private_folder(&dir).map_err(text)?;
@@ -157,21 +157,25 @@ pub(crate) fn claim_now(store: &Store) {
 }
 
 /// Whether another process that runs on the database at `db` holds its lock now. A lock file
-/// nobody holds (left by a kill), one this process holds and one that cannot be checked do not count.
-/// A folder that cannot be read, or a file in its place, does: who runs is then not known.
+/// nobody holds (left by a kill) and one this process holds do not count, nor does any where the file
+/// system has no locks. A lock file that cannot be opened or checked (another user's server made it),
+/// a folder that cannot be read and a file in its place do: who runs is then not known.
 pub(crate) fn another_process(db: &Path) -> bool {
     let mut dirs = vec![db.with_added_extension("live")];
     dirs.extend(real_path(db).map(|real| real.with_added_extension("live")).filter(|real| *real != dirs[0]));
     let own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let held = |(id, path): &(String, PathBuf)| {
-        !own.contains(id) && File::options().write(true).open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+        !own.contains(id) && match File::options().write(true).open(path) {
+            Ok(file) => file.try_lock().is_err_and(|error| !never_locks(&error)),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
     };
     dirs.iter().any(|dir| lock_files(dir).map_or(true, |files| files.iter().any(held)))
 }
 
 /// The path SQLite names the database by, whose lock folder is beside it ([`folder`]): every link
 /// followed, also when the file itself is missing (`fs::canonicalize` then fails).
-fn real_path(db: &Path) -> Option<PathBuf> {
+pub(crate) fn real_path(db: &Path) -> Option<PathBuf> {
     let mut path = db.to_path_buf();
     // As many links as systems follow before they call it a loop.
     for _ in 0..40 {
@@ -292,23 +296,33 @@ pub(crate) fn prompt_saved(store: &Store, sid: &str) -> Result<()> {
         .and_then(|mut delete| delete.execute([&id, sid, &owner.id])).map(drop).map_err(text)
 }
 
-/// Gives back what processes that no longer run left behind, each owner in one transaction, and
-/// removes their lock files. A reply becomes its thread's last message; recovery has already
-/// marked the run interrupted. A message goes to the front of its queue, listed in
-/// `restored_queue` like one from a restored copy, so nothing sends it automatically.
+/// Entries of a thread's queue taken by processes that no longer run and not given back yet: nothing
+/// may take the next one automatically. Another process died since this one started, or [`recover`]
+/// could not give them back.
+pub(crate) fn stranded(db: &Connection, sid: &str) -> Result<Vec<String>> {
+    // An in-memory database is this process's alone, and a newer schema may lack the table.
+    let Some(dir) = folder(db) else { return Ok(Vec::new()) };
+    let Ok(mut query) = db.prepare_cached("SELECT id,owner FROM queue_deliveries WHERE session_id=?1") else { return Ok(Vec::new()) };
+    let taken = query.query_map([sid], |row| Ok((row.get(0)?, row.get(1)?))).and_then(|rows| rows.collect::<rusqlite::Result<Vec<(String, String)>>>()).map_err(text)?;
+    Ok(taken.into_iter().filter(|(_, owner)| !alive(Some(&dir), owner)).map(|(id, _)| id).collect())
+}
+
+/// Gives back what processes that no longer run left behind, each reply and message in a transaction
+/// of its own, and removes their lock files. A reply becomes its thread's last message; recovery has
+/// already marked the run interrupted. A message goes to the front of its queue, listed in
+/// `restored_queue` like one from a restored copy, so nothing sends it automatically. One that cannot
+/// go back now stays for a later start and holds its queue; the other threads go on. The first such
+/// error is returned.
 pub(crate) fn recover(store: &Store) -> Result<()> {
     if !store.trackers_usable {
         return Ok(());
     }
-    let dir = folder(store);
-    let owners: Vec<String> = store.db.prepare("SELECT owner FROM live_replies UNION SELECT owner FROM queue_deliveries")
+    let dir = folder(&store.db);
+    let mut owners: Vec<String> = store.db.prepare("SELECT owner FROM live_replies UNION SELECT owner FROM queue_deliveries")
         .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect()).map_err(text)?;
-    for owner in owners.iter().filter(|owner| !alive(dir.as_deref(), owner)) {
-        store.in_transaction_immediate(|| {
-            give_back_replies(store, owner)?;
-            give_back_messages(store, owner)
-        })?;
-    }
+    owners.retain(|owner| !alive(dir.as_deref(), owner));
+    let replies = give_back_replies(store, &owners);
+    let messages = give_back_messages(store, &owners);
     for (_, path) in dir.and_then(|dir| lock_files(&dir).ok()).unwrap_or_default() {
         let Ok(file) = File::options().write(true).open(&path) else { continue };
         match file.try_lock() {
@@ -317,43 +331,74 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
             Err(TryLockError::Error(error)) => eprintln!("PandaCode: could not check a live lock file: {error}"),
         }
     }
-    Ok(())
+    replies.and(messages)
 }
 
-fn give_back_replies(store: &Store, owner: &str) -> Result<()> {
-    let replies: Vec<(String, i64, i64)> = store.db.prepare("SELECT session_id,generation,MAX(saved_at) FROM live_replies WHERE owner=?1 GROUP BY session_id,generation ORDER BY session_id,generation")
-        .and_then(|mut query| query.query_map([owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()).map_err(text)?;
-    for (sid, generation, saved_at) in replies {
-        let parts: Vec<String> = store.db.prepare_cached("SELECT content FROM live_replies WHERE session_id=?1 AND owner=?2 AND generation=?3 ORDER BY end_at")
-            .and_then(|mut query| query.query_map(params![sid, owner, generation], |row| Ok(String::from_utf8_lossy(row.get_ref(0)?.as_bytes()?).into_owned()))?.collect()).map_err(text)?;
-        let reply = parts.concat();
-        let kept = &reply[reply.ceil_char_boundary(reply.len().saturating_sub(LIVETAIL_MAX_BYTES))..];
-        store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant',?2,?3)", params![sid, kept, saved_at]).map_err(text)?;
-    }
-    store.db.execute("DELETE FROM live_replies WHERE owner=?1", [owner]).map(drop).map_err(text)
+/// Text as it can be read: damaged bytes must not keep the rest from coming back.
+fn lossy(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+    Ok(String::from_utf8_lossy(row.get_ref(column)?.as_bytes()?).into_owned())
 }
 
-fn give_back_messages(store: &Store, owner: &str) -> Result<()> {
-    // The last one taken goes back first, so the first one taken ends up in front.
-    let ids: Vec<String> = store.db.prepare("SELECT id FROM queue_deliveries WHERE owner=?1 ORDER BY rowid DESC")
-        .and_then(|mut query| query.query_map([owner], |row| row.get(0))?.collect()).map_err(text)?;
-    if ids.is_empty() {
-        return Ok(());
-    }
-    store.db.execute_batch(backup::RESTORED_QUEUE).map_err(text)?;
-    // The bot work of a restored copy may have been done since: startup marks it failed.
-    let copied = uuid::Uuid::parse_str(owner).is_err();
-    for id in ids {
-        store.db.execute(
-            "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended)
-             SELECT id,session_id,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages q WHERE q.session_id=d.session_id),text,attachments,created_at,updated_at,unattended
-             FROM queue_deliveries d WHERE id=?1 ON CONFLICT(id) DO NOTHING", [&id]).map_err(text)?;
-        store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [&id]).map_err(text)?;
-        if !copied {
-            let (session, prompt): (String, String) = store.db.query_row("SELECT session_id,text FROM queue_deliveries WHERE id=?1", [&id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(text)?;
-            crate::bots::shared_channels::requeue_taken(store, &session, &prompt);
+fn give_back_replies(store: &Store, owners: &[String]) -> Result<()> {
+    let mut result = Ok(());
+    for owner in owners {
+        let replies: Vec<(String, i64, i64)> = store.db.prepare("SELECT session_id,generation,MAX(saved_at) FROM live_replies WHERE owner=?1 GROUP BY session_id,generation ORDER BY session_id,generation")
+            .and_then(|mut query| query.query_map([owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()).map_err(text)?;
+        for (sid, generation, saved_at) in replies {
+            result = result.and(store.in_transaction_immediate(|| {
+                let parts: Vec<String> = store.db.prepare_cached("SELECT content FROM live_replies WHERE session_id=?1 AND owner=?2 AND generation=?3 ORDER BY end_at")
+                    .and_then(|mut query| query.query_map(params![sid, owner, generation], |row| lossy(row, 0))?.collect()).map_err(text)?;
+                let reply = parts.concat();
+                let kept = &reply[reply.ceil_char_boundary(reply.len().saturating_sub(LIVETAIL_MAX_BYTES))..];
+                store.db.execute("INSERT INTO messages(session_id,role,content,created_at) VALUES(?1,'assistant',?2,?3)", params![sid, kept, saved_at]).map_err(text)?;
+                store.db.execute("DELETE FROM live_replies WHERE session_id=?1 AND owner=?2 AND generation=?3", params![sid, owner, generation]).map(drop).map_err(text)
+            }));
         }
-        store.db.execute("DELETE FROM queue_deliveries WHERE id=?1", [&id]).map_err(text)?;
+    }
+    result
+}
+
+fn give_back_messages(store: &Store, owners: &[String]) -> Result<()> {
+    // The last one taken goes back first, so the first one taken ends up in front.
+    let mut taken: Vec<(String, String, String)> = store.db.prepare("SELECT id,session_id,owner FROM queue_deliveries ORDER BY rowid DESC")
+        .and_then(|mut query| query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()).map_err(text)?;
+    taken.retain(|(_, _, owner)| owners.contains(owner));
+    let mut result = Ok(());
+    let mut stuck = std::collections::HashSet::new();
+    for (id, sid, owner) in &taken {
+        // Those taken before one that cannot go back wait with it, or it would land in front of them later.
+        if !stuck.contains(sid) {
+            let given = store.in_transaction_immediate(|| give_back_message(store, id, sid, owner));
+            if given.is_ok() {
+                continue;
+            }
+            stuck.insert(sid);
+            result = result.and(given);
+        }
+        crate::message_queue::hold_returned(id, sid);
+    }
+    result
+}
+
+fn give_back_message(store: &Store, id: &str, sid: &str, owner: &str) -> Result<()> {
+    store.db.execute_batch(backup::RESTORED_QUEUE).map_err(text)?;
+    let (prompt, mut attachments) = store.db.query_row("SELECT text,attachments FROM queue_deliveries WHERE id=?1", [id], |row| Ok((lossy(row, 0)?, lossy(row, 1)?))).map_err(text)?;
+    // The queue refuses attachments that are not JSON. The words still come back.
+    if !serde_json::from_str::<serde_json::Value>(&attachments).is_ok_and(|value| value.is_array()) {
+        eprintln!("PandaCode: the attachments of queued message {id} are damaged; it comes back without them");
+        attachments = "[]".into();
+    }
+    store.db.execute(
+        "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended)
+         SELECT id,session_id,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages q WHERE q.session_id=d.session_id),?2,?3,created_at,updated_at,unattended
+         FROM queue_deliveries d WHERE id=?1 ON CONFLICT(id) DO NOTHING", [id, &prompt, &attachments]).map_err(text)?;
+    store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [id]).map_err(text)?;
+    store.db.execute("DELETE FROM queue_deliveries WHERE id=?1", [id]).map_err(text)?;
+    // Last: it passes over its own errors, and one of a full disk ends the transaction, after which
+    // a delete here would stand alone and lose the message.
+    // The bot work of a restored copy may have been done since: startup marks it failed.
+    if uuid::Uuid::parse_str(owner).is_ok() {
+        crate::bots::shared_channels::requeue_taken(store, sid, &prompt);
     }
     Ok(())
 }
@@ -932,6 +977,120 @@ mod tests {
             assert_eq!(another_process(&data.db()), refused);
             std::fs::set_permissions(&live, PermissionsExt::from_mode(0o700)).unwrap();
             assert!(!another_process(&data.db()));
+            // So does a lock file that cannot be opened, such as one another user made.
+            let lock = live.join(uuid::Uuid::new_v4().to_string());
+            std::fs::write(&lock, "").unwrap();
+            assert!(!another_process(&data.db()), "nobody holds it");
+            std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o000)).unwrap();
+            let refused = File::options().write(true).open(&lock).is_err();
+            assert_eq!(another_process(&data.db()), refused);
+        }
+    }
+
+    /// Three threads of one dead owner: damaged attachments, nothing wrong, and an entry that cannot
+    /// go back at all.
+    #[test]
+    fn failed_delivery_recovery_holds_later_messages_across_sessions() {
+        let (data, store, damaged) = Data::new();
+        let project = store.session(&damaged).unwrap().project_id;
+        let [good, stuck] = [(); 2].map(|_| store.create_session(&project, "claude", "sonnet", "full").unwrap().id);
+        let threads = [&damaged, &good, &stuck];
+        for sid in threads {
+            for text in ["first", "second", "later"] { message_queue::add(&store, sid, text, &json!([])).unwrap(); }
+            for entry in &message_queue::list(&store, Some(sid)).unwrap()[..2] { message_queue::take(&store, &entry.id).unwrap(); }
+        }
+        store.db.execute("UPDATE queue_deliveries SET attachments='[{\"kind' WHERE session_id=?1 AND text='second'", [&damaged]).unwrap();
+        store.db.execute_batch(&format!("CREATE TRIGGER refuse BEFORE INSERT ON queued_messages WHEN NEW.session_id='{stuck}' AND NEW.text='second' BEGIN SELECT RAISE(ABORT,'refused'); END")).unwrap();
+        drop(store);
+        for launch in 1..=2 {
+            threads.iter().for_each(|sid| message_queue::set_queue_held(sid, false));
+            let store = data.open();
+            for sid in [&damaged, &good] {
+                assert_eq!(queued(&store, sid), ["first", "second", "later"], "launch {launch}");
+            }
+            // "first" does not go back alone: "second" would later land in front of it.
+            assert_eq!((queued(&store, &stuck), count(&store, "queue_deliveries")), (vec!["later".into()], 2), "launch {launch}");
+            for sid in threads { assert!(message_queue::is_queue_held(sid), "launch {launch}"); }
+            // `serve`: removing something else does not free the queue.
+            assert_eq!(message_queue::release_returned_on_remove(&store, &stuck, true), None);
+        }
+        // Resumed by a person, the later message goes and the interrupted ones stay recorded.
+        message_queue::set_queue_held(&stuck, false);
+        let store = data.open();
+        message_queue::set_queue_held(&stuck, false);
+        let later = message_queue::list(&store, Some(&stuck)).unwrap().remove(0);
+        message_queue::take(&store, &later.id).unwrap();
+        message_queue::restore(&store, &later).unwrap();
+        assert_eq!(count(&store, "queue_deliveries"), 2);
+        store.db.execute_batch("DROP TRIGGER refuse").unwrap();
+        drop(store);
+        let store = data.open();
+        assert_eq!((queued(&store, &stuck), count(&store, "queue_deliveries")), (vec!["first".into(), "second".into(), "later".into()], 0));
+        for sid in threads {
+            assert!(message_queue::is_queue_held(sid));
+            message_queue::set_queue_held(sid, false);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_holds_the_queue_until_a_start_with_space_gives_the_message_back() {
+        let (data, store, small) = Data::new();
+        let large = store.create_session(&store.session(&small).unwrap().project_id, "claude", "sonnet", "full").unwrap().id;
+        let words = "x".repeat(200_000);
+        for (sid, text) in [(&small, "small"), (&large, words.as_str())] {
+            for text in [text, "later"] { message_queue::add(&store, sid, text, &json!([])).unwrap(); }
+        }
+        let killed = data.open();
+        for sid in [&small, &large] {
+            let entry = message_queue::list(&killed, Some(sid)).unwrap().remove(0);
+            message_queue::take(&killed, &entry.id).unwrap();
+        }
+        drop(killed);
+        store.db.execute_batch(backup::RESTORED_QUEUE).unwrap();
+        store.db.execute_batch("VACUUM").unwrap();
+        let pages: i64 = store.db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        store.db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |_| Ok(())).unwrap();
+        let error = recover(&store).unwrap_err();
+        assert!(error.contains("full"), "{error}");
+        assert_eq!((queued(&store, &small), queued(&store, &large)), (vec!["small".into(), "later".into()], vec!["later".to_string()]));
+        assert_eq!(count(&store, "queue_deliveries"), 1);
+        assert!(message_queue::is_queue_held(&large));
+        backup::hold_restored(&store);
+        assert!(message_queue::is_queue_held(&small), "as at every open");
+        drop(store);
+        let store = data.open();
+        assert_eq!((queued(&store, &small), queued(&store, &large)), (vec!["small".into(), "later".into()], vec![words, "later".into()]));
+        assert_eq!(count(&store, "queue_deliveries"), 0);
+        for sid in [&small, &large] {
+            assert!(message_queue::is_queue_held(sid));
+            message_queue::set_queue_held(sid, false);
+        }
+    }
+
+    /// The other process died after this one started, so no start has given its message back yet.
+    #[test]
+    fn a_message_another_process_died_with_holds_the_queue_at_the_next_take() {
+        for fold in [false, true] {
+            let (data, store, sid) = Data::new();
+            for text in ["interrupted", "later"] { message_queue::add(&store, &sid, text, &json!([])).unwrap(); }
+            let other = data.open();
+            let [first, later]: [_; 2] = message_queue::list(&store, Some(&sid)).unwrap().try_into().unwrap();
+            message_queue::take(&other, &first.id).unwrap();
+            let fold_all = || {
+                let transaction = store.db.unchecked_transaction().unwrap();
+                message_queue::take_all_ready(&transaction, &sid, |_| true).unwrap().len()
+            };
+            assert_eq!(fold_all(), 1, "the other process still runs");
+            drop(other);
+            if fold { assert_eq!(fold_all(), 0) } else { assert!(message_queue::take(&store, &later.id).is_err()) }
+            assert!(message_queue::is_queue_held(&sid));
+            assert_eq!((queued(&store, &sid), count(&store, "queue_deliveries")), (vec!["later".into()], 1));
+            message_queue::set_queue_held(&sid, false);
+            message_queue::take(&store, &later.id).unwrap();
+            message_queue::restore(&store, &later).unwrap();
+            drop(store);
+            assert_eq!(queued(&data.open(), &sid), ["interrupted", "later"]);
+            message_queue::set_queue_held(&sid, false);
         }
     }
 

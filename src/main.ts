@@ -1645,9 +1645,14 @@ async function instruction(task: Session, text: string, asked = overlayOpenReque
   const prompt = shownPrompt(task.id);
   if (prompt) {
     // A recording owns the locked draft: leave it untouched and say how to send. The text joins the draft once dictation ends.
-    if (!voiceDictation.prepareSubmit()) {
-      (await loadVoiceDictation()).afterDictation(() => { if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text); });
-      return;
+    // Speech still being written down belongs to this draft too, so nothing goes out before it.
+    if (!voiceDictation.prepareSubmit() || voiceDictation.ownsThread(task.id)) {
+      const dictation = await loadVoiceDictation();
+      if (dictation.dictating(task.id)) {
+        state.drafts.carry(task.id, text);
+        dictation.afterDictation(() => { if (!deletedSessions.has(task.id)) { state.drafts.carry(task.id); restoreComposerDraft(task, text); } });
+        return;
+      }
     }
     // The command emptied the prompt. What is there now is newer, and a user who went elsewhere since then may not expect a send: the text waits as the draft.
     // So does a text whose thread gained or lost attachments since: only those it was given with go along.
@@ -7558,9 +7563,9 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : Boolean(settings?.serviceTier);
       const enabled = argumentsText === 'off' ? false : argumentsText === 'on' || (action === 'plan' && Boolean(argumentsText)) ? true : !current;
       const planText = action === 'plan' && !['on', 'off'].includes(argumentsText) ? argumentsText : '';
-      if (planText) planningTasks.add(task.id);
+      if (planText) { planningTasks.add(task.id); state.drafts.carry(task.id, `/plan ${planText}`); }
       try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
-      finally { planningTasks.delete(task.id); }
+      finally { planningTasks.delete(task.id); state.drafts.carry(task.id); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
       if (planText) await instruction(task, planText, asked, intent);
       break;
@@ -7768,7 +7773,7 @@ function clearComposerDraft(s: Session, expected?: string): number {
   if (expected !== undefined && current !== expected) return committedDrafts.note(s.id, expected);
   const submissionId = committedDrafts.note(s.id, current);
   if (shown) { resetPrewarm(); prompt.value = ''; caretPark.schedule(); }
-  state.drafts.delete(s.id);
+  state.drafts.clearText(s.id);
   return submissionId;
 }
 /** Settings' Clear saved drafts: every stored draft goes; text in an open composer (the thread's,
@@ -7954,7 +7959,7 @@ async function wakeFromComposer(s: Session, text: string): Promise<boolean> {
   void startWakeups(wakeups);
   await wakeups.wakeCommand(s.id, match[1] ?? '', document.querySelector<HTMLElement>('#composer') ?? $('#composer-area'));
   if (prompt?.isConnected && prompt.value.trim() === text.trim()) { prompt.value = ''; resizePrompt(); }
-  state.drafts.delete(s.id);
+  state.drafts.clearText(s.id);
   return true;
 }
 const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferences', 'imports', 'conversations', 'plugins', 'jobs', 'fork', 'archive', 'delete', 'export', 'worktree', 'cd', 'plan', 'fast', 'diff', 'integrations', 'pwd']);
@@ -8189,7 +8194,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
         const prompt = promptField();
         if (prompt?.value !== draft) throw new Error('Your message changed while commands were loading. Send it again.');
         const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
-        prompt.value = ''; caretPark.schedule(); state.drafts.delete(s.id); resizePrompt();
+        prompt.value = ''; caretPark.schedule(); state.drafts.clearText(s.id); resizePrompt();
         try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening, intent); }
         catch (error) {
           restoreComposerDraft(s, draft);

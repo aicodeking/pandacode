@@ -182,6 +182,10 @@ pub(crate) fn release_returned_on_remove(store: &Store, session_id: &str, serve:
     if !serve {
         return None;
     }
+    // One that is still on its way back counts as well.
+    if !crate::live_checkpoint::stranded(&store.db, session_id).is_ok_and(|ids| ids.is_empty()) {
+        return None;
+    }
     let left = store.db.prepare_cached("SELECT r.id FROM restored_queue r JOIN queued_messages q ON q.id=r.id WHERE q.session_id=?1")
         .and_then(|mut query| query.query_map([session_id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>());
     if left.map_or(true, |ids| ids.iter().any(|id| !steering(id))) { None } else { release_returned(session_id) }
@@ -237,6 +241,19 @@ fn newly_returned(db: &rusqlite::Connection, id: &str) -> bool {
         hold_returned(id, &session);
     }
     new
+}
+
+/// As [`newly_returned`], for an earlier entry of the queue that a process took before it died and
+/// that is not given back yet (`live_checkpoint::stranded`): the entries behind it wait for the user.
+fn newly_stranded(db: &rusqlite::Connection, session_id: &str) -> Result<bool> {
+    let mut new = false;
+    for id in crate::live_checkpoint::stranded(db, session_id)? {
+        if !RETURNED.lock().unwrap_or_else(PoisonError::into_inner).contains(&id) {
+            hold_returned(&id, session_id);
+            new = true;
+        }
+    }
+    Ok(new)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -437,6 +454,10 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
         if newly_returned(&store.db, id) {
             return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
         }
+        let entry = get(store, id)?;
+        if newly_stranded(&store.db, &entry.session_id)? {
+            return Err("PandaCode stopped before an earlier message of this queue was sent. Check the thread, then resume the queue.".into());
+        }
         withdraw(store, id)
     })?;
     record_deliveries(&entry.session_id, 1);
@@ -469,7 +490,7 @@ pub(crate) fn take_all_ready(
         params![session_id, crate::storage::now()],
         |row| row.get(0),
     ).map_err(|e| e.to_string())?;
-    if blocked {
+    if blocked || newly_stranded(transaction, session_id)? {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();

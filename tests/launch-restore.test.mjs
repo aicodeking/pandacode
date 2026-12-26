@@ -1224,3 +1224,26 @@ test('stored attachments count toward DRAFTS_BYTE_BUDGET', () => {
   assert.deepEqual(JSON.parse(store.getItem(DRAFT_PREFIX + 'image-only')).a, [image('last', { thumbnail: onlyThumb })]);
   assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'image-only')).text, '');
 });
+
+test('a cleared text keeps the thread’s own attachments stored, and nothing without them', () => {
+  const store = memory(), drafts = new PersistedDrafts(store);
+  drafts.set('a', '/plan map'); drafts.setAttachments('a', [image('i1')]); drafts.clearText('a');
+  assert.deepEqual([new PersistedDrafts(store).get('a'), new PersistedDrafts(store).attachments('a').length], ['', 1]);
+  drafts.setAttachments('a', []);
+  assert.equal(store.getItem('pandacode.draft:a'), null);
+  drafts.set('b', '/export'); drafts.clearText('b');
+  assert.equal(store.getItem('pandacode.draft:b'), null);
+});
+
+test('carried command text is stored ahead of newer text, stays out of memory, and goes when its wait ends', () => {
+  const store = memory(), drafts = new PersistedDrafts(store), saved = () => new PersistedDrafts(store).get('a');
+  drafts.carry('a', '/plan map');
+  assert.deepEqual([drafts.get('a'), saved()], ['', '/plan map']);
+  drafts.set('a', 'later'); assert.equal(saved(), '/plan map\nlater');
+  drafts.set('a', ''); assert.equal(saved(), '/plan map');
+  drafts.set('a', 'x'); drafts.clearText('a'); assert.equal(saved(), '/plan map');
+  drafts.carry('a'); assert.equal(store.getItem('pandacode.draft:a'), null);
+  drafts.carry('a', 'gone'); drafts.delete('a'); drafts.carry('a');
+  assert.equal(store.getItem('pandacode.draft:a'), null);
+  assert.equal(drafts.has('a'), false);
+});

@@ -36,7 +36,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     projects: [{ id: 'P' }], view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
     streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
   };
-  Object.assign(state.drafts, { flush() {}, reclaimAll() {} });
+  Object.assign(state.drafts, { flush() {}, reclaimAll() {}, carry() {}, clearText(id) { this.delete(id); } });
   const lists = [Promise.withResolvers(), Promise.withResolvers()];
   let open, dock, queue;
   const started = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -1089,6 +1089,7 @@ function launchMount() {
     send: async () => { sent.push(`composer ${tray.state.sessionId}: ${promptField().value}`); tray.state.drafts.delete(tray.state.sessionId); },
     deliverQueued: async (task, entry) => { sent.push(`background ${task.id}: ${entry.text}`); },
     restoreComposerDraft: (task, text) => { tray.state.drafts.set(task.id, text); }, closeSettings: () => { settingsClosed++; },
+    voiceDictation: { prepareSubmit: () => true, ownsThread: () => false, detach() {} },
   });
   const chat = Promise.withResolvers();
   onCall(tray, { chat_create: () => chat.promise, list_projects: async () => [{ id: 'P' }] });

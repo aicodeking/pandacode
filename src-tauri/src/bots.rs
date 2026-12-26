@@ -1876,15 +1876,25 @@ pub(crate) fn start(app: &tauri::AppHandle) {
 }
 
 /// Called when any task's run ends; replies for bot conversations go back to their channel.
-pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool) {
+/// `turn` is the run's own prompt row (0 when it had none). A stopped run only marks the request it
+/// carried as stopped: no reply, no backup model, and the queue stays put.
+pub(crate) fn run_finished(app: &tauri::AppHandle, session_id: &str, turn: i64, successful: bool, stopped: bool) {
     let app = app.clone();
     let session_id = session_id.to_owned();
+    // Read here, while the caller still holds the run registry: no next turn has started, so the
+    // request and the reply are this run's.
+    let ((request, superseded), reply) = app.state::<AppState>().store.lock()
+        .map(|store| (shared_channels::ended_request(&store, &session_id, turn, successful || stopped), shared_channels::latest_reply(&store, &session_id).unwrap_or_default()))
+        .unwrap_or_default();
+    // Their hold's card could only send the newer prompt now.
+    if !superseded.is_empty() { failover::superseded(&session_id); }
+    let outcome = if stopped { "stopped" } else if successful { "completed" } else { "failed" };
     tauri::async_runtime::spawn(async move {
-        let reply = app.state::<AppState>().store.lock().ok()
-            .and_then(|store| shared_channels::latest_reply(&store, &session_id).ok())
-            .unwrap_or_default();
-        if gateway::run_finished(&app, &session_id, successful).await {
-            shared_channels::run_finished(&app, &session_id, successful, &reply).await;
+        for request in superseded {
+            shared_channels::settle_ended(&app, &session_id, Some(request), "failed", "").await;
+        }
+        if stopped || gateway::run_finished(&app, &session_id, successful).await {
+            shared_channels::settle_ended(&app, &session_id, request, outcome, &reply).await;
         }
     });
 }

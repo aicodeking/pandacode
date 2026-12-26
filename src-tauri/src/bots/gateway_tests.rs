@@ -27,6 +27,7 @@ fn withdrawn_approvals_leave_the_bot_conversation() {
 }
 
 use super::*;
+use super::super::shared_channels;
 
 #[test]
 fn queued_attachments_reach_the_prompt() {
@@ -421,4 +422,224 @@ async fn one_drain_sends_a_threads_queue_in_order_and_remembers_the_other_wake()
     let next = body("async fn send_next(");
     assert!(next.find("busy_task(").unwrap() < next.find("message_queue::take(").unwrap());
     assert_eq!(source.matches("send_next(").count(), 2, "only a drain sends");
+}
+
+const CHANNEL_WORK: &str = "Work requested in #launch:\n\nship it";
+const BOT_WORK: &str = "Message from Scout:\n\ndo it";
+const PRIVATE: &str = "just between us";
+const RESUME: &str = "Continue where you left off.";
+const MOVED: &str = "Continue where you left off. (Moved to the connection “Work” because the default Claude setup reached its usage limit.)";
+
+/// Writer's desktop thread with a channel delivery `d` and Scout's message `m` waiting for it.
+fn collaboration() -> (Store, String, std::path::PathBuf) {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let root = std::env::temp_dir().join(format!("pandacode-bot-ended-{}", crate::storage::id()));
+    let [scout, writer] = ["Scout", "Writer"].map(|name| {
+        let input = super::super::BotInput { name: name.into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        super::super::create(&store, &input, &root).unwrap()
+    });
+    let [from, session] = [&scout, &writer].map(|bot| super::super::thread_session(&store, bot, super::super::DESKTOP, super::super::DESKTOP, "You").unwrap().0);
+    let channel = shared_channels::create(&store, "launch", std::slice::from_ref(&writer.id)).unwrap();
+    store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('post',?1,'user','ship it','queued',1)", [&channel.id]).unwrap();
+    store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('d',?1,'post',?2,?3,'queued',1,1)", [&channel.id, &writer.id, &session]).unwrap();
+    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES('m',?1,?2,?3,?4,'desktop','desktop','do it','queued',1,1,1)", [&scout.id, &writer.id, &from, &session]).unwrap();
+    (store, session, root)
+}
+
+/// A run of `prompt` that ends as in `bots::run_finished`: the queue sends `next` before the run is
+/// settled. A `held` run failed and moved to a backup model or a hold, which settles nothing yet.
+/// Returns the updates sent to other bots.
+fn run(store: &Store, session: &str, prompt: &str, outcome: &str, reply: &str, next: Option<&str>) -> Vec<String> {
+    let turn = store.start_turn_message(session, prompt).unwrap();
+    let (request, superseded) = shared_channels::ended_request(store, session, turn, outcome != "held");
+    if let Some(next) = next { assert!(shared_channels::promote_taken(store, session, next).is_some()); }
+    superseded.into_iter().map(|request| (request, "failed", ""))
+        .chain(request.filter(|_| outcome != "held").map(|request| (request, outcome, reply)))
+        .filter_map(|(request, outcome, reply)| shared_channels::settle(store, &request, outcome, reply).0)
+        .map(|update| update.text).collect()
+}
+
+fn clean_end(store: &Store, session: &str, prompt: &str, reply: &str, next: Option<&str>) -> Vec<String> {
+    run(store, session, prompt, "completed", reply, next)
+}
+
+fn text_of(store: &Store, sql: &str) -> String {
+    store.db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+const DELIVERY: &str = "SELECT status FROM bot_shared_channel_deliveries WHERE id='d'";
+const MESSAGE: &str = "SELECT status FROM bot_messages WHERE id='m'";
+const REPLIES: &str = "SELECT COALESCE(group_concat(text,'|'),'') FROM bot_shared_channel_messages WHERE kind='reply'";
+
+#[test]
+fn a_private_reply_is_never_published_as_the_next_channel_requests_answer() {
+    let (store, session, root) = collaboration();
+    assert!(clean_end(&store, &session, PRIVATE, "private words", Some(CHANNEL_WORK)).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("in_progress".into(), String::new()));
+    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped", None).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
+    assert!(clean_end(&store, &session, PRIVATE, "more private words", None).is_empty());
+    assert_eq!(text_of(&store, REPLIES), "shipped", "published once");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_private_reply_is_never_sent_as_the_next_bot_messages_update() {
+    let (store, session, root) = collaboration();
+    assert!(clean_end(&store, &session, PRIVATE, "private words", Some(BOT_WORK)).is_empty());
+    assert_eq!(text_of(&store, MESSAGE), "in_progress");
+    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", None), ["Update from Writer:\n\ndid it"]);
+    assert_eq!(text_of(&store, MESSAGE), "completed");
+    assert!(clean_end(&store, &session, PRIVATE, "more private words", None).is_empty());
+    assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='m'"), "did it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn each_tracked_request_gets_its_own_runs_reply() {
+    let (store, session, root) = collaboration();
+    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", Some(CHANNEL_WORK)), ["Update from Writer:\n\ndid it"]);
+    assert_eq!((text_of(&store, MESSAGE), text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "in_progress".into(), String::new()));
+    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped", None).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_failed_run_keeps_its_request_until_it_is_settled() {
+    let (store, session, root) = collaboration();
+    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    // The run failed and moved to a backup model or a hold: nothing settles, the record stays.
+    assert!(run(&store, &session, CHANNEL_WORK, "held", "", None).is_empty());
+    assert_eq!(text_of(&store, DELIVERY), "in_progress");
+    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped by the backup", None).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped by the backup".into()));
+    // A failure that settles marks its own request failed and publishes nothing.
+    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+    let updates = run(&store, &session, BOT_WORK, "failed", "half an answer", None);
+    assert!(updates[0].starts_with("Update from Writer:\n\nI couldn't finish"));
+    assert_eq!((text_of(&store, MESSAGE), text_of(&store, REPLIES)), ("failed".into(), "shipped by the backup".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_stopped_request_never_takes_the_next_runs_place() {
+    let (store, session, root) = collaboration();
+    // The channel's Stop already settled its request.
+    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id='d'", []).unwrap();
+    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", None), ["Update from Writer:\n\ndid it"]);
+    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("stopped".into(), String::new()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_ended_runs_request_is_decided_before_the_gateway_can_start_the_next() {
+    let source = include_str!("../bots.rs");
+    let end = &source[source.find("pub(crate) fn run_finished(").unwrap()..];
+    let end = &end[..end.find("\n}\n").unwrap()];
+    let decided = end.find("ended_request(").unwrap();
+    // The caller holds the run registry, so no turn can start before this returns.
+    assert!(decided < end.find("spawn(").unwrap() && decided < end.find("gateway::run_finished(").unwrap());
+}
+
+#[test]
+fn a_run_stopped_in_the_bots_thread_stops_its_request_and_no_private_reply_answers_it() {
+    let (store, session, root) = collaboration();
+    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    assert!(run(&store, &session, CHANNEL_WORK, "stopped", "half shipped", None).is_empty());
+    // Both stopped, so the channel offers Continue.
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'")), ("stopped".into(), "stopped".into()));
+    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+    assert!(run(&store, &session, BOT_WORK, "stopped", "half done", None).is_empty(), "no update for a stopped request");
+    assert_eq!(text_of(&store, MESSAGE), "stopped");
+    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    assert_eq!((text_of(&store, REPLIES), text_of(&store, "SELECT COALESCE(result,'') FROM bot_messages")), (String::new(), String::new()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_stopped_private_run_leaves_waiting_requests_alone() {
+    let (store, session, root) = collaboration();
+    assert!(run(&store, &session, PRIVATE, "stopped", "private words", None).is_empty());
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, MESSAGE)), ("queued".into(), "queued".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_private_turn_during_a_hold_fails_the_held_request_and_publishes_nothing() {
+    for outcome in ["completed", "held", "failed", "stopped"] {
+        let (store, session, root) = collaboration();
+        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+        run(&store, &session, CHANNEL_WORK, "held", "", None);
+        assert!(run(&store, &session, PRIVATE, outcome, "private words", None).is_empty());
+        assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("failed".into(), String::new()), "{outcome}");
+        // Nor does what continues the private turn, on a backup model or at the reset.
+        clean_end(&store, &session, PRIVATE, "private words", None);
+        clean_end(&store, &session, RESUME, "more private words", None);
+        assert_eq!(text_of(&store, REPLIES), "", "{outcome}");
+        // The bot that asked hears that it failed, never the private words.
+        shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+        run(&store, &session, BOT_WORK, "held", "", None);
+        let updates = run(&store, &session, PRIVATE, outcome, "private words", None);
+        assert!(updates.len() == 1 && updates[0].contains("I couldn't finish"), "{outcome}: {updates:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn a_held_request_is_answered_by_its_backup_run_or_its_resume_at_the_reset() {
+    for prompt in [CHANNEL_WORK, RESUME, MOVED] {
+        let (store, session, root) = collaboration();
+        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+        run(&store, &session, CHANNEL_WORK, "held", "", None);
+        // A goal control has no prompt of its own: the hold stands.
+        assert_eq!(shared_channels::ended_request(&store, &session, 0, true), (None, Vec::new()));
+        // The first continuation hits a limit too.
+        run(&store, &session, prompt, "held", "", None);
+        clean_end(&store, &session, prompt, "shipped", None);
+        assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()), "{prompt}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    // The words the window and `serve` send at the reset.
+    let sends = format!("text = '{RESUME}'");
+    assert!(include_str!("../../../src/main.ts").contains(&sends) && include_str!("../headless.rs").contains(RESUME));
+    assert!(include_str!("../../../src/main.ts").contains("`Continue where you left off. (Moved to the connection “${"));
+}
+
+#[test]
+fn another_request_during_a_hold_gets_its_own_reply_and_fails_the_held_one() {
+    let (store, session, root) = collaboration();
+    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
+    run(&store, &session, BOT_WORK, "held", "", None);
+    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    let updates = clean_end(&store, &session, CHANNEL_WORK, "shipped", None);
+    assert!(updates.len() == 1 && updates[0].contains("I couldn't finish"), "{updates:?}");
+    assert_eq!((text_of(&store, MESSAGE), text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("failed".into(), "completed".into(), "shipped".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn with_nothing_recorded_after_a_restart_only_the_requests_own_words_are_credited() {
+    let (store, session, root) = collaboration();
+    // In progress in the database, unknown to this process.
+    store.db.execute_batch("UPDATE bot_shared_channel_deliveries SET status='in_progress'; UPDATE bot_messages SET status='in_progress'").unwrap();
+    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    assert_eq!((text_of(&store, MESSAGE), text_of(&store, REPLIES)), ("in_progress".into(), String::new()));
+    clean_end(&store, &session, CHANNEL_WORK, "shipped", None);
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_stopped_run_reaches_only_its_requests_settlement() {
+    let lib = include_str!("../lib.rs");
+    let call = lib.find("bots::run_finished(&app, &session_id, turn_message_id, successful, was_stopped);").unwrap();
+    assert!(lib[call..].lines().nth(1).unwrap().trim() == "if !was_stopped {" && lib[call..].lines().nth(2).unwrap().contains("schedules::run_finished("));
+    let source = include_str!("../bots.rs");
+    let end = &source[source.find("pub(crate) fn run_finished(").unwrap()..];
+    // `gateway::run_finished` does the backup switch, the reply and the queue.
+    assert!(end[..end.find("\n}\n").unwrap()].contains("if stopped || gateway::run_finished("));
 }

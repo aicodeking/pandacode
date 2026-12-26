@@ -39,7 +39,7 @@ const FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 /// from as routine (a sent queue entry, old bot activity, team notes) are left out: every such
 /// deletion would rewrite the copies (docs/crash-recovery.md lists what can remain).
 const DELETABLE: [(&str, &str); 7] = [
-    ("sessions", "(o.draft=0 OR EXISTS(SELECT 1 FROM main.messages m WHERE m.session_id=o.id))"),
+    ("sessions", "(o.draft=0 OR o.id IN (SELECT +session_id FROM main.messages NOT INDEXED))"),
     ("moodboards", "1"),
     ("moodboard_images", "1"),
     ("bots", "1"),
@@ -217,12 +217,33 @@ fn size(file: &Path) -> u64 {
 }
 
 /// `quick_check` without CHECK constraints: rows whose saved JSON is damaged are repaired or
-/// tolerated one by one, and are no reason to go without a backup.
+/// tolerated one by one, and are no reason to go without a backup. Nor is an index entry that
+/// does not match its row, which `quick_check` does not see: whoever relies on a copy's indexes makes them again (`REINDEX`).
+/// It does see an index with a wrong number of entries: `fill` tries to [`mend`] a new copy then.
 fn check(db: &Connection) -> rusqlite::Result<()> {
     schema_v38::register_recovery_utf8(db)?;
     db.execute_batch("PRAGMA ignore_check_constraints=ON")?;
     let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if verdict == "ok" { Ok(()) } else { Err(failed_check(&verdict)) }
+}
+
+/// Makes the indexes of a new copy that failed its check again, and checks it once more. Not when an
+/// index has more entries than its table has rows: rows may be lost, and new indexes would hide that.
+fn mend(copy: &Connection) -> rusqlite::Result<bool> {
+    let indexes: Vec<(String, String)> = copy
+        .prepare("SELECT t.name,i.name FROM sqlite_schema t,pragma_index_list(t.name) i WHERE t.type='table' AND NOT i.partial")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (table, index) in indexes {
+        // Not COUNT(*), which reads whichever index is smallest.
+        let count = |by: &str| copy.query_row(&format!("SELECT TOTAL(1) FROM \"{table}\" {by}"), [], |row| row.get::<_, f64>(0));
+        if count(&format!("INDEXED BY \"{index}\""))? > count("NOT INDEXED")? {
+            return Ok(false);
+        }
+    }
+    // A copy that fails is thrown away, and one that passes is flushed by `seal`.
+    copy.execute_batch("PRAGMA synchronous=OFF; REINDEX")?;
+    check(copy).map(|()| true)
 }
 
 /// `quick_check` tells of a page it could not read in words, like damage.
@@ -329,7 +350,7 @@ fn fill(store: &Mutex<Store>, db: &Path, partial: &Path, host: &Host, idle: bool
         if mode != "delete" {
             return Err("the copy's WAL could not be merged".into());
         }
-        check(&copy).map_err(text)?;
+        check(&copy).or_else(|error| if mend(&copy).unwrap_or(false) { Ok(()) } else { Err(error) }).map_err(text)?;
     }
     seal(partial).map_err(text)?;
     // Later than every copy there is, also after the clock was set back.
@@ -416,10 +437,10 @@ fn settle_deleted(store: &Mutex<Store>, db: &Path, host: &Host) -> Result<()> {
     store.lock().map_err(text)?.db.execute("DELETE FROM deleted_content WHERE seq<=?1", [last]).map(drop).map_err(text)
 }
 
-fn holds(copy: &Path, deleted: &[Deleted]) -> Result<bool> {
-    let copy = open_copy(copy).map_err(text)?;
+/// Reads the tables themselves: an index of the copy may miss a row (see [`check`]).
+fn holds(copy: &Connection, deleted: &[Deleted]) -> Result<bool> {
     for ((table, counts), ids) in deleted {
-        let mut query = copy.prepare(&format!("SELECT 1 FROM main.{table} o WHERE o.id=?1 AND {counts}")).map_err(text)?;
+        let mut query = copy.prepare(&format!("SELECT 1 FROM main.{table} o NOT INDEXED WHERE o.id=?1 AND {counts}")).map_err(text)?;
         for id in ids {
             if query.exists([id]).map_err(text)? {
                 return Ok(true);
@@ -432,7 +453,7 @@ fn holds(copy: &Path, deleted: &[Deleted]) -> Result<bool> {
 /// Deletes the rows, and what cascades from them, from a second copy that then takes `copy`'s
 /// name in one rename, so there is a whole checked copy at every moment.
 fn take_out(copy: &Path, deleted: &[Deleted], host: &Host) -> Result<()> {
-    if !holds(copy, deleted)? {
+    if !holds(&open_copy(copy).map_err(text)?, deleted)? {
         return Ok(());
     }
     let partial = copy.with_file_name(PARTIAL);
@@ -457,7 +478,17 @@ fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Res
     {
         let db = Connection::open_with_flags(partial, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
         schema_v38::register_recovery_utf8(&db).map_err(text)?;
-        // No journal: after an error the file is thrown away. `secure_delete` blanks the text.
+        // Rows and what cascades from them are found by index, which may miss some (see `check`).
+        // After an error the file is thrown away, but a refused REINDEX has to leave it whole.
+        db.execute_batch("PRAGMA synchronous=OFF").map_err(text)?;
+        match db.execute_batch("REINDEX") {
+            // Two rows a unique index should have kept apart. What the old indexes miss is found below.
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {}
+            made => made.map_err(text)?,
+        }
+        let orphans = || db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).map_err(text);
+        let before = orphans()?;
+        // No journal from here on. `secure_delete` blanks the text.
         db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON").map_err(text)?;
         for ((table, _), ids) in deleted {
             let mut delete = db.prepare(&format!("DELETE FROM main.{table} WHERE id=?1")).map_err(text)?;
@@ -466,6 +497,9 @@ fn rewrite(copy: &Path, partial: &Path, deleted: &[Deleted], host: &Host) -> Res
             }
         }
         check(&db).map_err(text)?;
+        if holds(&db, deleted)? || orphans()? > before {
+            return Err("its damaged indexes hide some of the deleted content".into());
+        }
     }
     seal(partial).and_then(|()| fs::rename(partial, copy)).and_then(|()| sync_folder(copy.parent())).map_err(text)
 }
@@ -659,7 +693,10 @@ fn lock_restore(db: &Path) -> Result<FolderLock> {
         format!("{NOT_IN_PLACE}: another PandaCode is using this data folder's backups. Nothing was changed. Close it, or wait until it is done, and start PandaCode again")
     })?;
     if crate::live_checkpoint::another_process(db) {
-        return Err(format!("{NOT_IN_PLACE}: another PandaCode, such as pandacode serve, is running on this data folder. Nothing was changed. Stop it, then start PandaCode again"));
+        // Beside the file itself when the database is a link. Never the full path (see `recover_store_with`).
+        let locks = beside(&crate::live_checkpoint::real_path(db).unwrap_or_else(|| db.into()), ".live");
+        let locks = locks.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!("{NOT_IN_PLACE}: another PandaCode, such as pandacode serve, is running on this data folder. Nothing was changed. Stop it, then start PandaCode again. If none is running, look in the folder {locks} beside the database for a file another user made, and remove it"));
     }
     Ok(lock)
 }
@@ -750,11 +787,14 @@ pub(crate) const RESTORED_QUEUE: &str =
 /// that was under way (`live_checkpoint`) gets an owner that never runs, so the next open gives it
 /// back, the message held too. Bot channels are off and web chats get a new link: who may write to a
 /// bot, and through which link, may have been taken back since. Older versions ignore the extra table, and a copy an older version
-/// made may lack any table or column named here.
+/// made may lack any table or column named here. Its indexes are made again first: one with wrong entries
+/// passes the check (see [`check`]) and would hide messages. Two rows that a unique index should have
+/// kept apart make that fail, and with it the restore.
 fn settle_copy(copy: &Path, now: i64) -> Result<()> {
     let db = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(text)?;
     check_copy(&db).map_err(text)?;
     let settle = db.unchecked_transaction().map_err(text)?;
+    settle.execute_batch("REINDEX").map_err(text)?;
     if settle.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages)", [], |row| row.get(0)).map_err(text)? {
         settle.execute_batch(RESTORED_QUEUE).map_err(text)?;
         settle.execute("INSERT OR IGNORE INTO restored_queue SELECT id FROM queued_messages", []).map_err(text)?;

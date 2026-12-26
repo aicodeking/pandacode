@@ -1244,7 +1244,7 @@ fn a_restore_refuses_while_another_process_runs_on_the_data_folder() {
     serve.lock().unwrap();
     let (there, damaged) = (names(&temp.0), fs::read(&db).unwrap());
     let error = restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap_err();
-    assert!(error.contains("pandacode serve") && error.contains("Nothing was changed") && error.contains("Stop it"), "{error}");
+    assert!(error.contains("pandacode serve") && error.contains("Nothing was changed") && error.contains("Stop it") && error.contains("kingcode.sqlite3.live"), "{error}");
     assert!(!is_damage(&error), "{error}");
     assert_eq!((names(&temp.0), fs::read(&db).unwrap()), (there.clone(), damaged.clone()), "nothing is created or moved");
     // A copy put up for the next start waits too.
@@ -1256,6 +1256,195 @@ fn a_restore_refuses_while_another_process_runs_on_the_data_folder() {
     serve.unlock().unwrap();
     restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
     assert_eq!(rows(&db), before, "the stale lock does not block it");
+}
+
+/// Fills the indexes on `messages` with wrong thread ids, also for the rows `work` adds: looking up
+/// the messages of a thread finds none, and `quick_check`, which only counts entries, does not notice.
+fn with_wrong_message_indexes(path: &Path, work: impl FnOnce(&Connection)) {
+    let open = || {
+        let db = Connection::open(path).unwrap();
+        schema_v38::register_recovery_utf8(&db).unwrap();
+        db.execute_batch("PRAGMA writable_schema=ON").unwrap();
+        db
+    };
+    let edit = |sql: &str| assert!(open().execute(sql, []).unwrap() > 0);
+    edit("UPDATE sqlite_schema SET sql=replace(sql,'(session_id,','(session_id||id,') WHERE type='index' AND tbl_name='messages'");
+    let db = open();
+    db.execute_batch("REINDEX messages").unwrap();
+    work(&db);
+    drop(db);
+    edit("UPDATE sqlite_schema SET sql=replace(sql,'(session_id||id,','(session_id,') WHERE type='index' AND tbl_name='messages'");
+    let db = open_copy(path).unwrap();
+    check(&db).unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM messages WHERE session_id IN (SELECT id FROM sessions)", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+}
+
+/// Runs `work` on the database at `path` while two indexes on `messages` leave out tool rows, so
+/// that they hold fewer entries than the table has rows. `quick_check` counts them and notices.
+fn with_missing_index_entries(path: &Path, work: impl FnOnce(&Connection)) {
+    let open = || {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("PRAGMA writable_schema=ON").unwrap();
+        db
+    };
+    let edit = |sql: &str| assert_eq!(open().execute(&format!("UPDATE sqlite_schema SET sql={sql} WHERE name IN ('messages_session','messages_tool')"), []).unwrap(), 2);
+    edit("sql||' WHERE role<>''tool'''");
+    work(&open());
+    edit("replace(sql,' WHERE role<>''tool''','')");
+    let error = check(&open_copy(path).unwrap()).unwrap_err().to_string();
+    assert!(error.contains("wrong # of entries in index"), "{error}");
+}
+
+fn add_tool_row(db: &Connection, thread: &str, tool: &str) {
+    db.execute("INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES(?1,'tool','unlisted',1,?2)", [thread, tool]).unwrap();
+}
+
+#[test]
+fn an_index_that_misses_entries_does_not_stop_backups() {
+    for clone in [&copy_file as &dyn Fn(&Path, &Path) -> io::Result<()>, &unsupported] {
+        let temp = Temp::new();
+        let (store, ids) = store(&temp);
+        let db = temp.db();
+        with_missing_index_entries(&db, |db| add_tool_row(db, &ids[1], "a"));
+        let files = || ["", "-wal"].map(|suffix| fs::read(beside(&db, suffix)).unwrap());
+        let before = files();
+        let made = make(&store, &db, &Host { now: &|| NOW, free: &|_| Ok(PLENTY), clone }, true).unwrap();
+        assert!(files() == before, "the live database is only read");
+        let Outcome::Made(copy) = made else { panic!("{made:?}") };
+        assert_eq!(rows(&copy), rows(&db));
+        assert_eq!(scanned(&copy, &ids[1]), (1, 201));
+        let copy = open_copy(&copy).unwrap();
+        assert_eq!(copy.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(copy.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 37);
+    }
+}
+
+#[test]
+fn a_copy_whose_indexes_cannot_be_made_again_is_refused_and_the_older_one_stays() {
+    let temp = Temp::new();
+    let (store, ids) = store(&temp);
+    let db = temp.db();
+    let good = make_at(&store, &db, NOW);
+    let bytes = fs::read(&good).unwrap();
+    // Two rows a unique index should have kept apart.
+    with_missing_index_entries(&db, |db| (0..2).for_each(|_| add_tool_row(db, &ids[1], "same")));
+    let error = make(&store, &db, &Host { now: &|| NOW + DAY_MS, ..ROOMY }, true).unwrap_err();
+    assert!(error.contains("wrong # of entries in index"), "{error}");
+    assert_eq!(copies(&db).unwrap(), [Backup { path: good.clone(), at: NOW }]);
+    assert!(fs::read(&good).unwrap() == bytes && !folder(&db).join(PARTIAL).exists());
+}
+
+/// The indexes are then the only sign that a row is gone: made again, they would hide it.
+#[test]
+fn a_copy_whose_table_lost_a_row_is_refused_and_the_older_one_stays() {
+    let temp = Temp::new();
+    let (store, ids) = store(&temp);
+    let db = temp.db();
+    let good = make_at(&store, &db, NOW);
+    let root = page_of(&store.lock().unwrap(), "messages") as usize;
+    store.lock().unwrap().message(&ids[1], "assistant", "lost").unwrap();
+    store.lock().unwrap().db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    // The table's last leaf goes back to what it was before that message, as after a lost write.
+    let last_leaf = |file: &[u8]| {
+        let page = &file[(root - 1) * 4096..][..4096];
+        assert_eq!(page[0], 5, "an inner page");
+        let leaf = u32::from_be_bytes(page[8..12].try_into().unwrap()) as usize;
+        assert_eq!(file[(leaf - 1) * 4096], 13, "a leaf");
+        leaf
+    };
+    let stale = |from: &Path, to: &Path| {
+        copy_file(from, to)?;
+        if !to.to_string_lossy().ends_with("-wal") {
+            let old = fs::read(&good)?;
+            let leaf = last_leaf(&old);
+            assert_eq!(last_leaf(&fs::read(to)?), leaf);
+            write_at(to, (leaf as u64 - 1) * 4096, &old[(leaf - 1) * 4096..][..4096]);
+        }
+        Ok(())
+    };
+    let error = make(&store, &db, &Host { now: &|| NOW + DAY_MS, clone: &stale, ..ROOMY }, true).unwrap_err();
+    assert!(error.contains("wrong # of entries in index"), "{error}");
+    assert_eq!(copies(&db).unwrap(), [Backup { path: good.clone(), at: NOW }]);
+}
+
+/// Changes thread `id` in the index of thread ids only: looking the thread up finds nothing.
+fn unlist_thread(path: &Path, id: &str) {
+    let root: i64 = open_copy(path).unwrap().query_row("SELECT rootpage FROM sqlite_schema WHERE name='sqlite_autoindex_sessions_1'", [], |row| row.get(0)).unwrap();
+    let start = (root as usize - 1) * 4096;
+    let page = &fs::read(path).unwrap()[start..start + 4096];
+    let at = page.windows(id.len()).position(|bytes| bytes == id.as_bytes()).unwrap();
+    write_at(path, (start + at + id.len() - 1) as u64, b"~");
+    check(&open_copy(path).unwrap()).unwrap();
+    assert!(!has(path, "sessions", id));
+}
+
+/// Rows of a thread, read from the tables themselves.
+fn scanned(path: &Path, id: &str) -> (i64, i64) {
+    open_copy(path).unwrap().query_row(
+        "SELECT (SELECT COUNT(*) FROM sessions NOT INDEXED WHERE id=?1),(SELECT COUNT(*) FROM messages NOT INDEXED WHERE session_id=?1)",
+        [id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+}
+
+#[test]
+fn a_copy_with_damaged_indexes_gives_every_message_back() {
+    let temp = Temp::new();
+    let (live, ids) = store(&temp);
+    let db = temp.db();
+    let copy = make_at(&live, &db, NOW);
+    let before = rows(&db);
+    drop(live);
+    with_wrong_message_indexes(&copy, |_| {});
+    unlist_thread(&copy, &ids[1]);
+    fs::write(&db, [0xAA; 8192]).unwrap();
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
+    assert_eq!(rows(&db), before);
+    let store = Store::open(&db).unwrap();
+    let verdict: String = store.db.query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
+    assert_eq!(verdict, "ok");
+    for (id, messages) in ids.iter().zip([201, 200]) {
+        store.session(id).unwrap();
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1", [id], |row| row.get::<_, i64>(0)).unwrap(), messages);
+    }
+}
+
+#[test]
+fn deleting_a_thread_leaves_nothing_in_copies_with_damaged_indexes() {
+    let temp = Temp::new();
+    let (store, ids, [old, new]) = copied(&temp);
+    with_wrong_message_indexes(&old, |_| {});
+    unlist_thread(&new, &ids[0]);
+    delete(&store, "sessions", &ids[0]);
+    settle(&store, &temp.db());
+    for copy in [old, new] {
+        assert_eq!((scanned(&copy, &ids[0]), scanned(&copy, &ids[1])), ((0, 0), (1, 200)));
+        assert!(!fs::read(&copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
+    }
+    assert_eq!(waiting(&temp.db()), 0);
+}
+
+/// Two rows a unique index should have kept apart: no index can be made of them again.
+#[test]
+fn a_copy_with_a_duplicate_is_refused_and_its_deletions_are_never_called_done() {
+    let temp = Temp::new();
+    let (store, ids, copies) = copied(&temp);
+    let db = temp.db();
+    for copy in &copies {
+        with_wrong_message_indexes(copy, |copy| {
+            for _ in 0..2 {
+                copy.execute("INSERT INTO messages(session_id,role,content,created_at,tool_id) VALUES(?1,'tool','twice',1,'same')", [&ids[1]]).unwrap();
+            }
+        });
+    }
+    delete(&store, "sessions", &ids[0]);
+    assert!(settle_deleted(&store, &db, &ROOMY).is_err());
+    assert_eq!(waiting(&db), 1, "the messages could not be found, so the record stays");
+    assert_eq!(copies.each_ref().map(|copy| scanned(copy, &ids[0])), [(1, 201); 2], "and the copies are whole");
+    drop(store);
+    let before = fs::read(&db).unwrap();
+    let error = restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap_err();
+    assert!(error.contains("UNIQUE") && !is_damage(&error), "{error}");
+    assert!(fs::read(&db).unwrap() == before, "the database stays");
+    assert!(copies.iter().all(|copy| copy.exists()) && beside(&db, ".restoring-failed").exists() && !staged(&db).exists());
 }
 
 /// A child process that is just starting shares the lock's file until it runs its own program.

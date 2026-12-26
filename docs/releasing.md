@@ -187,7 +187,8 @@ between CI passing and the tag building. To move to a newer Rust, change the
 commit, if it moves) in one commit, then let CI pass on it;
 `scripts/release/toolchain-pin.test.mjs` (in `npm run test:release`) fails if any
 step floats on `stable` or differs from the others. The Release
-workflow refuses a tag whose commit has not passed CI.
+workflow refuses a tag whose commit has not passed CI, the release smoke below and a
+complete dry run (step 3).
 
 The real-audio smoke (`src-tauri/engines/capture/examples/real_audio.rs`) exists because
 cpal 0.16 let CoreAudio write through a pointer to an immutable local, so optimised builds
@@ -274,7 +275,7 @@ is pushed to `main` and tagged. Run the strict check locally first:
 PANDACODE_CHECK_PINS=1 node --test tests/release-notes-pins.test.mjs
 ```
 
-## 3. Commit, wait for CI, then tag
+## 3. Commit, wait for CI, smoke and dry run, then tag
 
 ```sh
 git add -A package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml \
@@ -292,7 +293,10 @@ done
 [ -n "$run_id" ] && gh run watch --exit-status "$run_id"
 ```
 
-Tag only the commit CI passed on. Recheck remote `main` immediately before
+Then run the release smoke (step 2) and a dry run (below) on that same commit and
+wait for both to pass.
+
+Tag only the commit all three passed on. Recheck remote `main` immediately before
 tagging it (the tag workflow builds and publishes):
 
 ```sh
@@ -328,16 +332,38 @@ every later `main` CI run: cancel that run with `gh run cancel <id>` to unblock
 runners are available. Never move a published tag; fix problems in a higher
 version.
 
+The same check also requires, for the exact commit:
+
+- a successful `release-smoke.yml` run (step 2);
+- a successful manual run of `release.yml` with **publish** unchecked, whose
+  `verify_preflight` job passed. That job needs all six builds. A publishing run skips it,
+  so it never counts as a dry run, and the run being checked never counts itself.
+
+Both may come from any branch at that commit, including a scratch branch deleted since, and
+one success is enough even if another run of the same commit failed. When the check refuses,
+its error names what is missing and the newest run it found:
+
+- missing: run it on the release commit;
+- still running: wait for it;
+- failed for a flaky or infrastructure reason: re-run its failed jobs with
+  `gh run rerun <id> --failed`;
+- failed for a real reason: fix it in a new commit and release a higher version;
+- "lookup failed": GitHub's API did not answer properly.
+
+Then re-run the refused Release run with `gh run rerun <id> --failed`. The tag stays where it is.
+
 To try the build without publishing, run the workflow manually (Actions →
 Release → Run workflow), on a branch or a tag, and leave **publish** unchecked: the installers are kept
-as workflow artifacts for 14 days, and the CI check is skipped. Its
+as workflow artifacts for 14 days, and the checks above are skipped. Its
 `verify_preflight` job downloads all six platform artifacts and the SBOM artifact
 and checks the installer checksums and, when an updater signing key is set, the
-updater signatures and `latest.json`. Do this dry run on the release
-commit before pushing the tag. No other run before the tag builds the whole app
+updater signatures and `latest.json`. This dry run on the release
+commit is required before pushing the tag; if `main` has moved, dispatch it from a scratch
+branch as in step 2 (`gh workflow run release.yml --ref "${BRANCH}" -f publish=false`) and
+delete that branch only when the run has finished. No other run before the tag builds the whole app
 in its release form on macOS and Windows, so without it a packaging failure shows
 up only after the tag exists, and fixing it takes a new version number. Checking
-**publish** on a manual run requires green CI for that commit. The workflow then
+**publish** on a manual run requires the same green CI, smoke and dry run for that commit. The workflow then
 creates the release and the
 `vX.Y.Z` tag at the selected commit.
 

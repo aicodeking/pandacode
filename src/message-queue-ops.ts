@@ -160,7 +160,7 @@ export function createQueueOps(d: QueueDeps) {
     if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
     if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false, ...(settled ? { settled } : {}) }).catch(() => undefined);
   }
-  /** Queues from an earlier launch wait for an explicit Resume. */
+  /** Queues from an earlier launch wait for an explicit Resume. A browser tab only lists them: the host holds or sends its own. */
   function restoreRestartQueues(queued: unknown): void {
     const savedQueues = new Map<string, QueuedMessage[]>();
     for (const entry of Array.isArray(queued) ? queued as QueuedMessage[] : []) {
@@ -170,6 +170,7 @@ export function createQueueOps(d: QueueDeps) {
       else savedQueues.set(entry.sessionId, [entry]);
     }
     for (const [id, entries] of savedQueues) {
+      if (webMode) { if (!queueUpdatesDuringBoot?.has(id)) state.queues.set(id, entries); continue; }
       restartQueueEntries.set(id, new Set(entries.map(entry => entry.id)));
       if (queueUpdatesDuringBoot?.has(id)) reconcileRestartQueue(id, queueOf(id));
       else state.queues.set(id, entries);

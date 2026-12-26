@@ -130,6 +130,8 @@ export class PersistedDrafts extends Map<string, string> {
   private readonly savedAt = new Map<string, number>();
   /** The prompt attachments kept beside each draft's text. */
   private readonly attached = new Map<string, PromptAttachment[]>();
+  /** Command text that left the composer and still waits to be sent (`carry`), stored ahead of the draft's own text. */
+  private readonly carried = new Map<string, string>();
   /** Bytes of each draft as stored; absent when it is not in storage. */
   private readonly stored = new Map<string, number>();
   /** A New task's id → the project key it is stored under (the latest one typed in owns the key). */
@@ -173,7 +175,7 @@ export class PersistedDrafts extends Map<string, string> {
     }
     super.set(id, text);
     this.savedAt.set(id, this.now());
-    if (!keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
+    if (!this.carried.has(id) && !keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
       this.pending.delete(id);
       this.claim(id, false);
       this.unstore(id);
@@ -201,7 +203,7 @@ export class PersistedDrafts extends Map<string, string> {
       return this;
     }
     // Nothing left to keep (a send or a discard cleared the last chip): never resurrect a draft here.
-    if (!super.has(id) && !items.length) {
+    if (!super.has(id) && !items.length && !this.carried.has(id)) {
       this.pending.delete(id);
       this.unstore(id);
       this.savedAt.delete(id);
@@ -213,7 +215,7 @@ export class PersistedDrafts extends Map<string, string> {
     if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
     const had = super.has(id), text = super.get(id) ?? '';
     this.savedAt.set(id, this.now());
-    if (!keepsDraft(text, items.length)) {
+    if (!this.carried.has(id) && !keepsDraft(text, items.length)) {
       this.pending.delete(id);
       this.unstore(id);
       if (!had) this.savedAt.delete(id);
@@ -223,6 +225,22 @@ export class PersistedDrafts extends Map<string, string> {
     if (this.timer && this.window !== undefined) this.pending.add(id);
     else { this.write(id); this.openWindow(); }
     return this;
+  }
+
+  /** The draft's text left the composer (a command ran, a message went out), written at once. Attachments that are
+   * still the thread's own stay stored; without any the draft is gone. */
+  clearText(id: string): void {
+    if (!this.attached.get(id)?.length && !this.carried.has(id)) { this.delete(id); return; }
+    this.set(id, ''); this.write(id);
+  }
+
+  /** Keeps `text` in storage only, ahead of the draft, while a command that took it out of the composer has yet to
+   * send it or put it back; without `text` that wait is over. Written at once. */
+  carry(id: string, text?: string): void {
+    if (text === undefined) { if (!this.carried.delete(id)) return; } else this.carried.set(id, text);
+    if (!super.has(id)) super.set(id, '');
+    this.savedAt.set(id, this.now());
+    this.write(id);
   }
 
   /** Writes every change still waiting for the write timer, at once. */
@@ -250,6 +268,7 @@ export class PersistedDrafts extends Map<string, string> {
     this.pending.delete(id);
     this.savedAt.delete(id);
     this.attached.delete(id);
+    this.carried.delete(id);
     this.unstore(id);
     this.claimed.delete(id);
     return super.delete(id);
@@ -263,7 +282,7 @@ export class PersistedDrafts extends Map<string, string> {
   clearStored(keep: (id: string) => boolean = () => false): void {
     this.pending.clear();
     for (const key of storedKeys(this.store)) safeRemove(this.store, key);
-    this.stored.clear(); this.claimed.clear();
+    this.stored.clear(); this.claimed.clear(); this.carried.clear();
     for (const id of [...this.keys()]) if (!keep(id)) { super.delete(id); this.savedAt.delete(id); this.attached.delete(id); }
   }
 
@@ -345,7 +364,9 @@ export class PersistedDrafts extends Map<string, string> {
     // Its New task state may have changed since the change was typed.
     this.claim(id, false);
     if (!this.keeping) return;
-    const text = super.get(id), storedAttachments = toStored(this.attached.get(id) ?? []);
+    const own = super.get(id), carried = this.carried.get(id);
+    const text = carried === undefined ? own : own ? `${carried}\n${own}` : carried;
+    const storedAttachments = toStored(this.attached.get(id) ?? []);
     if (text === undefined || !keepsDraft(text, storedAttachments?.length ?? 0)) { this.unstore(id); return; }
     const attachments = storedAttachments ?? [], size = bytes(text) + attachmentsBytes(attachments);
     this.stored.delete(id);

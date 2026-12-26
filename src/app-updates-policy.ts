@@ -24,6 +24,11 @@ export function parseUpdateMode(saved: string | null): UpdateMode {
   return saved === 'off' || saved === 'notify' ? saved : 'automatic';
 }
 
+/** Whether `version` is newer than `than`; releases are X.Y.Z. */
+export function newerVersion(version: string, than: string): boolean {
+  return version.localeCompare(than, 'en', { numeric: true }) > 0;
+}
+
 /** Whether a found update downloads by itself. A copy that can't install in place (a
  * Linux run outside an AppImage) only ever reports it. */
 export function downloadsOnItsOwn(mode: UpdateMode, installable: boolean): boolean {

@@ -566,44 +566,92 @@ pub(crate) fn latest_reply(store: &Store, session_id: &str) -> Result<String> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?.join("\n\n").trim().to_owned())
 }
 
-/// Finalize the assignment whose turn just ended, copy its result into the channel or sender
-/// thread, then promote the next queued collaboration request if the ordinary gateway started it.
-pub(crate) async fn run_finished(app: &tauri::AppHandle, session_id: &str, successful: bool, reply: &str) {
-    let state=app.state::<AppState>();
-    // The request this run carried; with none recorded (an older run), the oldest active one.
-    let tracked = take_running(session_id);
-    let (message_id, delivery_id) = match &tracked { Some(Running::Message(id)) => (Some(id.as_str()),None), Some(Running::Delivery(id)) => (None,Some(id.as_str())), None => (None,None) };
-    let direct = if delivery_id.is_some() { None } else {
-        let Ok(store)=state.store.lock() else { return };
-        store.db.query_row("SELECT id,source_bot_id,target_bot_id,source_channel_id,source_external_id FROM bot_messages WHERE target_session_id=?1 AND status='in_progress' AND (?2 IS NULL OR id=?2) ORDER BY created_at,id LIMIT 1", params![session_id,message_id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().ok().flatten()
+/// What a usage limit's resume sends (the window's `continueAfterLimit`, `headless.rs`, a retry).
+const RESUME: &str = "Continue where you left off.";
+/// What continuing on another connection sends instead (`continueOnConnection` in `main.ts`), as a LIKE pattern.
+const MOVED: &str = "Continue where you left off. (Moved to the connection “%";
+
+/// The request the run that just ended carried, if any, and the older ones it superseded. Decide it
+/// before anything can start the session's next turn. A run carries a request only when its own
+/// prompt `turn` has that request's words, or resumes the turn that had them: a person's private
+/// message carries none, so its reply is never credited. A request held for a backup model or a
+/// reset cannot run again once another prompt follows it (the card and the reset both act on the
+/// latest one), so the caller settles it as failed. A stopped or already settled request is
+/// dropped. When the work is `over` the record is taken, as it always settles; a failed run keeps
+/// it for the backup run or hold that may continue the work, until [`settle_ended`].
+pub(crate) fn ended_request(store: &Store, session_id: &str, turn: i64, over: bool) -> (Option<Running>, Vec<Running>) {
+    // A goal control has no prompt and changes nothing for a held request.
+    if turn == 0 { return (None, Vec::new()); }
+    let prompt: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' AND id<=?2 AND content<>?3 AND content NOT LIKE ?4 AND EXISTS(SELECT 1 FROM messages WHERE id=?2 AND role='user') ORDER BY id DESC LIMIT 1", params![session_id,turn,RESUME,MOVED], |r| r.get(0)).ok();
+    let Ok(mut map) = running().lock() else { return (None, Vec::new()) };
+    // Nothing recorded for the session: only a saved request with the prompt's own words is this run's.
+    let Some(list) = map.remove(session_id) else {
+        return (prompt.and_then(|prompt| find_request(store, session_id, &prompt, "in_progress", "updated_at DESC,created_at DESC,id DESC")), Vec::new());
     };
-    let channel = if message_id.is_some() { None } else {
-        let Ok(store)=state.store.lock() else { return };
-        store.db.query_row("SELECT id,channel_id,message_id,bot_id FROM bot_shared_channel_deliveries WHERE session_id=?1 AND status='in_progress' AND (?2 IS NULL OR id=?2) ORDER BY created_at,id LIMIT 1", params![session_id,delivery_id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional().ok().flatten()
-    };
-    if let Some((id,source_bot_id,target_bot_id,source_channel_id,source_external_id)) = direct {
-        let result = if !successful { "I couldn't finish that message. Check PandaCode for details." } else if reply.trim().is_empty() { "The bot finished without a text reply." } else { reply.trim() };
-        let source_bot = state.store.lock().ok().and_then(|store| super::get(&store,&source_bot_id).ok());
-        let target_bot = state.store.lock().ok().and_then(|store| super::get(&store,&target_bot_id).ok());
-        if let Ok(store)=state.store.lock() {
-            let status=if successful {"completed"} else {"failed"};
-            let _=store.db.execute("UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1",params![id,status,result,crate::storage::now()]);
-        }
-        if let (Some(source),Some(target))=(source_bot,target_bot) {
-            let text=format!("Update from {}:\n\n{}",target.name,result);
-            let _=gateway::deliver(app,gateway::Inbound{bot_id:source.id,channel_id:source_channel_id,thread:source_external_id,sender_id:format!("bot-update:{id}"),sender_name:format!("Update from {}",target.name),text,trusted:true,image_ids:None,moodboard_ids:None}).await;
-        }
-        let _=app.emit("bot-messages-changed",());
+    let mut ended = None;
+    let mut superseded = Vec::new();
+    // Newest first, so of two requests with the same words the later one is running.
+    for request in list.into_iter().rev() {
+        let (sql, prefix, id) = match &request {
+            Running::Message(id) => ("SELECT text FROM bot_messages WHERE id=?1 AND status='in_progress'", "Message from ", id),
+            Running::Delivery(id) => ("SELECT m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.id=?1 AND d.status='in_progress'", "Work requested in #", id),
+        };
+        let Ok(words) = store.db.query_row(sql, [id], |r| r.get::<_,String>(0)) else { continue };
+        if ended.is_none() && prompt.as_deref().is_some_and(|prompt| prompt_matches(prompt, prefix, &words)) { ended = Some(request); } else { superseded.push(request); }
     }
-    if let Some((delivery_id,channel_id,message_id,bot_id)) = channel {
-        let store = match state.store.lock() { Ok(store)=>store, Err(_)=>return };
-        let status=if successful {"completed"} else {"failed"};
-        let _=store.db.execute("UPDATE bot_shared_channel_deliveries SET status=?2,updated_at=?3 WHERE id=?1",params![delivery_id,status,crate::storage::now()]);
-        if successful && !reply.trim().is_empty() {
-            let _=store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,author_bot_id,text,created_at) VALUES(?1,?2,'reply',?3,?4,?5)",params![crate::storage::id(),channel_id,bot_id,reply.trim(),crate::storage::now()]);
+    if let Some(request) = ended.as_ref().filter(|_| !over) { map.insert(session_id.to_owned(), vec![request.clone()]); }
+    (ended, superseded)
+}
+
+/// Finalizes a request still in progress with its run's outcome (`completed`, `failed` or
+/// `stopped`): the reply goes into its channel, or into the update returned for the bot that sent
+/// it, which a stopped one does not get. Also returns the channel that changed.
+pub(super) fn settle(store: &Store, request: &Running, status: &str, reply: &str) -> (Option<gateway::Inbound>, Option<String>) {
+    let successful = status == "completed";
+    match request {
+        Running::Message(id) if status == "stopped" => {
+            let _=store.db.execute("UPDATE bot_messages SET status='stopped',updated_at=?2 WHERE id=?1 AND status='in_progress'",params![id,crate::storage::now()]);
+            (None,None)
         }
-        let _=update_message_status(&store,&message_id);
-        let _=app.emit("bot-shared-channel-changed",serde_json::json!({"channelId":channel_id}));
+        Running::Message(id) => {
+            let Ok((source_bot_id,target_bot_id,source_channel_id,source_external_id)) = store.db.query_row("SELECT source_bot_id,target_bot_id,source_channel_id,source_external_id FROM bot_messages WHERE id=?1 AND status='in_progress'", [id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))) else { return (None,None) };
+            let result = if !successful { "I couldn't finish that message. Check PandaCode for details." } else if reply.trim().is_empty() { "The bot finished without a text reply." } else { reply.trim() };
+            let _=store.db.execute("UPDATE bot_messages SET status=?2,result=?3,updated_at=?4 WHERE id=?1",params![id,status,result,crate::storage::now()]);
+            let (Ok(source),Ok(target)) = (super::get(store,&source_bot_id),super::get(store,&target_bot_id)) else { return (None,None) };
+            let text=format!("Update from {}:\n\n{}",target.name,result);
+            (Some(gateway::Inbound{bot_id:source.id,channel_id:source_channel_id,thread:source_external_id,sender_id:format!("bot-update:{id}"),sender_name:format!("Update from {}",target.name),text,trusted:true,image_ids:None,moodboard_ids:None}),None)
+        }
+        Running::Delivery(id) => {
+            let Ok((channel_id,message_id,bot_id)) = store.db.query_row("SELECT channel_id,message_id,bot_id FROM bot_shared_channel_deliveries WHERE id=?1 AND status='in_progress'", [id], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))) else { return (None,None) };
+            let _=store.db.execute("UPDATE bot_shared_channel_deliveries SET status=?2,updated_at=?3 WHERE id=?1",params![id,status,crate::storage::now()]);
+            if successful && !reply.trim().is_empty() {
+                let _=store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,author_bot_id,text,created_at) VALUES(?1,?2,'reply',?3,?4,?5)",params![crate::storage::id(),channel_id,bot_id,reply.trim(),crate::storage::now()]);
+            }
+            let _=update_message_status(store,&message_id);
+            (None,Some(channel_id))
+        }
+    }
+}
+
+/// Settles the request of a dismissed hold, whose last prompt is `turn`, as failed: no run end
+/// will. When a newer run is already at work, its end does it (`ended_request`).
+pub(crate) async fn hold_dismissed(app: &tauri::AppHandle, session_id: &str, turn: i64) {
+    let state = app.state::<AppState>();
+    if crate::run_requests::lock_agents(&state.agents).map_or(true, |agents| agents.contains_key(session_id)) { return; }
+    let (request, superseded) = state.store.lock().map(|store| ended_request(&store, session_id, turn, true)).unwrap_or_default();
+    for request in request.into_iter().chain(superseded) { settle_ended(app, session_id, Some(request), "failed", "").await; }
+}
+
+/// Finalize the assignment whose turn just ended ([`ended_request`]), copy its result into the
+/// channel or sender thread, then promote the next queued collaboration request if the ordinary
+/// gateway started it.
+pub(crate) async fn settle_ended(app: &tauri::AppHandle, session_id: &str, request: Option<Running>, status: &str, reply: &str) {
+    let state=app.state::<AppState>();
+    if let Some(request) = &request {
+        forget(session_id, request);
+        let (update,channel_id) = match state.store.lock() { Ok(store)=>settle(&store,request,status,reply), Err(_)=>return };
+        if let Some(update) = update { let _=gateway::deliver(app,update).await; }
+        if let Some(channel_id) = channel_id { let _=app.emit("bot-shared-channel-changed",serde_json::json!({"channelId":channel_id})); }
     }
     // The window may have sent the next queued entry itself; credit it to its request.
     let running=crate::run_requests::lock_agents(&state.agents).map(|agents|agents.contains_key(session_id)).unwrap_or(false);
@@ -758,7 +806,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
 /// Marks the queued bot message or channel delivery a turn about to launch (or a just-taken queue
 /// entry) belongs to as in progress, in the same store lock as the launch or take, so Stop never
 /// sees it queued with no queue row and a finished run is credited to the work it ran. Returns
-/// the request, also recorded as the session's next running request for `run_finished`.
+/// the request, also recorded as the session's next running request for [`ended_request`].
 pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Option<Running> {
     let promoted = promote(store, session_id, text)?;
     if let Ok(mut map) = running().lock() { map.entry(session_id.to_owned()).or_default().push(promoted.clone()); }
@@ -769,7 +817,7 @@ pub(crate) fn promote_taken(store: &Store, session_id: &str, text: &str) -> Opti
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Running { Message(String), Delivery(String) }
 
-/// Requests promoted per session, oldest first; each finished run settles the first one.
+/// Requests promoted per session, oldest first; a finished run settles the one its prompt carries.
 fn running() -> &'static Mutex<HashMap<String, Vec<Running>>> {
     static RUNNING: std::sync::OnceLock<Mutex<HashMap<String, Vec<Running>>>> = std::sync::OnceLock::new();
     RUNNING.get_or_init(Default::default)
@@ -779,14 +827,6 @@ fn forget(session_id: &str, request: &Running) {
     if let Ok(mut map) = running().lock() {
         if let Some(list) = map.get_mut(session_id) { list.retain(|item| item != request); if list.is_empty() { map.remove(session_id); } }
     }
-}
-
-fn take_running(session_id: &str) -> Option<Running> {
-    let mut map = running().lock().ok()?;
-    let list = map.get_mut(session_id)?;
-    let first = (!list.is_empty()).then(|| list.remove(0));
-    if list.is_empty() { map.remove(session_id); }
-    first
 }
 
 /// A promoted request whose turn did not launch goes back to queued (its queue entry is

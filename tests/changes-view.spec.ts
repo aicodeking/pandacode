@@ -323,6 +323,29 @@ test('light rows of a dense diff all stay, with bounded word marks that leave wi
   await expect.poll(() => ranges(page)).toEqual({ words: 0, all: 0 });
 });
 
+for (const left of ['one file', 'none']) test(`light rows of a file removed while its patch loads never mount or keep highlights (${left} left)`, async ({ page }) => {
+  const text = (path: string) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n`;
+  const [gone, kept] = ['a.ts', 'b.ts'].map(path => ({ path, index: ' ', working: 'M' }));
+  await mount(page, [gone, kept], { 'a.ts': text('a.ts'), 'b.ts': text('b.ts') }, { hold: true });
+  await expect.poll(() => loads(page)).toEqual(['a.ts:false', 'b.ts:false']);
+  // The removed file's reply comes first, so once the kept file has its rows the late one has been handled too.
+  await page.evaluate(({ kept, empty }) => {
+    const h = (window as any).harness, release = h.pending.get('a.ts');
+    if (empty) h.view.update({ branch: 'main', isRepo: true, files: [] }, undefined, { refetch: false });
+    h.view.update({ branch: 'main', isRepo: true, files: [kept] }, undefined, { refetch: false });
+    release();
+    h.pending.get('b.ts')();
+  }, { kept, empty: left === 'none' });
+  await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(1, { timeout: 15_000 });
+  await expect(page.locator('.cv-file[data-path="b.ts"] .cr-row')).toHaveCount(2);
+  expect((await ranges(page)).words).toBe(2);
+  const detached = () => page.evaluate(() => [...(CSS as any).highlights].flatMap(([, group]: [string, Set<Range>]) => [...group]).filter(range => !range.startContainer.isConnected).length);
+  expect(await detached()).toBe(0);
+  await page.evaluate(() => (window as any).harness.view.dispose());
+  await expect(page.locator('.cr-row')).toHaveCount(0);
+  expect(await ranges(page)).toEqual({ words: 0, all: 0 });
+});
+
 test('light rows share one range budget between syntax colors and word marks', async ({ page }) => {
   await mount(page, [], {});
   await page.evaluate(async () => {

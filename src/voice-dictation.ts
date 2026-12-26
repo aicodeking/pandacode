@@ -200,9 +200,14 @@ class VoiceDictation {
   /** Work that changes the draft, held while a dictation still owns it: run once its speech is in, up for review or gone. */
   private waiting: readonly (() => void)[] = [];
   afterDictation(work: () => void) { this.waiting = [...this.waiting, work]; this.runWaiting(); }
-  private runWaiting() {
+  private unfinished() {
     const phase = this.captures.value?.phase;
-    if (phase === 'starting' || phase === 'recording' || phase === 'transcribing') return;
+    return phase === 'starting' || phase === 'recording' || phase === 'transcribing';
+  }
+  /** Whether speech for this thread is still being recorded or written down. */
+  dictating(id: string) { return this.ownsThread(id) && this.unfinished(); }
+  private runWaiting() {
+    if (this.unfinished()) return;
     const ready = this.waiting; this.waiting = [];
     for (const work of ready) work();
   }

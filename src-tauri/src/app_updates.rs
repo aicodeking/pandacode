@@ -288,9 +288,11 @@ impl tauri::Resource for Download {}
 
 #[tauri::command]
 pub async fn app_update_download(webview: tauri::Webview, rid: u32, replaces: Option<u32>, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
-    // Free the older version's bytes first. It may be gone already.
+    let newer = download(&webview, rid, |percent| { let _ = progress.send(percent); }).await?;
+    // Only a complete newer version replaces the ready one: a failure leaves that installable. Both
+    // are in memory until here, which is fine for that short time. The old one may be gone already.
     if let Some(old) = replaces { let _ = webview.resources_table().take::<Download>(old); }
-    download(&webview, rid, |percent| { let _ = progress.send(percent); }).await
+    Ok(newer)
 }
 
 async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut progress: impl FnMut(u8)) -> Result<u32, String> {
@@ -364,14 +366,18 @@ fn install_supported_now() -> bool {
 /// What the webview's updater knows, from `src/app-updates.ts`: called after every state change so
 /// a phone's `host.updateStatus` shows a check the desktop already made. `current` is empty until
 /// the page has read its own version; the status then answers this build's. `phase` is the
-/// updater's state kind: `downloading` and `installing` hold off a phone's install. Whether this
+/// updater's state kind: `downloading` holds off a phone's install. Whether this
 /// copy can install is never taken from the page (an `installable` argument is ignored), and the
 /// command is desktop-only: a browser tab cannot reach it (`web_server::web_blocked_command`).
-/// `mode` is the user's update setting, kept for a launch whose page never starts (`page_fallback`).
+/// `installing` brings only the setting. `mode` is the user's update setting, kept for a launch whose page never starts (`page_fallback`).
 #[tauri::command]
 pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>, mode: Option<String>) {
     if let Some(mode) = mode {
         page_fallback::remember_setting(&mode);
+    }
+    // The install's own claim says who installs: a page that goes away could never end this phase.
+    if phase.as_deref() == Some("installing") {
+        return;
     }
     publish(current, pending, error, phase);
 }

@@ -37,3 +37,11 @@ fn the_shipped_updater_requires_a_signed_version() {
     let updater: tauri_plugin_updater::Config = serde_json::from_value(config["plugins"]["updater"].clone()).unwrap();
     assert!(updater.require_signed_version);
 }
+
+/// A newer version that fails to download must leave the ready one installable.
+#[test]
+fn a_ready_download_is_freed_only_after_the_newer_one_is_complete() {
+    let command = include_str!("../../app_updates.rs").split_once("pub async fn app_update_download(").unwrap().1;
+    let command = &command[..command.find("\n}\n").unwrap()];
+    assert!(command.find(".await?;").unwrap() < command.find("take::<Download>(old)").unwrap());
+}
