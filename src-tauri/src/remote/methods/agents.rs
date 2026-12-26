@@ -255,7 +255,7 @@ fn safe_label(label: &str) -> String {
 /// A failed sign-in's reason as the other computer shows it: nothing to run in a terminal here.
 fn remote_reason(id: &str, failure: Failure) -> &'static str {
     // Only tests' made-up providers are not in the table; they read as Codex.
-    let provider = provider(id).unwrap_or(&PROVIDERS[1]);
+    let provider = provider(id).or_else(|| provider("codex")).expect("Codex is in the table");
     match failure {
         Failure::Rejected => provider.rejected,
         Failure::DeviceAuthOff => DEVICE_AUTH_OFF,

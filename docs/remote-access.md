@@ -1870,6 +1870,24 @@ stays (running, no `remote_session`) and, once the host is online again, the vie
 `{ cancelled: false, sessionId }`, the local row to stop; a start cancelled after its task was made is
 stopped on the host. Older hosts refuse both methods (`Unknown method.`): the row is put back.
 
+One status or cancel call that gets no answer from a host that is online is repeated after 3, 6, 12 and then
+every 24 s, within the start's own time limit; a host that went offline is asked again when it is back
+(`mirror_starts.rs` `ask_again`).
+
+- Stop works from the moment the window sends the prompt. While the images are still uploading there is no
+  row yet: the start is found by its `startId` (or its draft), the upload ends and no task is made.
+- When the host made its task but this computer can't save the link, the link is tried again; if it still
+  fails the viewer sends `task.stop`. Once the host confirms, the start ends with `reason: "not_saved"` and
+  Retry; until then it stays pending and is asked about again.
+- Linking the row and moving the draft's queued follow-ups to it are one transaction, so an entry is in
+  exactly one queue. No follow-up is claimed for a draft or a row whose start is still pending, and a start
+  that failed holds both queues before its row becomes idle.
+- Every start that was accepted ends with one `remote://start-progress` event: `attached: true` or
+  `stage: "error"`.
+- The window stores a sent prompt until its start ends. A page that opens meanwhile (a reload, a second tab)
+  asks `remote_starts` and gives back only prompts whose start failed or is unknown, with a note to check
+  the other computer first when it is unknown (PandaCode was quit).
+
 While it readies a start the host sends `task.progress` events: `{ startId, repo, stage, percent,
 detail }`. When `stage` is `error` because gh isn't signed in there, the event also has:
 
@@ -1888,6 +1906,8 @@ PandaCode, which can't be signed in from here, so the window shows no sign-in bu
 matches an event to its start by `startId`, and by device only when the event has none. These fields
 stay on the viewer and never cross the relay:
 
+- `reason: "not_saved"`: the task ran there but could not be saved here, and was stopped (its text is this
+  computer's own, shown without "Could not start:").
 - `pending: true` in `remote_start_task`'s reply: the start's reply was lost and the row isn't linked
   yet, so the window keeps the prompt and waits.
 - `attached: true` in a `remote://start-progress` event: that row is linked to its host task now, so
@@ -2237,6 +2257,8 @@ GitHub CLI work while the inspected task state is unchanged.
 | `remote_start_task` | `{ deviceId, projectId, prompt, provider, model, mode?, effort?, worktree?, branch?, sessionId? }` | the mirror `Session` plus `sessionId`. `branch` defaults to the checkout's. An empty New task draft without its own worktree passed as `sessionId` becomes the mirror; otherwise a new task is made. On failure nothing is left: a new row is deleted, a draft stays a draft. With `startId`, a timeout or a dropped socket keeps the row and returns it with `pending: true` (see Starting a task). |
 | `remote_agent_sign_in` | `{ deviceId, action: "status" \| "start" \| "code" \| "cancel" \| "signOut", provider?: "claude" \| "codex" \| "github", code?, run? }` (`run`: sent with a code or cancel) | `{ agents: [{ provider, name, installed, signedIn, signIn }] }` from that host's `agents.signIn.*` ([Agent sign-in](#agent-sign-in)), with every field checked again here: known harnesses and states only, an allowlisted `https` link (GitHub: only `https://github.com/login/device`), a code-shaped `userCode` (GitHub: only `XXXX-XXXX`), GitHub's `account` only as a login-shaped name and never while signed out, a `message` only when it is one of the host's own fixed reasons (`agents::known_reason`; any other text is dropped and the window words the state itself), `settled` only as a boolean, `signedInVia` only as `"environment"`, `startedNow` only as a boolean, `run` and `startedRun` only as integers in 1..2^53−1 (`startedRun` only with `startedNow: true`). An error is passed on only when it is known: this computer's own transport errors, a grant refusal for an agents call (rebuilt from the host name and device id it names and compared whole) or one of the agents methods' own errors; an older host's task-worded refusal becomes `This device is not allowed to do that on that computer.`, and anything else a generic line for the action (`The computer couldn't start the sign-in.`, `… take the code.`, `… cancel the sign-in.`, `… report its sign-in state.`) without the host's text. It is one line of at most 800 characters with control and direction-changing characters replaced, cut in the middle if longer with its `Next:` steps kept whole. |
 | `remote_cancel_start` | `{ sessionId, startId? }` (the local row; the start is found by `startId` first, since a worktree draft's start has a row of its own) | `{ cancelled, sessionId?, pending? }`. Cancels a start that has no host task yet and puts the row back (also when the host can't be reached); `cancelled: false` with `sessionId`, the local row to stop, when the host had already made the task, which then runs as a mirror; `cancelled: false, pending: true` when the cancel hasn't settled yet (see Starting a task). |
+| `remote_starts` | `{}` | `{ pending, linked, failed }`: the start ids of this run of PandaCode. An id in none of them is from before a quit. |
+| `queue_move` | `{ from, to }` | the queue of `to`, a task on another computer. Moves every queued message of `from` behind it in one transaction; moved ones are unattended. |
 
 Window events: `remote://status` (status), `remote://presence` (devices), and for mirrors the
 ordinary `agent-event` and `sessions-changed`.

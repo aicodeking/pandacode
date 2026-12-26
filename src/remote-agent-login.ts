@@ -6,6 +6,7 @@
 import { copyToClipboard } from './clipboard.ts';
 import { escape, icon } from './dom';
 import { errorText } from './error-text';
+import { githubSignedIn } from './remote-progress';
 import { infoMark } from './tooltip';
 import type { RemoteDevice, RemoteHost } from './remote-types';
 
@@ -474,7 +475,7 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       const ownRun = started.has(k) && run?.run === startedRun[k];
       const deviceCode = DEVICE_CODE.includes(agent.provider);
       if (run?.url && ownRun && active(run) && (!deviceCode || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, deviceCode ? run.userCode : undefined]); }
-      if (run?.state === 'done' && watched.has(k) && agent.provider === 'github' && fromStrip.delete(deviceId)) retryHint.add(k);
+      if (run?.state === 'done' && watched.has(k) && agent.provider === 'github') { githubSignedIn(deviceId); if (fromStrip.delete(deviceId)) retryHint.add(k); }
       // "Signed in … press Retry" holds only while the row is signed in.
       if (agent.signedIn !== true) retryHint.delete(k);
       if (run?.state === 'done' && watched.has(k)) { watched.delete(k); started.delete(k); delete codes[k]; host.notify(`${agent.name} is signed in on ${nameOf(deviceId)}`); }

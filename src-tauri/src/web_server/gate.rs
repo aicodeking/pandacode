@@ -94,7 +94,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "codex_jobs", "fork_session_at_message", "get_message_content", "export_task", "save_task_export",
     "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
     "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
-    "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
+    "queue_holds", "queue_remove", "queue_reorder", "queue_move", "queue_take", "queue_take_steered",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.
     "bots_list", "bot_activity", "bot_assign_task", "bot_create", "bot_delete", "bot_desktop_thread",
     "bot_detail", "bot_forget", "bot_project_ids", "bot_remember", "bot_reset", "bot_set_capabilities",
@@ -120,7 +120,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "agents_dock_save_preferences", "agents_dock_snapshot", "model_routing_exclusions",
     "model_routing_set_exclusions", "model_routing_set_tiers", "model_routing_tier_models", "model_routing_tiers",
     "crash_recovery_take", "crash_restart_enabled", "remote_set_host_enabled", "remote_set_notify_enabled",
-    "remote_sign_in_cancel", "remote_sign_in_start", "remote_status", "remote_targets", "remote_device_grants",
+    "remote_sign_in_cancel", "remote_sign_in_start", "remote_status", "remote_starts", "remote_targets", "remote_device_grants",
     "remote_pair_code", "remote_pair_code_cancel", "remote_pair_redeem", "remote_set_device_grant",
     "orchestration_children", "orchestration_threads", "orchestration_pending", "orchestration_set_link",
     "orchestration_status", "remote_team", "remote_worker_messages", "remote_diagnostics",

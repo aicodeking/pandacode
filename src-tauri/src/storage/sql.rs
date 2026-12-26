@@ -159,7 +159,7 @@ pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) 
 /// marked with that start's `last_prompt_at` in `remote_start_copy` (cleared when it is linked to its
 /// host task; a row an older build sent from since no longer matches). Its prompt was never this
 /// row's: until the start links, the window keeps the typed text in its own draft storage
-/// (`PersistedDrafts.beginStart`, src/launch-restore.ts) and gives it back to the project's New task,
+/// (`keepStartDraft`, src/remote-progress.ts) and gives it back to the project's New task,
 /// after a quit too. The row must also hold nothing of its own: no
 /// messages, no queued follow-up, no description, no title the user or a parent gave it, not a
 /// machine thread, no team or architect links. A reused draft is never marked, so it may hold the

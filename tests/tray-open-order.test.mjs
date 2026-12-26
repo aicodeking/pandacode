@@ -937,7 +937,7 @@ function sendMount() {
     harnessRefusal: () => undefined, provider: () => undefined, stream: () => ({ tools: [] }), isRunning: () => false, behindText: () => undefined,
     attachments: { list: () => [], imageIds: () => [], contextFor: () => '', consume() {} }, github: { contextFor: async () => '' }, tokenSaver: { contextFor: async () => '' },
     voiceDictation: { beginSubmit: () => () => {} }, remoteChecks: new Set(), remoteStartCancels: new Set(), runEndings: new Map(), transientId: -1,
-    trackRemoteStart: (_id, _target, start) => start('start'), browserContextText: () => '', MAX_IMAGES: 4, project: () => undefined,
+    trackRemoteStart: (_id, _target, start) => start('start'), newStartId: id => `${id}.1`, browserContextText: () => '', MAX_IMAGES: 4, project: () => undefined,
     projectTitle: () => 'P', console: { warn() {}, error() {} },
   });
   return tray;

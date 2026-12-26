@@ -432,6 +432,8 @@ exit 1
         let gh = FakeGh::new("modern", "ok");
         assert_eq!(github_sign_out(|| Err(ACCESS_CHANGED.into())).await, Err(ACCESS_CHANGED.into()));
         assert!(gh.logouts().is_empty(), "no logout once access changed");
+        // The host's own sign-out asks its grants there, not only when the call arrives.
+        assert!(include_str!("agents/handlers.rs").contains("github_sign_out(|| self.admit(SIGN_OUT)).await"));
     }
 
     #[tokio::test]

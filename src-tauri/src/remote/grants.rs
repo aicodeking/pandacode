@@ -956,7 +956,7 @@ mod tests {
     fn an_agent_sign_in_refusal_names_full_access_and_no_tasks() {
         let device = "3f2a9c1e-0000-4000-8000-000000000001";
         for scope in [Scope::View, Scope::Control, Scope::Pending] {
-            for method in ["agents.signIn.status", "agents.signIn.start", "agents.signIn.code", "agents.signIn.cancel"] {
+            for method in ["agents.signIn.status", "agents.signIn.start", "agents.signIn.code", "agents.signIn.cancel", "agents.signIn.signOut"] {
                 let text = refusal(scope, "pandaos", device, method);
                 assert!(text.starts_with("Signing agents in on pandaos needs Full access. "), "{text}");
                 assert!(text.contains(&format!("`sudo panda-connect grant {device} full`")), "{text}");

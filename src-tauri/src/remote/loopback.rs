@@ -38,7 +38,7 @@ fn launch(viewer: &mut Viewer) -> (String, Value) {
     let mut request = Launch { device: "studio".into(), project_id: viewer.project.clone(), prompt: "Run the tests".into(), provider: "codex".into(), model: "default".into(), worktree: true, parent: Some(viewer.parent.clone()), title: Some("Linux tests".into()), ..Default::default() };
     let (local, created, start_id) = mirror::commit_row(&mut viewer.inner, &viewer.store, &mut request, &Arc::new(Notify::new())).unwrap();
     assert!(created);
-    assert_eq!(start_id.as_deref(), Some(local.as_str()), "a machine thread's start goes by its own id");
+    assert_eq!(start_id, local, "a machine thread's start goes by its own id");
     (local.clone(), mirror::start_body(request, "orbit-labs/orbit", Some("main"), Some(&local), &[]))
 }
 
@@ -132,9 +132,10 @@ fn status(store: &Store, id: &str) -> String {
 
 fn linked_session(viewer: &mut Viewer, local: &str, reply: crate::Result<Value>) -> (String, bool) {
     let started = reply.and_then(|reply| mirror::started_session(&reply));
-    match mirror::after_start(&mut viewer.inner.viewer, local, true, started) {
-        AfterStart::Link { session, stop_now } => {
+    match mirror::after_start(&mut viewer.inner.viewer, local, local, started) {
+        AfterStart::Link(session) => {
             mirror::link(&viewer.store, local, &session).unwrap();
+            let stop_now = viewer.inner.viewer.starts.remove(local).is_some_and(|start| start.cancelling);
             (session, stop_now)
         }
         other => panic!("{other:?}"),
@@ -201,7 +202,7 @@ async fn a_stop_while_cloning_cancels_the_start_and_leaves_the_thread_stopped() 
     assert_eq!(status(&viewer.store, &local), "interrupted", "stopped, not an error or deleted");
     assert_eq!(host::start_status_of(VIEWER, &local)["state"], "failed");
     // Its late reply changes nothing.
-    assert!(matches!(mirror::after_start(&mut viewer.inner.viewer, &local, true, Err(start::CANCELLED.to_string())), AfterStart::Failed(_)));
+    assert!(matches!(mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(start::CANCELLED.to_string())), AfterStart::Failed(_)));
     assert_eq!(mirror::record_not_started(&viewer.store, &local, start::CANCELLED), Ok(false));
     assert!(viewer.store.messages(&local, None).unwrap().is_empty(), "no error reply");
 }
@@ -232,8 +233,8 @@ async fn a_lost_reply_is_recovered_by_asking_how_the_start_went() {
     let gate = Gate::new(At::AfterCommit);
     let running = task_start(&computer, &params, Some(gate.clone()));
     // The call times out here; the host goes on.
-    let lost = mirror::after_start(&mut viewer.inner.viewer, &local, true, Err(client::TIMED_OUT.to_string()));
-    assert_eq!(lost, AfterStart::Lost(Some(local.clone())));
+    let lost = mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(client::TIMED_OUT.to_string()));
+    assert_eq!(lost, AfterStart::Lost);
     assert!(!viewer.inner.viewer.starts[&local].busy, "the next subscribe round may ask");
     assert_eq!(status(&viewer.store, &local), "running");
     gate.reached.notified().await;

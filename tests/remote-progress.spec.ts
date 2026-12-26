@@ -382,6 +382,36 @@ test('quitting mid-start brings the prompt back at the next launch, before newer
   await expect(prompt(page)).toHaveValue('Quit while cloning\ntyped meanwhile');
   expect(await startDrafts(page)).toBe(0);
   expect(await page.evaluate(() => (window as any).__remoteStarts ?? [])).toEqual([]);
+  // The task may exist there: this computer never learnt how the start ended.
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveText('PandaCode closed while this was starting on another computer, which may already be working on it. Check there before you send it again.');
+});
+
+/* A reload or a second tab while native code still has the start: the preview forgets its own on a reload, so
+ * `remote_starts` answers from `__remotePendingStarts`. */
+for (const linked of [true, false]) test(`a page opened during a start never offers its prompt again${linked ? '' : ' until the start fails'}`, async ({ page }) => {
+  await sendToStudio(page, 'Send me once');
+  for (let step = 0; step < 3; step++) await next(page);
+  const startId = await page.evaluate(() => (window as any).__remoteStarts.at(-1).startId as string);
+  expect(await startDrafts(page)).toBe(1);
+  await page.addInitScript(id => { (window as any).__remotePendingStarts = [id]; }, startId);
+  await page.reload();
+  await page.locator('#navigation .task-item').first().waitFor();
+  await expect(prompt(page)).toHaveValue('');
+  expect(await startDrafts(page)).toBe(1);
+  await page.evaluate(([id, linked]) => (window as any).__previewEmit('remote://start-progress', { deviceId: 'dev-studio', startId: id, repo: null, percent: null, ...(linked ? { stage: 'starting', detail: null, attached: true } : { stage: 'error', detail: 'No room' }) }), [startId, linked] as const);
+  await expect.poll(() => startDrafts(page)).toBe(0);
+  await expect(prompt(page)).toHaveValue(linked ? '' : 'Send me once');
+  // How it ended is known, so nothing warns that it may be running there.
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveCount(0);
+});
+
+test('a task that could not be saved here says it was stopped there, without "Could not start", and offers Retry', async ({ page }) => {
+  const text = 'The task started on Studio iMac, but this computer could not save it (disk full), so it was stopped there.';
+  await track(page, [], [{ stage: 'error', detail: text, reason: 'not_saved' }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toHaveText(text);
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
 });
 
 test('a prompt whose start linked is gone from storage; a failed one is an ordinary draft', async ({ page }) => {
@@ -408,13 +438,17 @@ test('a start’s stored prompt keeps its attachments and merges with its projec
     const store = { get length() { return data.size; }, key: (index: number) => [...data.keys()][index] ?? null, getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); }, removeItem: (key: string) => { data.delete(key); } };
     const image = { kind: 'image', id: 'i1', name: 'i1.png', width: 2, height: 3, thumbnail: 'data:image/png;base64,aa', source: 'file' };
     const before = new PersistedDrafts(store);
-    progress.keepStartDraft(before, 'task', 'p1', 'sent', [image]);
-    progress.keepStartDraft(before, 'done', 'p1', 'linked', []);
-    progress.dropStartDraft(before, 'done');
+    for (const [id, text, items] of [['task.1', 'sent', [image]], ['busy.1', 'pending', []], ['old.1', 'linked', []], ['done.1', 'dropped', []]]) progress.keepStartDraft(before, id, 'p1', text, items);
+    progress.dropStartDraft(before, 'done.1');
     before.set('new:p1', 'newer');
     const listed = [...progress.threadDrafts(before).keys()];
     const after = new PersistedDrafts(store);
-    progress.recoverStartDrafts(after);
-    return { listed, keys: [...data.keys()], text: after.get('new:p1'), attachments: after.attachments('new:p1').map((item: { id: string }) => item.id) };
-  })).toEqual({ listed: ['new:p1'], keys: ['pandacode.draft:new:p1'], text: 'sent\nnewer', attachments: ['i1'] });
+    const unsent: unknown[] = [];
+    await progress.settleStartDrafts(after, async () => ({ pending: ['busy.1'], linked: ['old.1'], failed: [] }), (start: any) => {
+      unsent.push([start.sessionId, start.unsure]);
+      // A second page that puts it back too does not double it.
+      for (let twice = 0; twice < 2; twice++) progress.restoreStartDraft(after, start);
+    });
+    return { listed, unsent, keys: [...data.keys()].sort(), text: after.get('new:p1'), attachments: after.attachments('new:p1').map((item: { id: string }) => item.id) };
+  })).toEqual({ listed: ['new:p1'], unsent: [['task', true]], keys: ['pandacode.draft:new:p1', 'pandacode.draft:start:p1:busy.1'], text: 'sent\nnewer', attachments: ['i1'] });
 });

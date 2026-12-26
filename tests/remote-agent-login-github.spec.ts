@@ -220,6 +220,30 @@ test('a GitHub sign-in reached from a failed start says to press Retry, until Gi
   await expect(status).not.toContainText('Signed in');
 });
 
+test('the failed start itself says GitHub is signed in now, for that computer only', async ({ page }) => {
+  const strip = page.locator('#composer-area .remote-start-strip');
+  const panel = await signInFromStrip(page);
+  await expect(panel.locator('[data-agent-row="dev-studio:github"]')).toContainText('Signed in');
+  await page.getByRole('button', { name: /^back/i }).click();
+  await expect(strip.getByRole('alert')).toHaveText('GitHub is now signed in on Studio iMac. Press Retry to start the task.');
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+});
+
+test('a GitHub sign-in on another computer leaves the failed start’s alert alone', async ({ page }) => {
+  const strip = await failOnGh(page, KNOWN);
+  await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
+  const panel = page.getByRole('tabpanel', { name: 'Remote access' });
+  await panel.getByRole('button', { name: 'Sign in on Home NAS (GitHub)' }).click();
+  await poll(page);
+  await page.evaluate(() => { (window as any).__githubApproved = true; });
+  await poll(page);
+  await expect(panel.locator('[data-agent-row="dev-nas:github"]')).toContainText('Signed in');
+  await page.getByRole('button', { name: /^back/i }).click();
+  await expect(strip.getByRole('alert')).toHaveText(KNOWN);
+  await expect(strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' })).toBeVisible();
+});
+
 test('a sign-in after Settings closed and opened again says nothing of Retry', async ({ page }) => {
   const strip = await failOnGh(page, KNOWN);
   await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();

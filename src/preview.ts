@@ -1994,6 +1994,8 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     const repo = previewGithub.status(args.projectId).repo, behind = w.__remoteBehind ?? {};
     return { repo: repo?.nameWithOwner ?? null, branch: git.branch, ahead: behind.ahead ?? 0, dirty: behind.dirty ?? false, pushed: behind.pushed ?? true } as T;
   }
+  // Another page's starts (`__remotePendingStarts`, `__remoteLinkedStarts`): a preview reload keeps none of its own.
+  if (command === 'remote_starts') { const w = window as any; return { pending: w.__remotePendingStarts ?? [], linked: w.__remoteLinkedStarts ?? [], failed: [] } as T; }
   if (command === 'remote_cancel_start') {
     const w = window as any;
     (w.__remoteCancelStarts ??= []).push(args);
@@ -2571,6 +2573,14 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       savePreviewQueue(queue);
       emit('queue-changed', { sessionId: args.sessionId });
       result = previewQueue().filter(e => e.sessionId === args.sessionId); break;
+    }
+    case 'queue_move': {
+      if (!session(args.to).remoteDevice) throw new Error('Queued messages only move to a task on another computer.');
+      const queue = previewQueue(), next = Math.max(-1, ...queue.filter(e => e.sessionId === args.to).map(e => e.position)) + 1;
+      queue.filter(e => e.sessionId === args.from).forEach((entry, at) => Object.assign(entry, { sessionId: args.to, position: next + at, unattended: true }));
+      savePreviewQueue(queue);
+      for (const sessionId of [args.from, args.to]) emit('queue-changed', { sessionId });
+      result = previewQueue().filter(e => e.sessionId === args.to); break;
     }
     case 'queue_take': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);

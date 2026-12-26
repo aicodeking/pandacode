@@ -113,14 +113,10 @@ export function createQueueOps(d: QueueDeps) {
     return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
       entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
   }
-  /** Follow-ups typed while a start ran go to the task it made (a worktree draft's start makes a row of its own).
-   * Added without `attended`: they run on the other computer, where nothing sent from here may control this one. */
+  /** Follow-ups typed while a start ran go to the task it made (a worktree draft's start makes a row of its own), all in
+   * one native step. Native moved those it knew when the start linked; this takes any typed since. */
   async function moveQueue(from: string, to: string): Promise<void> {
-    for (const entry of [...queueOf(from)]) {
-      await mutateQueue(to, () => call<QueuedMessage>('queue_add', { sessionId: to, text: entry.text, attachments: entry.attachments }),
-        added => [...queueOf(to).filter(item => item.id !== added.id), added]);
-      await mutateQueue(from, () => call('queue_remove', { id: entry.id }), () => queueOf(from).filter(item => item.id !== entry.id));
-    }
+    await mutateQueue(from, () => mutateQueue(to, () => call<QueuedMessage[]>('queue_move', { from, to }), moved => moved), () => []);
   }
   function reconcileRestartQueue(id: string, entries: QueuedMessage[]): void {
     const saved = restartQueueEntries.get(id); if (!saved) return;

@@ -144,7 +144,7 @@ import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
-import { dropStartDraft, keepStartDraft, recoverStartDrafts, threadDrafts, type RemoteStart } from './remote-progress';
+import { dropStartDraft, keepStartDraft, newStartId, restoreStartDraft, settleStartDrafts, threadDrafts, type RemoteStart, type StartsReply, type UnsentStart } from './remote-progress';
 import type { RoutingMode, RoutingStatus } from './model-routing';
 import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
@@ -5822,7 +5822,7 @@ function renderComposer(): void {
   rememberComposerTools(toolbarHtml.tools);
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
   if (approvalSlot) $('#approval-bar').replaceWith(approvalSlot);
-  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNotes.has(s.id) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
+  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNote(s) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
   renderApprovalBar(); renderBotFailover(); syncOrchestration();
   mountComposerInputs(); approvalFocus?.(); questionFocus?.();
@@ -7946,6 +7946,11 @@ const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferen
 function remoteSlashUnavailable(action: string): boolean { return action.startsWith('console:') || mirrorLocalSlash.has(action); }
 /** One line above the prompt for the task, kept across composer redraws until the next send. */
 const composerNotes = new Map<string, string>();
+/** A New task's note, taking over its project's from a start that a quit cut off (`unsureStarts`). */
+function composerNote(s: Session): string | undefined {
+  if (s.draft && unsureStarts.delete(s.projectId)) composerNotes.set(s.id, 'PandaCode closed while this was starting on another computer, which may already be working on it. Check there before you send it again.');
+  return composerNotes.get(s.id);
+}
 function showComposerNote(s: Session, text: string): void {
   composerNotes.set(s.id, text);
   if (s.id !== state.sessionId) return;
@@ -7954,7 +7959,7 @@ function showComposerNote(s: Session, text: string): void {
 function clearComposerNote(s: Session): void { if (composerNotes.delete(s.id) && s.id === state.sessionId) syncComposerNote(s); }
 function syncComposerNote(s: Session): void {
   const composer = document.querySelector('#composer'), old = document.querySelector<HTMLElement>('#composer-area .composer-inline-note:not(.remote-missing-note)');
-  const text = composerNotes.get(s.id), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
+  const text = composerNote(s), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
   if (old) { if (old.outerHTML !== markup) { if (markup) old.outerHTML = markup; else old.remove(); } }
   else if (markup && composer) composer.insertAdjacentHTML('beforebegin', markup);
 }
@@ -11607,7 +11612,8 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   if (imageIds.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
   const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
   // Stored until the start links, so quitting meanwhile brings the prompt back at the next launch.
-  keepStartDraft(state.drafts, s.id, s.projectId, draft, promptItems);
+  const startId = newStartId(s.id);
+  keepStartDraft(state.drafts, startId, s.projectId, draft, promptItems);
   clearComposerDraft(s);
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
@@ -11641,13 +11647,13 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       if (state.sessionId === s.id) renderStream();
     };
     // A failure shows in the strip above the composer with Retry, so it is not also a toast.
-    const started = await trackRemoteStart(s.id, target, startId => call<{ sessionId: string; note?: string }>('remote_start_task', {
+    const started = await trackRemoteStart(s.id, target, () => call<{ sessionId: string; note?: string }>('remote_start_task', {
       // The empty New task draft becomes the mirror, so no stray draft is left behind.
       sessionId: s.id, deviceId: target.deviceId, projectId: s.projectId, prompt: content, provider: s.provider, model: s.model, mode: s.mode,
       effort: s.reasoningEffort ?? null, worktree: Boolean(s.worktreePath), branch: s.worktreeBranch || state.git?.branch || check.branch || null, startId, imageIds,
-    }), undefined, onStage).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
+    }), undefined, onStage, startId).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
     accepted = Boolean(started);
-    if (accepted) dropStartDraft(state.drafts, s.id);
+    if (accepted) dropStartDraft(state.drafts, startId);
     // Follow-ups typed for the other computer never run here by themselves; a start that worked releases them there.
     setQueueHold(s.id, accepted ? undefined : remoteStartCancels.has(s.id) ? 'stopped' : 'failed');
     if (!started || started.sessionId !== s.id) {
@@ -11690,13 +11696,22 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   } finally {
     if (!accepted) {
       restoreComposerDraft(s, draft);
-      state.drafts.setAttachments(s.id, attachments.list(s.id)); state.drafts.flush(); dropStartDraft(state.drafts, s.id);
+      state.drafts.setAttachments(s.id, attachments.list(s.id)); state.drafts.flush(); dropStartDraft(state.drafts, startId);
     }
     configuringSessions.delete(s.id); remoteStartCancels.delete(s.id);
     if (remoteChecks.delete(s.id) && s.id === state.sessionId) renderComposer();
     finishSubmit();
     if (request !== undefined) endOpen(request);
   }
+}
+/** Projects whose New task text was being sent when PandaCode quit: the next New task there says so once. */
+const unsureStarts = new Set<string>();
+/** A stored prompt whose start never linked goes back to the open New task it came from, else to its project's text. */
+function giveBackStart(start: UnsentStart): void {
+  if (start.unsure) unsureStarts.add(start.projectId);
+  const open = session();
+  if (open && (open.id === start.sessionId || (open.draft && open.projectId === start.projectId))) restoreComposer(open, start.text, start.attachments, []);
+  else restoreStartDraft(state.drafts, start);
 }
 /** The sidebar shows tasks or bots; the bar at its bottom switches between them. */
 let sidebarView: SidebarView = storedSidebarView();
@@ -13236,7 +13251,7 @@ const agentUpdates = initializeAgentUpdates({
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
 // A New task's text is kept per project, since its draft session does not outlive the launch.
 state.drafts.newTaskKey = id => { const task = taskOf(id); return task?.draft ? NEW_TASK_DRAFT + task.projectId : undefined; };
-recoverStartDrafts(state.drafts);
+const startDraftsSettled = settleStartDrafts(state.drafts, () => call<StartsReply>('remote_starts'), giveBackStart);
 expireDraftsWhileRunning(state.drafts);
 flushDraftsOnLeave(state.drafts);
 bootMark('pre-shell');
@@ -13308,6 +13323,8 @@ bootPending = runStartup({
   },
   finishStartupHydration: async queues => {
     projectsListed = true;
+    // Before the New task open at exit opens again, which takes its project's text.
+    await startDraftsSettled;
     projectFilterMenu?.setItems(projectFilterItems());
     // The list leaves out older threads, so ask before dropping their drafts.
     void dropDeletedDrafts(threadDrafts(state.drafts), ids => call<string[]>('sessions_missing', { ids }));

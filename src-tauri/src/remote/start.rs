@@ -441,8 +441,9 @@ fn fetch_error(error: &str) -> String {
 /// How much of a host's name these texts show, so [`gh_signed_out`] fits a frame's 300 characters.
 const GH_HOST_CHARS: usize = 60;
 
+/// `host` on one line and without backticks, which mark commands in these texts.
 fn gh_host(host: &str) -> String {
-    host.chars().take(GH_HOST_CHARS).collect()
+    super::agent_login::flat(&host.replace('`', "")).chars().take(GH_HOST_CHARS).collect()
 }
 
 /// What to do about gh not being signed in on `host`: Agent sign-in first, a command as the
@@ -1030,6 +1031,9 @@ mod tests {
         }
         assert_eq!(explain_gh(RAW_GH, "AX42"), Some(("AX42 runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on AX42, or run `gh auth login` on AX42 as the user PandaCode runs as.".into(), "gh_host_outdated")));
         assert_eq!(explain_gh("fatal: repository not found", "AX42"), None, "other errors stay as they are");
+        // A name can't break the line, turn it around or end the command's backticks.
+        assert_eq!(gh_signed_out("A`X\n4\u{202E}2\u{7}", None), gh_signed_out("AX 4 2", None));
+        assert_eq!(explain_gh(RAW_GH, "`AX42`\n"), explain_gh(RAW_GH, "AX42"));
     }
 
     #[test]

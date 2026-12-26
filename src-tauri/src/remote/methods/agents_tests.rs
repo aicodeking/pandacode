@@ -99,6 +99,7 @@ fn every_reason_a_sign_in_can_end_with_is_on_the_known_list() {
         assert!(known_reason(saved_after(reason)), "{reason}");
     }
     assert!(!known_reason("Sign in at https://evil.example instead."));
+    assert_eq!(remote_reason("made-up", Failure::Outdated), provider("codex").unwrap().outdated, "whatever the table's order");
 }
 
 #[test]

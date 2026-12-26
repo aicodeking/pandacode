@@ -23,7 +23,11 @@ pub(super) fn drop_unstarted(state: &AppState, local: &str, error: &str) -> Resu
     };
     let refused = match crate::task_deletion::delete_state_if(state, local, |store| store.unstarted_copy(local)) {
         Ok(Some(deleted)) => return Ok(deleted.deleted_session_ids),
-        Ok(None) => return lock(state)?.keep_unstarted(local, &format!("This task could not start on the other computer: {error}")).map(|()| Vec::new()),
+        Ok(None) => {
+            // A task that ran there but could not be saved here says so itself.
+            let shown = if error.starts_with(super::starts::STARTED_ON) { error.to_owned() } else { format!("This task could not start on the other computer: {error}") };
+            return lock(state)?.keep_unstarted(local, &shown).map(|()| Vec::new());
+        }
         Err(refused) => refused,
     };
     if let Some(status) = ended {
@@ -43,9 +47,9 @@ pub(super) fn queue_owner<'a>(local: &'a str, draft: Option<&'a str>, created: b
     if created { draft } else { Some(local) }
 }
 
-/// Whether a failed start's row was kept as a local task with follow-ups queued.
-pub(super) fn kept_queue(store: &Store, local: &str) -> bool {
-    store.db.query_row("SELECT remote_device IS NULL AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id) FROM sessions WHERE id=?1", [local], |r| r.get(0)).unwrap_or(false)
+/// Whether a start's row has follow-ups of its own: if the start fails, it is kept as a local task.
+pub(super) fn has_queue(store: &Store, local: &str) -> bool {
+    store.db.query_row("SELECT EXISTS(SELECT 1 FROM queued_messages WHERE session_id=?1)", [local], |r| r.get(0)).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -191,8 +195,8 @@ mod tests {
             let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), draft: Some(draft.clone()), created: true, cancel: Default::default(), busy: true, cancelling: false };
             let mut viewer = super::super::Viewer::default();
             viewer.starts.insert(local.clone(), start);
-            let lost = super::super::after_start(&mut viewer, &local, true, Err(crate::remote::client::TIMED_OUT.into()));
-            assert_eq!(lost, super::super::AfterStart::Lost(Some("s1".into())));
+            let lost = super::super::after_start(&mut viewer, &local, "s1", Err(crate::remote::client::TIMED_OUT.into()));
+            assert_eq!(lost, super::super::AfterStart::Lost);
             assert!(!state.store.lock().unwrap().start_linked(&local).unwrap(), "the reply says pending");
             assert_eq!(abandon(&state, &local, true, outcome), vec![local.clone()]);
             let store = state.store.lock().unwrap();
@@ -205,12 +209,12 @@ mod tests {
     fn a_lost_reply_that_links_is_a_task() {
         let (state, project) = crate::concurrent_task_tests::test_state();
         let (_, local) = started(&state, &project);
-        super::super::attach(&state, &local, "h1").unwrap();
+        super::super::attach(&state, &local, "h1", None).unwrap();
         assert!(state.store.lock().unwrap().start_linked(&local).unwrap());
         assert!(abandon(&state, &local, true, FAILED).is_empty(), "a late failure changes nothing");
         let store = state.store.lock().unwrap();
         assert!(store.session(&local).unwrap().remote_device.is_some());
-        assert!(!super::kept_queue(&store, &local));
+        assert!(!super::has_queue(&store, &local));
     }
 
     /// `(remote_device, remote_session, marker, draft, status)`.
@@ -234,7 +238,7 @@ mod tests {
             assert!(abandon(&state, &answered, true, FAILED).is_empty(), "nothing deleted");
             assert!(abandon(&state, &queued, true, FAILED).is_empty(), "a repeat adds no second error");
             let store = state.store.lock().unwrap();
-            assert!(super::kept_queue(&store, &queued) && !super::kept_queue(&store, &answered));
+            assert!(super::has_queue(&store, &queued) && !super::has_queue(&store, &answered));
             (queued, answered)
         };
         for _ in 0..2 {
@@ -284,7 +288,11 @@ mod tests {
         let source = include_str!("mirror.rs");
         let body = &source[source.find("\nfn not_started(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(body.find("hold_queue(app, draft, hold)").unwrap() < body.find("abandon(state").unwrap(), "held before the row is idle");
+        for hold in ["hold_queue(app, draft, hold)", "hold_queue(app, local, hold)"] {
+            assert!(body.find(hold).unwrap() < body.find("abandon(state").unwrap(), "held before the row is idle: {hold}");
+        }
+        let ended = &source[source.find("\nfn end_failed(").unwrap()..];
+        assert!(ended.find("not_started(").unwrap() < ended.find("end_start(").unwrap(), "pending until its queue is held");
     }
 
     /// A draft is swept at the next launch, listed nowhere: one with follow-ups becomes a task.
@@ -343,44 +351,6 @@ mod tests {
             };
             assert_eq!(super::super::try_link(link, std::time::Duration::ZERO).await, outcome);
             assert_eq!(tried, calls);
-        }
-    }
-
-    /// The window waits for one last frame: it comes after the retries and the row's cleanup, and
-    /// a link that never worked sends an error, which gives the prompt back.
-    #[tokio::test]
-    async fn a_failed_link_is_retried_and_then_a_final_frame_is_sent() {
-        let start = super::super::PendingStart { device: "dev-unnamed".into(), start_id: "s1".into(), draft: None, created: true, cancel: Default::default(), busy: true, cancelling: false };
-        for (failures, tries) in [(99, super::super::LINK_TRIES), (2, 3), (0, 1)] {
-            let steps = std::cell::RefCell::new(Vec::new());
-            let frame = std::cell::RefCell::new(None);
-            let mut tried = 0;
-            let link = || {
-                steps.borrow_mut().push("link");
-                tried += 1;
-                if tried > failures { Ok(()) } else { Err("disk full".to_string()) }
-            };
-            let settle = |outcome: &crate::Result<()>| {
-                assert_eq!(outcome.is_err(), failures == 99);
-                steps.borrow_mut().push("settle");
-            };
-            let send = |sent| {
-                steps.borrow_mut().push("send");
-                *frame.borrow_mut() = Some(sent);
-            };
-            super::super::finish_link(&start, link, std::time::Duration::ZERO, settle, send).await;
-            let mut expected = vec!["link"; tries as usize];
-            expected.extend(["settle", "send"]);
-            assert_eq!(*steps.borrow(), expected);
-            let frame = frame.into_inner().unwrap();
-            assert_eq!((frame["startId"].as_str(), frame["deviceId"].as_str()), (Some("s1"), Some("dev-unnamed")));
-            if failures == 99 {
-                assert_eq!(frame["stage"], "error");
-                assert!(frame["detail"].as_str().unwrap().ends_with("could not save it: disk full"), "{frame}");
-                assert!(frame["attached"].is_null() && frame["reason"].is_null());
-            } else {
-                assert_eq!((frame["stage"].as_str(), frame["attached"].as_bool()), (Some("starting"), Some(true)));
-            }
         }
     }
 
