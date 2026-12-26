@@ -10232,6 +10232,9 @@ function clearDraftAttachments(id: string): void {
 }
 function moveDraftAttachments(fromId: string, toId: string): void {
   attachments.retarget(fromId, toId);
+  const note = composerNotes.get(fromId);
+  if (note) composerNotes.set(toId, note);
+  composerNotes.delete(fromId);
   const projectFiles = fromId === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(fromId);
   if (projectFiles?.length) pendingDrafts.parkedDraftFiles.set(toId, projectFiles);
   pendingDrafts.parkedDraftFiles.delete(fromId);

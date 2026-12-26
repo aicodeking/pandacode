@@ -7,7 +7,8 @@ async function newTask(page: Page) {
   await page.goto('/');
   await page.locator('#navigation .task-item').first().waitFor();
   await page.locator('.new-task-button').click();
-  await page.getByRole('textbox', { name: 'Message your coding agent' }).waitFor();
+  // Its placeholder's id goes once the draft is created, and a strip tracked under it would go too.
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', /^(?!pending-draft:|session-1$).+/);
 }
 
 /** Starts tracking a start for the open New task, stepped by `__remoteStartNext()`. */
