@@ -885,7 +885,13 @@ test('a hidden list gives back its diff viewers and mounts them again when shown
   await mount(page, FILES, DIFFS);
   await expect(page.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(5, { timeout: 15_000 });
   const before = (await loads(page)).length;
-  await page.evaluate(() => { document.getElementById('host')!.style.display = 'none'; });
+  // The list's own observer is older, so it has seen the hide, and set its timer, once this one is called.
+  await page.evaluate(() => new Promise<void>(seen => {
+    const host = document.getElementById('host')!;
+    host.style.display = 'none';
+    const observer = new ResizeObserver(() => { observer.disconnect(); seen(); });
+    observer.observe(host);
+  }));
   // A brief hide keeps the viewers.
   await page.clock.runFor(HIDDEN_RELEASE_MS / 2);
   await expect(page.locator('.diff-viewer')).toHaveCount(5);
