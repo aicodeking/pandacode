@@ -38,7 +38,7 @@ export interface AppUpdates {
 const KEY = 'pandacode.autoUpdate';
 const FIRST_CHECK = 30_000;
 
-type Pending = { version: string; download(onEvent: (event: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => void): Promise<void>; install(): Promise<void> };
+type Pending = { version: string; rid: number };
 
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
@@ -63,8 +63,9 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
    * updater knows, so a phone sees a check the desktop already made without a second request. Only
    * the fields a phone reads are published; a failure here must never break the updater. */
   const publish = () => {
-    if (!nativeDesktop) return;
-    const update = state.kind === 'available' || state.kind === 'downloading' || state.kind === 'ready' || state.kind === 'installing' ? state.version : null;
+    // Native owns the installing phase even if the page goes away.
+    if (!nativeDesktop || state.kind === 'installing') return;
+    const update = state.kind === 'available' || state.kind === 'downloading' || state.kind === 'ready' ? state.version : null;
     void call('app_update_publish', { current: running, pending: update, error: state.kind === 'error' ? state.message : null, phase: state.kind }).catch(() => { /* A phone's view of it only. */ });
   };
   // The running version is the phone's "PandaCode x.y.z" line; empty until read, and Rust falls back
@@ -73,6 +74,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     call<boolean>('app_update_install_supported').then(value => { installable = value; }, cause => { console.warn('Could not tell how PandaCode was installed:', cause); }),
     import('@tauri-apps/api/app').then(app => app.getVersion()).then(value => { running = value; }, cause => { console.warn('Could not read the PandaCode version:', cause); }),
   ]).then(publish);
+  let downloaded: number | undefined;
   let pending: Pending | null = null, lastCheck = 0, lastInput = Date.now(), checking: Promise<void> | null = null;
   let checkTimer: number | undefined, restartTimer: number | undefined;
   function syncTimers(): void {
@@ -89,7 +91,7 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     }
     if (state.kind === 'ready' && restartTimer === undefined) {
       restartTimer = window.setInterval(() => {
-        if (restartNow(mode, approved, host.busy(), lastInput)) void restart();
+        if (restartNow(mode, approved, host.busy(), lastInput)) void restart(false);
       }, 30_000);
     } else if (state.kind !== 'ready' && restartTimer !== undefined) {
       window.clearInterval(restartTimer);
@@ -100,12 +102,12 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   const message = (cause: unknown) => errorText(cause, 'An unexpected error occurred.');
 
   async function download(update: Pending): Promise<void> {
-    let total = 0, received = 0;
     set({ kind: 'downloading', version: update.version, percent: null });
-    await update.download(event => {
-      if (event.event === 'Started') total = event.data?.contentLength ?? 0;
-      if (event.event === 'Progress') { received += event.data?.chunkLength ?? 0; if (total) set({ kind: 'downloading', version: update.version, percent: Math.min(100, Math.round(received / total * 100)) }); }
+    const { Channel } = await import('@tauri-apps/api/core');
+    const progress = new Channel<number>(percent => {
+      if (state.kind === 'downloading' && pending === update) set({ ...state, percent });
     });
+    downloaded = await call<number>('app_update_download', { rid: update.rid, progress });
     set({ kind: 'ready', version: update.version });
   }
 
@@ -132,29 +134,19 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
     catch (cause) { (host.notifyError ?? host.notify)(`Couldn’t open the release page: ${message(cause)}`); }
   }
 
-  /** Re-signs the bundle with the stable local identity (macOS); never blocks an update. */
-  async function localSign(): Promise<void> {
-    try { await call('local_sign_app'); } catch (cause) { console.warn('Local signing failed:', cause); }
-  }
-
-  async function restart(): Promise<void> {
-    if (!pending || !installable) return;
+  async function restart(requested = true): Promise<void> {
+    if (!pending || !installable || (state.kind !== 'available' && state.kind !== 'ready')) return;
     // The user asked for it: restart as soon as no agent is working, idle or not.
-    approved = true;
+    if (requested) approved = true;
     const busy = host.busy();
     if (busy) host.notify('PandaCode will restart to update when your agents finish.');
     if (state.kind === 'available') { try { await download(pending); } catch (cause) { set({ kind: 'error', message: message(cause) }); return; } }
-    if (busy || host.busy()) return;
+    if (busy || host.busy() || downloaded === undefined) return;
     const version = pending.version;
     set({ kind: 'installing', version });
     try {
-      // Waits out the startup signing pass so it never touches a bundle mid-install.
-      await localSign();
-      await pending.install();
-      await localSign();
-      // Restart through our own command: Tauri's macOS relaunch opens the bundle with
-      // `open -n`, which leaves the old Dock tile and adds a duplicate on every update.
-      await call('restart_app');
+      // Keep the verified download and the normal 30 s timer if a phone won.
+      if (!await call<boolean>('app_update_install', { rid: downloaded })) set({ kind: 'ready', version });
     } catch (cause) { set({ kind: 'error', message: message(cause) }); }
   }
 

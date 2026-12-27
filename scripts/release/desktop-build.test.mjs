@@ -194,6 +194,12 @@ test('macOS validates the app inside each Developer ID download and cleans up on
             checks.push([kind, 'arch ' + basename(args[1])]);
             return intel || (badPayload === kind && failure === 'arch') ? 'x86_64\n' : 'arm64\n';
           }
+          if (command === '/usr/bin/xcrun') {
+            assert.deepEqual(args.slice(0, -1), ['dyld_info', '-arch', intel ? 'x86_64' : 'arm64', '-platform', '-fixups']);
+            const { kind } = payloads.get(join(args.at(-1), '../../..'));
+            checks.push([kind, 'minimum macOS ' + basename(args.at(-1))]);
+            return '           macOS     12.0      27.0   \n        __DATA_CONST    __got            0x1002F3E60           bind  libSystem/___error\n';
+          }
           assert.equal(command, '/usr/libexec/PlistBuddy');
           if (args[1] === 'Print :CFBundleExecutable') return 'pandacode\n';
           assert.equal(args[1], 'Print :CFBundleShortVersionString');
@@ -208,7 +214,7 @@ test('macOS validates the app inside each Developer ID download and cleans up on
       } else {
         await verify();
         const kinds = name === 'no updater' ? ['dmg'] : ['dmg', 'updater'];
-        const engineChecks = engines.flatMap(name => ['arch ' + name, 'signature ' + name]);
+        const engineChecks = engines.flatMap(name => ['arch ' + name, 'minimum macOS ' + name, 'signature ' + name]);
         assert.deepEqual(checks, [['container', 'ticket'], ['container', 'assessment'], ...kinds.flatMap(kind => ['signature', ...engineChecks, 'ticket', 'assessment'].map(check => [kind, check]))]);
       }
       for (const { dir } of payloads.values()) {

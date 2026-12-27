@@ -75,6 +75,32 @@ test('native test helpers use the matching host profile without a target subdire
   await assert.rejects(buildSidecars('darwin-x86_64', { stage: true, runCommand: async () => { throw new Error('compile failed'); } }), /compile failed/);
 });
 
+test('native helpers target the oldest supported macOS in every build mode', async () => {
+  const { bundle } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const tauriDir = await mkdtemp(join(tmpdir(), 'pandacode-sidecars-'));
+  try {
+    for (const [target, triple, platform] of matrix) {
+      for (const options of [{}, { profile: 'release' }, { stage: true }, { profile: 'release', stage: true }, { profile: 'fast-release', stage: true }]) {
+        for (const inherited of [{ KEEP: 'yes' }, { KEEP: 'yes', MACOSX_DEPLOYMENT_TARGET: '27.0' }]) {
+          let seen;
+          await buildSidecars(target, { ...options, env: inherited, tauriDir, runCommand: async (command, args, { env }) => {
+            seen = env;
+            if (!options.stage) return;
+            const output = join(tauriDir, 'target', triple, options.profile ?? 'debug');
+            await mkdir(output, { recursive: true });
+            for (const { filename } of sidecars(target)) await writeFile(join(output, filename), '');
+          } });
+          const expected = platform === 'darwin' ? { ...inherited, MACOSX_DEPLOYMENT_TARGET: bundle.macOS.minimumSystemVersion } : inherited;
+          const { CARGO_TARGET_DIR: _, ...env } = seen;
+          assert.deepEqual(env, expected, `${target} ${JSON.stringify(options)}`);
+        }
+      }
+    }
+  } finally {
+    await rm(tauriDir, { recursive: true, force: true });
+  }
+});
+
 test('the checked-in config never depends on staged engines or signing credentials', async () => {
   const { bundle } = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   assert.equal(bundle.externalBin, undefined);
@@ -95,6 +121,8 @@ test('helper builds pass the requested offline and frozen flags to Cargo alongsi
 });
 
 test('local desktop builds stage the selected profile, forwarding Tauri and Cargo options', async () => {
+  const triple = 'aarch64-apple-darwin';
+  const targetFlags = [[`-t=${triple}`], ['-t', triple], [`-t${triple}`], [`--target=${triple}`], ['--target', triple]];
   for (const [args, profile, target, offline = false, frozen = false] of [
     [['--verbose', 'build', '--', '--offline'], 'release', 'linux-x86_64', true, false],
     [['-v', 'dev', '--', '--frozen'], 'debug', 'linux-x86_64', false, true],
@@ -110,12 +138,15 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     [['build', '--bundles', 'appimage'], 'release', 'linux-x86_64'],
     [['build', '--debug'], 'debug', 'linux-x86_64'],
     [['build', '--', '--profile', 'fast-release'], 'fast-release', 'linux-x86_64'],
-    [['build', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
+    ...['build', 'bundle'].flatMap(command =>
+      targetFlags.map(flags => [[command, ...flags], 'release', 'darwin-aarch64'])),
+    [['bundle', '--bundles', 'app', '--target', 'aarch64-apple-darwin'], 'release', 'darwin-aarch64'],
+    [['-v', 'bundle', '--debug'], 'debug', 'linux-x86_64'],
   ]) {
     const calls = [];
     const result = await prepareTauri(args, async (...call) => calls.push(call), 'linux', 'x64');
     assert.deepEqual(calls, [[target, { profile, stage: true, offline, frozen }]]);
-    const insertAt = args.findIndex(arg => arg === 'build' || arg === 'dev') + 1;
+    const insertAt = args.findIndex(arg => ['build', 'dev', 'bundle'].includes(arg)) + 1;
     assert.deepEqual(result.slice(0, insertAt + 1), [...args.slice(0, insertAt), '--config']);
     assert.deepEqual(result.slice(insertAt + 2), args.slice(insertAt));
     const expected = [`target/sidecars/${profile}/pandacode-speech`];
@@ -123,7 +154,8 @@ test('local desktop builds stage the selected profile, forwarding Tauri and Carg
     assert.deepEqual(JSON.parse(result[insertAt + 1]), { bundle: { externalBin: expected } });
   }
   for (const args of [
-    ['info'], ['build', '--help'], ['dev', '-V'], ['build', '--target', 'unsupported'],
+    ['info'], ['build', '--help'], ['dev', '-V'], ['dev', '--target', 'unsupported'],
+    ['bundle', '--help'], ['bundle', '--version'],
     ['-v', '--', 'dev'], ['--verbose', '--unknown', 'build'], ['-vv', 'help', 'build'],
     ['--help', 'dev'], ['-v', 'build', '--help'], ['--verbose'],
   ]) {
@@ -174,4 +206,21 @@ test('all six release rows use the CI speech CPU flags and gate the upload on pa
   assert.match(release, /run: node scripts\/release\/build.mjs[\s\S]*run: node scripts\/release\/ci-startup-smoke.mjs\s+- uses: actions\/upload-artifact/);
   const smoke = release.split('- name: Check packaged app startup')[1].split('- uses:')[0];
   assert.doesNotMatch(smoke, /\bif:|continue-on-error:/);
+});
+
+test('unknown targets fail before packaging without helpers', async () => {
+  for (const command of ['build', 'bundle']) {
+    for (const flag of ['--target=unsupported', '--target==aarch64-apple-darwin', '-t==aarch64-apple-darwin']) {
+      await assert.rejects(prepareTauri([command, flag], assert.fail), /Unsupported helper target/);
+    }
+  }
+});
+
+test('local universal builds fail before packaging without helpers', async () => {
+  for (const flags of [['--target', 'universal-apple-darwin'], ['-t', 'universal-apple-darwin']]) {
+    for (const command of ['build', 'bundle']) {
+      await assert.rejects(prepareTauri([command, ...flags], assert.fail),
+        /Universal builds are not supported\. Build each architecture separately/);
+    }
+  }
 });

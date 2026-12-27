@@ -33,7 +33,18 @@ struct TrayTasks {
     /// Finished since last viewed, with whether the turn failed.
     unseen: BTreeMap<String, bool>,
     listener_ready: bool,
-    pending_open: Option<String>,
+    pending_open: Option<TrayPick>,
+    launch_new_task: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayPick {
+    session_id: String,
+    /// Click time, sent only for a pick held for the listener. The page orders a live pick by arrival,
+    /// like its own actions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<i64>,
 }
 
 static TASKS: LazyLock<Mutex<TrayTasks>> = LazyLock::new(Default::default);
@@ -422,16 +433,22 @@ fn snapshot(sessions: &[Session], projects: &[ListedProject], unseen: &BTreeMap<
 }
 
 impl TrayTasks {
-    fn take_ready(&mut self) -> Option<String> {
+    #[cfg(any(target_os = "macos", test))]
+    fn launch_new_task(&mut self) {
+        self.pending_open = None;
+        self.launch_new_task = Some(crate::storage::now());
+    }
+
+    fn take_ready(&mut self) -> Option<TrayPick> {
         if !self.listener_ready {
             return None;
         }
         let id = self.pending_open.take()?;
-        self.unseen.remove(&id);
+        self.unseen.remove(&id.session_id);
         Some(id)
     }
 
-    fn listener_ready(&mut self) -> Option<String> {
+    fn listener_ready(&mut self) -> Option<TrayPick> {
         self.listener_ready = true;
         self.take_ready()
     }
@@ -445,24 +462,40 @@ pub(crate) fn workspace_unavailable() {
 /// A newer pick elsewhere (launcher, agents dock, link) replaces a tray click still waiting for
 /// the page, which would otherwise open over it.
 pub(crate) fn clear_pending_open() {
-    lock(&TASKS).pending_open = None;
+    let mut tasks = lock(&TASKS);
+    tasks.pending_open = None;
+    tasks.launch_new_task = None;
 }
 
-fn open_session(tasks: &Mutex<TrayTasks>, session_id: String, has_webview: bool, show: impl FnOnce()) -> Option<String> {
-    {
+#[cfg(target_os = "macos")]
+pub(crate) fn launch_new_task() {
+    lock(&TASKS).launch_new_task();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn take_launch_new_task() -> Option<i64> {
+    lock(&TASKS).launch_new_task.take()
+}
+
+fn open_session(tasks: &Mutex<TrayTasks>, session_id: String, has_webview: bool, show: impl FnOnce()) -> Option<TrayPick> {
+    let live = {
         let mut tasks = lock(tasks);
         if !has_webview {
             tasks.listener_ready = false;
         }
-        tasks.pending_open = Some(session_id);
-    }
+        tasks.launch_new_task = None;
+        // Keep the time even when live: a reload during show() turns this into a held pick.
+        tasks.pending_open = Some(TrayPick { session_id, at: Some(crate::storage::now()) });
+        tasks.listener_ready
+    };
     // Showing may retry attachment or rebuild the window. Never hold the
     // lock across window calls, and let a reentrant ready take the click.
     show();
-    lock(tasks).take_ready()
+    let pick = lock(tasks).take_ready()?;
+    Some(TrayPick { at: pick.at.filter(|_| !live), ..pick })
 }
 
-fn deliver_session(app: &AppHandle, session_id: String) {
+fn deliver_session(app: &AppHandle, session_id: TrayPick) {
     let _ = app.emit_to("main", "tray-open-session", session_id);
     refresh(app);
 }
@@ -735,8 +768,25 @@ mod tests {
         assert!(!quits(true), "attaching WebKit does not commit the draft");
         draft.release(2);
         assert!(!quits(false) && !quits(true), "another window cannot release this draft");
-        draft.release(1);
+        draft.commit(1, "first", 0, true);
+        assert!(!quits(true), "the page has not saved the draft yet");
+        draft.acknowledge(2, "first");
+        draft.acknowledge(1, "stale");
+        assert!(!quits(true), "only this window and handoff can release it");
+        draft.acknowledge(1, "first");
         assert!(quits(false) && quits(true), "the handoff finished");
+
+        draft.install(1);
+        draft.page_gone();
+        assert!(!quits(true), "a reload cannot discard the native editor");
+        draft.commit(1, "second", 0, true);
+        draft.acknowledge(1, "first");
+        assert!(!quits(true));
+        draft.page_gone();
+        assert!(quits(true));
+        draft.install(1);
+        draft.commit(1, "third", 0, false);
+        assert!(quits(true), "empty commits need no acknowledgement");
     }
 
     #[test]
@@ -764,8 +814,10 @@ mod tests {
         draft.release(2);
         assert!(draft.pending(), "another window's teardown cannot release this draft");
         assert!(!quits(attached), "WebKit is attached but the draft is still native");
-        draft.release(1);
-        assert!(quits(attached), "after commit the missing tray means close quits again");
+        draft.commit(1, "retry", 0, true);
+        assert!(!quits(attached), "commit only transfers the keyboard");
+        draft.acknowledge(1, "retry");
+        assert!(quits(attached), "after saving, the missing tray means close quits again");
     }
 
     #[cfg(target_os = "macos")]
@@ -807,7 +859,7 @@ mod tests {
         let mut scheduled = Vec::new();
         for id in ["a", "b"] {
             let selected = open_session(&tasks, id.into(), false, || {
-                assert_eq!(lock(&tasks).pending_open.as_deref(), Some(id));
+                assert_eq!(lock(&tasks).pending_open.as_ref().map(|pick| pick.session_id.as_str()), Some(id));
                 show_workspace(
                     &main,
                     || Some("editor"),
@@ -822,9 +874,29 @@ mod tests {
         assert_eq!(shown, ["editor", "editor"]);
         assert_eq!(scheduled, [crate::Attach::Default]);
         let mut attached = lock(&tasks);
-        assert_eq!(attached.listener_ready().as_deref(), Some("b"));
+        assert_eq!(attached.listener_ready().as_ref().map(|pick| pick.session_id.as_str()), Some("b"));
         assert_eq!(attached.unseen, BTreeMap::from([("a".into(), false)]));
         assert_eq!(attached.listener_ready(), None, "a repeated handshake cannot replay the click");
+    }
+
+    #[test]
+    fn native_new_task_supersedes_a_held_pick() {
+        let tasks = Mutex::new(TrayTasks::default());
+        open_session(&tasks, "older".into(), false, || {});
+        let mut tasks = lock(&tasks);
+        tasks.launch_new_task();
+        assert!(tasks.listener_ready().is_none());
+        assert!(tasks.launch_new_task.is_some());
+    }
+
+    #[test]
+    fn a_later_pick_supersedes_native_new_task() {
+        let tasks = Mutex::new(TrayTasks::default());
+        lock(&tasks).launch_new_task();
+        open_session(&tasks, "later".into(), false, || {});
+        let mut tasks = lock(&tasks);
+        assert!(tasks.launch_new_task.is_none());
+        assert_eq!(tasks.listener_ready().unwrap().session_id, "later");
     }
 
     /// The only test that uses the shared `TASKS`.
@@ -834,7 +906,7 @@ mod tests {
         clear_pending_open();
         assert_eq!(lock(&TASKS).listener_ready(), None, "the older tray pick must not replay");
         // Later tray clicks still open.
-        assert_eq!(open_session(&TASKS, "later".into(), true, || {}).as_deref(), Some("later"));
+        assert_eq!(open_session(&TASKS, "later".into(), true, || {}).as_ref().map(|pick| pick.session_id.as_str()), Some("later"));
         workspace_unavailable();
     }
 
@@ -842,14 +914,33 @@ mod tests {
     fn tray_open_needs_both_a_live_webview_and_its_own_subscription() {
         let tasks = Mutex::new(TrayTasks::default());
         assert_eq!(open_session(&tasks, "loading".into(), true, || {}), None);
-        assert_eq!(lock(&tasks).listener_ready().as_deref(), Some("loading"));
-        assert_eq!(open_session(&tasks, "ready".into(), true, || {}).as_deref(), Some("ready"));
+        assert_eq!(lock(&tasks).listener_ready().as_ref().map(|pick| pick.session_id.as_str()), Some("loading"));
+        assert_eq!(open_session(&tasks, "ready".into(), true, || {}).as_ref().map(|pick| pick.session_id.as_str()), Some("ready"));
         assert_eq!(open_session(&tasks, "gone".into(), false, || {}), None);
         assert_eq!(open_session(&tasks, "rebuilt".into(), true, || {
             // A ready notification during Show takes the selection exactly once.
-            assert_eq!(lock(&tasks).listener_ready().as_deref(), Some("rebuilt"));
+            assert_eq!(lock(&tasks).listener_ready().as_ref().map(|pick| pick.session_id.as_str()), Some("rebuilt"));
         }), None);
         assert_eq!(lock(&tasks).listener_ready(), None);
+    }
+
+    #[test]
+    fn only_a_pick_held_for_the_listener_carries_its_click_time() {
+        let has_time = |pick: Option<TrayPick>| {
+            let payload = serde_json::to_value(pick.expect("delivered")).unwrap();
+            assert_eq!(payload["sessionId"], "a");
+            payload.get("at").map(|at| at.as_i64().unwrap() > 0)
+        };
+        let tasks = Mutex::new(TrayTasks::default());
+        assert_eq!(open_session(&tasks, "a".into(), true, || {}), None);
+        assert_eq!(has_time(lock(&tasks).listener_ready()), Some(true), "held");
+        assert_eq!(has_time(open_session(&tasks, "a".into(), true, || {})), None, "live");
+        // Not ready at the click, ready by the time show() returns.
+        lock(&tasks).listener_ready = false;
+        assert_eq!(has_time(open_session(&tasks, "a".into(), true, || lock(&tasks).listener_ready = true)), Some(true));
+        // Ready at the click, but the page reloads during show().
+        assert_eq!(open_session(&tasks, "a".into(), true, || lock(&tasks).listener_ready = false), None);
+        assert_eq!(has_time(lock(&tasks).listener_ready()), Some(true), "reloaded");
     }
 
     #[test]

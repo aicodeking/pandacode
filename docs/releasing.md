@@ -45,9 +45,12 @@ so a root installed there is trusted.
 
 Settings → About → Updates is Automatic (install when idle and no agent works), Notify
 me (check, then ask with Install and restart / Later in the header) or Off; the old
-`on`/`off` preference maps to Automatic/Off. On Linux a run without `APPIMAGE` (an
-unpacked AppImage or a package) is never installed over: `app_update_install_supported`
-returns false and the app only reports new versions.
+`on`/`off` preference maps to Automatic/Off. On Linux only a run from its own
+AppImage (mounted, or `--appimage-extract-and-run`) is installed over, not an unpacked
+AppImage, a package or an `APPIMAGE` inherited from another app; on macOS only a run
+from an app bundle. Otherwise `app_update_install_supported` returns false and the app
+only reports new versions. An install is also refused while a speech or profiler helper
+cannot be stopped.
 
 The app reads `releases/latest/download/latest.json`, so publishing a release is what
 ships the update. Signing needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY`
@@ -184,28 +187,36 @@ workflow refuses a tag whose commit has not passed CI.
 both `darwin-aarch64` and `linux-aarch64`. With one unit, slow Apple silicon runners
 took over 120 minutes and Linux arm64 runners ran out of memory. The override affects
 cpal's generic callback code in the app. Intel Mac, Windows x64 and Linux x64 use
-the shipped profile. Each smoke builds the native helpers in release mode first.
+the shipped profile. On Intel Mac the smoke has taken 97 to over 180 minutes, so its
+step limit is 300. Each smoke builds the native helpers in release mode first.
 `release-smoke.yml` runs the same smoke on the unmodified
 release profile on macOS arm64 every week, with dependencies restored from the
-darwin-aarch64 row's cache. If `ci.yml` is the only Apple silicon smoke evidence for the
+darwin-aarch64 row's cache. The hosted run can take over three hours and has a
+350-minute job limit. If `ci.yml` is the only Apple silicon smoke evidence for the
 release commit, run it on that exact commit before tagging. `main` can move while you
 wait, and `workflow_dispatch` takes a branch, not a SHA, so dispatch from a scratch branch:
 
 ```sh
-SHA=<full 40-character commit to tag>
-git push origin "$SHA:refs/heads/release-smoke-$SHA"
-gh workflow run release-smoke.yml --ref "release-smoke-$SHA"
-# The dispatched run takes a few seconds to register; wait up to 2 minutes for it.
-RUN=
-for _ in $(seq 24); do
-  RUN=$(gh run list --workflow release-smoke.yml --branch "release-smoke-$SHA" --event workflow_dispatch \
-    --json databaseId,headSha --jq "map(select(.headSha == \"$SHA\"))[0].databaseId // empty")
-  [ -n "$RUN" ] && break
-  sleep 5
-done
-if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status   # non-zero unless the run succeeded
-else echo "no release-smoke run for $SHA yet; check the Actions tab"; fi
-git push origin --delete "release-smoke-$SHA"   # after the run finishes
+(
+  SHA='<full 40-character commit to tag>'
+  BRANCH="release-smoke-${SHA}"
+  git push origin "${SHA}:refs/heads/${BRANCH}" || exit 1
+  gh workflow run release-smoke.yml --ref "${BRANCH}" || exit 1
+  for attempt in {1..24}; do
+    RUN=$(gh run list --workflow release-smoke.yml --branch "${BRANCH}" --event workflow_dispatch \
+      --json databaseId,headSha --jq "map(select(.headSha == \"${SHA}\"))[0].databaseId // empty") || exit 1
+    [ -n "${RUN}" ] && break
+    sleep 5
+  done
+  if [ -z "${RUN}" ]; then
+    echo "no release-smoke run for ${SHA} yet; check the Actions tab" >&2
+    exit 1
+  fi
+  result=0
+  gh run watch "${RUN}" --exit-status || result=$?
+  git push origin --delete "${BRANCH}" || exit 1
+  exit "${result}"
+)
 ```
 
 Only a run whose `headSha` equals the commit to tag and whose conclusion is `success`
@@ -316,10 +327,14 @@ files and signatures, plus `latest.json`. Require the expected version, complete
 six-platform manifest, matching checksums and valid updater signatures again.
 
 All six jobs start each packaged helper and check its protocol greeting without
-loading a model (`scripts/release/ci-startup-smoke.mjs`). Windows checks the NSIS
-install directory and Linux extracts the executables from the final AppImage.
-Both jobs also check that the desktop process stays alive. This leaves window
-rendering and model inference untested by the startup check. Before calling
+loading a model (`scripts/release/ci-startup-smoke.mjs`). macOS uses the signed
+`PandaCode.app` that the build compared with the DMG and updater archive, Windows
+checks the NSIS install directory and Linux extracts the executables from the final
+AppImage. Each job then starts the desktop app and fails if it exits within 30
+seconds (15 on Linux). Staying alive is not proof of rendering: window rendering and
+model inference remain untested by the startup check, and macOS starts the
+executable directly, not through Finder or Gatekeeper. On macOS and Windows a setup
+error waits in an alert, so the process stays alive and the check passes. Before calling
 a release stable, try each installer on a real machine and note which platforms
 were not tested (see [platform support](platform-support.md)).
 
@@ -353,7 +368,9 @@ beside the app executable inside the installers and updates.
 
 On macOS Tauri signs the helpers before signing the app. The script checks each
 helper's architecture, signature and bytes against the signed app in both the
-disk image and any updater archive. It copies the installer to
+disk image and any updater archive. The helpers are built for
+`bundle.macOS.minimumSystemVersion`; the script fails if one needs a newer macOS
+or binds a known newer symbol strongly. It copies the installer to
 `release/X.Y.Z/<asset>` with its `.sha256`. It uploads nothing. On macOS, set
 `CI=true` to skip the DMG Finder styling step, which needs Automation access.
 For local development, `npm run desktop` and `npm run tauri dev` build the debug

@@ -5,12 +5,12 @@ import { registerHooks } from 'node:module';
 // The pure parts of the updater: modes, when a downloaded update may restart the app, and what About says.
 const { readyToRestart, restartNow, downloadsOnItsOwn, parseUpdateMode, updatePrompt, describeUpdate, CHECK_EVERY, IDLE_BEFORE_RESTART } = await import('../src/app-updates-policy.ts');
 
-test('the idle automatic updater sleeps between release checks', async t => {
+async function desktop(t, candidate = null, call = async () => false) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_000_000 });
   const globals = {
     window: { setTimeout, clearTimeout, setInterval: t.mock.fn(setInterval), clearInterval },
     localStorage: { getItem: () => null, setItem() {} },
-    addEventListener() {},
+    addEventListener(name, listener) { if (name === "keydown") window.input = listener; }, candidate, updaterCall: call,
   };
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -18,9 +18,11 @@ test('the idle automatic updater sleeps between release checks', async t => {
     t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
   }
   const stubs = {
-    './bridge': 'export const nativeDesktop = true, preview = false, call = async () => false;',
+    './bridge': 'export const nativeDesktop = true, preview = false, call = (...args) => globalThis.updaterCall(...args);',
+    '@tauri-apps/api/app': 'export const getVersion = async () => "1";',
+    '@tauri-apps/api/core': 'export class Channel {}',
     './project-links': 'export const PROJECT_LINKS = {};',
-    '@tauri-apps/plugin-updater': 'export const check = async () => null;',
+    '@tauri-apps/plugin-updater': 'export const check = async () => globalThis.candidate;',
   };
   const hooks = registerHooks({
     resolve(name, context, next) {
@@ -33,9 +35,57 @@ test('the idle automatic updater sleeps between release checks', async t => {
   });
   t.after(() => hooks.deregister());
   const { startAppUpdates } = await import('../src/app-updates.ts');
-  const updates = startAppUpdates({ busy: () => false, notify() {} });
+  return startAppUpdates({ busy: () => false, notify: () => assert.fail('unexpected notification') });
+}
+
+test('a phone claim leaves the desktop ready for the next regular retry', async t => {
+  let phone = true, installs = 0, attempts = 0, downloads = 0;
+  const candidate = { rid: 7, version: '2', async download() {}, async install() { installs++; } };
+  const updates = await desktop(t, candidate, async (command, args) => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') { downloads++; assert.equal(args.rid, 7); return 8; }
+    if (command === 'app_update_install') {
+      assert.equal(args.rid, 8);
+      attempts++;
+      if (phone) return false;
+      installs++;
+      return true;
+    }
+  });
+  await updates.check();
+  assert.equal(updates.state.kind, 'ready');
+  await Promise.all([updates.restart(), updates.restart()]);
+  assert.equal(installs, 0);
+  assert.equal(updates.state.kind, 'ready');
+  t.mock.timers.tick(29_999);
+  assert.equal(attempts, 1);
+  phone = false;
+  t.mock.timers.tick(1);
+  assert.deepEqual([attempts, installs, downloads], [2, 1, 1]);
+  assert.equal(updates.state.kind, 'installing');
+});
+
+test('refused automatic installs still wait for idle after new input', async t => {
+  let attempts = 0;
+  const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
+    if (command === 'app_update_install_supported') return true;
+    if (command === 'app_update_download') return 2;
+    if (command === 'app_update_install') { attempts++; return false; }
+  });
+  await updates.check();
+  t.mock.timers.tick(IDLE_BEFORE_RESTART + 30_000);
+  await Promise.resolve();
+  assert.equal(attempts, 1);
+  assert.equal(updates.state.kind, 'ready');
+  window.input();
+  t.mock.timers.tick(30_000);
+  assert.equal(attempts, 1);
+});
+
+test('the idle automatic updater sleeps between release checks', async t => {
+  const updates = await desktop(t);
   assert.equal(updates.mode, 'automatic');
-  assert.equal(globals.window.setInterval.mock.callCount(), 0);
+  assert.equal(window.setInterval.mock.callCount(), 0);
   t.mock.timers.tick(29_999);
   assert.equal(updates.state.kind, 'idle');
   t.mock.timers.tick(1);
@@ -50,7 +100,7 @@ test('the idle automatic updater sleeps between release checks', async t => {
   assert.equal(updates.state.kind, 'checking');
   await updates.check();
   assert.equal(updates.state.checkedAt, first.checkedAt + CHECK_EVERY);
-  assert.equal(globals.window.setInterval.mock.callCount(), 0);
+  assert.equal(window.setInterval.mock.callCount(), 0);
 
   updates.setMode('off');
   const last = updates.state;

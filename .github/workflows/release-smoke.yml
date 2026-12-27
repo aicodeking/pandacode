@@ -17,8 +17,8 @@ jobs:
   macos-release-smoke:
     name: Real audio smoke (shipped release profile, darwin-aarch64)
     runs-on: macos-latest
-    # One codegen unit: about 30 minutes on a normal runner, 120+ on the slow ones.
-    timeout-minutes: 210
+    # With one codegen unit, the smoke can take over three hours on slow runners.
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
@@ -40,7 +40,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Real audio smoke (shipped release profile)
-        timeout-minutes: 200
+        timeout-minutes: 335
         # macOS runners have virtual inputs, so a runner with no input must fail instead of passing.
         env:
           PANDACODE_REQUIRE_REAL_MIC: '1'

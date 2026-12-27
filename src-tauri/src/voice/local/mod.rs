@@ -419,9 +419,9 @@ impl Local {
         self.stop_engine();
     }
 
-    /// Cancels its requests and waits until the helper process is gone.
-    pub(super) fn stop_engine(&self) {
-        self.worker.unload();
+    /// Cancels its requests and reports whether the helper exited.
+    pub(super) fn stop_engine(&self) -> bool {
+        self.worker.unload()
     }
 }
 

@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use pandacode_engine_protocol::profiler::{read_hello, Profile, Request, Response, ASSETS};
@@ -21,28 +21,42 @@ type Process = Arc<Mutex<Child>>;
 type Reply = Result<Response, ErrorReply>;
 
 /// Every running helper, so `stop_all` reaches one that is loading or answering.
-static RUNNING: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
+static RUNNING: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn stop(process: &Mutex<Child>) {
-    let mut child = lock(process);
-    let _ = child.kill();
-    let _ = child.wait();
+/// Keep strong registrations even when the client drops after a failed kill.
+pub(crate) fn stop_all() -> bool {
+    stop_registered(&RUNNING, || {}, Child::kill)
 }
 
-/// Kills every helper and waits for it: before exit, and before an update replaces its file.
-pub(crate) fn stop_all() {
-    let running = std::mem::take(&mut *lock(&RUNNING));
-    for process in running.iter().filter_map(Weak::upgrade) {
-        stop(&process);
-    }
+fn stop_registered(
+    registry: &Mutex<Vec<Process>>,
+    taken: impl FnOnce(),
+    kill: fn(&mut Child) -> std::io::Result<()>,
+) -> bool {
+    // Serialize registration, drops and concurrent stops through reaping.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut registered = loop {
+        match registry.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(_) if std::time::Instant::now() >= deadline => return false,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    taken();
+    registered.retain(|process| !crate::app_updates::stop_child(&mut lock(process), kill));
+    registered.is_empty()
 }
 
 struct Helper {
     process: Process,
+    /// Ends the helper if PandaCode dies: a hung one would keep its executable locked.
+    #[cfg(windows)]
+    _job: Option<crate::providers::windows_job::Job>,
     requests: mpsc::Sender<(Request, mpsc::Sender<Reply>)>,
 }
 
@@ -65,13 +79,23 @@ impl Helper {
             return Err(ErrorReply::engine("PandaCode is installing an update."));
         }
         let mut child = command.spawn().map_err(|e| ErrorReply::engine(format!("cannot start {PROGRAM}: {e}")))?;
+        #[cfg(windows)]
+        let job = crate::providers::windows_job::Job::attach(child.id());
+        #[cfg(windows)]
+        if job.is_none() {
+            eprintln!("Could not place {PROGRAM} in a Windows job object");
+        }
         let pipes = child.stdin.take().zip(child.stdout.take());
         let process: Process = Arc::new(Mutex::new(child));
-        running.retain(|other| other.strong_count() > 0);
-        running.push(Arc::downgrade(&process));
+        running.push(process.clone());
         drop(running);
         let (requests, queue) = mpsc::channel::<(Request, mpsc::Sender<Reply>)>();
-        let helper = Self { process, requests };
+        let helper = Self {
+            process,
+            #[cfg(windows)]
+            _job: job,
+            requests,
+        };
         let (mut input, mut output) = pipes.ok_or_else(|| ErrorReply::engine("the profiler has no pipes"))?;
         // Pipe reads cannot time out: this thread blocks on them, and killing the child ends it.
         std::thread::Builder::new().name(PROGRAM.into()).spawn(move || {
@@ -103,7 +127,10 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        stop(&self.process);
+        let mut running = lock(&RUNNING);
+        if crate::app_updates::stop_child(&mut lock(&self.process), Child::kill) {
+            running.retain(|other| !Arc::ptr_eq(other, &self.process));
+        }
     }
 }
 
@@ -188,6 +215,19 @@ mod tests {
     use super::*;
     use crate::panda_router::ErrorKind;
 
+    #[cfg(unix)]
+    #[test]
+    fn failed_kill_keeps_profiler_registered_without_waiting() {
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(child))]);
+        let start = std::time::Instant::now();
+        assert!(!stop_registered(&registry, || {}, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(lock(&registry).len(), 1);
+        assert!(stop_registered(&registry, || {}, Child::kill));
+        assert!(lock(&registry).is_empty());
+    }
+
     #[test]
     fn a_missing_or_crashing_helper_never_reads_as_corrupt_files() {
         let _tests = crate::app_updates::test_lock();
@@ -206,10 +246,41 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `stop_all` ends every helper of its process, so it runs in a process of its own: the tests
+    /// beside this one keep their helpers.
     #[cfg(unix)]
     #[test]
     fn stop_all_ends_a_helper_that_is_still_loading() {
-        let _tests = crate::app_updates::test_lock();
+        use std::io::{BufRead, BufReader, Read};
+        const CHILD: &str = "PANDACODE_TEST_STOP_ALL";
+        const LOADING: &str = "helper is loading";
+        if std::env::var_os(CHILD).is_some() {
+            return stop_all_while_loading(|| {
+                println!("{LOADING}");
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+            });
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(concat!(module_path!(), "::stop_all_ends_a_helper_that_is_still_loading").trim_start_matches("pandacode_lib::"))
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert!(output.by_ref().lines().map_while(Result::ok).any(|line| line.contains(LOADING)), "the child got to its helper");
+        // Registered after the child's helper and before its `stop_all`.
+        let bystander = Helper::start(Path::new("/bin/cat")).unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(child.wait().unwrap().success() && rest.contains("1 passed"), "{rest}");
+        assert!(lock(&bystander.process).try_wait().unwrap().is_none(), "another test's helper survives");
+    }
+
+    #[cfg(unix)]
+    fn stop_all_while_loading(before_stop: impl FnOnce()) {
         // `cat` says nothing until it is written to, so the load waits for its hello.
         let helper = Helper::start(Path::new("/bin/cat")).unwrap();
         let process = helper.process.clone();
@@ -220,12 +291,23 @@ mod tests {
         });
         assert!(result.recv_timeout(Duration::from_millis(100)).is_err(), "still loading");
         assert!(lock(&process).try_wait().unwrap().is_none(), "still running");
-        // Tests beside this one keep their helpers.
-        lock(&RUNNING).retain(|other| other.as_ptr() == Arc::as_ptr(&process));
-        stop_all();
+        before_stop();
+        assert!(stop_all());
         assert!(lock(&process).try_wait().unwrap().is_some(), "gone when stop_all returns");
         let error = result.recv_timeout(Duration::from_secs(10)).expect("the load ends with its helper").unwrap_err();
         assert_eq!(error.kind, ErrorKind::EngineFailure, "{error}");
+    }
+
+    #[test]
+    fn a_helper_that_dies_between_requests_is_replaced() {
+        let Some(dir) = crate::panda_router::tests::assets() else { return };
+        let profiler = OnnxProfiler::load(&dir).unwrap();
+        let ids = profiler.token_ids("Fix the bug").unwrap();
+        // Only this client's own helper: `stop_all` would end those of the tests beside it.
+        let process = lock(&profiler.helper).as_ref().unwrap().process.clone();
+        assert!(crate::app_updates::stop_child(&mut lock(&process), Child::kill));
+        assert_eq!(profiler.token_ids("Fix the bug").unwrap(), ids);
+        assert!(!Arc::ptr_eq(&process, &lock(&profiler.helper).as_ref().unwrap().process));
     }
 
     #[test]
@@ -236,5 +318,36 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::EngineFailure);
             assert!(error.message.contains("no absolute path"), "{program:?}: {error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_stops_wait_for_the_same_child() {
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        let process = Arc::new(Mutex::new(child));
+        let registry = Mutex::new(vec![process.clone()]);
+        let (taken, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (started, ready) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let registry = &registry;
+            scope.spawn(move || stop_registered(registry, || {
+                taken.send(()).unwrap();
+                wait.recv().unwrap();
+            }, Child::kill));
+            paused.recv().unwrap();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                stop_registered(registry, || {}, Child::kill);
+                done.send(()).unwrap();
+            });
+            ready.recv().unwrap();
+            let early = finished.recv_timeout(Duration::from_millis(100));
+            resume.send(()).unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(lock(&process).try_wait().unwrap().is_some());
+        });
     }
 }

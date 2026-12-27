@@ -13871,14 +13871,8 @@ mod open_file_limit_tests {
 /// Re-signs the app bundle with the local identity (after an update installs, and before,
 /// to wait out the startup pass); a no-op outside a macOS app bundle.
 #[tauri::command]
-async fn local_sign_app(app: tauri::AppHandle) -> Result<()> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // The page calls this right before it installs an update (src/app-updates.ts).
-        app_updates::hold_engines(&app);
-        local_signing::sign_running_app()
-    })
-        .await
-        .map_err(|e| e.to_string())?
+async fn local_sign_app() -> Result<()> {
+    blocking(local_signing::sign_running_app).await
 }
 
 /// Start disk-only settings work beside the early store and window. Join
@@ -14077,6 +14071,8 @@ fn deliver_deep_link_task(app: &tauri::AppHandle, task: String) {
 fn workspace_page_gone(app: &tauri::AppHandle) {
     tray::workspace_unavailable();
     #[cfg(target_os = "macos")]
+    boot_composer::LAUNCH_DRAFT.page_gone();
+    #[cfg(target_os = "macos")]
     if let Some(state) = app.try_state::<Mutex<deep_link::PendingDeepLinkQueue>>() {
         state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_unavailable();
     }
@@ -14156,9 +14152,16 @@ fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
         let cloud: HashSet<String> = state.store.lock().ok().and_then(|store| cloud_agents::active_runs(&store).ok()).unwrap_or_default().into_iter().collect();
         let local = lock_agents(&state.agents).map(|a| a.keys().filter(|id| !cloud.contains(*id)).count()).unwrap_or(0);
         let shutting_down = state.shutdown.load(Ordering::SeqCst) != 0;
-        if quit_guard::should_confirm_quit(local, headless::active(), quit_guard::confirmed(), shutting_down, code == Some(tauri::RESTART_EXIT_CODE) || app_restart::restart_requested()) {
+        let restart = code == Some(tauri::RESTART_EXIT_CODE) || app_restart::restart_requested();
+        let warning = quit_guard::warning(local, headless::active(), quit_guard::confirmed(), shutting_down, restart, || {
+            #[cfg(target_os = "macos")]
+            { boot_composer::LAUNCH_DRAFT.unsent(|key| boot_composer::kept_text(key, || app.get_window("main"))) }
+            #[cfg(not(target_os = "macos"))]
+            false
+        });
+        if let Some(message) = warning {
             api.prevent_exit();
-            quit_guard::ask(app, local);
+            quit_guard::ask(app, message);
             return;
         }
         api.prevent_exit();
@@ -14462,6 +14465,8 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         app_updates::app_update_install_supported,
         app_restart::restart_app,
         app_updates::app_update_publish,
+        app_updates::app_update_download,
+        app_updates::app_update_install,
         agent_updates::check_agent_updates,
         agent_updates::update_agent,
         moodboards::list_moodboards,
@@ -14714,6 +14719,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         boot_commands::bootstrap_state,
         boot_commands::native_boot_read,
         boot_commands::native_boot_commit,
+        boot_commands::native_boot_saved,
         native_composer::native_composer_sync,
         native_composer::native_composer_hide,
         turn_changes::turn_change_diff,

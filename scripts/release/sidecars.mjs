@@ -1,6 +1,6 @@
 import { chmod, copyFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { hostTarget, isMain, root, run, targetConfig } from './common.mjs';
+import { hostTarget, isMain, json, root, run, targetConfig } from './common.mjs';
 
 // Tauri resolves externalBin relative to tauri.conf.json, then appends
 // -<target-triple>[.exe] on input and removes the triple inside the package.
@@ -18,6 +18,13 @@ export function sidecars(target, profile = 'release') {
 
 export function externalBin(target, profile) {
   return sidecars(target, profile).map(engine => engine.externalBin);
+}
+
+// The oldest macOS the app supports. The helpers must start there too.
+export async function minimumMacOS() {
+  const value = (await json(join(root, 'src-tauri/tauri.conf.json'))).bundle?.macOS?.minimumSystemVersion;
+  if (!/^\d+(\.\d+){1,2}$/.test(value)) throw new Error('tauri.conf.json needs bundle.macOS.minimumSystemVersion, such as 12.0.');
+  return value;
 }
 
 // A plain cargo test uses target/<profile>/deps. Leave the native executables
@@ -38,6 +45,9 @@ export async function buildSidecars(target, {
   // The staging source must match even when local Tauri builds use a custom
   // CARGO_TARGET_DIR for the app. Plain test builds keep the caller's directory.
   if (stage) env = { ...env, CARGO_TARGET_DIR: join(tauriDir, 'target') };
+  // Only `tauri build` sets this. Without it the C++ code targets the SDK's own
+  // macOS version, and the helper cannot start on older systems.
+  if (platform === 'darwin') env = { ...env, MACOSX_DEPLOYMENT_TARGET: await minimumMacOS() };
   await runCommand('cargo', args, { env });
   if (!stage) return;
   for (const { filename, staged } of engines) {

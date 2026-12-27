@@ -1,28 +1,103 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-/// Only the early NSWindow can own the launch draft. Its editor precedes
-/// WebKit, and the detached snapshot may outlive the editor until commit.
+/// Only the early NSWindow owns a launch draft. Commit transfers the keyboard,
+/// but a nonempty draft still needs protection while the page loads its thread.
 #[derive(Default)]
-pub(crate) struct LaunchDraft(AtomicUsize);
+pub(crate) struct LaunchDraft(Mutex<DraftOwner>);
+
+#[derive(Default)]
+enum DraftOwner {
+    #[default]
+    None,
+    Editor(usize),
+    Detached(usize, String, Option<(u64, bool)>),
+    Page(usize, String, u64, bool),
+}
 
 #[cfg(target_os = "macos")]
-pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(AtomicUsize::new(0));
+pub(crate) static LAUNCH_DRAFT: LaunchDraft = LaunchDraft(Mutex::new(DraftOwner::None));
 
 impl LaunchDraft {
     pub(crate) fn install(&self, key: usize) {
-        self.0.store(key, Ordering::Release);
+        *self.0.lock().unwrap() = DraftOwner::Editor(key);
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
+        !matches!(*self.0.lock().unwrap(), DraftOwner::None | DraftOwner::Page(_, _, _, false))
+    }
+
+    fn detach(&self, key: usize, token: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) if k == key) {
+            *owner = DraftOwner::Detached(key, token.into(), None);
+        }
+    }
+
+    pub(crate) fn commit(&self, key: usize, token: &str, order: u64, unsent: bool) {
+        let mut owner = self.0.lock().unwrap();
+        match &*owner {
+            DraftOwner::Editor(k) if *k == key => {}
+            DraftOwner::Detached(k, t, Some((last, value))) if *k == key && t == token && *last > order => {
+                *owner = DraftOwner::Page(key, token.into(), *last, *value);
+                return;
+            }
+            DraftOwner::Detached(k, t, _) if *k == key && t == token => {}
+            _ => return,
+        }
+        *owner = DraftOwner::Page(key, token.into(), order, unsent);
+    }
+
+    pub(crate) fn report(&self, key: usize, token: &str, order: u64, unsent: bool) {
+        let mut owner = self.0.lock().unwrap();
+        match &mut *owner {
+            DraftOwner::Detached(k, t, status) if *k == key && t == token => {
+                if status.is_none_or(|(last, _)| order > last) {
+                    *status = Some((order, unsent));
+                }
+            }
+            DraftOwner::Page(k, t, last, value) if *k == key && t == token && order > *last => {
+                *last = order;
+                *value = unsent;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn acknowledge(&self, key: usize, token: &str) {
+        let mut owner = self.0.lock().unwrap();
+        if matches!(&*owner, DraftOwner::Page(k, t, ..) if *k == key && t == token) {
+            *owner = DraftOwner::None;
+        }
+    }
+
+    pub(crate) fn page_gone(&self) {
+        let mut owner = self.0.lock().unwrap();
+        match &mut *owner {
+            DraftOwner::Page(..) => *owner = DraftOwner::None,
+            DraftOwner::Detached(_, _, status) => *status = None,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn unsent(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> bool {
+        let key = match *self.0.lock().unwrap() {
+            DraftOwner::None => return false,
+            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => return unsent,
+            DraftOwner::Editor(key) | DraftOwner::Detached(key, _, None) => key,
+        };
+        // Do not hold the ownership lock while calling AppKit.
+        kept_text(key).is_some_and(|text| !text.trim().is_empty())
     }
 
     pub(crate) fn release(&self, key: usize) {
         // Appearance teardown runs for other windows too.
-        let _ = self.0.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+        let mut owner = self.0.lock().unwrap();
+        if matches!(*owner, DraftOwner::Editor(k) | DraftOwner::Detached(k, ..) | DraftOwner::Page(k, ..) if k == key) {
+            *owner = DraftOwner::None;
+        }
     }
 }
 
@@ -251,6 +326,7 @@ impl Snapshot {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Commit {
     committed: bool,
+    launch_new_task_at: Option<i64>,
     snapshot: Option<Snapshot>,
 }
 
@@ -280,7 +356,7 @@ fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) ->
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, read};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -487,9 +563,8 @@ mod macos {
                 return false;
             }
             if event.keyCode() == KEY_N {
-                if !self.ivars().get().new_task_queued {
-                    self.update(|edit| edit.new_task_queued = true);
-                }
+                crate::tray::launch_new_task();
+                self.update(|edit| edit.new_task_queued = true);
                 return true;
             }
             let Some(key) = event.charactersIgnoringModifiers() else {
@@ -1027,7 +1102,7 @@ mod macos {
 
     /// Wry appends its child on top. Reorder only that new child, never the
     /// first responder, so the original text system and marked range stay live.
-    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle) {
+    pub(crate) fn attach(platform: PlatformWebview, handle: AppHandle, token: String) {
         let key = platform.ns_window() as usize;
         // SAFETY: Tauri supplies both live objects on the main thread.
         let (Some(window), Some(webview)) = (unsafe {
@@ -1054,7 +1129,6 @@ mod macos {
                 );
             }
         });
-        let token = uuid::Uuid::new_v4().to_string();
         let active = Active { token: token.clone(), overlay, window, webview };
         if !active.overlay.editor().hasMarkedText() {
             active.refresh(saved_preferences());
@@ -1113,9 +1187,48 @@ mod macos {
         };
         let mut snapshot = active.snapshot();
         snapshot.detached = true;
+        LAUNCH_DRAFT.detach(key, &snapshot.token);
         active.remove(true);
         finish_removal(key, active);
         BOOT.with_borrow_mut(|boot| *boot = Some((key, Boot::Detached(snapshot))));
+    }
+
+    #[test]
+    fn detached_draft_warns_without_consulting_the_overlay() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        let snapshot = Snapshot {
+            token: "launch".into(),
+            revision: 1,
+            text: "typed".into(),
+            selection: Selection::default(),
+            focused: true,
+            send_queued: false,
+            new_task_queued: false,
+            composing: false,
+            detached: true,
+        };
+        BOOT.with_borrow_mut(|boot| *boot = Some((7, Boot::Detached(snapshot))));
+        assert!(draft.unsent(|key| kept_text(key, || panic!("overlay already removed"))));
+        assert!(matches!(get(7), Some(Boot::Detached(_))));
+        forget(7);
+    }
+
+    pub(crate) fn kept_text(key: usize, window: impl FnOnce() -> Option<Window>) -> Option<String> {
+        if let Some(Boot::Detached(snapshot)) = get(key) {
+            return Some(snapshot.text);
+        }
+        let _mtm = MainThreadMarker::new()?;
+        let window = window()?;
+        let native = window.ns_window().ok()?;
+        if native as usize != key {
+            return None;
+        }
+        // The overlay is in the content view both before and after attachment.
+        // SAFETY: The main window is live for this main-thread exit request.
+        let root = unsafe { native.cast::<NSWindow>().as_ref() }?.contentView()?;
+        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())?;
+        Some(overlay.editor().string().to_string())
     }
 
     pub(crate) fn read(
@@ -1140,10 +1253,11 @@ mod macos {
         }
     }
 
-    pub(crate) fn commit(platform: PlatformWebview, token: &str, revision: u64) -> Commit {
+    pub(crate) fn commit(platform: PlatformWebview, token: &str, revision: u64, order: u64, unsent: bool) -> Commit {
         let key = platform.ns_window() as usize;
         let rejected = |snapshot| Commit {
             committed: false,
+            launch_new_task_at: None,
             snapshot: Some(snapshot),
         };
         match get(key) {
@@ -1172,14 +1286,15 @@ mod macos {
                 }
                 forget(key);
             }
-            None => return Commit { committed: true, snapshot: None },
-        }
+            None => return Commit { committed: true, snapshot: None, launch_new_task_at: None },
+        };
         // Expiry only parks a snapshot. Both the live and detached paths
         // reach this point only after the page accepted the latest revision.
-        LAUNCH_DRAFT.release(key);
+        LAUNCH_DRAFT.commit(key, token, order, unsent);
         crate::boot_mark("handoff_done");
         Commit {
             committed: true,
+            launch_new_task_at: crate::tray::take_launch_new_task(),
             snapshot: None,
         }
     }
@@ -1188,6 +1303,63 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_launch_edits_before_commit_override_only_the_matching_detached_snapshot() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        draft.detach(7, "current");
+        draft.report(7, "current", 1, true);
+        assert!(draft.unsent(|_| None));
+        draft.report(7, "current", 2, false);
+        assert!(!draft.unsent(|_| Some("old".into())));
+        draft.page_gone();
+        assert!(draft.unsent(|_| Some("old".into())));
+    }
+
+    #[test]
+    fn empty_handoff_tracks_html_edits_until_receipt() {
+        let draft = LaunchDraft::default();
+        draft.install(7);
+        draft.commit(7, "current", 0, false);
+        draft.report(7, "stale", 1, true);
+        assert!(!draft.pending());
+        draft.report(7, "current", 1, true);
+        assert!(draft.pending() && draft.unsent(|_| None));
+        draft.report(7, "current", 3, false);
+        draft.report(7, "current", 2, true);
+        assert!(!draft.pending() && !draft.unsent(|_| None));
+        draft.report(7, "current", 4, true);
+        draft.acknowledge(7, "current");
+        draft.report(7, "current", 5, true);
+        assert!(!draft.pending());
+    }
+
+    #[test]
+    fn quit_protects_the_editor_until_handoff_and_the_page_until_receipt_or_loss() {
+        let draft = LaunchDraft::default();
+        let no_editor = |_| panic!("only the editor reads AppKit");
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.page_gone();
+        assert!(draft.unsent(|key| {
+            assert_eq!(key, 7);
+            Some("typed".into())
+        }));
+        assert!(!draft.unsent(|_| Some(" \t\n".into())));
+        draft.commit(7, "first", 0, true);
+        draft.acknowledge(7, "stale");
+        assert!(draft.unsent(no_editor));
+        draft.acknowledge(7, "first");
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "second", 0, true);
+        draft.page_gone();
+        assert!(!draft.unsent(no_editor));
+        draft.install(7);
+        draft.commit(7, "third", 0, false);
+        assert!(!draft.unsent(no_editor));
+    }
 
     #[test]
     fn boot_editor_matches_the_html_at_both_wide_breakpoints() {

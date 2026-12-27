@@ -175,8 +175,8 @@ impl Voice {
     }
 
     /// Before an update replaces the app's files: Windows cannot overwrite a running helper.
-    pub(crate) fn stop_engine(&self) {
-        self.local.stop_engine();
+    pub(crate) fn stop_engine(&self) -> bool {
+        self.local.stop_engine()
     }
 
     /// App exit: also cancels the active download and unloads the engine.

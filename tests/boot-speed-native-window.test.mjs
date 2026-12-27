@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
-const source = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+const source = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const startup = source('src-tauri/src/early_startup.rs');
 const composer = source('src-tauri/src/boot_composer.rs');
 const desktop = source('src-tauri/src/lib.rs');
@@ -105,7 +105,7 @@ test('a marked draft stays native, then newer edits and Escape win over a queued
   };
   let reads = 0;
   const context = {
-    requestAnimationFrame: callback => callback(), newTaskQueued: false, nativeBootPreferences: () => ({}),
+    requestAnimationFrame: callback => callback(), window: {}, newTaskQueued: 0, nativeBootPreferences: () => ({}),
     stageLaunchSendQueued: (_, queued) => { field.queued = queued; }, BOOT_SEND_QUEUED: 'queued',
     async call(command, args) {
       if (command === 'native_boot_read') {
@@ -118,12 +118,129 @@ test('a marked draft stays native, then newer edits and Escape win over a queued
         assert.equal(field.queued, true);
         return { committed: false, snapshot: { ...snapshot, text: 'a🦋b', revision: 5, sendQueued: false } };
       }
-      return { committed: true };
+      return { committed: true, launch_new_task_at: 42 };
     },
   };
   await runInNewContext(handoff + '\nhandOffNativeBoot', context)(field);
   assert.deepEqual(commits, [['one-window', 3], ['one-window', 5]]);
   assert.equal(field.value, 'a🦋b');
   assert.deepEqual([field.selectionStart, field.selectionEnd, field.direction], [1, 3, 'backward']);
-  assert.deepEqual([field.queued, field.focused, context.newTaskQueued], [false, true, true]);
+  assert.deepEqual([field.queued, field.focused, context.newTaskQueued], [false, true, 42]);
+});
+
+const restore = await import('../src/launch-restore.ts');
+const code = ts.transpile(source('src/boot-prompt.ts'), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS });
+
+for (const mode of ['direct', 'dropped', 'retry', 'queued send']) {
+  test(`native receipt follows draft adoption and flush (${mode})`, async () => {
+    const data = new Map(), receipts = [];
+    const drafts = new restore.PersistedDrafts({
+      length: 0, getItem: key => data.get(key) ?? null,
+      setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+    }, Date.now, { wait: () => 1, cancel() {} });
+    const field = {
+      value: '🦋\nexact ', ownerDocument: new EventTarget(), isConnected: true, dataset: { sessionId: 'task' },
+      hasAttribute: () => true, getAttributeNames: () => [], setAttribute() {}, removeAttribute() {},
+      addEventListener() {}, removeEventListener() {}, setSelectionRange() {}, closest: () => null, replaceWith() {},
+    };
+    const document = Object.assign(new EventTarget(), { querySelector: () => field, getElementById: () => null });
+    const call = async (command, { token }) => {
+      receipts.push([command, token, drafts.get('task'), restore.decodeDraft(data.get('pandacode.draft:task'))?.text]);
+      if (mode === 'retry' && receipts.length === 1) throw new Error('IPC failed');
+    };
+    const exports = {};
+    runInNewContext(code, {
+      exports, document, queueMicrotask, window: { __pandacodeBootToken: 'current' },
+      require: () => ({ call, ensureBootQueuedStatus() {}, releaseLaunchComposition() {},
+        removeBootQueuedStatus() {}, setBootSendQueuedStatus() {} }),
+    });
+    let adopted = false, sends = 0;
+    const prompt = exports.createBootPrompt({
+      prompt: () => adopted ? field : { ...field }, fresh: () => true, booted: () => undefined,
+      submit: () => sends++, saveDraft: (id, text) => drafts.set(id, text),
+    });
+    const drain = () => new Promise(resolve => setImmediate(resolve));
+    if (mode === 'dropped') prompt.drop();
+    await drain();
+    assert.deepEqual(receipts, []);
+    assert.equal(data.size, 0);
+    const saved = mode === 'queued send' ? '' : 'previous\n';
+    const expected = saved + field.value;
+    assert.equal(prompt.adopt(prompt.readCaret(), 'task', saved.trim()), expected);
+    adopted = true;
+    assert.equal(prompt.adopt(undefined, 'task', expected), undefined);
+    await drain();
+    const receipt = ['native_boot_saved', 'current', expected, expected];
+    assert.deepEqual(receipts, [receipt]);
+    for (let i = 0; i < 2; i++) {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await drain();
+    }
+    assert.deepEqual(receipts, mode === 'retry' ? [receipt, receipt] : [receipt]);
+    assert.equal(sends, mode === 'queued send' ? 1 : 0);
+  });
+}
+
+test('empty native handoff reports only blank transitions until empty adoption', async () => {
+  const calls = [], window = { __pandacodeBootToken: 'launch' };
+  const field = Object.assign(new EventTarget(), {
+    value: '', ownerDocument: new EventTarget(), hasAttribute: () => false, getAttributeNames: () => [],
+    setSelectionRange() {}, focus() {}, removeAttribute() {}, setAttribute() {},
+  });
+  const document = Object.assign(new EventTarget(), { querySelector: () => field, getElementById: () => null });
+  const type = value => { field.value = value; field.dispatchEvent(new Event('input')); };
+  const call = async (command, args) => {
+    if (command === 'native_boot_read') return {
+      token: 'launch', revision: 1, text: '', detached: true, focused: true, start: 0, end: 0, newTaskQueued: true,
+    };
+    calls.push([command, { ...args }]);
+    return { committed: true, launch_new_task_at: null };
+  };
+  const context = {
+    window, document, call, newTaskQueued: 0, launchComposition() {}, nativeBootPreferences: () => ({}),
+    stageLaunchSendQueued() {}, requestAnimationFrame: callback => callback(),
+  };
+  await runInNewContext(handoff + '\nhandOffNativeBoot', context)(field);
+  assert.equal(context.newTaskQueued, 0, 'the tray pick cancelled the shortcut after the snapshot');
+  type(' '); type('private'); type('private text'); type('');
+  const exports = {};
+  runInNewContext(code, {
+    window, document, exports, require: () => ({
+      call, ensureBootQueuedStatus() {}, releaseLaunchComposition() {}, removeBootQueuedStatus() {},
+    }),
+  });
+  const prompt = exports.createBootPrompt({ prompt: () => ({ getAttributeNames: () => [], replaceWith() {} }) });
+  prompt.adopt(prompt.readCaret(), 'task', '');
+  type('ordinary composer');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [
+    ['native_boot_commit', { token: 'launch', revision: 1, unsent: false, order: 1 }],
+    ['native_boot_saved', { token: 'launch', unsent: true, order: 2 }],
+    ['native_boot_saved', { token: 'launch', unsent: false, order: 3 }],
+    ['native_boot_saved', { token: 'launch' }],
+  ]);
+});
+
+test('typing during detached paint reports before committing the HTML status over an empty snapshot', async () => {
+  const calls = [], window = { __pandacodeBootToken: 'launch' };
+  const field = Object.assign(new EventTarget(), { value: '', setSelectionRange() {}, focus() {} });
+  await runInNewContext(handoff + '\nhandOffNativeBoot', {
+    window, newTaskQueued: 0, launchComposition() {}, nativeBootPreferences: () => ({}), stageLaunchSendQueued() {},
+    requestAnimationFrame(callback) {
+      field.value = 'private';
+      field.dispatchEvent(new Event('input'));
+      callback();
+    },
+    async call(command, args) {
+      if (command === 'native_boot_read') return {
+        token: 'launch', revision: 1, text: '', detached: true, focused: true, start: 0, end: 0,
+      };
+      calls.push([command, { ...args }]);
+      return { committed: true };
+    },
+  })(field);
+  assert.deepEqual(calls, [
+    ['native_boot_saved', { token: 'launch', unsent: true, order: 1 }],
+    ['native_boot_commit', { token: 'launch', revision: 1, unsent: true, order: 2 }],
+  ]);
 });

@@ -170,6 +170,15 @@ export async function observeProcess(command, args, { env, cwd, durationMs, expe
   }
 }
 
+/** Runs the signed app's helpers, then the app itself, from the .app beside the DMG directory. */
+export async function smokeMacApp(bundle, target, env, { cwd, durationMs = 30_000 }) {
+  // build.mjs already compared both downloads to this signed app.
+  const executables = join(dirname(bundle), 'macos/PandaCode.app/Contents/MacOS');
+  smokeSidecars(executables, target, env);
+  // Not through `open`: the app must be our child, with this environment, to see it exit.
+  await observeProcess(join(executables, 'pandacode'), [], { env, cwd, durationMs });
+}
+
 async function main() {
   const target = process.env.RELEASE_TARGET;
   assertHostedRunner(process.env, target);
@@ -180,9 +189,8 @@ async function main() {
   try {
     for (const name of ['home', 'roaming', 'local', 'config', 'data', 'cache', 'runtime']) await mkdir(join(directory, name), { mode: 0o700 });
     if (target.startsWith('darwin-')) {
-      // build.mjs already compared both downloads to this signed app.
-      smokeSidecars(join(dirname(bundle), 'macos/PandaCode.app/Contents/MacOS'), target, env);
-      console.log(`${target}: signed app helpers returned their protocol greetings.`);
+      await smokeMacApp(bundle, target, env, { cwd: directory });
+      console.log(`${target}: signed app helpers returned their protocol greetings and the app stayed alive (no GUI or agent behavior asserted).`);
       return;
     }
     const installer = join(bundle, selectPackage(await readdir(bundle), version, target));
