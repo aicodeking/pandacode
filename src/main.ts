@@ -11642,7 +11642,9 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     // prompt after the run (remote/mirror.rs); until then `mirrorPrompts` keeps this one.
     const sentAt = Date.now(), sent: Message = { id: transientId--, sessionId: s.id, role: 'user', content, createdAt: sentAt };
     // `draft` too: a sessions reload that lands after a failure keeps an unlisted task only while it is a draft.
-    const before = { status: s.status, taskStage: s.taskStage, draft: s.draft };
+    // `remoteDevice`: a start that waited was listed as that computer's task. Left on, sending again would skip the
+    // Run on choice and run the prompt here.
+    const before = { status: s.status, taskStage: s.taskStage, draft: s.draft, remoteDevice: s.remoteDevice };
     addMirrorPrompt(s.id, sent, 0);
     const live = stream(s.id); live.lastPromptAt = sentAt; live.startedAt = Math.min(live.startedAt, sentAt); live.status = `Connecting to ${target.name}…`;
     s.status = 'running'; s.taskStage = 'in_progress';

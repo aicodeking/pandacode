@@ -1139,15 +1139,14 @@ fn saved_kernel(path: &std::path::Path, endpoint: &str) -> Option<String> {
 
 #[test]
 fn kernel_post_that_never_connected_is_retried_once_without_reconciling() {
-    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead = format!("http://{}", refused.local_addr().unwrap());
-    drop(refused);
+    // Nothing listens on port 1. A port freed here could go to another test's mock server.
+    let dead = "http://127.0.0.1:1";
     let (base, seen) = mock::serve(|request, _| match (request.method.as_str(), request.path.split('?').next()) {
         ("POST", Some("/api/kernels")) => (200, r#"{"id":"kernel-1"}"#),
         ("GET", Some("/api/kernels")) => (200, "[]"),
         _ => (500, "{}"),
     });
-    let (path, record) = kernel_runtime(&dead);
+    let (path, record) = kernel_runtime(dead);
     let client = colab(&base, &path);
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
     let error = client.kernel_guarded(&record, deadline(), &|| Ok(())).unwrap_err();

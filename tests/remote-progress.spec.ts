@@ -391,6 +391,7 @@ test('Stop on a start whose computer left the account ends with the prompt back 
   const before = await starts();
   await strip.getByRole('button', { name: 'Send again anyway' }).click();
   await expect.poll(starts).toBe(before + 1);
+  expect(await page.evaluate(() => (window as any).__remoteStarts.at(-1).deviceId)).toBe('dev-studio');
 });
 
 test('Stop while the computer is offline says so and can give the prompt back', async ({ page }) => {
