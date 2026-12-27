@@ -28,7 +28,7 @@ export interface RemoteStart {
   waiting?: boolean; attached?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
 }
 
-type Drafts = Pick<PersistedDrafts, 'get' | 'set' | 'delete' | 'keys' | 'attachments' | 'setAttachments' | 'flush'>;
+type Drafts = Pick<PersistedDrafts, 'get' | 'set' | 'delete' | 'keys' | 'attachments' | 'setAttachments' | 'setNote' | 'flush'>;
 /** Drafts key of a prompt whose start has not linked yet: `start:<project id>:<start id>`. */
 const START_DRAFT = 'start:';
 const isStartDraft = (key: string): boolean => key.startsWith(START_DRAFT);
@@ -45,19 +45,24 @@ export function dropStartDraft(drafts: Drafts, startId: string): void {
 }
 /** `remote_starts`: this run's starts by id. One in no list is from before PandaCode was quit. */
 export interface StartsReply { pending: string[]; linked: string[]; failed: string[] }
-/** A stored prompt whose start did not link. `unsure`: PandaCode quit meanwhile, so the task may run there. */
-export interface UnsentStart { sessionId: string; projectId: string; text: string; attachments: PromptAttachment[]; unsure: boolean }
+/** A stored prompt whose start did not link. `unsure`: nobody here knows how it ended, so the task may run there. `why`:
+ * how it failed, when this page heard it. */
+export interface UnsentStart { sessionId: string; projectId: string; text: string; attachments: PromptAttachment[]; unsure: boolean; why?: string }
+/** The line shown above a prompt given back this way. */
+export const unsentNote = (start: Pick<UnsentStart, 'unsure' | 'why'>): string | undefined => start.unsure ? 'This was being sent to another computer, which may already be working on it. Check there before you send it again.' : start.why;
+/** Why a start failed. One whose task ran and was stopped there (`not_saved`) says so itself. */
+const failure = ({ stage, reason, detail }: RemoteStartProgress): string | undefined => stage !== 'error' || !detail ? undefined : reason === 'not_saved' ? detail : `This was not started on the other computer: ${detail}`;
 /** Stored prompts this page found at load, by start id, until their start is known to have ended. */
-const found = new Map<string, (linked: boolean, unsure?: boolean) => void>();
+const found = new Map<string, (linked: boolean, unsure?: boolean, why?: string) => void>();
 /** At load: gives back (`restore`) only the stored prompts whose start is over and did not link. One still pending (the
  * page was reloaded, or this is a second one) waits for that start's last frame: a prompt that was sent is never offered again. */
 export async function settleStartDrafts(drafts: Drafts, starts: () => Promise<StartsReply>, restore: (start: UnsentStart) => void): Promise<void> {
   for (const key of [...drafts.keys()].filter(isStartDraft)) {
     const at = key.lastIndexOf(':'), startId = key.slice(at + 1);
-    found.set(startId, (linked, unsure = false) => {
+    found.set(startId, (linked, unsure = false, why) => {
       found.delete(startId);
       const text = drafts.get(key), attachments = drafts.attachments(key);
-      if (!linked && text !== undefined) restore({ sessionId: startId.slice(0, startId.lastIndexOf('.')), projectId: key.slice(START_DRAFT.length, at), text, attachments, unsure });
+      if (!linked && text !== undefined) restore({ sessionId: startId.slice(0, startId.lastIndexOf('.')), projectId: key.slice(START_DRAFT.length, at), text, attachments, unsure, why });
       drafts.delete(key);
     });
   }
@@ -72,6 +77,8 @@ export function restoreStartDraft(drafts: Drafts, start: UnsentStart): void {
   const key = NEW_TASK_DRAFT + start.projectId, typed = drafts.get(key), again = typed === start.text || typed?.startsWith(`${start.text}\n`);
   const kept = drafts.attachments(key), items = [...start.attachments.filter(item => !kept.some(other => other.id === item.id)), ...kept];
   drafts.set(key, again ? typed! : [start.text, typed].filter(Boolean).join('\n')); drafts.setAttachments(key, items); drafts.flush();
+  const note = unsentNote(start);
+  if (note) drafts.setNote(key, note);
 }
 /** The drafts without those prompts, for boot's check of deleted threads (a start's key names no thread). */
 export const threadDrafts = (drafts: Drafts): Pick<Map<string, string>, 'keys' | 'delete'> => ({
@@ -178,7 +185,7 @@ function watch(): void {
  * unknown start id is another start's (a machine thread's, say) and changes nothing here. */
 export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (!event || !STAGES.includes(event.stage)) return;
-  if (event.startId && (event.attached || event.stage === 'error')) found.get(event.startId)?.(Boolean(event.attached), event.reason === 'may_have_run');
+  if (event.startId && (event.attached || event.stage === 'error')) found.get(event.startId)?.(Boolean(event.attached), event.reason === 'may_have_run', failure(event));
   const start = [...starts.values()].find(item => event.startId ? item.startId === event.startId : item.deviceId === event.deviceId && item.stage !== 'error');
   if (!start || start.deviceId !== event.deviceId) return;
   if (event.fromReply && start.stage === 'error' && start.reason) return;

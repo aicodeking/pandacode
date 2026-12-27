@@ -413,7 +413,7 @@ test('Stop while the computer is offline says so and can give the prompt back', 
   await expect(strip.getByRole('status')).toHaveText(offline);
   await expect(giveUp).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(strip.getByRole('alert')).toContainText('Studio iMac has not confirmed the stop and may already be working on it.');
+  await expect(strip.getByRole('alert')).toContainText('Studio iMac has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. Check there before you send it again.');
   await expect(strip.getByRole('button', { name: 'Send again anyway' })).toBeVisible();
   await expectPromptBack(page, 'Stop it offline');
   await expect(prompt(page)).toBeFocused();
@@ -446,7 +446,18 @@ test('quitting mid-start brings the prompt back at the next launch, before newer
   expect(await startDrafts(page)).toBe(0);
   expect(await page.evaluate(() => (window as any).__remoteStarts ?? [])).toEqual([]);
   // The task may exist there: this computer never learnt how the start ended.
-  await expect(page.locator('#composer-area .composer-inline-note')).toHaveText('PandaCode closed while this was starting on another computer, which may already be working on it. Check there before you send it again.');
+  const note = page.locator('#composer-area .composer-inline-note'), mayRun = 'This was being sent to another computer, which may already be working on it. Check there before you send it again.';
+  await expect(note).toHaveText(mayRun);
+  // Another quit keeps the note with its text; clearing the text ends both.
+  await page.reload();
+  await expect(prompt(page)).toHaveValue('Quit while cloning\ntyped meanwhile');
+  await expect(note).toHaveText(mayRun);
+  await prompt(page).fill('');
+  await expect(note).toHaveCount(0);
+  await page.reload();
+  await prompt(page).waitFor();
+  await prompt(page).fill('Something else');
+  await expect(note).toHaveCount(0);
 });
 
 /* A reload or a second tab while native code still has the start: the preview forgets its own on a reload, so
@@ -464,8 +475,9 @@ for (const linked of [true, false]) test(`a page opened during a start never off
   await page.evaluate(([id, linked]) => (window as any).__previewEmit('remote://start-progress', { deviceId: 'dev-studio', startId: id, repo: null, percent: null, ...(linked ? { stage: 'starting', detail: null, attached: true } : { stage: 'error', detail: 'No room' }) }), [startId, linked] as const);
   await expect.poll(() => startDrafts(page)).toBe(0);
   await expect(prompt(page)).toHaveValue(linked ? '' : 'Send me once');
-  // How it ended is known, so nothing warns that it may be running there.
-  await expect(page.locator('#composer-area .composer-inline-note')).toHaveCount(0);
+  // How it ended is known, so the note says why, not that it may be running there.
+  const note = page.locator('#composer-area .composer-inline-note');
+  if (linked) await expect(note).toHaveCount(0); else await expect(note).toHaveText('This was not started on the other computer: No room');
 });
 
 test('a task that could not be saved here says it was stopped there, without "Could not start", and offers Retry', async ({ page }) => {
@@ -512,6 +524,6 @@ test('a start’s stored prompt keeps its attachments and merges with its projec
       // A second page that puts it back too does not double it.
       for (let twice = 0; twice < 2; twice++) progress.restoreStartDraft(after, start);
     });
-    return { listed, unsent, keys: [...data.keys()].sort(), text: after.get('new:p1'), attachments: after.attachments('new:p1').map((item: { id: string }) => item.id) };
-  })).toEqual({ listed: ['new:p1'], unsent: [['task', true]], keys: ['pandacode.draft:new:p1', 'pandacode.draft:start:p1:busy.1'], text: 'sent\nnewer', attachments: ['i1'] });
+    return { listed, unsent, keys: [...data.keys()].sort(), text: after.get('new:p1'), note: new PersistedDrafts(store).note('new:p1'), attachments: after.attachments('new:p1').map((item: { id: string }) => item.id) };
+  })).toEqual({ listed: ['new:p1'], unsent: [['task', true]], keys: ['pandacode.draft:new:p1', 'pandacode.draft:start:p1:busy.1'], text: 'sent\nnewer', note: 'This was being sent to another computer, which may already be working on it. Check there before you send it again.', attachments: ['i1'] });
 });

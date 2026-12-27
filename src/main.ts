@@ -144,7 +144,7 @@ import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
-import { dropStartDraft, keepStartDraft, newStartId, restoreStartDraft, settleStartDrafts, threadDrafts, type RemoteStart, type StartsReply, type UnsentStart } from './remote-progress';
+import { dropStartDraft, keepStartDraft, newStartId, restoreStartDraft, settleStartDrafts, threadDrafts, unsentNote, type RemoteStart, type StartsReply, type UnsentStart } from './remote-progress';
 import type { RoutingMode, RoutingStatus } from './model-routing';
 import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, syncStartPresence, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
@@ -5823,7 +5823,7 @@ function renderComposer(): void {
   rememberComposerTools(toolbarHtml.tools);
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
   if (approvalSlot) $('#approval-bar').replaceWith(approvalSlot);
-  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNote(s) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
+  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNote(s) ? `<div class="composer-inline-note">${escape(composerNote(s))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
   renderApprovalBar(); renderBotFailover(); syncOrchestration();
   mountComposerInputs(); approvalFocus?.(); questionFocus?.();
@@ -7948,17 +7948,18 @@ const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferen
 function remoteSlashUnavailable(action: string): boolean { return action.startsWith('console:') || mirrorLocalSlash.has(action); }
 /** One line above the prompt for the task, kept across composer redraws until the next send. */
 const composerNotes = new Map<string, string>();
-/** A New task's note, taking over its project's from a start that a quit cut off (`unsureStarts`). */
-function composerNote(s: Session): string | undefined {
-  if (s.draft && unsureStarts.delete(s.projectId)) composerNotes.set(s.id, 'PandaCode closed while this was starting on another computer, which may already be working on it. Check there before you send it again.');
-  return composerNotes.get(s.id);
-}
+/** The task's note, else the one stored with its draft: why a start's prompt came back (`giveBackStart`). */
+const composerNote = (s: Session): string | undefined => composerNotes.get(s.id) ?? state.drafts.note(s.id);
 function showComposerNote(s: Session, text: string): void {
   composerNotes.set(s.id, text);
   if (s.id !== state.sessionId) return;
   syncComposerNote(s); announce(text);
 }
-function clearComposerNote(s: Session): void { if (composerNotes.delete(s.id) && s.id === state.sessionId) syncComposerNote(s); }
+function clearComposerNote(s: Session): void {
+  const shown = composerNote(s); if (!shown) return;
+  composerNotes.delete(s.id); state.drafts.setNote(s.id);
+  if (s.id === state.sessionId) syncComposerNote(s);
+}
 function syncComposerNote(s: Session): void {
   const composer = document.querySelector('#composer'), old = document.querySelector<HTMLElement>('#composer-area .composer-inline-note:not(.remote-missing-note)');
   const text = composerNote(s), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
@@ -10260,7 +10261,7 @@ function releasePlaceholder(id: string): string {
 function bindPendingDraft(pending: PendingDraft, created: Session, again = false): boolean {
   const discarded = deletedSessions.has(pending.id), index = state.sessions.findIndex(task => task.id === pending.id);
   const sideDraft = btwDrafts.get(pending.id);
-  const typed = releasePlaceholder(pending.id);
+  const note = state.drafts.note(pending.id), typed = releasePlaceholder(pending.id);
   if (discarded && !again) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
   const waiting = draftWaitingSends.get(pending.id);
@@ -10274,7 +10275,7 @@ function bindPendingDraft(pending: PendingDraft, created: Session, again = false
   btwPanel.moveUnlinkedDraft(pending.id, created.id);
   voiceDictation.migrateThread(pending.id, created.id);
   state.sessions = index >= 0 ? [...state.sessions.slice(0, index), created, ...state.sessions.slice(index)] : [created, ...state.sessions];
-  if (typed) state.drafts.set(created.id, typed);
+  if (typed) state.drafts.set(created.id, typed).setNote(created.id, note);
   // The shown prompt now belongs to the created draft, so the redraw that opens it keeps its text, focus and caret.
   const prompt = promptField();
   if (prompt?.dataset.sessionId === pending.id) {
@@ -10292,11 +10293,11 @@ function abandonPendingDraft(pending: PendingDraft): void {
   if (voiceDictation.ownsThread(pending.id)) voiceDictation.invalidate('Dictation cancelled because the task could not be created.');
   const keep = draft && draftKept(draft.id);
   if (shown && state.attachments.length) pendingDrafts.parkedDraftFiles.set(pending.id, state.attachments);
-  const typed = releasePlaceholder(pending.id);
+  const note = state.drafts.note(pending.id), typed = releasePlaceholder(pending.id);
   if (keep) {
-    pendingDrafts.retryDrafts.set(draft.id, { id: draft.id, projectId: draft.projectId, provider: draft.provider, typed });
+    pendingDrafts.retryDrafts.set(draft.id, { id: draft.id, projectId: draft.projectId, provider: draft.provider, typed, note });
     if (typed) {
-      state.drafts.set(NEW_TASK_DRAFT + draft.projectId, typed);
+      state.drafts.set(NEW_TASK_DRAFT + draft.projectId, typed).setNote(NEW_TASK_DRAFT + draft.projectId, note);
       state.drafts.flush();
     }
   } else clearDraftAttachments(pending.id);
@@ -10361,7 +10362,8 @@ async function createChat(from: Session | undefined, press?: CreationPress | Pic
       if (from.id !== state.sessionId || deletedSessions.has(from.id)) return;
       const prompt = promptField(), open = prompt?.dataset.sessionId === from.id;
       const typed = open ? prompt!.value : state.drafts.get(from.id) ?? '';
-      if (typed) state.drafts.set(created.id, typed);
+      const note = state.drafts.note(from.id);
+      if (typed) state.drafts.set(created.id, typed).setNote(created.id, note);
       state.drafts.delete(from.id);
       if (open) prompt!.value = '';
       attachments.restore(created.id, attachments.list(from.id)); attachments.clear(from.id);
@@ -11668,8 +11670,9 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     }), undefined, onStage, startId).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
     accepted = Boolean(started);
     if (accepted) dropStartDraft(state.drafts, startId);
-    // Follow-ups typed for the other computer never run here by themselves; a start that worked releases them there.
-    setQueueHold(s.id, accepted ? undefined : remoteStartCancels.has(s.id) ? 'stopped' : 'failed');
+    // Follow-ups typed for the other computer never run here by themselves: a start that worked releases them there,
+    // and one with a row of its own only once they moved to it.
+    if (!started || started.sessionId === s.id) setQueueHold(s.id, accepted ? undefined : remoteStartCancels.has(s.id) ? 'stopped' : 'failed');
     if (!started || started.sessionId !== s.id) {
       // The prompt leaves the transcript: back to the composer on failure, to the mirror's own row otherwise.
       dropMirrorPrompt(s.id, sent);
@@ -11682,7 +11685,8 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
         if (state.sessionId === s.id) render(); else renderNavigation();
         return;
       }
-      await moveQueue(s.id, started.sessionId).catch((error: unknown) => { setQueueHold(s.id, 'failed'); notifyError(errorText(error)); });
+      try { await moveQueue(s.id, started.sessionId); setQueueHold(s.id, undefined); }
+      catch (error: unknown) { setQueueHold(s.id, 'failed'); notifyError(errorText(error)); }
       addMirrorPrompt(started.sessionId, { ...sent, sessionId: started.sessionId }, 0);
       if (!state.streams.has(started.sessionId)) {
         noteStreamEvent(started.sessionId);
@@ -11718,14 +11722,14 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     if (request !== undefined) endOpen(request);
   }
 }
-/** Projects whose New task text was being sent when PandaCode quit: the next New task there says so once. */
-const unsureStarts = new Set<string>();
-/** A stored prompt whose start never linked goes back to the open New task it came from, else to its project's text. */
+/** A stored prompt whose start never linked goes back to the open New task it came from, else to its project's text,
+ * with a note that says why. */
 function giveBackStart(start: UnsentStart): void {
-  if (start.unsure) unsureStarts.add(start.projectId);
   const open = session();
-  if (open && (open.id === start.sessionId || (open.draft && open.projectId === start.projectId))) restoreComposer(open, start.text, start.attachments, []);
-  else restoreStartDraft(state.drafts, start);
+  if (!open || (open.id !== start.sessionId && !(open.draft && open.projectId === start.projectId))) { restoreStartDraft(state.drafts, start); return; }
+  restoreComposer(open, start.text, start.attachments, []);
+  const note = unsentNote(start); if (!note) return;
+  state.drafts.setNote(open.id, note); syncComposerNote(open); announce(note);
 }
 /** The sidebar shows tasks or bots; the bar at its bottom switches between them. */
 let sidebarView: SidebarView = storedSidebarView();
@@ -12548,6 +12552,9 @@ document.addEventListener('input', event => {
     if (!editing) pendingPromptResize = undefined;
     resizePrompt(false, editing);
     if (input.dataset.sessionId && !deletedSessions.has(input.dataset.sessionId)) state.drafts.set(input.dataset.sessionId, input.value);
+    // A note stored with the text goes when the text is cleared.
+    const task = input.value.trim() ? undefined : session();
+    if (task && task.id === input.dataset.sessionId && document.querySelector('#composer-area .composer-inline-note')) syncComposerNote(task);
   }
   if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), input.value);
   if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); }

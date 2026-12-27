@@ -517,7 +517,8 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
 }
 
 /// `starting`: a start of this task, or of the draft it is, on another computer is pending. Its
-/// follow-ups are for that computer: they move to its task or are held, and never run here.
+/// follow-ups are for that computer: they move to its task or are held, and never run here. So are those
+/// under a draft whose start has linked.
 fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Option<message_queue::QueuedMessage> {
     if starting || crate::architect::busy_task(state, session_id).ok()? {
         return None;
@@ -525,6 +526,9 @@ fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Opti
     let store = state.store.lock().ok()?;
     // Bot conversations drain through the bot gateway.
     if crate::bots::owner_of(&store, session_id).ok().flatten().is_some() {
+        return None;
+    }
+    if store.draft_linked(session_id).ok()? {
         return None;
     }
     let task = store.session(session_id).ok()?;
@@ -1002,6 +1006,41 @@ mod tests {
 
         let (state, session) = queued_task(None);
         assert!(claim_next_queued(&state, &session, false).is_some());
+    }
+
+    /// A follow-up queued under a draft just after its start linked waits for the move to the mirror row.
+    #[test]
+    fn a_draft_whose_start_linked_is_never_drained_here() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (draft, local) = {
+            let store = state.store.lock().unwrap();
+            let ids = [(); 2].map(|()| store.create_session(&project, "claude", "sonnet", "full").unwrap().id);
+            store.db.execute("UPDATE sessions SET draft=1", []).unwrap();
+            store.db.execute("UPDATE sessions SET remote_device='host',status='running',draft=0 WHERE id=?1", [&ids[1]]).unwrap();
+            ids.into()
+        };
+        let queue = |session: &str, text: &str| message_queue::add(&state.store.lock().unwrap(), session, text, &serde_json::json!([])).unwrap();
+        let queued = |session: &str| message_queue::list(&state.store.lock().unwrap(), Some(session)).unwrap().into_iter().map(|entry| entry.text).collect::<Vec<_>>();
+        // An ordinary draft of this computer drains.
+        queue(&draft, "here");
+        assert_eq!(claim_next_queued(&state, &draft, false).unwrap().text, "here");
+
+        crate::remote::mirror::attach(&state, &local, "h1", Some(&draft)).unwrap();
+        queue(&draft, "late");
+        assert!(claim_next_queued(&state, &draft, false).is_none());
+        assert_eq!(queued(&draft), ["late"], "it stays queued");
+        message_queue::move_to_mirror(&state.store.lock().unwrap(), &draft, &local).unwrap();
+        assert!(queued(&draft).is_empty() && claim_next_queued(&state, &draft, false).is_none());
+        assert_eq!(queued(&local), ["late"]);
+
+        // Sent to another computer again, or used here after all, it is an ordinary draft or task.
+        state.store.lock().unwrap().clear_draft_linked(&draft).unwrap();
+        queue(&draft, "again");
+        assert_eq!(claim_next_queued(&state, &draft, false).unwrap().text, "again");
+        crate::remote::mirror::attach(&state, &local, "h1", Some(&draft)).unwrap();
+        state.store.lock().unwrap().message(&draft, "user", "Run it here").unwrap();
+        queue(&draft, "next");
+        assert_eq!(claim_next_queued(&state, &draft, false).unwrap().text, "next");
     }
 
     #[test]

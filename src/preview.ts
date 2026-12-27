@@ -2005,7 +2005,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     // Native code ends it here at once: the failure's frame, then the row is a draft again.
     if (args.giveUp) {
       const started = (w.__remoteStarts ?? []).at(-1) ?? {};
-      emit('remote://start-progress', { deviceId: started.deviceId, startId: args.startId, repo: null, stage: 'error', percent: null, detail: 'Studio iMac has not confirmed the stop and may already be working on it. PandaCode tells it to stop when it is back, unless you quit PandaCode or sign out first. Check there before you send it again.', reason: 'may_have_run' });
+      emit('remote://start-progress', { deviceId: started.deviceId, startId: args.startId, repo: null, stage: 'error', percent: null, detail: 'Studio iMac has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. Check there before you send it again.', reason: 'may_have_run' });
       cancelPreviewRemoteStart(String(args.sessionId), args.startId);
       return { cancelled: true } as T;
     }

@@ -49,6 +49,23 @@ impl super::Store {
         self.db.query_row("SELECT remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
+    /// Notes on a draft that keeps its own worktree that its start linked, as `session`: a route without a
+    /// computer, which no mirror has. It lasts while the draft is one; its own first prompt ends it.
+    pub(crate) fn mark_draft_linked(&self, id: &str, session: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND draft=1 AND remote_device IS NULL", [id, session]).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// The draft is being sent to another computer again.
+    pub(crate) fn clear_draft_linked(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_session=NULL WHERE id=?1 AND remote_device IS NULL AND remote_session IS NOT NULL", [id]).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// Whether `id` is a draft whose prompt became a task on another computer: what is queued under it is
+    /// for that computer.
+    pub(crate) fn draft_linked(&self, id: &str) -> Result<bool> {
+        self.db.query_row("SELECT draft=1 AND remote_device IS NULL AND remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
     /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)
     /// becomes an idle task of this computer that shows `error`. A row that is linked, or already
     /// put back, stays as it is.

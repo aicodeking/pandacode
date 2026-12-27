@@ -1889,21 +1889,27 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
 - A Stop its host has not confirmed (`pending: true`) shows `Stopping… <computer> is offline. It will be told to
   stop when it is back.` above the composer (`… has not confirmed yet.` while it is online) with **Get my prompt
   back**. That calls `remote_cancel_start` with `giveUp: true`: the start ends here with `reason: "may_have_run"`,
-  and `stop_given_up` still sends `task.cancelStart` (or `task.stop`) once the computer is back. The list of
+  and `stop_given_up` keeps sending `task.cancelStart` (or `task.stop`) until the computer confirms. The list of
   those starts is only in memory: quitting PandaCode or signing out forgets it, and the text says so.
+- An answer about a start acts only on the start with that `startId` (`starts::settle`, `may_link`): its row may
+  have been sent again meanwhile. A task the host made for a start that ended here is stopped there, never linked.
 - Signing out, or switching relays, ends every pending start with `reason: "may_have_run"` (`end_signed_out`).
   One still uploading its images ends without that reason: no task was made.
 - A queued follow-up's `task.send` or `task.steer` carries a `sendId` made from its queue entry and text, the same on
-  every retry, so a lost reply never runs it twice. After the host answered with an error the next try has a
+  every retry, so a retry after a lost reply doesn't run it twice while the host remembers the id: for an hour, in
+  memory only. A host that restarted in between can run it a second time. After the host answered with an error the next try has a
   new id, since the host repeats a remembered answer. Two equal messages are two entries, so both are sent.
 - Linking the row and moving the draft's queued follow-ups to it are one transaction, so an entry is in
-  exactly one queue. No follow-up is claimed for a draft or a row whose start is still pending, and a start
+  exactly one queue. No follow-up is claimed for a draft or a row whose start is still pending, nor for a
+  draft whose start linked (a worktree draft keeps its own row: `draft_linked`, a `remote_session` without a
+  `remote_device`); the window moves late ones before it releases the draft's queue. A start
   that failed holds both queues before its row becomes idle.
 - Every start that was accepted ends with one `remote://start-progress` event: `attached: true` or
   `stage: "error"`.
 - The window stores a sent prompt until its start ends. A page that opens meanwhile (a reload, a second tab)
-  asks `remote_starts` and gives back only prompts whose start failed or is unknown, with a note to check
-  the other computer first when it is unknown (PandaCode was quit).
+  asks `remote_starts` and gives back only prompts whose start failed or is unknown, with a note: to check
+  the other computer first when it is unknown (PandaCode was quit), else why it failed. The note is stored with the
+  draft's text and goes when that is cleared or sent.
 
 While it readies a start the host sends `task.progress` events: `{ startId, repo, stage, percent,
 detail }`. When `stage` is `error` because of GitHub's sign-in there, the event also has:
@@ -1926,8 +1932,8 @@ stay on the viewer and never cross the relay:
 
 - `reason: "not_saved"`: the task ran there but could not be saved here, and was stopped (its text is this
   computer's own, shown without "Could not start:").
-- `reason: "may_have_run"`: the host lost track of the start (it forgets one an hour after it ended) or refused
-  to say, it left the account meanwhile (a whole presence list no longer names it), this computer signed out,
+- `reason: "may_have_run"`: the host can't say how the start ended (it forgets one an hour after it ended, or when it
+  restarts) or refused to say, it left the account meanwhile (a whole presence list no longer names it), this computer signed out,
   or the user took the prompt back before the host confirmed a Stop. The strip's button says **Send again
   anyway**. The prompt comes back and the text says
   to check there before sending it again; it is shown after a Stop too.

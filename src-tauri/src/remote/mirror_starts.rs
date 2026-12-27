@@ -21,9 +21,9 @@ pub(super) const STARTED_ON: &str = "The task started on ";
 pub(super) const MAY_HAVE_RUN: &str = "may_have_run";
 /// How that text ends; a kept row shows it without "could not start".
 pub(super) const CHECK_THERE: &str = "Check there before you send it again.";
-/// The host has no record of the start: it never heard of it, restarted, or forgot one that ended over
-/// an hour ago.
-pub(super) const LOST_TRACK: &str = "The other computer lost track of this start.";
+/// The host has no record of the start (it never heard of it, restarted, or forgot one that ended over
+/// an hour ago), or refused to say.
+pub(super) const LOST_TRACK: &str = "The other computer can't say how this start ended.";
 
 pub(super) fn may_have_run(host: &str, why: &str) -> String {
     format!("{host} {why} and may already be working on it. {CHECK_THERE}")
@@ -70,6 +70,16 @@ impl Viewer {
         self.starts.get(local).filter(|start| !start.over())
     }
 
+    /// The start `start_id`, while it is still the one open on `local`: the same row may have been sent again.
+    pub(super) fn own_start(&self, local: &str, start_id: &str) -> Option<&PendingStart> {
+        self.open_start(local).filter(|start| start.start_id == start_id)
+    }
+
+    /// Whether the task of `start_id` belongs to `local`: that start is open there, or linked it already.
+    pub(super) fn may_link(&self, local: &str, start_id: &str) -> bool {
+        self.own_start(local, start_id).is_some() || self.ended.get(start_id) == Some(&true)
+    }
+
     /// Whether the caller is the one to end this start. It stays pending until its row is put back.
     pub(super) fn claim_end(&mut self, local: &str, start_id: &str) -> bool {
         self.starts.get_mut(local).filter(|start| start.start_id == start_id).is_some_and(|start| !std::mem::replace(&mut start.ending, true))
@@ -87,6 +97,13 @@ impl Viewer {
         let start = self.open_start(&row).filter(|start| start.cancelling)?.clone();
         self.given_up.insert(start.start_id.clone(), GivenUp { device: start.device.clone(), busy: false });
         Some((row, start))
+    }
+
+    /// Notes a start whose task nobody here will show, to be stopped on its host. False when a call that
+    /// stops it is under way already.
+    fn stop_later(&mut self, start: &PendingStart) -> bool {
+        let entry = self.given_up.entry(start.start_id.clone()).or_insert_with(|| GivenUp { device: start.device.clone(), busy: false });
+        !std::mem::replace(&mut entry.busy, true)
     }
 
     /// The starts to stop on hosts that are online, with no call for them under way (now one is).
@@ -214,9 +231,10 @@ fn reachable(inner: &Inner, device: &str, direct: bool) -> bool {
 }
 
 /// The wait before asking about the start of `local` again ([`ask_again`]). None leaves it to the next
-/// round, under the same lock as the check, so a reconnect at that moment finds it.
-pub(in crate::remote) fn pause(inner: &mut Inner, local: &str, direct: bool, tries: u32, left: Duration) -> Option<Duration> {
-    let device = inner.viewer.starts.get(local)?.device.clone();
+/// round, under the same lock as the check, so a reconnect at that moment finds it. None too once
+/// `start_id` is no longer the row's start, which is then left alone.
+pub(in crate::remote) fn pause(inner: &mut Inner, local: &str, start_id: &str, direct: bool, tries: u32, left: Duration) -> Option<Duration> {
+    let device = inner.viewer.own_start(local, start_id)?.device.clone();
     let wait = ask_again(reachable(inner, &device, direct), tries, left);
     inner.viewer.starts.get_mut(local)?.busy = wait.is_some();
     wait
@@ -267,7 +285,7 @@ pub(super) fn give_up(app: &tauri::AppHandle, state: &AppState, local: &str, sta
 }
 
 fn given_up_text(host: &str) -> String {
-    format!("{host} has not confirmed the stop and may already be working on it. PandaCode tells it to stop when it is back, unless you quit PandaCode or sign out first. {CHECK_THERE}")
+    format!("{host} has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. {CHECK_THERE}")
 }
 
 /// Tells the online hosts to stop the starts the user gave up on.
@@ -317,37 +335,84 @@ pub(in crate::remote) async fn stop_round<F: Future<Output = Result<Value>>>(sta
 
 /// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
 /// own call still waits for its reply (`busy`) keeps waiting beside it.
-pub(super) fn follow_cancel(app: &tauri::AppHandle, local: &str) {
-    let busy = remote(app).lock().viewer.starts.get_mut(local).map(|start| std::mem::replace(&mut start.busy, true));
-    let (app, local) = (app.clone(), local.to_owned());
+pub(super) fn follow_cancel(app: &tauri::AppHandle, local: &str, start_id: &str) {
+    let busy = remote(app).lock().viewer.starts.get_mut(local).filter(|start| start.start_id == start_id).map(|start| std::mem::replace(&mut start.busy, true));
+    let (app, local, start_id) = (app.clone(), local.to_owned(), start_id.to_owned());
     match busy {
-        Some(false) => drop(tauri::async_runtime::spawn(resume_start(app, local))),
-        Some(true) => drop(tauri::async_runtime::spawn(cancel_until_heard(app, local))),
+        Some(false) => drop(tauri::async_runtime::spawn(resume_start(app, local, start_id))),
+        Some(true) => drop(tauri::async_runtime::spawn(cancel_until_heard(app, local, start_id))),
         None => {}
     }
 }
 
-async fn cancel_until_heard(app: tauri::AppHandle, local: String) {
+async fn cancel_until_heard(app: tauri::AppHandle, local: String, start_id: String) {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut tries = 0;
     loop {
-        let Some(PendingStart { device, start_id, .. }) = remote(&app).lock().viewer.open_start(&local).filter(|start| start.cancelling).cloned() else { return };
-        let direct = routes::direct(&device);
-        let Some(pause) = ask_again(reachable(&remote(&app).lock(), &device, direct), tries, deadline.saturating_duration_since(Instant::now())) else { return };
+        let Some(start) = remote(&app).lock().viewer.own_start(&local, &start_id).filter(|start| start.cancelling).cloned() else { return };
+        let device = &start.device;
+        let direct = routes::direct(device);
+        let Some(pause) = ask_again(reachable(&remote(&app).lock(), device, direct), tries, deadline.saturating_duration_since(Instant::now())) else { return };
         tries += 1;
         tokio::time::sleep(pause).await;
-        match cancel_outcome(&client::call(&app, &device, "task.cancelStart", json!({"startId": start_id})).await) {
+        match cancel_outcome(&client::call(&app, device, "task.cancelStart", json!({"startId": start_id})).await) {
             Cancel::Pending => {}
             // The host is making the task: the start's own reply names it, and it is stopped then.
             Cancel::Unsupported | Cancel::TooLate => return,
             outcome => {
-                let settled = settle_cancel(&app, &app.state::<AppState>(), &local, outcome, true).await;
+                let settled = settle_cancel(&app, &app.state::<AppState>(), &local, &start, outcome, true).await;
                 if !settled.is_ok_and(|reply| reply["pending"] == true) {
                     return;
                 }
             }
         }
     }
+}
+
+/// What an answer to `task.cancelStart` means for the start it was about.
+#[derive(Debug, PartialEq)]
+pub(super) enum Settle {
+    /// Still open here, and its task was made: linked, then stopped.
+    Link(String),
+    /// Its own reply linked it first.
+    AlreadyLinked,
+    /// Its task was made after it ended here: stopped on the host, never linked.
+    StopThere,
+    /// Confirmed: its row is put back.
+    End,
+    /// It ended here before; nothing to do.
+    Over,
+    Unsettled,
+    Refused(String),
+}
+
+/// Decides that by `start_id`, never by the row alone: `local` may have been sent again while the answer
+/// was on its way, and that newer start is left as it is.
+pub(super) fn settle(viewer: &mut Viewer, local: &str, start_id: &str, outcome: Cancel) -> Settle {
+    let open = viewer.own_start(local, start_id).is_some();
+    match outcome {
+        Cancel::Started(session) if open => Settle::Link(session),
+        Cancel::Started(_) if viewer.may_link(local, start_id) => Settle::AlreadyLinked,
+        Cancel::Started(_) => Settle::StopThere,
+        Cancel::Cancelled if open => Settle::End,
+        Cancel::Cancelled => Settle::Over,
+        Cancel::Pending | Cancel::Unsupported | Cancel::TooLate => Settle::Unsettled,
+        Cancel::Refused(error) => {
+            if let Some(start) = viewer.starts.get_mut(local).filter(|start| start.start_id == start_id) {
+                start.cancelling = false;
+            }
+            Settle::Refused(error)
+        }
+    }
+}
+
+/// Stops the task of a start that ended here before the host said it was made, asking until the host
+/// confirms, as for one given up on.
+pub(super) fn stop_unseen(app: &tauri::AppHandle, start: &PendingStart) -> Linked {
+    if remote(app).lock().viewer.stop_later(start) {
+        tauri::async_runtime::spawn(stop_there(app.clone(), start.start_id.clone(), start.device.clone()));
+    }
+    Linked::Stopped(crate::remote::start::CANCELLED.into())
 }
 
 /// How saving a started task here ended.
@@ -375,7 +440,7 @@ pub(super) async fn link_or_stop<F: Future<Output = Result<Value>>>(host: &str, 
 
 #[cfg(test)]
 mod tests {
-    use super::super::{abandon, attach, failed_frame, link, sweep, LINK_TRIES};
+    use super::super::{abandon, attach, attach_own, failed_frame, link, sweep, LINK_TRIES};
     use super::*;
     use crate::remote::start::CANCELLED;
     use crate::storage::Store;
@@ -447,7 +512,7 @@ mod tests {
         let body = |name: &str| { let from = &source[source.find(name).unwrap()..]; &from[..from.find("\n}\n").unwrap()] };
         assert!(body("async fn resume_start(").contains("starts::pause("));
         assert!(body("async fn resume_status(").contains("Asked::Unsettled") && body("async fn resume_cancel(").contains("Cancel::Pending => Asked::Unsettled"));
-        assert!(body("async fn cancel_start(").contains("starts::follow_cancel(app, local)"));
+        assert!(body("async fn cancel_start(").contains("starts::follow_cancel(app, local, &start.start_id)"));
     }
 
     #[test]
@@ -479,7 +544,8 @@ mod tests {
         let forgotten = super::super::start_state(&Ok(json!({"state": "unknown"})));
         assert_eq!(forgotten, super::super::StartState::Failed(LOST_TRACK.into()));
         let (text, reason) = super::super::start_error("dev-unnamed", LOST_TRACK.into());
-        assert!(text.ends_with(" lost track of this start and may already be working on it. Check there before you send it again."), "{text}");
+        assert!(text.ends_with(" can't say how this start ended and may already be working on it. Check there before you send it again."), "{text}");
+        assert!(text.ends_with(CHECK_THERE), "a kept row shows it as it is");
         assert_eq!(reason, Some(MAY_HAVE_RUN));
         // An older host, or one that refuses the question, hasn't said how it went either.
         for refused in ["Unknown method.", "Remote control is off on this computer."] {
@@ -548,6 +614,7 @@ mod tests {
         assert!(viewer.ready_given_up(&online("other")).is_empty(), "its host is still away");
         assert_eq!(viewer.ready_given_up(&online("host")), [("s1".to_string(), "host".to_string())]);
         assert!(viewer.ready_given_up(&online("host")).is_empty(), "one call at a time");
+        assert_eq!(given_up_text("Studio"), "Studio has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. Check there before you send it again.");
         assert!(given_up_text("Studio").ends_with(CHECK_THERE), "a kept row shows it as it is");
         assert!(include_str!("mirror.rs").contains("    resume_starts(app, &online);\n    starts::stop_given_up(app, &online);"));
     }
@@ -579,13 +646,77 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // Both ways a started task becomes known, its own reply and a later status or cancel, share it.
-        let source = include_str!("mirror.rs");
-        assert_eq!(source.matches("link_or_stop(").count(), 1);
-        for name in ["async fn run_start(", "async fn resume_status(", "async fn settle_cancel("] {
-            let from = &source[source.find(name).unwrap()..];
-            assert!(from[..from.find("\n}\n").unwrap()].contains("link_started("), "{name}");
+    }
+
+    /// `s1` was stopped and given up on, then its row `D` sent again as `s2`, which is being stopped too.
+    fn sent_again(row: &str) -> (Viewer, PendingStart) {
+        let mut viewer = Viewer::default();
+        viewer.starts.insert(row.into(), PendingStart { cancelling: true, created: false, ..pending("s1", row) });
+        let (_, old) = viewer.give_up(row, Some("s1")).unwrap();
+        assert!(viewer.claim_end(row, "s1"));
+        viewer.ended.insert("s1".into(), false);
+        viewer.starts.insert(row.into(), PendingStart { cancelling: true, created: false, ..pending("s2", row) });
+        (viewer, old)
+    }
+
+    #[test]
+    fn a_late_cancel_answer_never_touches_a_newer_start_of_its_row() {
+        for (outcome, settled) in [
+            (Cancel::Cancelled, Settle::Over),
+            (Cancel::Started("h1".into()), Settle::StopThere),
+            (Cancel::Refused("Off.".into()), Settle::Refused("Off.".into())),
+        ] {
+            let (mut viewer, _) = sent_again("D");
+            assert_eq!(settle(&mut viewer, "D", "s1", outcome), settled);
+            let newer = viewer.open_start("D").expect("still starting");
+            assert_eq!((newer.start_id.as_str(), newer.cancelling), ("s2", true), "{settled:?}");
         }
+        // Its own answers do settle it.
+        let own = |outcome| { let (mut viewer, _) = sent_again("D"); (settle(&mut viewer, "D", "s2", outcome), viewer.starts["D"].cancelling) };
+        assert_eq!(own(Cancel::Cancelled), (Settle::End, true));
+        assert_eq!(own(Cancel::Started("h2".into())), (Settle::Link("h2".into()), true));
+        assert_eq!(own(Cancel::Refused("Off.".into())), (Settle::Refused("Off.".into()), false));
+        // One its own reply linked meanwhile is the row to stop.
+        let (mut viewer, _) = sent_again("D");
+        viewer.starts.clear();
+        viewer.ended.insert("s2".into(), true);
+        assert_eq!(settle(&mut viewer, "D", "s2", Cancel::Started("h2".into())), Settle::AlreadyLinked);
+    }
+
+    /// The task of the start that was replaced is stopped on its host until that is confirmed, by one caller.
+    #[test]
+    fn a_replaced_start_is_stopped_on_its_host() {
+        let online = HashSet::from(["host".to_string()]);
+        let (mut viewer, old) = sent_again("D");
+        assert!(viewer.stop_later(&old) && !viewer.stop_later(&old), "one call at a time");
+        assert!(viewer.ready_given_up(&online).is_empty(), "under way");
+        // Also when nothing noted it before.
+        viewer.given_up.clear();
+        assert!(viewer.stop_later(&old));
+        viewer.given_up.get_mut("s1").unwrap().busy = false;
+        assert_eq!(viewer.ready_given_up(&online), [("s1".to_string(), "host".to_string())]);
+    }
+
+    /// `task.startStatus` says a start is done after its row was sent again: the row waits for the newer one.
+    #[test]
+    fn a_late_status_answer_never_links_a_newer_start_of_its_row() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let row = {
+            let store = state.store.lock().unwrap();
+            let row = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.db.execute("UPDATE sessions SET remote_device='host',status='running',draft=0 WHERE id=?1", [&row]).unwrap();
+            row
+        };
+        let (viewer, old) = sent_again(&row);
+        assert!(!viewer.may_link(&row, "s1") && viewer.may_link(&row, "s2"));
+        assert!(attach_own(&viewer, &state, &row, &old, "h1").is_err());
+        assert!(!state.store.lock().unwrap().start_linked(&row).unwrap());
+        // Nor does its round go on with the newer start's calls.
+        let mut inner = Inner { viewer, ..Default::default() };
+        assert_eq!(pause(&mut inner, &row, "s1", false, 0, Duration::from_secs(60)), None);
+        assert!(inner.viewer.starts[&row].busy);
+        attach_own(&inner.viewer, &state, &row, &inner.viewer.starts[&row], "h2").unwrap();
+        assert_eq!(super::super::of(&state.store.lock().unwrap(), &row).unwrap().unwrap().session, "h2");
     }
 
     /// A link moves the draft's follow-ups with it, or changes nothing.

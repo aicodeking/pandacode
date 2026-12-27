@@ -33,7 +33,7 @@ function mount({ webMode = false, known = [], sessionId = '', subscribed = Promi
     projects: [{ id: 'P' }], view: 'board', boardPanel: false, generation: 0, sessionId, sessions: known.map(id => ({ id })),
     streams: new Map(), drafts: new Map(), browserAttachments: new Map(), moodboardAttachments: new Map(),
   };
-  Object.assign(state.drafts, { flush() {}, reclaimAll() {}, setAttachments() {} });
+  Object.assign(state.drafts, { flush() {}, reclaimAll() {}, setAttachments() {}, note() {}, setNote() {} });
   const lists = [Promise.withResolvers(), Promise.withResolvers()];
   let open, dock, queue;
   const started = Promise.withResolvers(), resume = Promise.withResolvers();
@@ -947,6 +947,20 @@ const sends = {
   sendRemote: (tray, opening) => tray.extra('sendRemote')(tray.state.sessions[0], { name: 'Mac', deviceId: 'd' }, 'hi', 'hi', [], opening),
   '/fork': (tray, opening) => tray.extra('performSlashAction')('fork', '', tray.state.sessions[0], opening),
 };
+for (const refused of [false, true]) test(`follow-ups typed during a start ${refused ? 'stay held when they could not move' : 'move to its task before their queue is released'}`, async () => {
+  const tray = sendMount(), steps = [];
+  onCall(tray, { remote_start_task: async () => ({ sessionId: 'M' }), remote_repo_check: async () => ({ repo: 'r' }) });
+  Object.assign(tray.scope, {
+    moveQueue: async (from, to) => { steps.push(`move ${from} ${to}`); await Promise.resolve(); if (refused) throw new Error('busy'); steps.push('moved'); },
+    setQueueHold: (id, reason) => steps.push(`${id} ${reason ?? 'released'}`),
+  });
+  const sending = sends.sendRemote(tray, tray.request());
+  // It goes on to reload the list, which is answered below.
+  while (!tray.reloads.length) await Promise.resolve();
+  tray.list(0, 'C', 'M');
+  await sending;
+  assert.deepEqual(steps, refused ? ['move C M', 'C failed'] : ['move C M', 'moved', 'C released']);
+});
 for (const [name, send] of Object.entries(sends)) {
   test(`${name} that fails gives a waiting pick its turn back`, async () => {
     const tray = sendMount();

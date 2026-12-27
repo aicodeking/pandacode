@@ -255,11 +255,11 @@ async fn a_lost_reply_is_recovered_by_asking_how_the_start_went() {
 /// the outbox and, if it got there, the host answers.
 fn resume_round(viewer: &mut Viewer, local: &str) {
     let online = std::collections::HashSet::from(["studio".to_string()]);
-    assert_eq!(mirror::ready_starts(&mut viewer.inner.viewer, &online), [local], "a round asks about it");
+    assert_eq!(mirror::ready_starts(&mut viewer.inner.viewer, &online), [(local.to_owned(), local.to_owned())], "a round asks about it");
     let reply = socket::queue_frame(&viewer.inner, "task.startStatus".into()).map(|()| host::start_status_of(VIEWER, local));
     match mirror::start_state(&reply) {
         StartState::Unreachable => {
-            let wait = mirror::starts::pause(&mut viewer.inner, local, false, 0, std::time::Duration::from_secs(60));
+            let wait = mirror::starts::pause(&mut viewer.inner, local, local, false, 0, std::time::Duration::from_secs(60));
             assert_eq!(wait.is_some(), viewer.inner.connected, "without a socket it waits for the reconnect instead of asking on");
         }
         StartState::Done(session, _) => {

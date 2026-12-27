@@ -6,13 +6,13 @@ import type { ProviderId, Session } from './types';
  * workspace (src/main.ts) supplies what it draws and reads through `PendingDraftDeps`, so nothing here imports it. */
 export type PendingDraft = { id: string; previousId: string; generation: number; created?: string; flushDraftPaint?: () => void };
 /** A failed placeholder keeps its attachments, including imports in flight, until its project's next New task. */
-export type RetryDraft = { id: string; projectId: string; provider: ProviderId; typed: string };
+export type RetryDraft = { id: string; projectId: string; provider: ProviderId; typed: string; note?: string };
 
 export interface PendingDraftDeps {
   prefix: string;
   state: {
     view: string; sharedChannelId?: string | null; sessionId: string; generation: number; sessions: Session[];
-    drafts: { get(id: string): string | undefined; set(id: string, text: string): unknown };
+    drafts: { get(id: string): string | undefined; set(id: string, text: string): unknown; setNote(id: string, note?: string): unknown };
   };
   isBotProject(projectId: string): boolean;
   deleted(id: string): boolean;
@@ -123,6 +123,7 @@ export function createPendingDrafts(deps: PendingDraftDeps) {
       deps.moveSideDraft(retry.id, placeholder.id);
       // Another kept draft can claim the project's persisted key before this retry.
       if (retry.typed) state.drafts.set(placeholder.id, retry.typed);
+      if (retry.typed && retry.note) state.drafts.setNote(placeholder.id, retry.note);
     }
     // Known to be empty and teamless: it draws with no loading state and its prompt takes the keyboard on this frame.
     deps.seedEmpty(placeholder.id); deps.clearTeam(placeholder.id);

@@ -123,6 +123,16 @@ export function decodeDraftAttachments(raw: string | null): PromptAttachment[] {
   } catch { return []; }
 }
 
+/** Longest note kept beside a draft. */
+const MAX_NOTE_CHARS = 1000;
+/** A draft's stored note, or undefined when there is none or it is malformed. */
+function decodeDraftNote(raw: string | null): string | undefined {
+  try {
+    const note: unknown = (JSON.parse(raw ?? 'null') as { note?: unknown } | null)?.note;
+    return typeof note === 'string' && note ? note.slice(0, MAX_NOTE_CHARS) : undefined;
+  } catch { return undefined; }
+}
+
 /** The drafts map, written through to storage (see the file comment). `newTaskKey` names the
  * project key (`new:<project id>`) of a task that is a New task, undefined for any other task. */
 export class PersistedDrafts extends Map<string, string> {
@@ -130,6 +140,8 @@ export class PersistedDrafts extends Map<string, string> {
   private readonly savedAt = new Map<string, number>();
   /** The prompt attachments kept beside each draft's text. */
   private readonly attached = new Map<string, PromptAttachment[]>();
+  /** Why a draft's text came back (a start that may have run, say): one line that stays with the text. */
+  private readonly notes = new Map<string, string>();
   /** Bytes of each draft as stored; absent when it is not in storage. */
   private readonly stored = new Map<string, number>();
   /** A New task's id → the project key it is stored under (the latest one typed in owns the key). */
@@ -157,7 +169,9 @@ export class PersistedDrafts extends Map<string, string> {
       if (!keepsDraft(draft.text, attachments.length)) { safeRemove(store, key); continue; }
       super.set(id, draft.text); this.savedAt.set(id, draft.t);
       if (attachments.length) this.attached.set(id, attachments);
-      this.stored.set(id, bytes(draft.text) + attachmentsBytes(attachments));
+      const note = decodeDraftNote(raw);
+      if (note) this.notes.set(id, note);
+      this.stored.set(id, bytes(draft.text + (note ?? '')) + attachmentsBytes(attachments));
     }
     this.loaded = true;
   }
@@ -174,6 +188,7 @@ export class PersistedDrafts extends Map<string, string> {
     super.set(id, text);
     this.savedAt.set(id, this.now());
     if (!keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
+      if (!text.trim()) this.notes.delete(id);
       this.pending.delete(id);
       this.claim(id, false);
       this.unstore(id);
@@ -191,6 +206,21 @@ export class PersistedDrafts extends Map<string, string> {
   attachments(id: string): PromptAttachment[] {
     if (this.loaded && !super.has(id)) this.adopt(id);
     return this.attached.get(id) ?? [];
+  }
+
+  /** The note kept beside the task's draft, until the draft is cleared or sent. */
+  note(id: string): string | undefined {
+    if (this.loaded && !super.has(id)) this.adopt(id);
+    return this.notes.get(id);
+  }
+
+  /** Puts a note on a draft that has text or attachments, or takes it off. */
+  setNote(id: string, note?: string): this {
+    const next = super.has(id) && note ? note.slice(0, MAX_NOTE_CHARS) : undefined;
+    if (this.notes.get(id) === next) return this;
+    if (next) this.notes.set(id, next); else this.notes.delete(id);
+    if (this.loaded && super.has(id)) this.write(id);
+    return this;
   }
 
   /** Replaces a draft's attachments. Written like `set`, at once or within the open write window;
@@ -214,6 +244,7 @@ export class PersistedDrafts extends Map<string, string> {
     const had = super.has(id), text = super.get(id) ?? '';
     this.savedAt.set(id, this.now());
     if (!keepsDraft(text, items.length)) {
+      if (!text.trim()) this.notes.delete(id);
       this.pending.delete(id);
       this.unstore(id);
       if (!had) this.savedAt.delete(id);
@@ -250,6 +281,7 @@ export class PersistedDrafts extends Map<string, string> {
     this.pending.delete(id);
     this.savedAt.delete(id);
     this.attached.delete(id);
+    this.notes.delete(id);
     this.unstore(id);
     this.claimed.delete(id);
     return super.delete(id);
@@ -264,7 +296,7 @@ export class PersistedDrafts extends Map<string, string> {
     this.pending.clear();
     for (const key of storedKeys(this.store)) safeRemove(this.store, key);
     this.stored.clear(); this.claimed.clear();
-    for (const id of [...this.keys()]) if (!keep(id)) { super.delete(id); this.savedAt.delete(id); this.attached.delete(id); }
+    for (const id of [...this.keys()]) if (!keep(id)) { super.delete(id); this.savedAt.delete(id); this.attached.delete(id); this.notes.delete(id); }
   }
 
   /** Whether drafts are written to storage (Settings' Keep unsent drafts). */
@@ -300,6 +332,8 @@ export class PersistedDrafts extends Map<string, string> {
     if (size !== undefined) this.stored.set(id, size);
     const attachments = this.attached.get(key);
     if (attachments) { this.attached.set(id, attachments); this.attached.delete(key); }
+    const note = this.notes.get(key);
+    if (note) { this.notes.set(id, note); this.notes.delete(key); }
     super.delete(key); this.savedAt.delete(key); this.stored.delete(key);
     this.claimed.set(id, key);
     return text;
@@ -325,7 +359,7 @@ export class PersistedDrafts extends Map<string, string> {
     safeRemove(this.store, DRAFT_PREFIX + (previous ?? id)); this.stored.delete(id);
     if (key === undefined) this.claimed.delete(id);
     else {
-      if (super.has(key)) { super.delete(key); this.savedAt.delete(key); this.stored.delete(key); this.pending.delete(key); }
+      if (super.has(key)) { super.delete(key); this.notes.delete(key); this.savedAt.delete(key); this.stored.delete(key); this.pending.delete(key); }
       for (const [other, owned] of this.claimed) if (owned === key) { this.claimed.delete(other); this.stored.delete(other); this.pending.delete(other); }
       // A synchronous handoff also supersedes edits whose project key has yet to be claimed.
       for (const other of this.pending) if (other !== id && this.newTaskKey(other) === key) this.pending.delete(other);
@@ -347,11 +381,12 @@ export class PersistedDrafts extends Map<string, string> {
     if (!this.keeping) return;
     const text = super.get(id), storedAttachments = toStored(this.attached.get(id) ?? []);
     if (text === undefined || !keepsDraft(text, storedAttachments?.length ?? 0)) { this.unstore(id); return; }
-    const attachments = storedAttachments ?? [], size = bytes(text) + attachmentsBytes(attachments);
+    const attachments = storedAttachments ?? [], note = this.notes.get(id), size = bytes(text + (note ?? '')) + attachmentsBytes(attachments);
     this.stored.delete(id);
     this.evictOldest(DRAFTS_BYTE_BUDGET - size);
-    const record: { t: number; text: string; a?: PromptAttachment[] } = { t: this.savedAt.get(id) ?? this.now(), text };
+    const record: { t: number; text: string; a?: PromptAttachment[]; note?: string } = { t: this.savedAt.get(id) ?? this.now(), text };
     if (attachments.length) record.a = attachments;
+    if (note) record.note = note;
     const value = JSON.stringify(record), key = this.keyOf(id);
     try { this.store.setItem(key, value); }
     catch {

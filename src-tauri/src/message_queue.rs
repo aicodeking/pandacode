@@ -577,6 +577,9 @@ pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: S
     }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
+        if store.draft_linked(&session_id)? {
+            return Err("This task runs on another computer now; the message stays queued.".into());
+        }
         take(&store, &id)?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
