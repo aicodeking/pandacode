@@ -19,7 +19,9 @@ pub(super) const NOT_SAVED: &str = "not_saved";
 pub(super) const STARTED_ON: &str = "The task started on ";
 /// `reason` of a start this computer can't learn the end of: its task may be running there.
 pub(super) const MAY_HAVE_RUN: &str = "may_have_run";
-/// How that text ends; a kept row shows it without "could not start".
+/// `reason` of the frame after such a start's own, once its host confirmed that it stopped it unmade.
+const STOP_CONFIRMED: &str = "stop_confirmed";
+/// How the text of [`MAY_HAVE_RUN`] ends; a kept row shows it without "could not start".
 pub(super) const CHECK_THERE: &str = "Check there before you send it again.";
 /// The host has no record of the start (it never heard of it, restarted, or forgot one that ended over
 /// an hour ago), or refused to say.
@@ -205,7 +207,9 @@ pub(super) async fn commit_stoppable(app: &tauri::AppHandle, request: Launch) ->
     let (start_id, device, draft) = (request.start_id.clone().unwrap_or_default(), request.device.clone(), request.draft.clone());
     let cancel = remote(app).lock().viewer.begin_upload(&start_id, draft.clone());
     let uploading = Uploading(app, &start_id);
-    let outcome = unless_stopped(&cancel, commit(app, request)).await.map_err(|error| remote(app).lock().viewer.upload_error(&start_id, error));
+    // From here on, not from the row: an upload that fails or is cut off leaves the queue as much for that computer.
+    let marked = draft.as_deref().map_or(Ok(()), |draft| super::lock(&app.state::<AppState>())?.mark_unstarted(draft));
+    let outcome = unless_stopped(&cancel, async { marked?; commit(app, request).await }).await.map_err(|error| remote(app).lock().viewer.upload_error(&start_id, error));
     if let Err(error) = &outcome {
         hold(app, draft.as_deref(), error);
         remote(app).lock().viewer.ended.insert(start_id.clone(), false);
@@ -297,7 +301,7 @@ pub(super) fn give_up(app: &tauri::AppHandle, state: &AppState, local: &str, sta
 }
 
 fn given_up_text(host: &str) -> String {
-    format!("{host} has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. {CHECK_THERE}")
+    format!("{host} has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until nothing is left to stop there, you quit PandaCode or sign out. {CHECK_THERE}")
 }
 
 /// Tells the online hosts to stop the starts the user gave up on.
@@ -311,7 +315,11 @@ pub(super) fn stop_given_up(app: &tauri::AppHandle, online: &HashSet<String>) {
 async fn stop_there(app: tauri::AppHandle, start_id: String, device: String) {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut tries = 0;
-    while !stop_round(&start_id, |method, params| client::call(&app, &device, method, params)).await {
+    let stopped = loop {
+        let round = stop_round(&start_id, |method, params| client::call(&app, &device, method, params)).await;
+        if round != Round::Again {
+            break round;
+        }
         let direct = routes::direct(&device);
         let pause = {
             let state = remote(&app);
@@ -325,28 +333,47 @@ async fn stop_there(app: tauri::AppHandle, start_id: String, device: String) {
         let Some(pause) = pause else { return };
         tries += 1;
         tokio::time::sleep(pause).await;
+    };
+    let gone = remote(&app).lock().viewer.given_up.remove(&start_id).is_none();
+    if stopped == Round::Unmade && !gone {
+        let text = format!("{} confirmed the stop. You can send it again.", crate::remote::device_label(&device));
+        failed(&app, &device, &start_id, &text, Some(STOP_CONFIRMED));
     }
-    remote(&app).lock().viewer.given_up.remove(&start_id);
 }
 
-/// One try at stopping a start on its host: cancelled, or its task stopped. True once the host
-/// confirmed, or said nothing is left to stop. A refusal ("Remote control is off") settles nothing.
-pub(in crate::remote) async fn stop_round<F: Future<Output = Result<Value>>>(start_id: &str, ask: impl Fn(&'static str, Value) -> F) -> bool {
+/// How one try at stopping a start on its host ended.
+#[derive(Debug, PartialEq)]
+pub(in crate::remote) enum Round {
+    /// Nothing is settled: a refusal ("Remote control is off"), or no answer.
+    Again,
+    /// Nothing is left to stop there; its task may have run.
+    Over,
+    /// The host was still working on the start and confirmed that it stopped it: no task was made.
+    Unmade,
+}
+
+/// One try at that: cancelled, or its task stopped.
+pub(in crate::remote) async fn stop_round<F: Future<Output = Result<Value>>>(start_id: &str, ask: impl Fn(&'static str, Value) -> F) -> Round {
+    // A host that forgot the start (it restarted, say) confirms a cancel too, whatever became of the task.
+    let running = start_state(&ask("task.startStatus", json!({"startId": start_id})).await) == StartState::Running;
     let session = match cancel_outcome(&ask("task.cancelStart", json!({"startId": start_id})).await) {
-        Cancel::Cancelled => return true,
-        Cancel::Pending | Cancel::Refused(_) => return false,
+        Cancel::Cancelled => return if running { Round::Unmade } else { Round::Over },
+        Cancel::Pending | Cancel::Refused(_) => return Round::Again,
         Cancel::Started(session) => session,
         Cancel::Unsupported | Cancel::TooLate => {
             let reply = ask("task.startStatus", json!({"startId": start_id})).await;
             match start_state(&reply) {
                 StartState::Done(session, _) => session,
                 // It failed there, or the host knows no such start; a refused question says neither.
-                StartState::Failed(_) => return reply.is_ok(),
-                StartState::Running | StartState::Unreachable => return false,
+                StartState::Failed(_) => return if reply.is_ok() { Round::Over } else { Round::Again },
+                StartState::Running | StartState::Unreachable => return Round::Again,
             }
         }
     };
-    ask("task.stop", json!({"sessionId": session})).await.map_or_else(|error| error == crate::storage::SESSION_NOT_FOUND, |_| true)
+    match ask("task.stop", json!({"sessionId": session})).await {
+        Err(error) if error != crate::storage::SESSION_NOT_FOUND => Round::Again,
+        _ => Round::Over,
+    }
 }
 
 /// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
@@ -496,7 +523,7 @@ mod tests {
         assert!(!viewer.borrow().starting("draft") && !viewer.borrow_mut().stop_upload("draft.1"));
         // Registered before the upload, which `commit` runs; the row is made only while it still is.
         let (source, mirror) = (include_str!("mirror_starts.rs"), include_str!("mirror.rs"));
-        assert!(source.find(".begin_upload(&start_id").unwrap() < source.find("unless_stopped(&cancel, commit(").unwrap());
+        assert!(source.find(".begin_upload(&start_id").unwrap() < source.find("unless_stopped(&cancel, async { marked?; commit(").unwrap());
         assert!(mirror.find("images::send(app").unwrap() < mirror.find(".end_upload(start_id)?").unwrap() && mirror.find(".end_upload(start_id)?").unwrap() < mirror.find("commit_row(&mut inner, &store").unwrap());
     }
 
@@ -640,21 +667,25 @@ mod tests {
         };
         let (off, unknown) = (|| Err::<Value, String>("Remote control is off on this computer".into()), || Err::<Value, String>("Unknown method.".into()));
         let (made, done) = (|| Ok(json!({"cancelled": false, "sessionId": "h1"})), || Ok(json!({"state": "done", "sessionId": "h1"})));
-        for (replies, over) in [
-            ((off(), off(), off()), false),
-            ((unknown(), off(), off()), false),
-            ((unknown(), unknown(), off()), false),
-            ((unknown(), done(), off()), false),
-            ((made(), off(), off()), false),
-            ((made(), off(), Err("Agent has stopped.".into())), false),
-            ((made(), off(), Err(crate::storage::SESSION_NOT_FOUND.into())), true),
-            ((made(), off(), Ok(json!({}))), true),
-            ((Ok(json!({"cancelled": true})), off(), off()), true),
-            ((unknown(), Ok(json!({"state": "failed", "error": "x"})), off()), true),
-            ((unknown(), Ok(json!({"state": "unknown"})), off()), true),
+        for (replies, round) in [
+            ((off(), off(), off()), Round::Again),
+            ((unknown(), off(), off()), Round::Again),
+            ((unknown(), unknown(), off()), Round::Again),
+            ((unknown(), done(), off()), Round::Again),
+            ((made(), off(), off()), Round::Again),
+            ((made(), off(), Err("Agent has stopped.".into())), Round::Again),
+            ((made(), off(), Err(crate::storage::SESSION_NOT_FOUND.into())), Round::Over),
+            ((made(), off(), Ok(json!({}))), Round::Over),
+            ((Ok(json!({"cancelled": true})), off(), off()), Round::Over),
+            // Only a host that still had the start can say that no task was made.
+            ((Ok(json!({"cancelled": true})), Ok(json!({"state": "unknown"})), off()), Round::Over),
+            ((Ok(json!({"cancelled": true})), Ok(json!({"state": "running"})), off()), Round::Unmade),
+            ((made(), Ok(json!({"state": "running"})), Ok(json!({}))), Round::Over),
+            ((unknown(), Ok(json!({"state": "failed", "error": "x"})), off()), Round::Over),
+            ((unknown(), Ok(json!({"state": "unknown"})), off()), Round::Over),
         ] {
             let shown = format!("{replies:?}");
-            assert_eq!(stop_round("s1", ask(replies.0, replies.1, replies.2)).await, over, "{shown}");
+            assert_eq!(stop_round("s1", ask(replies.0, replies.1, replies.2)).await, round, "{shown}");
         }
     }
 
@@ -670,7 +701,7 @@ mod tests {
         assert!(viewer.ready_given_up(&online("other")).is_empty(), "its host is still away");
         assert_eq!(viewer.ready_given_up(&online("host")), [("s1".to_string(), "host".to_string())]);
         assert!(viewer.ready_given_up(&online("host")).is_empty(), "one call at a time");
-        assert_eq!(given_up_text("Studio"), "Studio has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. Check there before you send it again.");
+        assert_eq!(given_up_text("Studio"), "Studio has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until nothing is left to stop there, you quit PandaCode or sign out. Check there before you send it again.");
         assert!(given_up_text("Studio").ends_with(CHECK_THERE), "a kept row shows it as it is");
         assert!(include_str!("mirror.rs").contains("    resume_starts(app, &online);\n    starts::stop_given_up(app, &online);"));
     }

@@ -1978,10 +1978,7 @@ fn abandon(state: &AppState, local: &str, created: bool, error: &str) -> Vec<Str
     let changed = if created {
         sweep::drop_unstarted(state, local, error).map(|deleted| (true, deleted))
     } else {
-        lock(state).and_then(|store| store.db.execute(
-            "UPDATE sessions SET remote_device=NULL,remote_session=NULL,draft=1,status='idle' WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL",
-            [local],
-        ).map(|rows| (rows != 0, Vec::new())).map_err(|e| e.to_string()))
+        lock(state).and_then(|store| store.release_reused(local)).map(|released| (released, Vec::new()))
     };
     let (changed, deleted) = changed.unwrap_or_else(|error| {
         eprintln!("PandaCode Connect: could not put back task {local} whose start failed: {error}");
@@ -2278,6 +2275,10 @@ fn not_started(app: &tauri::AppHandle, state: &AppState, local: &str, draft: Opt
             crate::headless::hold_queue(app, local, hold);
         }
         let deleted = abandon(state, local, created, error);
+        // Its queue is marked now: a page that read it before reads it again.
+        for id in [sweep::queue_owner(local, draft, created), created.then_some(local)].into_iter().flatten().filter(|id| !deleted.iter().any(|gone| gone == id)) {
+            let _ = app.emit("queue-changed", json!({ "sessionId": id }));
+        }
         if !deleted.is_empty() {
             // As `task_deletion` announces a deletion, so the sidebar drops the row.
             let _ = app.emit("sessions-deleted", serde_json::json!({ "sessionIds": deleted }));
@@ -2427,7 +2428,7 @@ fn mirror_row(store: &Store, request: &Launch) -> Result<(String, bool)> {
     }
     store.db.execute("UPDATE sessions SET remote_device=?2,remote_session=NULL,remote_synced_id=0,draft=0,remote_start_copy=0 WHERE id=?1", params![id, device]).map_err(|e| e.to_string())?;
     if let Some(draft) = draft.as_deref().filter(|draft| *draft != id) {
-        store.clear_queue_mark(draft)?;
+        store.mark_unstarted(draft)?;
     }
     if let Some(title) = title {
         store.db.execute("UPDATE sessions SET title=?2,title_origin='manual' WHERE id=?1", params![id, title]).map_err(|e| e.to_string())?;

@@ -13,6 +13,8 @@ export interface QueuedMessage {
   updatedAt: number;
   /** Nobody at this Mac queued it (native sets it; a value sent back is ignored). */
   unattended?: boolean;
+  /** Meant for another computer (a start there that made no task, or linked before this came): native never sends it here by itself. */
+  elsewhere?: boolean;
 }
 export type QueuedAttachment = { kind: 'path'; path: string } | ({ kind: 'image' | 'document' | 'folder' | 'sketch' } & Record<string, unknown>);
 
@@ -24,6 +26,9 @@ export const HOLD_LABEL: Record<HoldReason, string> = {
   limited: 'Paused until the usage limit resets',
   reset: 'The usage limit has reset',
 };
+
+/** Shown instead of a hold's label while such a queue waits, with the button that sends it here after all. */
+const ELSEWHERE_LABEL = 'Meant for another computer. Not sent.', RUN_HERE = 'Run on this computer';
 
 export interface QueueView {
   entries: QueuedMessage[];
@@ -65,7 +70,8 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
   const marks = entry.unattended === true ? unattendedMarks()?.(entry.id, failure) : undefined;
   const steer = !marks?.refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${marks?.steerTitle ?? 'Steer message'}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
   // Refused into this run: Send now could only repeat the refusal. The badge's help says how to send it as the user's.
-  const sendNow = view.sendable && !view.busy && !(marks?.refused && view.running) ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${!view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="Send now: ${preview}">${icon('forward')}<span>Send now</span></button>` : '';
+  const here = Boolean(entry.elsewhere) && !view.running;
+  const sendNow = view.sendable && !view.busy && !(marks?.refused && view.running) ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${here ? RUN_HERE : !view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="${here ? RUN_HERE : 'Send now'}: ${preview}">${icon('forward')}<span>${here ? RUN_HERE : 'Send now'}</span></button>` : '';
   const movable = !view.busy && view.entries.length > 1;
   const reorder = movable ? 'Drag to reorder, or press Alt with an arrow key.' : '';
   // The "Not started here" badge already carries the refusal in its help text.
@@ -86,8 +92,10 @@ export function queuePanel(view: QueueView): string {
   if (!view.entries.length) return '';
   const count = view.entries.length;
   // A limit is resolved from its banner (Continue now or Resume at reset), so the queue offers no Resume then.
-  const resume = view.hold === 'limited' ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${view.running ? 'Resume after this run' : 'Resume'}</button>`;
-  const status = view.hold ? `<span class="queue-hold">${HOLD_LABEL[view.hold]}</span>${resume}`
+  // Running: its start is still pending, or this is another run.
+  const elsewhere = !view.running && view.entries.some(entry => entry.elsewhere);
+  const resume = view.hold === 'limited' && !elsewhere ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${elsewhere ? RUN_HERE : view.running ? 'Resume after this run' : 'Resume'}</button>`;
+  const status = view.hold || elsewhere ? `<span class="queue-hold">${elsewhere ? ELSEWHERE_LABEL : HOLD_LABEL[view.hold!]}</span>${resume}`
     : `<span class="queue-next">${view.running ? waitingStatus(view.agentName) : `${SPINNER}Sending next…`}</span>`;
   return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
 }

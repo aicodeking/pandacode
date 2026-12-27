@@ -1163,7 +1163,7 @@ mod tests {
 
     #[test]
     fn queue_rows_keep_replies_small() {
-        let entry = message_queue::QueuedMessage { id: "q".into(), session_id: "s".into(), position: 0, text: "y".repeat(QUEUE_PREVIEW + 10), attachments: json!([{}, {}]), created_at: 1, updated_at: 2, unattended: false };
+        let entry = message_queue::QueuedMessage { id: "q".into(), session_id: "s".into(), position: 0, text: "y".repeat(QUEUE_PREVIEW + 10), attachments: json!([{}, {}]), created_at: 1, updated_at: 2, unattended: false, elsewhere: false };
         let row = queue_row(&entry);
         assert_eq!((row["truncated"].as_bool(), row["attachments"].as_u64()), (Some(true), Some(2)));
         assert!(serde_json::to_string(&queue_reply(&vec![entry; MAX_QUEUE])).unwrap().len() < PAGE_BUDGET);
@@ -1481,7 +1481,7 @@ mod tests {
         let (store, task, base) = queue_store();
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
-        let ghost = message_queue::QueuedMessage { id: "q-ghost".into(), session_id: "no-such-task".into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false };
+        let ghost = message_queue::QueuedMessage { id: "q-ghost".into(), session_id: "no-such-task".into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false, elsewhere: false };
         holding.hold(Held { entry: ghost, index: 0, deliveries: message_queue::deliveries("no-such-task"), at: now, restored: false });
         assert!(restore_held(&store, &mut holding, "no-such-task", "q-ghost", now).is_err());
         assert!(!holding.find("no-such-task", "q-ghost", now).unwrap().restored, "a failed restore is not marked restored");
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[test]
     fn queue_holding_is_bounded_per_task() {
-        let entry = |n: usize, session: &str| message_queue::QueuedMessage { id: format!("q{n}"), session_id: session.into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false };
+        let entry = |n: usize, session: &str| message_queue::QueuedMessage { id: format!("q{n}"), session_id: session.into(), position: 0, text: "t".into(), attachments: json!([]), created_at: 1, updated_at: 1, unattended: false, elsewhere: false };
         let mut holding = QueueHolding::default();
         let now = std::time::Instant::now();
         for n in 0..HOLD_PER_TASK + 3 {

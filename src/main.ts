@@ -11634,8 +11634,12 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   keepStartDraft(state.drafts, startId, s.projectId, draft, promptItems);
   clearComposerDraft(s);
   // A prompt that may be running there keeps its warning through a reload or a quit, whichever comes first: the start's
-  // last frame or the prompt's return.
-  const keepWarning = () => { if (remoteStart(s.id)?.reason === 'may_have_run') state.drafts.setNote(s.id, unsentNote({ unsure: true })); };
+  // last frame or the prompt's return. It goes once that computer confirmed the stop.
+  const keepWarning = () => {
+    const reason = remoteStart(s.id)?.reason;
+    if (reason === 'may_have_run') state.drafts.setNote(s.id, unsentNote({ unsure: true }));
+    else if (reason === 'stop_confirmed') clearComposerNote(s);
+  };
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {

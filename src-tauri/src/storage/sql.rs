@@ -191,6 +191,17 @@ macro_rules! unstarted_mark {
 }
 /// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
 pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',", unstarted_mark!(), ",draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+/// A reused draft whose start did not happen is a draft of this computer again.
+pub(super) const RELEASE_REUSED_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,status='idle',draft=1,", unstarted_mark!(), " WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL");
+macro_rules! queue_elsewhere {
+    () => {
+        "remote_device IS NULL AND remote_session IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id AND role='user')"
+    };
+}
+/// `Store::queue_elsewhere`.
+pub(super) const QUEUE_ELSEWHERE_SQL: &str = concat!("SELECT ", queue_elsewhere!(), " FROM sessions WHERE id=?1");
+/// A queued entry's columns; the last is `Store::queue_elsewhere` of its task.
+pub(crate) const QUEUED_COLUMNS: &str = concat!("id,session_id,position,text,attachments,created_at,updated_at,unattended,COALESCE((SELECT ", queue_elsewhere!(), " FROM sessions WHERE id=queued_messages.session_id),0)");
 /// `Store::keep_unstarted`'s row.
 pub(super) const KEEP_UNSTARTED_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',", unstarted_mark!(), ",draft=0 WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL");
 /// Linked drafts with late follow-ups, and the one row of that host task they belong to.

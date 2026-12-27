@@ -366,6 +366,7 @@ fn a_send_id_changes_only_after_the_host_refused_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_the_user_gave_up_on_is_stopped_when_its_host_is_back() {
+    use mirror::starts::Round;
     let (mut viewer, computer) = (viewer(), host_computer());
     let (local, params) = launch(&mut viewer);
     let stops = Mutex::new(Vec::new());
@@ -382,18 +383,18 @@ async fn a_start_the_user_gave_up_on_is_stopped_when_its_host_is_back() {
         })
     };
     // Away, or still making the task: it is asked again.
-    assert!(!mirror::starts::stop_round(&local, |_, _| std::future::ready(Err(socket::OFFLINE.to_string()))).await);
+    assert_eq!(mirror::starts::stop_round(&local, |_, _| std::future::ready(Err(socket::OFFLINE.to_string()))).await, Round::Again);
     let gate = Gate::new(At::AfterCommit);
     let making = task_start(&computer, &params, Some(gate.clone()));
     gate.reached.notified().await;
-    assert!(!mirror::starts::stop_round(&local, ask).await);
+    assert_eq!(mirror::starts::stop_round(&local, ask).await, Round::Again);
     gate.open.notify_one();
     let session = making.await.unwrap().unwrap()["sessionId"].as_str().unwrap().to_owned();
     assert!(stops.lock().unwrap().is_empty());
-    assert!(mirror::starts::stop_round(&local, ask).await);
+    assert_eq!(mirror::starts::stop_round(&local, ask).await, Round::Over);
     // An older host can't cancel, but can say which task to stop.
     let older = |method: &'static str, params: Value| if method == "task.cancelStart" { std::future::ready(Err("Unknown method.".to_string())) } else { ask(method, params) };
-    assert!(mirror::starts::stop_round(&local, older).await);
+    assert_eq!(mirror::starts::stop_round(&local, older).await, Round::Over);
     assert_eq!(*stops.lock().unwrap(), [session.clone(), session]);
 }
 

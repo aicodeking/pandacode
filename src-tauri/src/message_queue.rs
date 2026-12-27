@@ -108,6 +108,10 @@ pub struct QueuedMessage {
     /// no host computer tools. Native code alone sets it; a value from the webview is ignored.
     #[serde(default)]
     pub unattended: bool,
+    /// Meant for another computer, so nothing sends it here by itself ([`Store::queue_elsewhere`] when it was
+    /// read). The window only shows it.
+    #[serde(default)]
+    pub elsewhere: bool,
 }
 
 fn validate(text: &str, attachments: &serde_json::Value) -> Result<String> {
@@ -134,10 +138,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
         unattended: r.get(7)?,
+        elsewhere: r.get(8)?,
     })
 }
 
-const COLUMNS: &str = "id,session_id,position,text,attachments,created_at,updated_at,unattended";
+use crate::storage::QUEUED_COLUMNS as COLUMNS;
 
 pub(crate) fn list(store: &Store, session_id: Option<&str>) -> Result<Vec<QueuedMessage>> {
     // One statement per shape, so a task's queue reads `queued_messages_session`.

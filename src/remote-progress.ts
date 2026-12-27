@@ -13,7 +13,7 @@ export type RemoteStartStage = 'connecting' | 'finding' | 'downloading' | 'prepa
 /** `remote://start-progress`, validated natively (`remote/start.rs` `progress_payload`). */
 export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null;
   /** Why it failed, when native code knows: `gh_signed_out`, `gh_host_outdated` (that computer is also too old to be
-   * signed in from here), `gh_git_unset` (gh is signed in there, but git there doesn't use it), `not_saved` (it ran there, could not be saved here and was stopped), or `may_have_run` (nobody can say how it ended); `detail` is then this
+   * signed in from here), `gh_git_unset` (gh is signed in there, but git there doesn't use it), `not_saved` (it ran there, could not be saved here and was stopped), `may_have_run` (nobody can say how it ended), or `stop_confirmed` (after that: its computer stopped it before it made a task); `detail` is then this
    * app's own text, never the host's. This window's own `gh_signed_in`: signed in since (`githubSignedIn`). */
   reason?: string | null;
   /** Made from a reply's bare text: a host's own frame that gave a reason wins (it can name the user to sign in as). */
@@ -104,7 +104,7 @@ export function startStageText(start: Pick<RemoteStart, 'stage' | 'repo' | 'perc
 }
 
 /** Reasons whose text is a whole sentence that names the computer: shown without "Could not start:". */
-const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_git_unset', 'gh_signed_in', 'not_saved', 'may_have_run'];
+const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_git_unset', 'gh_signed_in', 'not_saved', 'may_have_run', 'stop_confirmed'];
 
 /** GitHub is signed in on `deviceId` (any status Settings → Agent sign-in reads says so, however it was signed in): its starts that failed on that only need Retry now. */
 export function githubSignedIn(deviceId: string): void {
@@ -136,7 +136,7 @@ export function remoteStartStrip(sessionId: string): string {
   if (start?.cancelling && start.unconfirmed && start.stage !== 'error') return stoppingStrip(start);
   if (!start || (start.onStage && start.stage !== 'error')) return '';
   const failed = start.stage === 'error', determinate = start.stage === 'downloading' && start.percent != null;
-  const lead = failed && start.reason === 'gh_signed_in' ? icon('check').replace('<svg ', '<svg data-state-tone="success" ') : failed ? icon('alert').replace('<svg ', '<svg data-state-tone="danger" ') : '<span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span>';
+  const lead = failed && ['gh_signed_in', 'stop_confirmed'].includes(start.reason ?? '') ? icon('check').replace('<svg ', '<svg data-state-tone="success" ') : failed ? icon('alert').replace('<svg ', '<svg data-state-tone="danger" ') : '<span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span>';
   const step = failed ? '' : ` aria-description="Step ${STAGES.indexOf(start.stage) + 1} of ${STAGES.length - 1}"`;
   const bar = determinate ? `<progress class="remote-start-bar" max="100" value="${Math.round(start.percent!)}" aria-label="Download progress"></progress>` : '';
   // gh isn't signed in there: sign it in from Settings → Connections → Remote access → Agent sign-in (the message
@@ -188,7 +188,8 @@ export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (event.startId && (event.attached || event.stage === 'error')) found.get(event.startId)?.(Boolean(event.attached), event.reason === 'may_have_run', failure(event));
   const start = [...starts.values()].find(item => event.startId ? item.startId === event.startId : item.deviceId === event.deviceId && item.stage !== 'error');
   if (!start || start.deviceId !== event.deviceId) return;
-  if (event.fromReply && start.stage === 'error' && start.reason) return;
+  // A confirmed stop only ends the doubt about a start that may have run.
+  if (event.reason === 'stop_confirmed' ? start.reason !== 'may_have_run' : event.fromReply && start.stage === 'error' && start.reason) return;
   // A frame that arrives late never moves a start backwards, except into an error.
   if (event.stage !== 'error' && STAGES.indexOf(event.stage) < STAGES.indexOf(start.stage)) return;
   Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null, reason: event.stage === 'error' ? event.reason ?? null : null });

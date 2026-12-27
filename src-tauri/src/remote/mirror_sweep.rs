@@ -409,6 +409,67 @@ mod tests {
         remove_db(&path);
     }
 
+    /// A task that `PUBLISH_QUEUED_DRAFTS_SQL` listed for its follow-ups can be sent to a computer again: they
+    /// are still for that computer, however that start and the ones after it end.
+    #[test]
+    fn a_second_send_never_lets_follow_ups_run_here() {
+        use crate::headless::claim_next_queued;
+        let path = temp_db();
+        let (state, project) = state_at(&path);
+        let add = |state: &AppState, id: &str, text: &str| crate::message_queue::add(&state.store.lock().unwrap(), id, text, &serde_json::json!([])).unwrap();
+        let send = |state: &AppState, from: &str| copy_of(&state.store.lock().unwrap(), &project, from);
+        let refused = |state: &AppState, id: &str, left: &[&str]| {
+            assert!(claim_next_queued(state, id, false).is_none());
+            let store = state.store.lock().unwrap();
+            assert!(store.queue_elsewhere(id).unwrap());
+            assert_eq!(queued(&store, id), left);
+            assert!(crate::message_queue::list(&store, Some(id)).unwrap().iter().all(|entry| entry.elsewhere), "the window says so");
+        };
+        let source = worktree_draft(&state.store.lock().unwrap(), &project);
+        send(&state, &source);
+        add(&state, &source, "late");
+        drop(state);
+        let reopen = || AppState { store: Arc::new(Mutex::new(Store::open(&path).unwrap())), agents: Default::default(), terminals: Default::default(), shutdown: AtomicU8::new(0) };
+
+        let state = reopen();
+        assert!(!state.store.lock().unwrap().session(&source).unwrap().draft, "listed as a task");
+        let copy = send(&state, &source);
+        assert_eq!(abandon(&state, &copy, true, FAILED), [copy]);
+        refused(&state, &source, &["late"]);
+        drop(state);
+        let state = reopen();
+        refused(&state, &source, &["late"]);
+        // Resumed here with nothing sent, then sent there again and cut off by a quit.
+        state.store.lock().unwrap().run_queue_here(&source).unwrap();
+        send(&state, &source);
+        drop(state);
+        let state = reopen();
+        refused(&state, &source, &["late"]);
+
+        // This one links: its row gets the queue, and a later entry is not for this computer either.
+        let mirror = send(&state, &source);
+        super::super::attach(&state, &mirror, "h1", Some(&source)).unwrap();
+        assert_eq!(queued(&state.store.lock().unwrap(), &mirror), ["late"]);
+        add(&state, &source, "later");
+        refused(&state, &source, &["later"]);
+        drop(state);
+        let state = reopen();
+        refused(&state, &source, &["later"]);
+
+        // A reused draft's queue is marked as soon as its start fails, not at the next restart.
+        let reused = state.store.lock().unwrap().create_session(&project, "claude", "sonnet", "full").unwrap().id;
+        state.store.lock().unwrap().mark_draft(&reused).unwrap();
+        let launch = Launch { device: "host".into(), project_id: project.clone(), provider: "claude".into(), model: "sonnet".into(), draft: Some(reused.clone()), ..Default::default() };
+        assert!(!mirror_row(&state.store.lock().unwrap(), &launch).unwrap().1);
+        add(&state, &reused, "late");
+        assert!(abandon(&state, &reused, false, FAILED).is_empty());
+        refused(&state, &reused, &["late"]);
+        state.store.lock().unwrap().run_queue_here(&reused).unwrap();
+        assert!(!claim_next_queued(&state, &reused, false).unwrap().elsewhere, "the user's Resume runs it here");
+        drop(state);
+        remove_db(&path);
+    }
+
     /// A worktree draft's start is stored under a row the window has not heard of.
     #[test]
     fn a_start_is_found_by_its_start_id_or_its_row() {

@@ -49,15 +49,21 @@ impl super::Store {
         self.db.query_row("SELECT remote_device IS NOT NULL AND remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
-    /// Notes on a draft that keeps its own worktree that its start linked, as `session`
+    /// Notes on a draft that keeps its own row (a published one too) that its start linked, as `session`
     /// ([`Self::queue_elsewhere`]).
     pub(crate) fn mark_draft_linked(&self, id: &str, session: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND draft=1 AND remote_device IS NULL", [id, session]).map(drop).map_err(|e| e.to_string())
+        self.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND remote_device IS NULL", [id, session]).map(drop).map_err(|e| e.to_string())
     }
 
-    /// The draft is being sent to another computer again.
-    pub(crate) fn clear_queue_mark(&self, id: &str) -> Result<()> {
-        self.db.execute("UPDATE sessions SET remote_session=NULL WHERE id=?1 AND remote_device IS NULL AND remote_session IS NOT NULL", [id]).map(drop).map_err(|e| e.to_string())
+    /// `id` is being sent to another computer: what is queued under it is for that one until the start links
+    /// ([`Self::mark_draft_linked`]) or the user says otherwise, however it ends.
+    pub(crate) fn mark_unstarted(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND remote_device IS NULL", [id, super::sql::UNSTARTED]).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// A reused draft whose start did not happen is a draft again, its queue marked. False when it was not waiting.
+    pub(crate) fn release_reused(&self, id: &str) -> Result<bool> {
+        self.db.execute(super::sql::RELEASE_REUSED_SQL, [id]).map(|rows| rows != 0).map_err(|e| e.to_string())
     }
 
     /// The user asked for the queue of a start that made no task to run here. A linked one's stays refused.
@@ -70,9 +76,7 @@ impl super::Store {
     /// whose start linked, or [`super::sql::UNSTARTED`] for a start that failed or was cut off. A message
     /// the user sends in the task itself ends it.
     pub(crate) fn queue_elsewhere(&self, id: &str) -> Result<bool> {
-        self.db
-            .query_row("SELECT remote_device IS NULL AND remote_session IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id AND role='user') FROM sessions WHERE id=?1", [id], |row| row.get(0))
-            .map_err(|e| e.to_string())
+        self.db.query_row(super::sql::QUEUE_ELSEWHERE_SQL, [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
     /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)

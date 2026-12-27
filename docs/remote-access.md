@@ -1891,7 +1891,11 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
   back**. That calls `remote_cancel_start` with `giveUp: true`: the start ends here with `reason: "may_have_run"`,
   and `stop_given_up` keeps sending `task.cancelStart` (or `task.stop`) until the computer confirms or says nothing
   is left to stop; a refusal (remote control is off there, say) is asked again at the same pace. The list of
-  those starts is only in memory: quitting PandaCode or signing out forgets it, and the text says so.
+  those starts is only in memory: quitting PandaCode or signing out forgets it, and the text says so. When the
+  computer was still working on the start (`task.startStatus` said `running`) and then confirms the cancel, no task
+  was made: one more event with `reason: "stop_confirmed"` changes the text to `<computer> confirmed the stop. You
+  can send it again.` A computer that forgot the start (it restarted, say) confirms too, but can't say that, so
+  the text stays.
 - An answer about a start acts only on the start with that `startId` (`starts::settle`, `may_link`): its row may
   have been sent again meanwhile. A task the host made for a start that ended here is stopped there, never linked.
 - Signing out, or switching relays, ends every pending start with `reason: "may_have_run"` (`end_signed_out`).
@@ -1905,11 +1909,12 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
   draft whose start linked (a worktree draft keeps its own row); the window moves late ones before it releases
   the draft's queue. A start that failed holds both queues before its row becomes idle.
 - Follow-ups meant for another computer never run here by themselves, in the app or in `pandacode serve`, however
-  often it restarts. The mark is a `remote_session` without a `remote_device` (`Store::queue_elsewhere`): the host
-  task of a linked draft, or `unstarted` for a start that failed or was cut off. At launch a linked draft's late
-  follow-ups go to the row of that host task; every other such queue stays under its row, listed as a task. Resume
-  or Send now runs an `unstarted` queue here; a message sent in the task itself lets either run after it. A phone
-  or another computer has no Resume: there, send a message in the task (`task.send`), or remove the queued one
+  often it restarts or the task is sent again. The mark is a `remote_session` without a `remote_device` (`Store::queue_elsewhere`): the host
+  task of a linked draft, or `unstarted` from the moment a draft is sent until its start links (a reused draft gets it when its start fails). At launch a linked draft's late
+  follow-ups go to the row of that host task; every other such queue stays under its row, listed as a task. Its entries
+  carry `elsewhere: true` in `queue_list`, so the window shows `Meant for another computer. Not sent.` and calls
+  Resume and Send now **Run on this computer**. Either runs an `unstarted` queue here; a message sent in
+  the task itself lets either run after it. A phone or another computer has no Resume: there, send a message in the task (`task.send`), or remove the queued one
   (`queue.remove`).
 - Every start that was accepted ends with one `remote://start-progress` event: `attached: true` or
   `stage: "error"`.
@@ -1942,7 +1947,7 @@ stay on the viewer and never cross the relay:
   computer's own, shown without "Could not start:").
 - `reason: "may_have_run"`: the host can't say how the start ended (it forgets one an hour after it ended, or when it
   restarts) or refused to say, it left the account meanwhile (a whole presence list no longer names it), this computer signed out,
-  or the user took the prompt back before the host confirmed a Stop. The strip's button says **Send again
+  or the user took the prompt back before the host confirmed a Stop (`stop_confirmed` may follow). The strip's button says **Send again
   anyway**. The prompt comes back and the text says
   to check there before sending it again; it is shown after a Stop too.
 - `pending: true` in `remote_start_task`'s reply: the start's reply was lost and the row isn't linked

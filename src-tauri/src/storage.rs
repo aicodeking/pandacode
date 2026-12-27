@@ -268,7 +268,7 @@ mod subagents;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
-pub(crate) use sql::active_goal_pred;
+pub(crate) use sql::{active_goal_pred, QUEUED_COLUMNS};
 pub(crate) use helpers::{
     resolve_workspace_root, run_savepoint, serialize_subagent, ImmediateTxError, RollbackGuard,
 };

@@ -347,6 +347,43 @@ for (const copy of [false, true]) for (const stopped of [false, true]) test(`a f
   expect(state.entries).toEqual([[state.draft, 'Then deploy it there']]);
   expect(state.holds[state.draft]).toBe(stopped ? 'stopped' : 'failed');
   expect(state.sent).toBe(0);
+  await expectMeantElsewhere(page);
+  await runHere(page).click();
+  await expectSentHere(page, state.draft);
+});
+
+const runHere = (page: Page) => page.locator('#composer .queue-panel').getByRole('button', { name: 'Run on this computer', exact: true });
+const sentHere = (page: Page, sessionId: string) => page.evaluate(async sessionId => {
+  const { invoke } = await import('/src/preview.ts' as string);
+  const { page } = await invoke('open_thread', { sessionId });
+  return page.messages.filter((message: any) => message.role === 'user' && message.content === 'Then deploy it there').length as number;
+}, sessionId);
+async function expectMeantElsewhere(page: Page) {
+  await expect(page.locator('#composer .queue-hold')).toHaveText('Meant for another computer. Not sent.');
+  await expect(runHere(page)).toBeVisible();
+  await expect(queued(page).getByRole('button', { name: 'Run on this computer: Then deploy it there' })).toBeVisible();
+  await expect(page.locator('#composer .queue-panel').getByRole('button', { name: /Resume|Send now/ })).toHaveCount(0);
+}
+async function expectSentHere(page: Page, sessionId: string) {
+  await expect(queued(page)).toHaveCount(0);
+  await expect.poll(() => sentHere(page, sessionId)).toBe(1);
+}
+
+test('a queue meant for another computer still says so after a reload, until it is run here', async ({ page }) => {
+  // As native lists it after a restart: a task of this computer whose entries carry the mark.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('pandacode.openThread', 'session-1');
+    localStorage.setItem('pandacode.preview.queue', JSON.stringify([{ id: 'late', sessionId: 'session-1', position: 0, text: 'Then deploy it there', attachments: [], createdAt: 1, updatedAt: 1, elsewhere: true }]));
+  });
+  await page.goto('/');
+  await expectMeantElsewhere(page);
+  await page.reload();
+  await expectMeantElsewhere(page);
+  expect(await sentHere(page, 'session-1')).toBe(0);
+  await queued(page).getByRole('button', { name: 'Run on this computer: Then deploy it there' }).click();
+  await expectSentHere(page, 'session-1');
 });
 
 test('follow-ups go to the row a start made, not to its draft', async ({ page }) => {
@@ -431,10 +468,20 @@ test('Stop while the computer is offline says so and can give the prompt back', 
   await expect(strip.getByRole('status')).toHaveText(offline);
   await expect(giveUp).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(strip.getByRole('alert')).toContainText('Studio iMac has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until you quit PandaCode or sign out. Check there before you send it again.');
+  await expect(strip.getByRole('alert')).toContainText('Studio iMac has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until nothing is left to stop there, you quit PandaCode or sign out. Check there before you send it again.');
   await expect(strip.getByRole('button', { name: 'Send again anyway' })).toBeVisible();
   await expectPromptBack(page, 'Stop it offline');
   await expect(prompt(page)).toBeFocused();
+  // That computer is back and stopped it before it made a task: no text or stored note says otherwise.
+  await page.evaluate(() => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail: 'Studio iMac confirmed the stop. You can send it again.', reason: 'stop_confirmed', fromReply: true });
+  });
+  await expect(strip.getByRole('alert')).toHaveText('Studio iMac confirmed the stop. You can send it again.');
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await strip.getByRole('button', { name: 'Dismiss' }).click();
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveCount(0);
+  await expect(prompt(page)).toHaveValue('Stop it offline');
   const [start, calls] = await page.evaluate(() => [(window as any).__remoteStarts.at(-1), (window as any).__remoteCancelStarts]);
   expect(calls.map((call: any) => [call.startId, call.giveUp ?? false])).toEqual([[start.startId, false], [start.startId, true]]);
 });

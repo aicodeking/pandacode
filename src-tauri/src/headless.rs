@@ -1033,9 +1033,11 @@ mod tests {
         assert!(queued(&draft).is_empty() && claim_next_queued(&state, &draft, false).is_none());
         assert_eq!(queued(&local), ["late"]);
 
-        // Sent to another computer again, or used here after all, it is an ordinary draft or task.
-        state.store.lock().unwrap().clear_queue_mark(&draft).unwrap();
+        // Sent to another computer again, its queue is for that one; used here after all, it is an ordinary task.
+        state.store.lock().unwrap().mark_unstarted(&draft).unwrap();
         queue(&draft, "again");
+        assert!(claim_next_queued(&state, &draft, false).is_none());
+        state.store.lock().unwrap().run_queue_here(&draft).unwrap();
         assert_eq!(claim_next_queued(&state, &draft, false).unwrap().text, "again");
         crate::remote::mirror::attach(&state, &local, "h1", Some(&draft)).unwrap();
         state.store.lock().unwrap().message(&draft, "user", "Run it here").unwrap();
@@ -1055,6 +1057,8 @@ mod tests {
         let queue = include_str!("message_queue.rs");
         let take = &queue[queue.find("pub async fn queue_take(").unwrap()..];
         assert!(take.find("starts::starting(&app, &session_id)").unwrap() < take.find("take_here(&store, &id,").unwrap());
+        // Nor does a Resume meanwhile unmark what is queued for it.
+        assert!(include_str!("lib.rs").contains("if !held && resume == Some(true) && !remote::mirror::starts::starting(&app, &session_id) {"));
     }
 
     #[test]
