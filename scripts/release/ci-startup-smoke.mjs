@@ -212,10 +212,13 @@ export async function observeProcess(command, args, { env, cwd, durationMs, firs
   } finally {
     timers.forEach(clearTimeout);
     // Completed installers need no termination; startup processes are always stopped.
-    if (!expectExit || child.exitCode === null) await killTree(child, platform);
-    // A surviving grandchild may still hold the pipe, which would keep this process alive.
-    child.stderr?.destroy();
-    process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    try {
+      if (!expectExit || child.exitCode === null) await killTree(child, platform);
+    } finally {
+      // A surviving process may still hold the pipe, which would keep this one alive.
+      child.stderr?.destroy();
+      process.removeListener('SIGINT', interrupted); process.removeListener('SIGTERM', interrupted);
+    }
   }
 }
 

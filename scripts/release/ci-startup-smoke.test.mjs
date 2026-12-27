@@ -218,7 +218,9 @@ test('no first frame by the limit fails', async t => {
 /** Stops an app whose group refuses the signals in `refusals`; `reapedAfter` is the signal after which its exit is seen. */
 async function stopRefused(t, refusals, reapedAfter) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const app = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null });
+  const app = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, stderr: new PassThrough() });
+  const listeners = () => ['SIGINT', 'SIGTERM'].map(signal => process.listenerCount(signal));
+  const before = listeners();
   const sent = [];
   const kill = t.mock.method(process, 'kill', (pid, signal) => {
     sent.push([pid, signal]);
@@ -238,6 +240,9 @@ async function stopRefused(t, refusals, reapedAfter) {
   }
   kill.mock.restore();
   t.mock.timers.reset();
+  // Also when stopping the app fails: a kept pipe or listener would hold up the CI job.
+  assert.ok(app.stderr.destroyed);
+  assert.deepEqual(listeners(), before);
   return { outcome, sent };
 }
 const BOTH_SIGNALS = [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']];
