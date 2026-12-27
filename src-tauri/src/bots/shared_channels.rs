@@ -867,17 +867,17 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
                     let _=message_queue::remove_delivered(&store,&queued.id);
                     changed_queues.insert(session_id.clone());
                 }
-            } else if status == "in_progress" {
-                if matches_delivery(&store, &session_id, &delivery_id, &assignment_prefix, &text)? {
-                    if running.contains(&session_id) {
-                        stop_sessions.insert(session_id.clone());
-                    } else {
-                        // Held by failover: no run will end for it, so drop the hold and its card.
-                        forget(&session_id,&Running::Delivery(delivery_id.clone()));
-                        super::failover::cancel(&session_id);
-                        store.set_resume_at_reset(&session_id,false)?;
-                        cancelled_holds=true;
-                    }
+            } else if status == "in_progress"
+                && matches_delivery(&store, &session_id, &delivery_id, &assignment_prefix, &text)?
+            {
+                if running.contains(&session_id) {
+                    stop_sessions.insert(session_id.clone());
+                } else {
+                    // Held by failover: no run will end for it, so drop the hold and its card.
+                    forget(&session_id,&Running::Delivery(delivery_id.clone()));
+                    super::failover::cancel(&session_id);
+                    store.set_resume_at_reset(&session_id,false)?;
+                    cancelled_holds=true;
                 }
             }
             store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped',updated_at=?2 WHERE id=?1",params![delivery_id,crate::storage::now()]).map_err(|e|e.to_string())?;
