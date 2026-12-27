@@ -4931,7 +4931,14 @@ async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(())
 }
 #[tauri::command]
-fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>) {
+fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>, resume: Option<bool>) {
+    // The user's own Resume: follow-ups of a start on another computer that made no task may run here.
+    if !held && resume == Some(true) {
+        let released = app.state::<AppState>().store.lock().map_err(|e| e.to_string()).and_then(|store| store.run_queue_here(&session_id));
+        if let Err(error) = released {
+            eprintln!("Could not resume the queue of {session_id}: {error}");
+        }
+    }
     let effective = message_queue::normalize_hold_reason(reason.as_deref());
     let seq = message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective));
     let event = if held {

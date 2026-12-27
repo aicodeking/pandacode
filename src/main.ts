@@ -7949,14 +7949,18 @@ function remoteSlashUnavailable(action: string): boolean { return action.startsW
 /** One line above the prompt for the task, kept across composer redraws until the next send. */
 const composerNotes = new Map<string, string>();
 /** The task's note, else the one stored with its draft: why a start's prompt came back (`giveBackStart`). */
-const composerNote = (s: Session): string | undefined => composerNotes.get(s.id) ?? state.drafts.note(s.id);
+const composerNote = (s: Session): string | undefined => composerNotes.get(s.id) ?? (remoteStart(s.id)?.reason === 'may_have_run' ? undefined : state.drafts.note(s.id));
+// While the strip says a start may have run, its stored note waits; Dismiss shows it.
+document.addEventListener('click', event => {
+  if ((event.target as Element | null)?.closest?.('[data-remote-start="dismiss"]')) queueMicrotask(() => { const s = session(); if (s) syncComposerNote(s); });
+});
 function showComposerNote(s: Session, text: string): void {
   composerNotes.set(s.id, text);
   if (s.id !== state.sessionId) return;
   syncComposerNote(s); announce(text);
 }
 function clearComposerNote(s: Session): void {
-  const shown = composerNote(s); if (!shown) return;
+  if (!composerNotes.has(s.id) && !state.drafts.note(s.id)) return;
   composerNotes.delete(s.id); state.drafts.setNote(s.id);
   if (s.id === state.sessionId) syncComposerNote(s);
 }
@@ -11629,6 +11633,9 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   const startId = newStartId(s.id);
   keepStartDraft(state.drafts, startId, s.projectId, draft, promptItems);
   clearComposerDraft(s);
+  // A prompt that may be running there keeps its warning through a reload or a quit, whichever comes first: the start's
+  // last frame or the prompt's return.
+  const keepWarning = () => { if (remoteStart(s.id)?.reason === 'may_have_run') state.drafts.setNote(s.id, unsentNote({ unsure: true })); };
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {
@@ -11656,6 +11663,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       stickTranscript();
     }
     const onStage = (start: RemoteStart) => {
+      keepWarning();
       // Once the agent has said or done something, its own status wins over a late stage.
       if (start.stage === 'error' || remoteStartCancels.has(s.id) || state.streams.get(s.id) !== live || live.text || live.tools.length) return;
       noteStreamEvent(s.id);
@@ -11714,7 +11722,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   } finally {
     if (!accepted) {
       restoreComposerDraft(s, draft);
-      state.drafts.setAttachments(s.id, attachments.list(s.id)); state.drafts.flush(); dropStartDraft(state.drafts, startId);
+      state.drafts.setAttachments(s.id, attachments.list(s.id)); keepWarning(); state.drafts.flush(); dropStartDraft(state.drafts, startId);
     }
     configuringSessions.delete(s.id); remoteStartCancels.delete(s.id);
     if (remoteChecks.delete(s.id) && s.id === state.sessionId) renderComposer();

@@ -46,24 +46,33 @@ impl super::Store {
 
     /// Whether the mirror row `id` has its host task.
     pub(crate) fn start_linked(&self, id: &str) -> Result<bool> {
-        self.db.query_row("SELECT remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
+        self.db.query_row("SELECT remote_device IS NOT NULL AND remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
-    /// Notes on a draft that keeps its own worktree that its start linked, as `session`: a route without a
-    /// computer, which no mirror has. It lasts while the draft is one; its own first prompt ends it.
+    /// Notes on a draft that keeps its own worktree that its start linked, as `session`
+    /// ([`Self::queue_elsewhere`]).
     pub(crate) fn mark_draft_linked(&self, id: &str, session: &str) -> Result<()> {
         self.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1 AND draft=1 AND remote_device IS NULL", [id, session]).map(drop).map_err(|e| e.to_string())
     }
 
     /// The draft is being sent to another computer again.
-    pub(crate) fn clear_draft_linked(&self, id: &str) -> Result<()> {
+    pub(crate) fn clear_queue_mark(&self, id: &str) -> Result<()> {
         self.db.execute("UPDATE sessions SET remote_session=NULL WHERE id=?1 AND remote_device IS NULL AND remote_session IS NOT NULL", [id]).map(drop).map_err(|e| e.to_string())
     }
 
-    /// Whether `id` is a draft whose prompt became a task on another computer: what is queued under it is
-    /// for that computer.
-    pub(crate) fn draft_linked(&self, id: &str) -> Result<bool> {
-        self.db.query_row("SELECT draft=1 AND remote_device IS NULL AND remote_session IS NOT NULL FROM sessions WHERE id=?1", [id], |row| row.get(0)).map_err(|e| e.to_string())
+    /// The user asked for the queue of a start that made no task to run here. A linked one's stays refused.
+    pub(crate) fn run_queue_here(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE sessions SET remote_session=NULL WHERE id=?1 AND remote_device IS NULL AND remote_session=?2", [id, super::sql::UNSTARTED]).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// Whether what is queued under `id` was meant for another computer, so nothing sends it here by itself:
+    /// a `remote_session` without a `remote_device`, which no mirror has. It holds the host task of a draft
+    /// whose start linked, or [`super::sql::UNSTARTED`] for a start that failed or was cut off. A message
+    /// the user sends in the task itself ends it.
+    pub(crate) fn queue_elsewhere(&self, id: &str) -> Result<bool> {
+        self.db
+            .query_row("SELECT remote_device IS NULL AND remote_session IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id AND role='user') FROM sessions WHERE id=?1", [id], |row| row.get(0))
+            .map_err(|e| e.to_string())
     }
 
     /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)
@@ -73,7 +82,7 @@ impl super::Store {
         self.in_transaction_immediate(|| {
             let rows = self
                 .db
-                .execute("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',draft=0 WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL", [id])
+                .execute(super::sql::KEEP_UNSTARTED_SQL, [id])
                 .map_err(|e| e.to_string())?;
             if rows == 0 { Ok(()) } else { self.message(id, "error", error) }
         })

@@ -385,6 +385,8 @@ test('Stop on a start whose computer left the account ends with the prompt back 
   const strip = page.locator('#composer-area .remote-start-strip');
   await expect(strip.getByRole('alert')).toHaveText(text);
   await expectPromptBack(page, 'Lost for good');
+  // The strip says so; its stored note shows once that is dismissed, and after a reload.
+  await expect(page.locator('#composer-area .composer-inline-note')).toHaveCount(0);
   // It may run there already, so sending it once more is not called a retry.
   await expect(strip.getByRole('button', { name: 'Retry' })).toHaveCount(0);
   const starts = () => page.evaluate(() => (window as any).__remoteStarts.length as number);
@@ -392,6 +394,22 @@ test('Stop on a start whose computer left the account ends with the prompt back 
   await strip.getByRole('button', { name: 'Send again anyway' }).click();
   await expect.poll(starts).toBe(before + 1);
   expect(await page.evaluate(() => (window as any).__remoteStarts.at(-1).deviceId)).toBe('dev-studio');
+});
+
+for (const reason of ['may_have_run', null]) test(`a prompt given back ${reason ? 'by a start that may have run keeps its warning' : 'by a plain failure has none'} after a reload`, async ({ page }) => {
+  const mayRun = 'This was being sent to another computer, which may already be working on it. Check there before you send it again.';
+  await sendAndLose(page, 'Warn me');
+  await page.evaluate(reason => {
+    const w = window as any, start = w.__remoteStarts.at(-1);
+    w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail: 'It ended.', reason });
+  }, reason);
+  await expectPromptBack(page, 'Warn me');
+  const note = page.locator('#composer-area .composer-inline-note');
+  await page.locator('#composer-area .remote-start-strip').getByRole('button', { name: 'Dismiss' }).click();
+  if (reason) await expect(note).toHaveText(mayRun); else await expect(note).toHaveCount(0);
+  await page.reload();
+  await expect(prompt(page)).toHaveValue('Warn me');
+  if (reason) await expect(note).toHaveText(mayRun); else await expect(note).toHaveCount(0);
 });
 
 test('Stop while the computer is offline says so and can give the prompt back', async ({ page }) => {

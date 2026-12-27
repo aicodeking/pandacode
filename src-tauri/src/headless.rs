@@ -518,8 +518,8 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
 
 /// `starting`: a start of this task, or of the draft it is, on another computer is pending. Its
 /// follow-ups are for that computer: they move to its task or are held, and never run here. So are those
-/// under a draft whose start has linked.
-fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Option<message_queue::QueuedMessage> {
+/// a finished or failed start left ([`crate::storage::Store::queue_elsewhere`]), also after a restart.
+pub(crate) fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Option<message_queue::QueuedMessage> {
     if starting || crate::architect::busy_task(state, session_id).ok()? {
         return None;
     }
@@ -528,7 +528,7 @@ fn claim_next_queued(state: &AppState, session_id: &str, starting: bool) -> Opti
     if crate::bots::owner_of(&store, session_id).ok().flatten().is_some() {
         return None;
     }
-    if store.draft_linked(session_id).ok()? {
+    if store.queue_elsewhere(session_id).ok()? {
         return None;
     }
     let task = store.session(session_id).ok()?;
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!(queued(&local), ["late"]);
 
         // Sent to another computer again, or used here after all, it is an ordinary draft or task.
-        state.store.lock().unwrap().clear_draft_linked(&draft).unwrap();
+        state.store.lock().unwrap().clear_queue_mark(&draft).unwrap();
         queue(&draft, "again");
         assert_eq!(claim_next_queued(&state, &draft, false).unwrap().text, "again");
         crate::remote::mirror::attach(&state, &local, "h1", Some(&draft)).unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
         assert!(drain.contains("starts::starting(&app, &session_id);\n            if let Some(entry) = claim_next_queued"));
         let queue = include_str!("message_queue.rs");
         let take = &queue[queue.find("pub async fn queue_take(").unwrap()..];
-        assert!(take.find("starts::starting(&app, &session_id)").unwrap() < take.find("take(&store, &id)?").unwrap());
+        assert!(take.find("starts::starting(&app, &session_id)").unwrap() < take.find("take_here(&store, &id,").unwrap());
     }
 
     #[test]

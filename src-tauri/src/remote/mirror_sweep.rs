@@ -244,7 +244,8 @@ mod tests {
         for _ in 0..2 {
             let store = Store::open(&path).unwrap();
             for (id, messages) in [(&queued, vec![("error", SHOWN)]), (&answered, vec![("user", "hi"), ("error", SHOWN)])] {
-                assert_eq!(row(&store, id), (None, None, 0, false, "idle".into()));
+                // A queue it kept was meant for the other computer.
+                assert_eq!(row(&store, id), (None, (id == &queued).then(|| "unstarted".into()), 0, false, "idle".into()));
                 let saved = store.messages(id, None).unwrap();
                 assert_eq!(saved.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect::<Vec<_>>(), messages);
             }
@@ -292,7 +293,7 @@ mod tests {
             assert!(body.find(hold).unwrap() < body.find("abandon(state").unwrap(), "held before the row is idle: {hold}");
         }
         let ended = &source[source.find("\nfn end_failed(").unwrap()..];
-        assert!(ended.find("not_started(").unwrap() < ended.find("end_start(").unwrap(), "pending until its queue is held");
+        assert!(ended.find("not_started(").unwrap() < ended.find(".viewer.end(").unwrap(), "pending until its queue is held");
     }
 
     /// A draft is swept at the next launch, listed nowhere: one with follow-ups becomes a task.
@@ -323,6 +324,88 @@ mod tests {
         }
         assert!(store.session(&empty).is_err(), "an empty draft is still swept");
         drop(store);
+        remove_db(&path);
+    }
+
+    fn queued(store: &Store, id: &str) -> Vec<String> {
+        crate::message_queue::list(store, Some(id)).unwrap().into_iter().map(|entry| entry.text).collect()
+    }
+
+    /// Follow-ups of a start a quit cut off, of one that failed before, and of a linked draft, however often
+    /// PandaCode restarts: `serve`'s boot drain never sends them here by itself.
+    #[test]
+    fn follow_ups_for_another_computer_never_run_here_after_restarts() {
+        use crate::headless::claim_next_queued;
+        let path = temp_db();
+        let (state, project) = state_at(&path);
+        let add = |state: &AppState, id: &str, text: &str| crate::message_queue::add(&state.store.lock().unwrap(), id, text, &serde_json::json!([])).unwrap().id;
+        let (cut_off, linked, mirror, orphan, reused, kept, ordinary) = {
+            let store = state.store.lock().unwrap();
+            let draft = || worktree_draft(&store, &project);
+            let (cut_off, linked, orphan) = (draft(), draft(), draft());
+            copy_of(&store, &project, &cut_off);
+            let (mirror, gone) = (copy_of(&store, &project, &linked), copy_of(&store, &project, &orphan));
+            let reused = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            store.mark_draft(&reused).unwrap();
+            let launch = Launch { device: "host".into(), project_id: project.clone(), provider: "claude".into(), model: "sonnet".into(), draft: Some(reused.clone()), ..Default::default() };
+            assert!(!mirror_row(&store, &launch).unwrap().1);
+            let kept = copy_of(&store, &project, &draft());
+            let ordinary = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+            drop(store);
+            super::super::attach(&state, &mirror, "h1", Some(&linked)).unwrap();
+            super::super::attach(&state, &gone, "h2", Some(&orphan)).unwrap();
+            state.store.lock().unwrap().db.execute("DELETE FROM sessions WHERE id=?1", [&gone]).unwrap();
+            (cut_off, linked, mirror, orphan, reused, kept, ordinary)
+        };
+        add(&state, &mirror, "first");
+        for id in [&cut_off, &linked, &orphan, &reused, &kept, &ordinary] {
+            add(&state, id, "late");
+        }
+        // This one failed while PandaCode ran.
+        assert!(abandon(&state, &kept, true, FAILED).is_empty());
+        assert!(claim_next_queued(&state, &kept, false).is_none());
+        assert!(!state.store.lock().unwrap().start_linked(&kept).unwrap(), "a mark is no host task");
+        drop(state);
+
+        let reopen = || {
+            let state = AppState { store: Arc::new(Mutex::new(Store::open(&path).unwrap())), agents: Default::default(), terminals: Default::default(), shutdown: AtomicU8::new(0) };
+            state.store.lock().unwrap().discard_empty_drafts_before(i64::MAX).unwrap();
+            state
+        };
+        for _ in 0..2 {
+            let state = reopen();
+            for id in [&cut_off, &orphan, &reused, &kept] {
+                assert!(claim_next_queued(&state, id, false).is_none());
+                let store = state.store.lock().unwrap();
+                assert_eq!(queued(&store, id), ["late"]);
+                assert!(!store.session(id).unwrap().draft, "listed, so its queue can be seen");
+            }
+            let store = state.store.lock().unwrap();
+            assert_eq!(queued(&store, &mirror), ["first", "late"]);
+            assert!(store.session(&linked).is_err(), "an empty draft now");
+        }
+
+        let state = reopen();
+        assert_eq!(claim_next_queued(&state, &ordinary, false).unwrap().text, "late", "a queue of this computer drains");
+        // The window's own dispatch is refused, the user's Resume or Send now is not.
+        let take = |id: &str, resume: bool| {
+            let store = state.store.lock().unwrap();
+            let first = crate::message_queue::list(&store, Some(id)).unwrap().remove(0).id;
+            crate::message_queue::take_here(&store, &first, resume)
+        };
+        for id in [&cut_off, &reused] {
+            assert!(take(id, false).is_err());
+            assert_eq!(take(id, true).unwrap().text, "late");
+            add(&state, id, "next");
+            assert_eq!(claim_next_queued(&state, id, false).unwrap().text, "next");
+        }
+        // Its task runs elsewhere already, so Resume doesn't either; a message sent in the task itself does.
+        assert!(take(&orphan, true).is_err());
+        for id in [&orphan, &kept] {
+            state.store.lock().unwrap().message(id, "user", "Run it here").unwrap();
+            assert_eq!(claim_next_queued(&state, id, false).unwrap().text, "late");
+        }
+        drop(state);
         remove_db(&path);
     }
 

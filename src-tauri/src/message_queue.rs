@@ -234,14 +234,14 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
 /// Gives `to` everything `from` has queued, after its own entries, so each is in exactly one queue
 /// whatever fails. They become unattended: `to` runs on another computer, where nothing sent from here
 /// may count as typed at this one. Call it inside a transaction.
-pub(crate) fn move_entries(store: &Store, from: &str, to: &str) -> Result<()> {
+pub(crate) fn move_entries(db: &rusqlite::Connection, from: &str, to: &str) -> Result<()> {
     if from == to {
         return Ok(());
     }
-    let position = |sql: &str, id: &str| store.db.query_row(sql, [id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+    let position = |sql: &str, id: &str| db.query_row(sql, [id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
     let next = position("SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?1", to)?;
     let first = position("SELECT COALESCE(MIN(position),0) FROM queued_messages WHERE session_id=?1", from)?;
-    store.db.execute("UPDATE queued_messages SET session_id=?2,position=position+?3,unattended=1 WHERE session_id=?1", params![from, to, next - first]).map_err(|e| e.to_string())?;
+    db.execute("UPDATE queued_messages SET session_id=?2,position=position+?3,unattended=1 WHERE session_id=?1", params![from, to, next - first]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -251,7 +251,7 @@ pub(crate) fn move_to_mirror(store: &Store, from: &str, to: &str) -> Result<Vec<
         if store.session(to)?.remote_device.is_none() {
             return Err("Queued messages only move to a task on another computer.".into());
         }
-        move_entries(store, from, to)?;
+        move_entries(&store.db, from, to)?;
         list(store, Some(to))
     })
 }
@@ -278,6 +278,19 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
     Ok(entry)
+}
+
+/// [`take`] for the window, unless the entry is for another computer ([`Store::queue_elsewhere`]). `resume`:
+/// the user asked for it to run here (Resume, Send now).
+pub(crate) fn take_here(store: &Store, id: &str, resume: bool) -> Result<QueuedMessage> {
+    let session_id = get(store, id)?.session_id;
+    if resume {
+        store.run_queue_here(&session_id)?;
+    }
+    if store.queue_elsewhere(&session_id)? {
+        return Err("This message was queued for a task on another computer and stays queued. Remove it, or send a message in this task to run it here.".into());
+    }
+    take(store, id)
 }
 
 /// `queue_restore`'s entry from the webview with its origin as native code recorded it: an
@@ -569,7 +582,7 @@ pub async fn queue_move(app: tauri::AppHandle, state: State<'_, AppState>, from:
 }
 
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String, resume: Option<bool>) -> Result<QueuedMessage> {
     let session_id = get(&*state.store.lock().map_err(|e| e.to_string())?, &id)?.session_id;
     // Another page may not know the start: its follow-ups are for the other computer.
     if crate::remote::mirror::starts::starting(&app, &session_id) {
@@ -577,10 +590,7 @@ pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: S
     }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        if store.draft_linked(&session_id)? {
-            return Err("This task runs on another computer now; the message stays queued.".into());
-        }
-        take(&store, &id)?
+        take_here(&store, &id, resume == Some(true))?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
     Ok(entry)

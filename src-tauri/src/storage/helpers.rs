@@ -8,7 +8,7 @@ use super::schema_v38::{reconcile_team_meta, settle_restarting_sessions, settle_
 use super::sessions::{has_sidebar_ranking_columns, rank_published_drafts};
 use super::sql::{
     COUNT_RESTART_INTERRUPTED_SQL, INTERRUPT_SESSIONS_SQL, INTERRUPT_TEAMS_FALLBACK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL,
-    DELETE_UNSTARTED_COPIES_SQL, PUBLISH_QUEUED_DRAFTS_SQL, RESET_REMOTE_STARTS_SQL,
+    DELETE_UNSTARTED_COPIES_SQL, LINKED_DRAFT_QUEUES_SQL, PUBLISH_QUEUED_DRAFTS_SQL, RESET_REMOTE_STARTS_SQL,
 };
 use super::{Result, Store, SCHEMA_VERSION};
 
@@ -227,6 +227,7 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     // An unresolved remote start becomes a draft again. Machine threads retain their
     // starts so the viewer can query the host by request ID.
     tracked_recovery(&recovery, version, "remote starts", |db| db.execute(RESET_REMOTE_STARTS_SQL, []).map_err(|e| e.to_string()))?;
+    tracked_recovery(&recovery, version, "linked drafts' queues", deliver_linked_queues)?;
     tracked_recovery(&recovery, version, "queued drafts", |db| db.execute(PUBLISH_QUEUED_DRAFTS_SQL, []).map_err(|e| e.to_string()))?;
     tracked_recovery(&recovery, version, "active goals", |db| db.execute(PAUSE_GOALS_SQL, []).map_err(|e| e.to_string()))?;
     tracked("interrupted teams", &|db| {
@@ -242,6 +243,16 @@ pub(super) fn recover_after_restart(db: &mut Connection) -> Result<(usize, i64, 
     })?;
     recovery.commit().map_err(|e| e.to_string())?;
     Ok((restart_interrupted, version, model_audit_usable))
+}
+
+/// Follow-ups typed under a draft after its start linked go to the row of that host task.
+fn deliver_linked_queues(db: &Connection) -> Result<()> {
+    let mut linked = db.prepare(LINKED_DRAFT_QUEUES_SQL).map_err(|e| e.to_string())?;
+    let rows = linked.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    for (draft, mirror) in rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())? {
+        crate::message_queue::move_entries(db, &draft, &mirror)?;
+    }
+    Ok(())
 }
 
 /// [`DELETE_UNSTARTED_COPIES_SQL`]. Best effort: a failure (a damaged foreign key elsewhere, say)

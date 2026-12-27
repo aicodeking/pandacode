@@ -91,6 +91,18 @@ impl Viewer {
         self.starts.contains_key(id) || self.starts.values().any(|start| sent_from(&start.draft)) || self.uploads.values().any(|upload| sent_from(&upload.draft))
     }
 
+    /// Forgets a start that ended; whether the user had stopped it. One that [`MAY_HAVE_RUN`] is noted
+    /// nowhere: a page that asks later then warns about it, as about any start nobody knows the end of.
+    pub(super) fn end(&mut self, local: &str, start_id: &str, linked: bool, reason: Option<&str>) -> bool {
+        if linked || reason != Some(MAY_HAVE_RUN) {
+            self.ended.insert(start_id.to_owned(), linked);
+        }
+        if self.starts.get(local).is_none_or(|start| start.start_id != start_id) {
+            return false;
+        }
+        self.starts.remove(local).is_some_and(|start| start.cancelling)
+    }
+
     /// Notes that a stopped start is given up on; its row and itself, to be ended.
     fn give_up(&mut self, local: &str, start_id: Option<&str>) -> Option<(String, PendingStart)> {
         let row = start_row(self, local, start_id)?;
@@ -159,7 +171,7 @@ pub(crate) fn starting(app: &tauri::AppHandle, id: &str) -> bool {
     remote(app).lock().viewer.starting(id)
 }
 
-/// This run's starts by `startId`: `pending`, `linked` and `failed`. A page that loads mid-start asks
+/// This run's starts by `startId`: `pending`, `linked` and `failed` (none of them may have run). A page that loads mid-start asks
 /// which stored prompts were never sent (src/remote-progress.ts).
 #[tauri::command]
 pub async fn remote_starts(app: tauri::AppHandle) -> Result<Value> {
@@ -317,20 +329,24 @@ async fn stop_there(app: tauri::AppHandle, start_id: String, device: String) {
     remote(&app).lock().viewer.given_up.remove(&start_id);
 }
 
-/// One try at stopping a start on its host: cancelled, or its task stopped. True once there is nothing
-/// left to stop (or the host won't be told).
+/// One try at stopping a start on its host: cancelled, or its task stopped. True once the host
+/// confirmed, or said nothing is left to stop. A refusal ("Remote control is off") settles nothing.
 pub(in crate::remote) async fn stop_round<F: Future<Output = Result<Value>>>(start_id: &str, ask: impl Fn(&'static str, Value) -> F) -> bool {
     let session = match cancel_outcome(&ask("task.cancelStart", json!({"startId": start_id})).await) {
-        Cancel::Cancelled | Cancel::Refused(_) => return true,
-        Cancel::Pending => return false,
+        Cancel::Cancelled => return true,
+        Cancel::Pending | Cancel::Refused(_) => return false,
         Cancel::Started(session) => session,
-        Cancel::Unsupported | Cancel::TooLate => match start_state(&ask("task.startStatus", json!({"startId": start_id})).await) {
-            StartState::Done(session, _) => session,
-            StartState::Failed(_) => return true,
-            StartState::Running | StartState::Unreachable => return false,
-        },
+        Cancel::Unsupported | Cancel::TooLate => {
+            let reply = ask("task.startStatus", json!({"startId": start_id})).await;
+            match start_state(&reply) {
+                StartState::Done(session, _) => session,
+                // It failed there, or the host knows no such start; a refused question says neither.
+                StartState::Failed(_) => return reply.is_ok(),
+                StartState::Running | StartState::Unreachable => return false,
+            }
+        }
     };
-    !matches!(ask("task.stop", json!({"sessionId": session})).await, Err(error) if client::unanswered(&error))
+    ask("task.stop", json!({"sessionId": session})).await.map_or_else(|error| error == crate::storage::SESSION_NOT_FOUND, |_| true)
 }
 
 /// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
@@ -600,6 +616,46 @@ mod tests {
         }
         let ended = &mirror[mirror.find("\nfn end_failed(").unwrap()..];
         assert!(ended.find("claim_end(").unwrap() < ended.find("not_started(").unwrap());
+    }
+
+    /// A page that loads later warns about a start that may have run, not about one that plainly failed.
+    #[test]
+    fn a_start_that_may_have_run_is_not_listed_as_failed() {
+        let mut viewer = Viewer::default();
+        for id in ["s1", "s2", "s3"] {
+            viewer.starts.insert(id.into(), pending(id, id));
+        }
+        viewer.end("s1", "s1", false, Some(MAY_HAVE_RUN));
+        viewer.end("s2", "s2", false, Some(NOT_SAVED));
+        viewer.end("s3", "s3", true, None);
+        assert_eq!(viewer.starts_reply(), json!({"pending": [], "linked": ["s3"], "failed": ["s2"]}));
+        assert!(viewer.starts.is_empty() && !viewer.may_link("s1", "s1"));
+    }
+
+    /// [`given_up_text`] promises to keep trying: only the host's word ends it.
+    #[tokio::test]
+    async fn a_refusal_that_settles_nothing_keeps_the_stop_going() {
+        let ask = |cancel: Result<Value>, status: Result<Value>, stop: Result<Value>| {
+            move |method: &'static str, _: Value| std::future::ready(match method { "task.cancelStart" => cancel.clone(), "task.startStatus" => status.clone(), _ => stop.clone() })
+        };
+        let (off, unknown) = (|| Err::<Value, String>("Remote control is off on this computer".into()), || Err::<Value, String>("Unknown method.".into()));
+        let (made, done) = (|| Ok(json!({"cancelled": false, "sessionId": "h1"})), || Ok(json!({"state": "done", "sessionId": "h1"})));
+        for (replies, over) in [
+            ((off(), off(), off()), false),
+            ((unknown(), off(), off()), false),
+            ((unknown(), unknown(), off()), false),
+            ((unknown(), done(), off()), false),
+            ((made(), off(), off()), false),
+            ((made(), off(), Err("Agent has stopped.".into())), false),
+            ((made(), off(), Err(crate::storage::SESSION_NOT_FOUND.into())), true),
+            ((made(), off(), Ok(json!({}))), true),
+            ((Ok(json!({"cancelled": true})), off(), off()), true),
+            ((unknown(), Ok(json!({"state": "failed", "error": "x"})), off()), true),
+            ((unknown(), Ok(json!({"state": "unknown"})), off()), true),
+        ] {
+            let shown = format!("{replies:?}");
+            assert_eq!(stop_round("s1", ask(replies.0, replies.1, replies.2)).await, over, "{shown}");
+        }
     }
 
     #[test]

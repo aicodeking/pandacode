@@ -152,8 +152,9 @@ export function createQueueOps(d: QueueDeps) {
     setQueue(id, fresh, true);
     d.renderComposer();
   }
-  /** Native team wakes only need to know whether the desktop is holding the queue. */
-  function setQueueHold(sessionId: string, reason?: HoldReason): void {
+  /** Native team wakes only need to know whether the desktop is holding the queue. `resume`: the user's own Resume, which
+   * also lets the follow-ups of a start on another computer that made no task run here. */
+  function setQueueHold(sessionId: string, reason?: HoldReason, resume = false): void {
     const prev = state.queueHolds.get(sessionId);
     const wasHeld = prev !== undefined;
     const held = reason !== undefined && !deletedSessions.has(sessionId)
@@ -162,7 +163,7 @@ export function createQueueOps(d: QueueDeps) {
     if (held) state.queueHolds.set(sessionId, reason);
     else { state.queueHolds.delete(sessionId); restartQueueEntries.delete(sessionId); }
     if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
-    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false }).catch(() => undefined);
+    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false, ...(resume ? { resume } : {}) }).catch(() => undefined);
   }
   /** Queues from an earlier launch wait for an explicit Resume. */
   function restoreRestartQueues(queued: unknown): void {
@@ -323,7 +324,7 @@ export function createQueueOps(d: QueueDeps) {
       refreshComposer(s);
       return;
     }
-    if (action === 'queue-resume') { setQueueHold(s.id); refreshComposer(s); await dispatchQueue(s.id); }
+    if (action === 'queue-resume') { setQueueHold(s.id, undefined, true); refreshComposer(s); await dispatchQueue(s.id, true); }
   }
   /** Sends this entry now: right away when idle, into the running turn when it can steer, otherwise after stopping the run. */
   async function sendQueuedNow(s: Session, id: string): Promise<void> {
@@ -344,7 +345,7 @@ export function createQueueOps(d: QueueDeps) {
     d.notify('Stopping the run to send this message…');
   }
   /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
-  async function dispatchQueue(id: string): Promise<void> {
+  async function dispatchQueue(id: string, resume = false): Promise<void> {
     if (!queueOf(id).length) return;
     // A browser tab never drains on its own: the desktop window (or the headless host) already does, and two
     // drainers would race for the same entry. Explicit Send now (sendFirst) still goes out from here.
@@ -362,7 +363,7 @@ export function createQueueOps(d: QueueDeps) {
     state.queueBusy.add(id);
     try {
       if (next.id === first?.id) sendFirst.delete(id);
-      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id }),
+      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id, ...(resume || next.id === first?.id ? { resume: true } : {}) }),
         claimed => queueOf(id).filter(item => item.id !== claimed.id));
       if (id === state.sessionId) d.resetPrewarm();
       await deliverQueued(task, entry);

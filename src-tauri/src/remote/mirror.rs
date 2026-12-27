@@ -1835,7 +1835,7 @@ async fn link_started(app: &tauri::AppHandle, state: &AppState, local: &str, sta
     }
     match &linked {
         Linked::Saved => {
-            let cancelling = end_start(app, local, start_id, true);
+            let cancelling = remote(app).lock().viewer.end(local, start_id, true, None);
             follow(app, local, stop.unwrap_or(cancelling));
             for id in draft.iter().map(String::as_str).filter(|draft| *draft != local).chain([local]) {
                 let _ = app.emit("queue-changed", json!({"sessionId": id}));
@@ -1856,17 +1856,6 @@ async fn link_started(app: &tauri::AppHandle, state: &AppState, local: &str, sta
     linked
 }
 
-/// Forgets a start that ended; whether the user had stopped it.
-fn end_start(app: &tauri::AppHandle, local: &str, start_id: &str, linked: bool) -> bool {
-    let state = remote(app);
-    let mut inner = state.lock();
-    inner.viewer.ended.insert(start_id.to_owned(), linked);
-    if inner.viewer.starts.get(local).is_none_or(|start| start.start_id != start_id) {
-        return false;
-    }
-    inner.viewer.starts.remove(local).is_some_and(|start| start.cancelling)
-}
-
 /// Ends a start that did not happen. Its row is put back while it still counts as pending, so nothing
 /// sends its follow-ups in between; then the window's wait ends, and so does the start's own call.
 /// Once per start, whoever comes first.
@@ -1875,7 +1864,7 @@ fn end_failed(app: &tauri::AppHandle, state: &AppState, local: &str, start: &Pen
         return;
     }
     not_started(app, state, local, start.draft.as_deref(), start.created, error);
-    end_start(app, local, &start.start_id, false);
+    remote(app).lock().viewer.end(local, &start.start_id, false, reason);
     failed(app, &start.device, &start.start_id, error, reason);
     start.cancel.notify_one();
     let _ = app.emit("sessions-changed", ());
@@ -1967,7 +1956,7 @@ pub(crate) fn attach(state: &AppState, local: &str, session: &str, draft: Option
     store.in_transaction_immediate(|| {
         link(&store, local, session)?;
         let Some(draft) = draft.filter(|draft| *draft != local) else { return Ok(()) };
-        crate::message_queue::move_entries(&store, draft, local)?;
+        crate::message_queue::move_entries(&store.db, draft, local)?;
         store.mark_draft_linked(draft, session)
     })
 }
@@ -2438,7 +2427,7 @@ fn mirror_row(store: &Store, request: &Launch) -> Result<(String, bool)> {
     }
     store.db.execute("UPDATE sessions SET remote_device=?2,remote_session=NULL,remote_synced_id=0,draft=0,remote_start_copy=0 WHERE id=?1", params![id, device]).map_err(|e| e.to_string())?;
     if let Some(draft) = draft.as_deref().filter(|draft| *draft != id) {
-        store.clear_draft_linked(draft)?;
+        store.clear_queue_mark(draft)?;
     }
     if let Some(title) = title {
         store.db.execute("UPDATE sessions SET title=?2,title_origin='manual' WHERE id=?1", params![id, title]).map_err(|e| e.to_string())?;

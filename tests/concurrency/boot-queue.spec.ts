@@ -56,7 +56,7 @@ test('concurrency keeps a saved queue held until Resume after an early queue upd
     const body = source
       .replace(snapshot, 'await new Promise(resolve => { window.__releaseBootstrap = resolve; }); ' + snapshot)
       .replace(/case ["']queue_list["']\s*:/, '$& if (args.sessionId === "session-1") window.__queueRead = true;')
-      .replace(/case ["']queue_take["']\s*:/, '$& (window.__queueTakes ??= []).push(args.id);')
+      .replace(/case ["']queue_take["']\s*:/, '$& (window.__queueTakes ??= []).push(args.id + (args.resume ? " resumed" : ""));')
       + '\nwindow.__updateBootQueue = async () => { await invoke("queue_update", { id: "saved", text: "Edited while booting" }); emit("queue-changed", { sessionId: "session-1" }); };\n';
     await route.fulfill({ response, body });
   });
@@ -78,7 +78,7 @@ test('concurrency keeps a saved queue held until Resume after an early queue upd
   await expect(transcript(page)).not.toContainText('Edited while booting');
   await composer.getByRole('button', { name: 'Resume', exact: true }).click();
   await expect(transcript(page)).toContainText('Edited while booting');
-  expect(await takes()).toEqual(['saved']);
+  expect(await takes()).toEqual(['saved resumed']);
 });
 
 test('concurrency dispatches a fresh follow-up after the only saved queue entry is removed during boot', async ({ page }) => {
