@@ -760,14 +760,18 @@ fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
             ('moved',?1,'t','p','once',NULL,'agent',?1,1,1),
             ('watch',?3,'t','p','after',?1,'user',NULL,1,1),
             ('stayed',?1,'t','p','once',NULL,'user',NULL,1,1),
+            ('unaffected',?2,'t','snapshot','once',NULL,'user',NULL,1,1),
             ('deleted',?2,'t','p','once',NULL,'user',NULL,1,1)", (&a, &b, &target)).unwrap();
+        live.db.execute("UPDATE task_schedules SET prompt='obsolete instruction',kind='interval',interval_minutes=30,next_run_at=123 WHERE id='moved'", []).unwrap();
         target
     };
     let copy = make_at(&store, &db, NOW);
     {
         let live = store.lock().unwrap();
-        live.db.execute("UPDATE task_schedules SET session_id=?1 WHERE id='moved'", [&b]).unwrap();
-        live.db.execute("UPDATE task_schedules SET watch_session_id=?1 WHERE id='watch'", [&b]).unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1,prompt='replacement',kind='after',watch_session_id=?2,
+            interval_minutes=NULL,next_run_at=NULL,enabled=0,run_count=2,max_runs=3,updated_at=4 WHERE id='moved'", (&b, &target)).unwrap();
+        live.db.execute("UPDATE task_schedules SET watch_session_id=?1,prompt='new watch' WHERE id='watch'", [&b]).unwrap();
+        live.db.execute("UPDATE task_schedules SET prompt='later' WHERE id='unaffected'", []).unwrap();
     }
     delete(&store, "task_schedules", "deleted");
     delete(&store, "sessions", &a);
@@ -775,11 +779,83 @@ fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
     let saved = open_copy(&copy).unwrap();
     assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='moved' AND session_id=?1 AND created_by_session IS NULL").unwrap().exists([&b]).unwrap());
     assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='watch' AND session_id=?1 AND watch_session_id=?2").unwrap().exists((&target, &b)).unwrap());
+    let definition = |db: &Connection, id: &str| {
+        db.query_row("SELECT * FROM task_schedules WHERE id=?1", [id], |row| {
+            (0..row.as_ref().column_count()).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<Value>>>()
+        }).unwrap()
+    };
+    for id in ["moved", "watch"] {
+        assert_eq!(definition(&saved, id), definition(&store.lock().unwrap().db, id));
+    }
+    assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='unaffected' AND prompt='snapshot'").unwrap().exists([]).unwrap());
+    assert!(!fs::read(&copy).unwrap().windows(20).any(|bytes| bytes == b"obsolete instruction"));
     assert!(!has(&copy, "task_schedules", "stayed"));
     assert!(!has(&copy, "task_schedules", "deleted"));
     assert!(!has(&copy, "sessions", &a));
     assert!(!fs::read(copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
     assert_eq!(waiting(&db), 0);
+}
+
+#[test]
+fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_copy() {
+    for (before, edit) in [
+        ("ALTER TABLE task_schedules DROP COLUMN agent_model", "agent_model='new model'"),
+        ("", "workflow_id='new workflow'"),
+        ("", "chain_from_id='new step',kind='after',watch_session_id=(SELECT session_id FROM task_schedules WHERE id='new step')"),
+        ("CREATE UNIQUE INDEX unique_prompt ON task_schedules(prompt)", "prompt='taken'"),
+    ] {
+        let temp = Temp::new();
+        let (store, [a, b]) = store(&temp);
+        let db = temp.db();
+        let watched = {
+            let live = store.lock().unwrap();
+            record_deletions(&live).unwrap();
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,created_by,created_at,updated_at) VALUES
+                ('moved',?1,'t','old','once','user',1,1),('other',?2,'t','taken','once','user',1,1)", (&a, &b)).unwrap();
+            live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap().id
+        };
+        let copy = make_at(&store, &db, NOW);
+        Connection::open(&copy).unwrap().execute_batch(before).unwrap();
+        {
+            let live = store.lock().unwrap();
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,created_by,created_at,updated_at,workflow_id)
+                VALUES('new step',?1,'t','first','once','user',1,1,'new workflow')", [&watched]).unwrap();
+            live.db.execute(&format!("UPDATE task_schedules SET session_id=?1,{edit} WHERE id='moved'"), [&b]).unwrap();
+        }
+        delete(&store, "sessions", &a);
+        settle(&store, &db);
+        assert!(!has(&copy, "task_schedules", "moved"), "{edit}");
+        assert!(has(&copy, "task_schedules", "other"));
+        assert!(!has(&copy, "sessions", &a));
+        assert!(refresh_requested(&store.lock().unwrap()).unwrap(), "{edit}");
+    }
+}
+
+#[test]
+fn a_moved_step_loses_its_predecessor_in_the_same_rewrite() {
+    let temp = Temp::new();
+    let (store, [a, b]) = store(&temp);
+    let db = temp.db();
+    let watched = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        let watched = live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap().id;
+        live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at) VALUES
+            ('first',?2,'t','first','after',?1,'user',1,1),('second',?1,'t','second','once',NULL,'user',1,1)", (&a, &watched)).unwrap();
+        watched
+    };
+    let copy = make_at(&store, &db, NOW);
+    Connection::open(&copy).unwrap().execute_batch("ALTER TABLE task_schedules DROP COLUMN agent_model").unwrap();
+    {
+        let live = store.lock().unwrap();
+        live.db.execute("UPDATE task_schedules SET kind='once',watch_session_id=NULL,agent_model='new model' WHERE id='first'", []).unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1,kind='after',watch_session_id=?2,chain_from_id='first' WHERE id='second'", (&b, &watched)).unwrap();
+    }
+    delete(&store, "sessions", &a);
+    settle(&store, &db);
+    assert!(!has(&copy, "task_schedules", "first"));
+    assert!(!has(&copy, "task_schedules", "second"));
+    assert!(refresh_requested(&store.lock().unwrap()).unwrap());
 }
 
 #[test]

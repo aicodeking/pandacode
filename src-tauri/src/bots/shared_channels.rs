@@ -944,6 +944,32 @@ fn fail_edited_message(store: &Store, id: &str) -> rusqlite::Result<usize> {
     store.db.execute("UPDATE bot_messages SET status='failed',updated_at=?2 WHERE id=?1 AND status='queued'", params![id,crate::storage::now()])
 }
 
+/// The queue edit and the request losing its reply destination must commit together.
+pub(crate) fn fail_edited_entry(store: &Store, session: &str, entry: &str) -> Result<()> {
+    if let Some((request, status, _)) = entry_request(store, session, entry)? {
+        if status == "queued" {
+            fail_edited_request(store, &request)?;
+        }
+    }
+    Ok(())
+}
+
+fn fail_edited_request(store: &Store, request: &Running) -> Result<()> {
+    match request {
+        Running::Message(id) => {
+            fail_edited_message(store, id).map_err(|e| e.to_string())?;
+        }
+        Running::Delivery(id) => {
+            let post: String = store.db.query_row(
+                "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status='queued' RETURNING message_id",
+                params![id,crate::storage::now()], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            update_message_status(store, &post)?;
+        }
+    }
+    Ok(())
+}
+
 fn entry_request(store: &Store, session_id: &str, entry: &str) -> Result<Option<(Running, String, String)>> {
     store.db.prepare_cached(
         "SELECT 1,status,text FROM bot_messages WHERE id=?1 AND target_session_id=?2
@@ -971,22 +997,17 @@ fn queued_assignment<'a>(store: &Store, queue: &'a [message_queue::QueuedMessage
 fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>, status: &str, order: &str) -> Option<Running> {
     if let Some(entry) = entry {
         if let Some((request, current, body)) = entry_request(store, session_id, entry).ok()? {
-            if entry_matches(text, matches!(request, Running::Message(_)), &body) {
-                return (current == status).then_some(request);
+            if current == status
+                && entry_matches(text, matches!(request, Running::Message(_)), &body)
+            {
+                return Some(request);
             }
-            // A rewritten entry runs privately. Interrupted work is failed by startup.
+            // A saved edit already failed its request, even if its prompt still looks valid.
+            // Older entries can still be detected by the text check above.
             if status == "queued" {
                 running().lock().ok()?.entry(session_id.to_owned()).or_default().private_edit = true;
-                if current != status { return None; }
-                match request {
-                    Running::Message(id) => { fail_edited_message(store, &id).ok()?; }
-                    Running::Delivery(id) => {
-                        let post: String = store.db.query_row(
-                            "UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1 AND status='queued' RETURNING message_id",
-                            params![id,crate::storage::now()], |r| r.get(0),
-                        ).ok()?;
-                        update_message_status(store, &post).ok()?;
-                    }
+                if current == status {
+                    fail_edited_request(store, &request).ok()?;
                 }
             }
             return None;

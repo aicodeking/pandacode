@@ -4,18 +4,18 @@ use question::{asking, held_back, question_answered, question_opens};
 /// One test, because the answer is kept for the whole process.
 #[test]
 fn a_refused_version_waits_for_the_users_own_press() {
-    assert!(!held_back("0.3.200", true), "nothing was refused");
+    assert!(held_back("0.3.200", true).is_none(), "nothing was refused");
     question_opens();
-    assert!(asking() && held_back("0.3.200", false), "nothing installs under the open question");
+    assert!(asking() && matches!(held_back("0.3.200", false), Some(InstallOutcome::Busy { .. })), "nothing installs under the open question");
     question_answered("0.3.200", true);
-    assert!(!asking() && !held_back("0.3.200", true), "a yes refuses nothing");
+    assert!(!asking() && held_back("0.3.200", true).is_none(), "a yes refuses nothing");
 
     question_opens();
     question_answered("0.3.200", false);
-    assert!(!asking() && held_back("0.3.200", true));
-    assert!(held_back("0.3.99", true), "nor does an older one install by itself");
-    assert!(!held_back("0.3.200", false), "the user's own press");
-    assert!(!held_back("0.3.201", true) && !held_back("0.4.0", true), "a newer version");
+    assert!(!asking() && matches!(held_back("0.3.200", true), Some(InstallOutcome::Held)));
+    assert!(matches!(held_back("0.3.99", true), Some(InstallOutcome::Held)), "nor does an older one install by itself");
+    assert!(held_back("0.3.200", false).is_none(), "the user's own press");
+    assert!(held_back("0.3.201", true).is_none() && held_back("0.4.0", true).is_none(), "a newer version");
 }
 
 /// The page can ask at any moment: the refusal is there before the question counts as closed, and

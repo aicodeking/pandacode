@@ -41,6 +41,7 @@ export interface AppUpdates {
 
 const KEY = 'pandacode.autoUpdate';
 const FIRST_CHECK = 30_000;
+type InstallOutcome = { kind: 'installing' } | { kind: 'busy'; reason: string } | { kind: 'held' };
 
 let instance: AppUpdates | undefined;
 export const appUpdates = (): AppUpdates | undefined => instance;
@@ -96,12 +97,13 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
       window.clearTimeout(checkTimer);
       checkTimer = undefined;
     }
-    if (state.kind === 'ready' && restartTimer === undefined) {
+    const mayRestart = state.kind === 'ready' && (!state.manualRestart || approved === state.version);
+    if (mayRestart && restartTimer === undefined) {
       restartTimer = window.setInterval(() => {
         const asked = approved !== null;
         if ((drawn || asked) && restartNow(mode, asked, host.busy(), lastInput)) void restart(false);
       }, 30_000);
-    } else if (state.kind !== 'ready' && restartTimer !== undefined) {
+    } else if (!mayRestart && restartTimer !== undefined) {
       window.clearInterval(restartTimer);
       restartTimer = undefined;
     }
@@ -184,21 +186,27 @@ export function startAppUpdates(host: UpdatesHost): AppUpdates {
   async function restart(requested = true): Promise<void> {
     if (!installable || (state.kind !== 'available' && state.kind !== 'ready') || !(state.kind === 'available' ? pending : ready)) return;
     // The user asked for it: restart as soon as no agent is working, idle or not.
-    if (requested) approved = state.version;
+    if (requested) {
+      approved = state.version;
+      syncTimers();
+    }
     const busy = host.busy();
-    if (busy) host.notify('PandaCode will restart to update when your agents finish.');
     if (state.kind === 'available' && pending && !await download(pending)) return;
-    if (busy || host.busy() || !ready) return;
+    if (busy || host.busy()) {
+      if (requested) host.notify('PandaCode will restart to update when your agents finish.');
+      return;
+    }
+    if (!ready) return;
     const { state: { version }, rid } = ready;
     set({ kind: 'installing', version });
     try {
-      // Keep the verified download and the normal 30 s timer if a phone won, or if the user refused
-      // this version in the native dialog: only their own press, now or while agents worked, installs it.
       const automatic = approved !== version;
-      if (!await call<boolean>('app_update_install', { rid, automatic })) {
-        if (automatic) ready.state = { kind: 'ready', version, manualRestart: true };
-        set(ready.state);
-      }
+      const outcome = await call<InstallOutcome>('app_update_install', { rid, automatic });
+      if (outcome.kind === 'installing') return;
+      if (outcome.kind === 'held') approved = null;
+      ready.state = outcome.kind === 'held' ? { kind: 'ready', version, manualRestart: true } : { kind: 'ready', version };
+      set(ready.state);
+      if (requested && outcome.kind === 'busy') host.notify(outcome.reason);
     } catch (cause) {
       // Native used the download up.
       ready = null;

@@ -10732,7 +10732,7 @@ async function submitAfterCreation({ press, settled }: NonNullable<typeof pressI
   const hasItems = (task: string) => composerItems(task).length || attachments.list(task).length || attachments.hasPending(task);
   if (!draft?.trim() || hasItems(id)) return;
   if (!await settled.catch(() => false) || request !== overlayOpenRequest || press.request !== request
-    || press.thread !== state.sessionId || state.drafts.get(id) !== draft) return;
+    || press.thread !== state.sessionId || state.drafts.get(id) !== draft || hasItems(id)) return;
   const prompt = shownPrompt(press.thread);
   if (!prompt || prompt.value || hasItems(press.thread)) return;
   state.drafts.clearText(id);

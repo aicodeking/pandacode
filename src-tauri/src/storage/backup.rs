@@ -488,30 +488,101 @@ fn take_out(store: &Mutex<Store>, copy: &Path, deleted: &[Deleted], host: &Host)
     done
 }
 
+// Read one complete definition under the live lock. Column order differs between
+// upgraded databases and fresh ones, so bind by name when updating the copy.
+fn live_schedule(store: &Mutex<Store>, id: &Value) -> Result<Option<Vec<(String, Value)>>> {
+    store.lock().map_err(text)?.db.query_row("SELECT * FROM task_schedules WHERE id=?1", [id], |row| {
+        row.as_ref().column_names().into_iter().enumerate()
+            .map(|(i, name)| Ok((name.to_owned(), row.get(i)?))).collect()
+    }).optional().map_err(text)
+}
+
+fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(String, Value)]) -> rusqlite::Result<bool> {
+    let mut assignments = Vec::new();
+    let mut values = vec![id];
+    for (name, value) in row {
+        if name == "id" {
+            continue;
+        }
+        if !columns.contains(name) {
+            // Older copies acquire these defaults when opened.
+            if (matches!(name.as_str(), "agent_provider" | "agent_model") && *value == Value::Null)
+                || (name == "saved_remotely" && *value == Value::Integer(0))
+            {
+                continue;
+            }
+            return Ok(false);
+        }
+        if *value != Value::Null {
+            // A workflow is a group of schedules, not a foreign key.
+            let reference = match name.as_str() {
+                "session_id" | "watch_session_id" | "created_by_session" => "SELECT 1 FROM sessions WHERE id=?1",
+                "workflow_id" => "SELECT 1 FROM task_schedules WHERE workflow_id=?1",
+                _ => "",
+            };
+            if !reference.is_empty() && !copy.prepare(reference)?.exists([value])? {
+                return Ok(false);
+            }
+        }
+        values.push(value);
+        assignments.push(format!("\"{}\"=?{}", name.replace('"', "\"\""), values.len()));
+    }
+    let sql = format!("UPDATE OR ABORT task_schedules SET {} WHERE id=?1", assignments.join(","));
+    match copy.execute(&sql, rusqlite::params_from_iter(values)) {
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => Ok(false),
+        result => result.map(|changed| changed != 0),
+    }
+}
+
 // Both links cascade. The creator already uses SET NULL. Only consult the live store for
 // schedules the deletion would remove, and leave the rest of the snapshot alone.
-fn relink_schedules(store: &Mutex<Store>, copy: &Connection, thread: &Value) -> Result<()> {
+fn relink_schedules(store: &Mutex<Store>, copy: &Connection, thread: &Value, chains: &mut Vec<Value>) -> Result<()> {
     let mut affected = copy.prepare("SELECT id FROM task_schedules NOT INDEXED WHERE session_id=?1 OR watch_session_id=?1").map_err(text)?;
     let ids = affected.query_map([thread], |row| row.get::<_, Value>(0)).and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()).map_err(text)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let columns = copy.prepare("SELECT name FROM pragma_table_info('task_schedules')").map_err(text)?
+        .query_map([], |row| row.get(0)).and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>()).map_err(text)?;
+    // A rejected UPDATE must roll back cleanly so the old row still cascades.
+    // Keep the journal in memory only for these single-row writes.
+    copy.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA ignore_check_constraints=OFF").map_err(text)?;
     for id in ids {
-        let links = store.lock().map_err(text)?.db.query_row(
-            "SELECT session_id,watch_session_id FROM task_schedules WHERE id=?1", [&id],
-            |row| Ok((row.get::<_, Value>(0)?, row.get::<_, Value>(1)?)),
-        ).optional().map_err(text)?;
-        let Some((target, watch)) = links else { continue };
-        let changed = copy.execute(
-            "UPDATE task_schedules SET session_id=?2,watch_session_id=?3 WHERE id=?1
-             AND EXISTS(SELECT 1 FROM sessions WHERE id=?2)
-             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=?3))",
-            (&id, target, watch),
-        ).map_err(text)?;
-        if changed == 0 {
-            // A newer thread cannot be linked here. Persist the request before publishing
-            // this rewrite. Automatic deletion sequence numbers start at one.
-            store.lock().map_err(text)?.db.execute("INSERT OR IGNORE INTO deleted_content(seq,kind) VALUES(0,'refresh')", []).map_err(text)?;
-            eprintln!("PandaCode: a moved schedule needs a newer thread, requesting a fresh database backup");
+        let Some(row) = live_schedule(store, &id)? else { continue };
+        if !copy_schedule(copy, &columns, &id, &row).map_err(text)? {
+            request_refresh(store)?;
+        } else if row.iter().any(|(name, value)| name == "chain_from_id" && *value != Value::Null) {
+            chains.push(id);
         }
     }
+    copy.execute_batch("PRAGMA journal_mode=OFF; PRAGMA ignore_check_constraints=ON").map_err(text)
+}
+
+// A predecessor can itself disappear in a later cascade. Only recheck moved
+// steps, including those downstream of a step we just removed.
+fn check_chains(store: &Mutex<Store>, copy: &Connection, chains: &[Value]) -> Result<()> {
+    if chains.is_empty() {
+        return Ok(());
+    }
+    let mut remove = copy.prepare("DELETE FROM task_schedules WHERE id=?1 AND NOT EXISTS(
+        SELECT 1 FROM task_schedules p WHERE p.id=task_schedules.chain_from_id AND p.session_id=task_schedules.watch_session_id
+    )").map_err(text)?;
+    loop {
+        let mut removed = 0;
+        for id in chains {
+            removed += remove.execute([id]).map_err(text)?;
+        }
+        if removed == 0 {
+            return Ok(());
+        }
+        request_refresh(store)?;
+    }
+}
+
+// Persist before publishing this rewrite. Automatic deletion sequence numbers start at one.
+fn request_refresh(store: &Mutex<Store>) -> Result<()> {
+    store.lock().map_err(text)?.db.execute("INSERT OR IGNORE INTO deleted_content(seq,kind) VALUES(0,'refresh')", []).map_err(text)?;
+    eprintln!("PandaCode: a moved schedule needs a fresh database backup");
     Ok(())
 }
 
@@ -542,18 +613,20 @@ fn rewrite(store: &Mutex<Store>, copy: &Path, partial: &Path, deleted: &[Deleted
         }
         let orphans = || db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).map_err(text);
         let before = orphans()?;
-        // No journal from here on. `secure_delete` blanks the text.
+        // Deletions need no journal. `secure_delete` blanks the text.
         db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON").map_err(text)?;
+        let mut chains = Vec::new();
         for ((table, _), ids) in deleted {
             let relink = *table == "sessions" && !ids.is_empty() && has(&db, "task_schedules", "watch_session_id")?;
             let mut delete = db.prepare(&format!("DELETE FROM main.{table} WHERE id=?1")).map_err(text)?;
             for id in ids {
                 if relink {
-                    relink_schedules(store, &db, id)?;
+                    relink_schedules(store, &db, id, &mut chains)?;
                 }
                 delete.execute([id]).map_err(text)?;
             }
         }
+        check_chains(store, &db, &chains)?;
         check(&db).map_err(text)?;
         if holds(&db, deleted)? || orphans()? > before {
             return Err("its damaged indexes hide some of the deleted content".into());

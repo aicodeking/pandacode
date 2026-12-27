@@ -789,6 +789,85 @@ fn queued_requests_survive_sender_and_channel_renames() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn saved_request(
+    id: &str,
+    prompt: &str,
+    edited: &str,
+    restore: bool,
+    attachments: serde_json::Value,
+) {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+    if restore {
+        let mut entry = message_queue::take(&store, id).unwrap();
+        entry.text = edited.into();
+        entry.attachments = attachments.clone();
+        message_queue::restore(&store, &entry).unwrap();
+    } else {
+        let origin = crate::turn_origin::Origin::Attended;
+        message_queue::update(&store, id, edited, &attachments, origin).unwrap();
+    }
+    let changed = prompt != edited || attachments != json!([]);
+    let status = if changed { "failed" } else { "queued" };
+    let before = text_of(&store, if id == "d" { DELIVERY } else { MESSAGE });
+    let post = text_of(
+        &store,
+        "SELECT status FROM bot_shared_channel_messages WHERE id='post'",
+    );
+    let entry = message_queue::take(&store, id).unwrap();
+    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
+    let updates = clean_end(&store, &session, &entry.text, "answer", None);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(updates.is_empty());
+    assert_eq!(
+        text_of(&store, REPLIES),
+        if changed { "" } else { "answer" }
+    );
+    assert_eq!(before, status);
+    if id == "d" {
+        assert_eq!(post, status);
+    }
+}
+
+const WITH_HISTORY: &str =
+    "Work requested in #launch:\n\nship it\n\nRecent messages in #launch (context, oldest first):\n- You: ready";
+
+#[test]
+fn queue_save_after_history_is_private() {
+    let edited = format!("{WITH_HISTORY}\n{PRIVATE}");
+    saved_request("d", WITH_HISTORY, &edited, false, json!([]));
+}
+
+#[test]
+fn queue_save_changed_channel_header_is_private() {
+    let edited = CHANNEL_WORK.replace("launch", "other");
+    saved_request("d", CHANNEL_WORK, &edited, false, json!([]));
+}
+
+#[test]
+fn queue_save_changed_direct_header_is_private() {
+    let edited = BOT_WORK.replace("Scout", "Other");
+    saved_request("m", BOT_WORK, &edited, false, json!([]));
+}
+
+#[test]
+fn queue_save_identical_still_replies() {
+    saved_request("d", WITH_HISTORY, WITH_HISTORY, false, json!([]));
+    saved_request("d", WITH_HISTORY, WITH_HISTORY, true, json!([]));
+}
+
+#[test]
+fn queue_save_changed_attachments_is_private() {
+    saved_request("d", CHANNEL_WORK, CHANNEL_WORK, false, json!(["file"]));
+}
+
+#[test]
+fn queue_save_restored_edits_are_private() {
+    saved_request("d", CHANNEL_WORK, CHANNEL_WORK, true, json!(["file"]));
+    let edited = format!("{WITH_HISTORY}\n{PRIVATE}");
+    saved_request("d", WITH_HISTORY, &edited, true, json!([]));
+}
+
 fn rewritten_request(id: &str, prompt: &str, status: &str) {
     let (store, session, root) = collaboration();
     message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();

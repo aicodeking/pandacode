@@ -39,6 +39,7 @@ async function desktop(t, candidate = null, call = async () => false, firstFrame
 }
 
 test('a phone claim leaves the desktop ready for the next regular retry', async t => {
+  const notices = [];
   let phone = true, installs = 0, attempts = 0, downloads = 0;
   const candidate = { rid: 7, version: '2', async download() {}, async install() { installs++; } };
   const updates = await desktop(t, candidate, async (command, args) => {
@@ -47,11 +48,12 @@ test('a phone claim leaves the desktop ready for the next regular retry', async 
     if (command === 'app_update_install') {
       assert.equal(args.rid, 8);
       attempts++;
-      if (phone) return false;
+      assert.equal(args.automatic, false);
+      if (phone) return { kind: 'busy', reason: 'Another update is in progress.' };
       installs++;
-      return true;
+      return { kind: 'installing' };
     }
-  });
+  }, Promise.resolve(), { notify: text => notices.push(text) });
   await updates.check();
   assert.equal(updates.state.kind, 'ready');
   await Promise.all([updates.restart(), updates.restart()]);
@@ -59,18 +61,44 @@ test('a phone claim leaves the desktop ready for the next regular retry', async 
   assert.equal(updates.state.kind, 'ready');
   t.mock.timers.tick(29_999);
   assert.equal(attempts, 1);
-  phone = false;
   t.mock.timers.tick(1);
-  assert.deepEqual([attempts, installs, downloads], [2, 1, 1]);
+  await settle();
+  assert.deepEqual(updates.state, { kind: 'ready', version: '2' });
+  assert.deepEqual(notices, ['Another update is in progress.']);
+  phone = false;
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.deepEqual([attempts, installs, downloads], [3, 1, 1]);
   assert.equal(updates.state.kind, 'installing');
 });
 
-test('refused automatic installs still wait for idle after new input', async t => {
+test('a busy automatic install retries the same download without requiring a press', async t => {
+  const attempts = [];
+  const updates = await desktop(t, { rid: 1, version: '2' }, native({
+    app_update_install({ rid, automatic }) {
+      attempts.push([rid, automatic]);
+      return attempts.length === 1 ? { kind: 'busy', reason: 'Close the open agent console.' } : { kind: 'installing' };
+    },
+  }));
+  await updates.check();
+  t.mock.timers.tick(IDLE_BEFORE_RESTART);
+  await settle();
+  assert.deepEqual(updates.state, { kind: 'ready', version: '2' });
+  window.input();
+  t.mock.timers.tick(30_000);
+  assert.equal(attempts.length, 1);
+  t.mock.timers.tick(IDLE_BEFORE_RESTART);
+  await settle();
+  assert.deepEqual(attempts, [[10, true], [10, true]]);
+  assert.equal(updates.state.kind, 'installing');
+});
+
+test('a held version waits for a press even after more idle time', async t => {
   let attempts = 0;
   const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') return 2;
-    if (command === 'app_update_install') { attempts++; return false; }
+    if (command === 'app_update_install') { attempts++; return { kind: 'held' }; }
   });
   await updates.check();
   t.mock.timers.tick(IDLE_BEFORE_RESTART + 30_000);
@@ -79,8 +107,9 @@ test('refused automatic installs still wait for idle after new input', async t =
   assert.equal(updates.state.kind, 'ready');
   assert.equal(updatePrompt(updates.state, true, null).title, 'PandaCode 2 is ready. Restart to finish.');
   assert.equal(describeUpdate(updates.state, 'automatic'), '2 is ready. Restart to finish.');
-  window.input();
-  t.mock.timers.tick(30_000);
+  assert.equal(updates.state.manualRestart, true);
+  t.mock.timers.tick(IDLE_BEFORE_RESTART * 2);
+  await settle();
   assert.equal(attempts, 1);
 });
 
@@ -89,7 +118,7 @@ test('an install says whether the user asked for it', async t => {
   const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') return 2;
-    if (command === 'app_update_install') { automatic.push(args.automatic); return false; }
+    if (command === 'app_update_install') { automatic.push(args.automatic); return { kind: 'held' }; }
   });
   await updates.check();
   t.mock.timers.tick(IDLE_BEFORE_RESTART + 30_000);
@@ -105,7 +134,7 @@ test('a press while agents work still counts as the user\'s own when the timer i
   const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') return 2;
-    if (command === 'app_update_install') { automatic.push(args.automatic); return true; }
+    if (command === 'app_update_install') { automatic.push(args.automatic); return { kind: 'installing' }; }
   }, Promise.resolve(), { busy: () => busy, notify() {} });
   await updates.check();
   await updates.restart();
@@ -120,7 +149,7 @@ test('a refused download stays ready while the page looks for a newer version', 
   const updates = await desktop(t, { rid: 1, version: '2' }, async (command, args) => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') { downloads.push([args.rid, args.replaces]); return args.rid * 10; }
-    if (command === 'app_update_install') { installs.push(args.rid); return args.rid !== 10; }
+    if (command === 'app_update_install') { installs.push(args.rid); return { kind: args.rid === 10 ? 'held' : 'installing' }; }
   });
   await updates.check();
   const seen = [];
@@ -148,8 +177,8 @@ test('a check never replaces the download the user asked to install', async t =>
   const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') { downloads++; return 2; }
-    if (command === 'app_update_install') return false;
-  });
+    if (command === 'app_update_install') return { kind: 'busy', reason: 'Scheduled work is starting.' };
+  }, Promise.resolve(), { notify() {} });
   await updates.check();
   globalThis.candidate = { rid: 3, version: '3' };
   const check = updates.check();
@@ -169,7 +198,7 @@ const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(
 test('an approval ends with a failed install and never moves to another version', async t => {
   const installs = [];
   const updates = await desktop(t, { rid: 1, version: '2' }, native({
-    app_update_install(args) { installs.push([args.rid, args.automatic]); if (args.rid === 10) throw new Error('disk full'); return true; },
+    app_update_install(args) { installs.push([args.rid, args.automatic]); if (args.rid === 10) throw new Error('disk full'); return { kind: 'installing' }; },
   }));
   await updates.check();
   await updates.restart();
@@ -191,7 +220,7 @@ test('an approval ends with a failed download', async t => {
   let offline = true;
   const updates = await desktop(t, { rid: 1, version: '2' }, native({
     app_update_download(args) { if (offline) throw new Error('offline'); return args.rid * 10; },
-    app_update_install(args) { installs.push(args.automatic); return true; },
+    app_update_install(args) { installs.push(args.automatic); return { kind: 'installing' }; },
   }));
   updates.setMode('notify');
   await updates.check();
@@ -218,7 +247,7 @@ test('native gets a setting changed while an update installs', async t => {
   assert.equal(updates.state.kind, 'installing');
   updates.setMode('off');
   assert.deepEqual(published.at(-1), ['installing', 'off']);
-  install.resolve(true);
+  install.resolve({ kind: 'installing' });
   await restart;
 });
 
@@ -227,7 +256,7 @@ test('a newer version that fails to download leaves the ready one ready', async 
   const downloads = [], installs = [];
   const updates = await desktop(t, { rid: 1, version: '2' }, native({
     app_update_download(args) { downloads.push([args.rid, args.replaces]); if (args.rid === 3) throw new Error('offline'); return args.rid * 10; },
-    app_update_install(args) { installs.push(args.rid); return false; },
+    app_update_install(args) { installs.push(args.rid); return { kind: 'held' }; },
   }));
   await updates.check();
   for (const mode of ['automatic', 'notify']) {
@@ -309,7 +338,7 @@ test('a page without its first usable frame checks and restarts only on request'
   const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') return 2;
-    if (command === 'app_update_install') { attempts.push(command); return false; }
+    if (command === 'app_update_install') { attempts.push(command); return { kind: 'held' }; }
   }, frame.promise);
   // Native owns the update of a page that never finishes loading (page_fallback.rs).
   t.mock.timers.tick(CHECK_EVERY * 2);
@@ -329,7 +358,7 @@ test('automatic checks and restarts start with the first usable frame', async t 
   const updates = await desktop(t, { rid: 1, version: '2' }, async command => {
     if (command === 'app_update_install_supported') return true;
     if (command === 'app_update_download') return 2;
-    if (command === 'app_update_install') { attempts++; return false; }
+    if (command === 'app_update_install') { attempts++; return { kind: 'held' }; }
   }, frame.promise);
   t.mock.timers.tick(IDLE_BEFORE_RESTART);
   assert.equal(updates.state.kind, 'idle');

@@ -259,6 +259,23 @@ pub(crate) fn record_delivery(store: &Store, entry: &QueuedMessage) -> Result<()
         .map(drop).map_err(text)
 }
 
+/// Compare against the native copy before giving up the delivery record. A phone Undo
+/// can also reinsert a removed entry, in which case there is no delivery to compare.
+pub(crate) fn restore_delivery(store: &Store, entry: &QueuedMessage, encoded: &str) -> Result<()> {
+    let Some(Some(_)) = store.live_owner.get() else {
+        return Ok(());
+    };
+    let changed = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_deliveries WHERE id=?1 AND (text<>?2 OR attachments<>?3))",
+        params![entry.id, entry.text, encoded],
+        |row| row.get::<_, bool>(0),
+    ).map_err(text)?;
+    if changed {
+        crate::bots::shared_channels::fail_edited_entry(store, &entry.session_id, &entry.id)?;
+    }
+    forget_delivery(store, &entry.id)
+}
+
 /// Forgets a taken entry that is back in its queue. Call it in the transaction that restores it.
 pub(crate) fn forget_delivery(store: &Store, id: &str) -> Result<()> {
     let Some(Some(_)) = store.live_owner.get() else { return Ok(()) };
@@ -1182,7 +1199,14 @@ mod tests {
                 let id = match request { Running::Delivery(id) | Running::Message(id) => id.as_str() };
                 let entry = message_queue::add_as(&store, rename.then_some(id), &sid, text, &json!([])).unwrap();
                 if edited {
-                    message_queue::update(&store, &entry.id, "private", &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+                    // Older builds edited only the queue row and left the request queued.
+                    store
+                        .db
+                        .execute(
+                            "UPDATE queued_messages SET text='private' WHERE id=?1",
+                            [&entry.id],
+                        )
+                        .unwrap();
                 }
                 message_queue::take(&store, &entry.id).unwrap();
                 // Simulate an older build that promoted even a rewritten entry.

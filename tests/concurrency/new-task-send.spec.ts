@@ -5,6 +5,7 @@ async function gate(page: Page, command: 'list_providers' | 'send_message') {
     const response = await route.fetch();
     const body = (await response.text()).replace(/switch\s*\(command\)\s*\{/, `
       if (command === 'send_message') window.sends.push([args.sessionId, args.text]);
+      if (command === 'import_prompt_image' && window.holdImage) await new Promise(done => window.releaseImage = done);
       if (command === '${command}') {
         const result = await gate;
         if (command === 'send_message') throw new Error('rejected for test');
@@ -38,6 +39,36 @@ for (const outcome of ['created', 'navigated', 'no providers']) test(`Enter befo
   } else expect(await page.evaluate(() => (window as any).sends)).toEqual([]);
   if (outcome !== 'no providers') await page.locator('.task-item[data-id="session-1"]').click();
   await expect(prompt).toHaveValue(outcome === 'created' ? '' : 'only the new task');
+});
+
+for (const image of ['attached', 'pending']) test(`New task keeps the draft with an image pasted after Enter: ${image}`, async ({ page }) => {
+  await gate(page, 'list_providers');
+  const create = page.locator('.new-task-button'), prompt = page.locator('#prompt');
+  const chip = page.locator('#attachments .prompt-chip-image');
+  const draft = '/plan review this screenshot';
+  await create.click();
+  await expect(create).toHaveAttribute('aria-busy', 'true');
+  await prompt.fill(draft);
+  await prompt.press('Enter');
+  await prompt.evaluate((el, hold) => {
+    (window as any).holdImage = hold;
+    const data = new DataTransfer();
+    const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=='), char => char.charCodeAt(0));
+    data.items.add(new File([bytes], 'shot.png', { type: 'image/png' }));
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  }, image === 'pending');
+  if (image === 'pending') await page.waitForFunction(() => typeof (window as any).releaseImage === 'function');
+  else await expect(chip).toBeVisible();
+  await prompt.press('Enter');
+  await page.evaluate(() => (window as any).releaseGate());
+  await expect(create).not.toHaveAttribute('aria-busy', 'true');
+  await expect(prompt).not.toHaveAttribute('data-session-id', 'session-1');
+  if (image === 'pending') await page.evaluate(() => (window as any).releaseImage());
+  await page.locator('.task-item[data-id="session-1"]').click();
+  await expect(prompt).toHaveAttribute('data-session-id', 'session-1');
+  await expect(chip).toBeVisible();
+  expect(await page.evaluate(() => (window as any).sends)).toEqual([]);
+  await expect(prompt).toHaveValue(draft);
 });
 
 for (const newer of ['', 'newer text']) test(`rejected /plan restores exactly the command before "${newer}"`, async ({ page }) => {

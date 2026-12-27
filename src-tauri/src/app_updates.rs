@@ -234,29 +234,55 @@ pub(crate) fn claim(owner: Owner) -> Option<InstallClaim> {
     })
 }
 
-const CLAIM_BUSY: &str = "Scheduled work is starting. Try the update again when it finishes.";
+#[derive(Debug)]
+enum AdmissionError {
+    Busy(&'static str),
+    Failed(String),
+}
+
+impl AdmissionError {
+    fn message(self) -> String {
+        match self {
+            Self::Busy(reason) => reason.into(),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum InstallOutcome {
+    Installing,
+    Busy { reason: &'static str },
+    Held,
+}
 
 impl InstallClaim {
-    fn begin_install(&self, state: &crate::AppState, version: &str) -> Result<(), String> {
+    fn begin_install(&self, state: &crate::AppState, version: &str) -> Result<(), AdmissionError> {
+        use AdmissionError::{Busy, Failed};
         // Admission takes agents first too. Team reservations cover the gap between
         // reserving a worker or lead and registering its agent.
-        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|_| "Agent state is unavailable.")?;
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|_| Failed("Agent state is unavailable.".into()))?;
         if state.shutdown.load(Ordering::SeqCst) != 0 {
-            return Err(crate::SHUTDOWN_ERROR.into());
+            return Err(Failed(crate::SHUTDOWN_ERROR.into()));
         }
         let launching = || {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             crate::architect::has_launch_reservation(&store)
         };
-        if !agents.is_empty() || launching()? {
-            return Err("Agents are still running. Try the update again when they finish.".into());
+        if !agents.is_empty() || launching().map_err(Failed)? {
+            return Err(Busy("Agents are still running. Try the update again when they finish."));
+        }
+        // A console owns an agent lease until it enters the live registry.
+        if crate::terminal::any_live_harness().map_err(Failed)? {
+            return Err(Busy("Close the open agent console to finish the update."));
         }
         self.hold(version);
         // Windows can exit inside the installer, bypassing quit's cleanup wait. A tick
         // enters before checking the hold, so it either skips or prevents this install.
         if !crate::schedules::claim_cleanup().idle() {
             release_engines();
-            return Err(CLAIM_BUSY.into());
+            return Err(Busy("Scheduled work is starting. Try the update again when it finishes."));
         }
         Ok(())
     }
@@ -295,6 +321,7 @@ impl InstallClaim {
     /// requesting webview cannot lift the hold while files are being replaced.
     pub(crate) fn install(self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         if let Err(error) = self.begin_install(&app.state::<crate::AppState>(), &update.version) {
+            let error = error.message();
             self.fail(&error);
             return Err(error);
         }
@@ -379,33 +406,44 @@ async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut 
 
 fn claim_download<R: tauri::Runtime>(
     webview: &tauri::Webview<R>, rid: u32, state: &crate::AppState, version: &str,
-) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
-    let Some(guard) = claim(Owner::Desktop) else { return Ok(None) };
-    let admission = guard.begin_install(state, version);
-    // Only a false reply keeps the page's resource ID alive for its next attempt.
-    if matches!(&admission, Err(error) if error == CLAIM_BUSY) { return Ok(None); }
-    let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
-    if let Err(error) = admission {
-        guard.fail(&error);
-        return Err(error);
+) -> Result<(InstallClaim, Arc<Download>), AdmissionError> {
+    claim_resource(state, version, || webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string()))
+}
+
+fn claim_resource<T>(
+    state: &crate::AppState, version: &str, take: impl FnOnce() -> Result<T, String>,
+) -> Result<(InstallClaim, T), AdmissionError> {
+    use AdmissionError::{Busy, Failed};
+    let guard = claim(Owner::Desktop).ok_or(Busy("Another update is already in progress."))?;
+    // Only a permanent failure consumes the resource before installation.
+    match guard.begin_install(state, version) {
+        Ok(()) => Ok((guard, take().map_err(Failed)?)),
+        Err(Failed(error)) => {
+            drop(take().map_err(Failed)?);
+            guard.fail(&error);
+            Err(Failed(error))
+        }
+        Err(busy) => Err(busy),
     }
-    Ok(Some((guard, download)))
 }
 
 /// `automatic` is false when the user asked the page for this install.
 #[tauri::command]
-pub async fn app_update_install(webview: tauri::Webview, rid: u32, automatic: bool) -> Result<bool, String> {
+pub async fn app_update_install(webview: tauri::Webview, rid: u32, automatic: bool) -> Result<InstallOutcome, String> {
     if !install_supported_now() {
         return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
     crate::blocking(move || {
-        // The page keeps its download and tries again.
         let version = webview.resources_table().get::<Download>(rid).map_err(|e| e.to_string())?.update.version.clone();
-        if question::held_back(&version, automatic) { return Ok(false); }
+        if let Some(outcome) = question::held_back(&version, automatic) { return Ok(outcome); }
         let app = webview.app_handle().clone();
-        let Some((guard, download)) = claim_download(&webview, rid, &app.state::<crate::AppState>(), &version)? else { return Ok(false) };
+        let (guard, download) = match claim_download(&webview, rid, &app.state::<crate::AppState>(), &version) {
+            Ok(ready) => ready,
+            Err(AdmissionError::Busy(reason)) => return Ok(InstallOutcome::Busy { reason }),
+            Err(AdmissionError::Failed(error)) => return Err(error),
+        };
         guard.install_held(app, &download.update, &download.bytes)?;
-        Ok(true)
+        Ok(InstallOutcome::Installing)
     }).await
 }
 
@@ -535,7 +573,7 @@ pub(crate) fn test_begin_install(state: &crate::AppState) -> Result<InstallClaim
     let guard = claim(Owner::Desktop).unwrap();
     if let Err(error) = guard.begin_install(state, "2") {
         assert!(!installing(), "refusal must release the hold before the guard drops");
-        return Err(error);
+        return Err(error.message());
     }
     Ok(guard)
 }
@@ -661,6 +699,32 @@ mod tests {
         }
         send().unwrap();
         assert_eq!(send().err().as_deref(), Some(crate::ALREADY_RUNNING_ERROR));
+    }
+
+    #[test]
+    fn live_console_defers_install_until_reaped() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let live = crate::terminal::register_test_harness("update-console", "ask", &std::env::temp_dir());
+        assert!(test_begin_install(&state).is_err());
+        drop(live);
+        let _install = test_begin_install(&state).unwrap();
+    }
+
+    #[test]
+    fn agent_at_admission_keeps_the_verified_resource() {
+        struct File;
+        impl tauri::Resource for File {}
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let mut table = tauri::ResourceTable::default();
+        let rid = table.add(File);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert("live".into(), crate::RunningAgent::new(tx, Default::default()));
+        let result = claim_resource(&state, "2", || table.take::<File>(rid).map_err(|e| e.to_string()));
+        assert!(table.has(rid));
+        assert!(matches!(result, Err(AdmissionError::Busy(_))));
+        assert!(!engines_held());
     }
 
     #[test]

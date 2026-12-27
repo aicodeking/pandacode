@@ -117,24 +117,24 @@ async fn run_fixture(version: &str) {
     let _test = EngineHold::new();
     let (state, _) = crate::concurrent_task_tests::test_state();
     let held = || { assert!(engines_held()); Ok(()) };
-    let (mut guard, file) = claim_download(&view, failed, &state, version).unwrap().unwrap();
+    let (mut guard, file) = claim_download(&view, failed, &state, version).unwrap();
     // The target does not yet exist, so the real installer fails before swapping.
     let error = guard.replace_held(held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap_err();
     assert_eq!(status_json("1")["error"], error);
     assert!(!engines_held());
     let phone = claim(Owner::Phone).unwrap();
-    assert!(claim_download(&view, ready, &state, version).unwrap().is_none());
+    assert!(matches!(claim_download(&view, ready, &state, version), Err(AdmissionError::Busy(_))));
     drop(phone);
     {
         let _claim = crate::schedules::claim_cleanup().enter().await;
-        assert!(claim_download(&view, ready, &state, version).unwrap().is_none());
+        assert!(matches!(claim_download(&view, ready, &state, version), Err(AdmissionError::Busy(_))));
         assert!(view.resources_table().has(ready));
         assert!(!engines_held());
     }
 
     fs::create_dir(&bundle).unwrap();
     fs::write(bundle.join("old"), b"old").unwrap();
-    let (mut guard, file) = claim_download(&view, ready, &state, version).unwrap().unwrap();
+    let (mut guard, file) = claim_download(&view, ready, &state, version).unwrap();
     assert!(!view.resources_table().has(ready));
     assert_eq!(file.bytes, package);
     guard.replace_held(held, || file.update.install(&file.bytes).map_err(|e| e.to_string())).unwrap();
