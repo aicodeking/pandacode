@@ -192,7 +192,7 @@ mod tests {
         for outcome in [FAILED, crate::remote::start::CANCELLED] {
             let (state, project) = crate::concurrent_task_tests::test_state();
             let (draft, local) = started(&state, &project);
-            let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), draft: Some(draft.clone()), created: true, cancel: Default::default(), busy: true, cancelling: false };
+            let start = super::super::PendingStart { device: "host".into(), start_id: "s1".into(), draft: Some(draft.clone()), created: true, busy: true, ..Default::default() };
             let mut viewer = super::super::Viewer::default();
             viewer.starts.insert(local.clone(), start);
             let lost = super::super::after_start(&mut viewer, &local, "s1", Err(crate::remote::client::TIMED_OUT.into()));
@@ -329,7 +329,7 @@ mod tests {
     /// A worktree draft's start is stored under a row the window has not heard of.
     #[test]
     fn a_start_is_found_by_its_start_id_or_its_row() {
-        let start = |start_id: &str| super::super::PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some("draft".into()), created: true, cancel: Default::default(), busy: true, cancelling: false };
+        let start = |start_id: &str| super::super::PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some("draft".into()), created: true, busy: true, ..Default::default() };
         let mut viewer = super::super::Viewer::default();
         viewer.starts.insert("copy".into(), start("draft.1"));
         viewer.starts.insert("other".into(), start("other.1"));

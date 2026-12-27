@@ -15,6 +15,8 @@ use tauri::{Emitter, Manager};
 use starts::Linked;
 use tokio::sync::Notify;
 
+#[path = "mirror_sends.rs"]
+pub(crate) mod sends;
 #[path = "mirror_starts.rs"]
 pub(crate) mod starts;
 #[path = "mirror_sweep.rs"]
@@ -135,12 +137,12 @@ pub(crate) async fn route(app: &tauri::AppHandle, state: &AppState, local: &str,
 }
 
 /// A prompt for a mirror: its images (this computer's captures) go to the host first, then
-/// the message names the ids the host stored them under.
-pub(crate) async fn send(app: &tauri::AppHandle, state: &AppState, local: &str, text: String, image_ids: &[String]) -> Result<()> {
+/// the message names the ids the host stored them under. `queued`: the queue entry it delivers
+/// (`message_queue::send_id`), which the host runs once however often it is sent ([`sends`]).
+pub(crate) async fn send(app: &tauri::AppHandle, state: &AppState, local: &str, text: String, image_ids: &[String], queued: Option<&str>) -> Result<()> {
     let device = of(&*lock(state)?, local)?.ok_or("That task does not run on another computer.")?.device;
     let image_ids = super::images::send(app, &device, image_ids).await?;
-    route(app, state, local, "task.send", json!({"text": text, "imageIds": image_ids})).await?;
-    Ok(())
+    sends::route_once(app, state, local, "task.send", json!({"text": text, "imageIds": image_ids}), queued).await.map(|_| ())
 }
 
 /// A command bound for a host: where it goes, its params, and the status to restore if
@@ -212,6 +214,9 @@ pub(crate) struct Viewer {
     uploads: HashMap<String, starts::Upload>,
     /// How this run's starts ended, by start id: true once linked to the host task.
     ended: HashMap<String, bool>,
+    /// Starts the user gave up on before their host confirmed the stop, by start id: told to stop
+    /// once it can be reached ([`starts::stop_given_up`]).
+    given_up: HashMap<String, starts::GivenUp>,
     /// Per host with a subscribe (and its replay pages) in flight: the live entries that
     /// arrived meanwhile, shown once the replay is, so none hides an older replayed one.
     held: HashMap<String, Held>,
@@ -231,7 +236,7 @@ struct Held {
     overflow: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct PendingStart {
     device: String,
     start_id: String,
@@ -245,6 +250,10 @@ pub(crate) struct PendingStart {
     pub(super) busy: bool,
     /// The user stopped it but the host has not confirmed: asked again until it has.
     pub(super) cancelling: bool,
+    /// This computer signed out meanwhile: [`starts::end_signed_out`] ends it.
+    pub(super) signed_out: bool,
+    /// Its row is being put back, by whoever set this ([`Viewer::claim_end`]).
+    pub(super) ending: bool,
 }
 
 /// The journal entry (and live frame) of a run end.
@@ -1313,6 +1322,7 @@ async fn subscribe_all(app: &tauri::AppHandle, reconnected: bool) -> bool {
     let online: HashSet<String> = remote(app).lock().devices.iter().filter(|d| d.online).map(|d| d.id.clone()).collect();
     starts::end_left(app);
     resume_starts(app, &online);
+    starts::stop_given_up(app, &online);
     let followed: HashSet<String> = hosts.keys().filter(|device| online.contains(*device)).cloned().collect();
     // A host held after `lagged` that is not asked this round shows what it holds now.
     let idle: Vec<String> = remote(app).lock().viewer.held.keys().filter(|device| !followed.contains(*device)).cloned().collect();
@@ -1613,7 +1623,7 @@ fn resume_starts(app: &tauri::AppHandle, online: &HashSet<String>) {
 
 /// The starts a round asks about: on an online host, with no call for them in flight (now one is).
 pub(super) fn ready_starts(viewer: &mut Viewer, online: &HashSet<String>) -> Vec<String> {
-    viewer.starts.iter_mut().filter(|(_, start)| !start.busy && online.contains(&start.device)).map(|(local, start)| {
+    viewer.starts.iter_mut().filter(|(_, start)| !start.busy && !start.over() && online.contains(&start.device)).map(|(local, start)| {
         start.busy = true;
         local.clone()
     }).collect()
@@ -1642,8 +1652,9 @@ fn past_deadline(outcome: StartState, late: bool) -> StartState {
 pub(super) fn start_state(reply: &Result<Value>) -> StartState {
     match reply {
         Err(error) if client::unanswered(error) => StartState::Unreachable,
-        // Older hosts refuse `task.startStatus` as an unknown method: the start can't be found.
-        Err(error) => StartState::Failed(error.clone()),
+        // A refused question (an older host's "Unknown method.", remote control turned off) says nothing
+        // about the start: it may be running there.
+        Err(_) => StartState::Failed(starts::LOST_TRACK.into()),
         Ok(reply) => match reply["state"].as_str() {
             Some("running") => StartState::Running,
             Some("done") => started_session(reply).map_or_else(StartState::Failed, |session| StartState::Done(session, start_note(reply))),
@@ -1662,7 +1673,7 @@ async fn resume_start(app: tauri::AppHandle, local: String) {
     let mut uncancellable = false;
     let mut tries = 0;
     loop {
-        let Some(start) = remote(&app).lock().viewer.starts.get(&local).cloned() else { return };
+        let Some(start) = remote(&app).lock().viewer.open_start(&local).cloned() else { return };
         let device = &start.device;
         // Stopped while the host could not be reached: ask it again to cancel.
         let asked = if start.cancelling && !uncancellable {
@@ -1849,7 +1860,11 @@ fn end_start(app: &tauri::AppHandle, local: &str, start_id: &str, linked: bool) 
 
 /// Ends a start that did not happen. Its row is put back while it still counts as pending, so nothing
 /// sends its follow-ups in between; then the window's wait ends, and so does the start's own call.
+/// Once per start, whoever comes first.
 fn end_failed(app: &tauri::AppHandle, state: &AppState, local: &str, start: &PendingStart, error: &str, reason: Option<&str>) {
+    if !remote(app).lock().viewer.claim_end(local, &start.start_id) {
+        return;
+    }
     not_started(app, state, local, start.draft.as_deref(), start.created, error);
     end_start(app, local, &start.start_id, false);
     failed(app, &start.device, &start.start_id, error, reason);
@@ -1892,7 +1907,7 @@ pub(super) fn cancel_outcome(reply: &Result<Value>) -> Cancel {
 /// Acts on a cancel's outcome; the `remote_cancel_start` reply. `stop`: stop a task already made here
 /// too (the window stops its own).
 async fn settle_cancel(app: &tauri::AppHandle, state: &AppState, local: &str, outcome: Cancel, stop: bool) -> Result<Value> {
-    let start = remote(app).lock().viewer.starts.get(local).cloned();
+    let start = remote(app).lock().viewer.open_start(local).cloned();
     match (outcome, start) {
         (Cancel::Started(session), Some(start)) => Ok(match link_started(app, state, local, &start, &session, Some(stop)).await {
             // The row to stop: a worktree draft's start has one of its own.
@@ -2124,7 +2139,7 @@ pub(crate) async fn commit(app: &tauri::AppHandle, mut request: Launch) -> Resul
     crate::agents_dock::notify_activity();
     let _ = app.emit("sessions-changed", ());
     let mode = request.mode.clone();
-    let start = PendingStart { device: device_id, start_id, draft: request.draft.clone(), created, cancel, busy: true, cancelling: false };
+    let start = PendingStart { device: device_id, start_id, draft: request.draft.clone(), created, cancel, busy: true, ..Default::default() };
     let body = start_body(request, &repo, branch.as_deref(), Some(&start.start_id), &image_ids);
     let (start_app, start_local) = (app.clone(), local.clone());
     let start = tauri::async_runtime::spawn(async move { run_start(start_app, start_local, start, repo, body).await });
@@ -2141,7 +2156,7 @@ pub(super) fn commit_row(inner: &mut super::Inner, store: &Store, request: &mut 
     // repeated start once, and reports or cancels it by this id. A machine thread's is its
     // own id, so a start a quit cut off is followed up again (`load_starts`).
     let start_id = request.start_id.clone().filter(|_| request.parent.is_none()).unwrap_or_else(|| local.clone());
-    inner.viewer.starts.insert(local.clone(), PendingStart { device: request.device.clone(), start_id: start_id.clone(), draft: request.draft.clone(), created, cancel: cancel.clone(), busy: true, cancelling: false });
+    inner.viewer.starts.insert(local.clone(), PendingStart { device: request.device.clone(), start_id: start_id.clone(), draft: request.draft.clone(), created, cancel: cancel.clone(), busy: true, ..Default::default() });
     Ok((local, created, start_id))
 }
 
@@ -2165,7 +2180,7 @@ pub(super) enum AfterStart {
 /// What a start's reply means. It stays in `starts` until it is linked or its row is put back, so Stop
 /// finds it and nothing queued for it runs meanwhile.
 pub(super) fn after_start(viewer: &mut Viewer, local: &str, start_id: &str, started: Result<String>) -> AfterStart {
-    let Some(start) = viewer.starts.get_mut(local).filter(|start| start.start_id == start_id) else { return AfterStart::Settled };
+    let Some(start) = viewer.starts.get_mut(local).filter(|start| start.start_id == start_id && !start.over()) else { return AfterStart::Settled };
     match started {
         Err(error) if client::maybe_ran(&error) => {
             start.busy = false;
@@ -2301,7 +2316,7 @@ fn load_starts(app: &tauri::AppHandle) {
             let state = remote(app);
             let mut inner = state.lock();
             for (local, device) in rows {
-                inner.viewer.starts.entry(local.clone()).or_insert_with(|| PendingStart { device, start_id: local, draft: None, created: true, cancel: Arc::new(Notify::new()), busy: false, cancelling: false });
+                inner.viewer.starts.entry(local.clone()).or_insert_with(|| PendingStart { device, start_id: local, draft: None, created: true, cancel: Arc::new(Notify::new()), ..Default::default() });
             }
         }
         Err(error) => eprintln!("Machine orchestration: could not read starting threads: {error}"),
@@ -2324,9 +2339,13 @@ fn pending_threads(store: &Store) -> Result<Vec<(String, String)>> {
 /// the row is put back (a new row goes, a reused draft is a draft again). `cancelled:
 /// false` when the host had already made the task; the mirror (`sessionId`) then runs as usual and
 /// Stop ends it. When the cancel may not have arrived, the start is kept and cancelled again
-/// once the host is back: `{cancelled: false, pending: true}` (the row keeps "Stopping").
+/// once the host is back: `{cancelled: false, pending: true}` (the row keeps "Stopping"). `give_up`
+/// ends such a start here without waiting for the host ([`starts::give_up`]).
 #[tauri::command]
-pub async fn remote_cancel_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, session_id: String, start_id: Option<String>) -> Result<Value> {
+pub async fn remote_cancel_start(app: tauri::AppHandle, state: tauri::State<'_, AppState>, session_id: String, start_id: Option<String>, give_up: Option<bool>) -> Result<Value> {
+    if give_up == Some(true) {
+        return starts::give_up(&app, &state, &session_id, start_id.as_deref());
+    }
     cancel_start(&app, &state, &session_id, start_id.as_deref()).await
 }
 
@@ -3171,11 +3190,17 @@ mod tests {
         // The first request is different: one that never left this computer fails, and the prompt comes back.
         for error in NEVER_SENT {
             let mut viewer = Viewer::default();
-            viewer.starts.insert("local".into(), PendingStart { device: "host".into(), start_id: "s1".into(), draft: None, created: true, cancel: Default::default(), busy: true, cancelling: false });
+            viewer.starts.insert("local".into(), PendingStart { device: "host".into(), start_id: "s1".into(), draft: None, created: true, busy: true, ..Default::default() });
             assert_eq!(after_start(&mut viewer, "local", "s1", Err(error.into())), AfterStart::Failed(error.into()));
         }
         // An older host without task.startStatus.
-        assert_eq!(start_state(&Err("Unknown method.".into())), StartState::Failed("Unknown method.".into()));
+        for refused in ["Unknown method.", "Remote control is off on this computer."] {
+            assert_eq!(start_state(&Err(refused.into())), StartState::Failed(starts::LOST_TRACK.into()), "it says nothing about the start");
+            // The first request is the host's word on the start itself.
+            let mut viewer = Viewer::default();
+            viewer.starts.insert("local".into(), PendingStart { start_id: "s1".into(), ..Default::default() });
+            assert_eq!(after_start(&mut viewer, "local", "s1", Err(refused.into())), AfterStart::Failed(refused.into()));
+        }
         assert!(client::maybe_ran(client::TIMED_OUT) && !client::maybe_ran(super::super::socket::OFFLINE));
     }
 

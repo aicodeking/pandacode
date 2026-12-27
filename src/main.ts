@@ -146,7 +146,7 @@ import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
 import { dropStartDraft, keepStartDraft, newStartId, restoreStartDraft, settleStartDrafts, threadDrafts, type RemoteStart, type StartsReply, type UnsentStart } from './remote-progress';
 import type { RoutingMode, RoutingStatus } from './model-routing';
-import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
+import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, syncStartPresence, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
@@ -5743,6 +5743,7 @@ function renderComposer(): void {
   // The redraw replaces Steer, its ✕ and pencil, Stop, and Council strip controls; remember which one had focus.
   const sameThread = oldPrompt?.dataset.sessionId === session()?.id;
   const barControl = document.activeElement?.closest<HTMLElement>(`#composer-area :is(.composer-steer-bar [data-action],[data-action="stop"]${sameThread ? ',.council-strip [data-action]' : ''})`)?.dataset.action;
+  const startControl = sameThread ? document.activeElement?.closest<HTMLElement>('#composer-area [data-remote-start]')?.dataset.remoteStart : undefined;
   const hadSteerBar = sameThread && Boolean(document.querySelector('#composer-area .composer-steer-bar'));
   if (state.sharedChannelId) {
     voiceDictation.bind(null);
@@ -5857,6 +5858,7 @@ function renderComposer(): void {
     again?.focus({ preventScroll: true });
     if (document.activeElement !== again) prompt?.focus({ preventScroll: true });
   }
+  if (startControl) (document.querySelector<HTMLElement>(`#composer-area [data-remote-start="${startControl}"]`) ?? prompt)?.focus({ preventScroll: true });
   // Dictation binds once, to the final prompt node (the reused one on a same-thread refresh), before its focus returns.
   voiceDictation.bind(prompt);
   if (voiceStatusFocus) document.querySelector<HTMLElement>('#composer-area .voice-pill:not([hidden])')?.focus({ preventScroll: true });
@@ -11412,6 +11414,7 @@ function syncRemoteConnection(): void {
   if (old?.querySelector('span')?.textContent !== text) announce(text);
   if (old) old.outerHTML = markup; else region.insertAdjacentHTML('beforeend', markup);
 }
+const remoteOnline = (deviceId: string): boolean => remoteTargets.some(target => target.deviceId === deviceId && target.online);
 async function refreshRemoteTargets(signedIn: boolean): Promise<void> {
   remoteSignedIn = signedIn;
   if (signedIn) {
@@ -11422,6 +11425,7 @@ async function refreshRemoteTargets(signedIn: boolean): Promise<void> {
   const chosen = remoteTargets.find(item => item.deviceId === remoteChoice);
   if (chosen) remoteChoiceName = chosen.name;
   for (const target of remoteTargets) if (target.online) remoteRetryErrors.delete(target.deviceId);
+  syncStartPresence(remoteOnline);
   syncPairingPrompt(signedIn);
   // The chip and status update in place; the prompt is redrawn only when what it offers changes,
   // so presence never closes an open @ menu, a picker or an IME composition.
@@ -11468,7 +11472,12 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
       return;
     }
     // The host has not answered yet: Stopping… stays until the start fails or attaches (sendRemote then stops it).
-    if (reply.pending) return;
+    if (reply.pending) {
+      starting.unconfirmed = true;
+      starting.giveUp = () => run(call('remote_cancel_start', { sessionId: starting.mirrorId ?? s.id, startId: starting.startId, giveUp: true }));
+      syncStartPresence(remoteOnline);
+      return;
+    }
     // Too late to cancel: the host made the task, so it is stopped like any run.
     starting.cancelling = false; remoteStartCancels.delete(s.id); remoteStartAttached(s.id);
     if (current) { current.status = 'Stopping agent'; current.revision++; clearAgentInputs(current); }

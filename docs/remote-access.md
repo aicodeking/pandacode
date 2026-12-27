@@ -1453,19 +1453,22 @@ To sign a server's Claude Code, Codex or GitHub CLI (`gh`) in from your own comp
 
 A New task sent to a server whose gh isn't signed in fails with `GitHub isn't signed in on <computer>
 for the user PandaCode runs as (<user>). Sign in from Settings → Connections → Remote access → Agent
-sign-in, or run: sudo -u <user> -i gh auth login` (without the user, and ending ``or run `gh auth login` on <computer> as that user.``, when the host
+sign-in, or run this on <computer>: sudo -u <user> -i gh auth login` (without the user, and ending `or run this on <computer> as that user: gh auth login`, when the host
 doesn't know which user it runs as). For an older host, which sends only gh's own error, it says
-``<computer> runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on
-<computer>, or run `gh auth login` on <computer> as the user PandaCode runs as.`` and offers no
-sign-in button. This computer writes
-these texts itself, never showing the host's. For both, the strip above the composer shows the
+`<computer> runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on
+<computer>, or run this on <computer> as the user PandaCode runs as: gh auth login` and offers no
+sign-in button. When git there finds no credentials though gh is signed in, it says `GitHub is signed in
+on <computer>, but Git there can't use it. Run this on <computer>: sudo -u <user> -i gh auth setup-git`,
+also without a sign-in button. This computer writes
+these texts itself, never showing the host's. For all of them, the strip above the composer shows the
 whole message, wrapped (other failures stay on one line). For a host whose gh isn't signed in it also offers **Sign in to GitHub on `<computer>`**, which opens this section and
 focuses that computer's GitHub row (or, when that computer refuses this device, for example while
 it waits for approval, its **Refresh**; when a token set there leaves the row no buttons, the row's
 text). On a host too old for GitHub sign-in from here (its agents list has no GitHub row), the
 action focuses a note in that computer's block instead: `<computer> runs an older PandaCode without
 GitHub sign-in here. Update PandaCode on <computer>, or run gh auth login there as the user
-PandaCode runs as.` The next GitHub sign-in reached from the strip that ends done says `Signed in. Go back
+PandaCode runs as.` Any status read here that says GitHub is signed in on that computer, however it was signed in,
+changes the strip to `GitHub is now signed in on <computer>. Press Retry to start the task.` The next GitHub sign-in reached from the strip that ends done says `Signed in. Go back
 to the task and press Retry.` That line goes once the row is no longer signed in (a sign-out, say),
 and a later sign-in says it only if it was reached from the strip again (closing Settings forgets it). The host's GitHub texts and failure reasons that say "that computer" show its name, and
 ones that already name GitHub get no second `GitHub on <computer>:` prefix.
@@ -1865,10 +1868,12 @@ stops it halfway. When the reply to `task.start` times out or the socket drops, 
 stays (running, no `remote_session`) and, once the host is online again, the viewer asks
 `task.startStatus` every 3 s until the start is done (the row is linked), failed or unknown
 (the row is put back and `remote://start-progress` reports `error`). `remote_cancel_start`
-(`{ sessionId, startId? }`, the start found by `startId` first, then by its row) sends
+(`{ sessionId, startId?, giveUp? }`, the start found by `startId` first, then by its row) sends
 `task.cancelStart` and puts the row back; when the host had already made the task it answers
 `{ cancelled: false, sessionId }`, the local row to stop; a start cancelled after its task was made is
-stopped on the host. Older hosts refuse both methods (`Unknown method.`): the row is put back.
+stopped on the host. Older hosts refuse both methods (`Unknown method.`): the row is put back, with
+`reason: "may_have_run"`. Any refused `task.startStatus` (remote control turned off there, say) ends the start
+the same way, because it says nothing about the start; a refused first `task.start` fails with the host's reason.
 
 One status or cancel call that gets no answer from a host that is online is repeated after 3, 6, 12 and then
 every 24 s, within the start's own time limit; a host that went offline is asked again when it is back
@@ -1881,6 +1886,16 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
 - When the host made its task but this computer can't save the link, the link is tried again; if it still
   fails the viewer sends `task.stop`. Once the host confirms, the start ends with `reason: "not_saved"` and
   Retry; until then it stays pending and is asked about again.
+- A Stop its host has not confirmed (`pending: true`) shows `Stopping… <computer> is offline. It will be told to
+  stop when it is back.` above the composer (`… has not confirmed yet.` while it is online) with **Get my prompt
+  back**. That calls `remote_cancel_start` with `giveUp: true`: the start ends here with `reason: "may_have_run"`,
+  and `stop_given_up` still sends `task.cancelStart` (or `task.stop`) once the computer is back. The list of
+  those starts is only in memory: quitting PandaCode or signing out forgets it, and the text says so.
+- Signing out, or switching relays, ends every pending start with `reason: "may_have_run"` (`end_signed_out`).
+  One still uploading its images ends without that reason: no task was made.
+- A queued follow-up's `task.send` or `task.steer` carries a `sendId` made from its queue entry and text, the same on
+  every retry, so a lost reply never runs it twice. After the host answered with an error the next try has a
+  new id, since the host repeats a remembered answer. Two equal messages are two entries, so both are sent.
 - Linking the row and moving the draft's queued follow-ups to it are one transaction, so an entry is in
   exactly one queue. No follow-up is claimed for a draft or a row whose start is still pending, and a start
   that failed holds both queues before its row becomes idle.
@@ -1891,15 +1906,16 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
   the other computer first when it is unknown (PandaCode was quit).
 
 While it readies a start the host sends `task.progress` events: `{ startId, repo, stage, percent,
-detail }`. When `stage` is `error` because gh isn't signed in there, the event also has:
+detail }`. When `stage` is `error` because of GitHub's sign-in there, the event also has:
 
-- `reason: "gh_signed_out"` (also for a `git fetch` that finds no github.com credentials). The viewer then writes the text itself and never shows the host's
+- `reason: "gh_signed_out"` (also for a `git fetch` that finds no github.com credentials), or
+  `reason: "gh_git_unset"` when `gh auth status`, asked then for at most 4 s, says gh is signed in. The viewer then writes the text itself and never shows the host's
   `detail`; any other `reason` is dropped.
 - `user`: the OS user PandaCode runs as on the host (`null` when it isn't known), for the
   `sudo -u <user> -i gh auth login` in that text. One that isn't a plain user name is left out.
 
 An error reply carries only text, so viewers also recognise the failure by how it starts: `GitHub
-isn't signed in on`. Older viewers match that prefix too, so keep it exactly as it is when the
+isn't signed in on` (or, for `gh_git_unset`, `GitHub is signed in on … , but Git there can't use it.`). Older viewers match the first prefix too, so keep it exactly as it is when the
 wording changes.
 
 The viewer passes these on to its window as `remote://start-progress`, with `deviceId` and the
@@ -1910,8 +1926,10 @@ stay on the viewer and never cross the relay:
 
 - `reason: "not_saved"`: the task ran there but could not be saved here, and was stopped (its text is this
   computer's own, shown without "Could not start:").
-- `reason: "may_have_run"`: the host lost track of the start (it forgets one an hour after it ended), or left
-  the account meanwhile (a whole presence list no longer names it). The prompt comes back and the text says
+- `reason: "may_have_run"`: the host lost track of the start (it forgets one an hour after it ended) or refused
+  to say, it left the account meanwhile (a whole presence list no longer names it), this computer signed out,
+  or the user took the prompt back before the host confirmed a Stop. The strip's button says **Send again
+  anyway**. The prompt comes back and the text says
   to check there before sending it again; it is shown after a Stop too.
 - `pending: true` in `remote_start_task`'s reply: the start's reply was lost and the row isn't linked
   yet, so the window keeps the prompt and waits.
@@ -2261,7 +2279,7 @@ GitHub CLI work while the inspected task state is unchanged.
 | `list_provider_models` | `{ provider, force?, deviceId? }` | as without `deviceId`, from that host |
 | `remote_start_task` | `{ deviceId, projectId, prompt, provider, model, mode?, effort?, worktree?, branch?, sessionId? }` | the mirror `Session` plus `sessionId`. `branch` defaults to the checkout's. An empty New task draft without its own worktree passed as `sessionId` becomes the mirror; otherwise a new task is made. On failure nothing is left: a new row is deleted, a draft stays a draft. With `startId`, a timeout or a dropped socket keeps the row and returns it with `pending: true` (see Starting a task). |
 | `remote_agent_sign_in` | `{ deviceId, action: "status" \| "start" \| "code" \| "cancel" \| "signOut", provider?: "claude" \| "codex" \| "github", code?, run? }` (`run`: sent with a code or cancel) | `{ agents: [{ provider, name, installed, signedIn, signIn }] }` from that host's `agents.signIn.*` ([Agent sign-in](#agent-sign-in)), with every field checked again here: known harnesses and states only, an allowlisted `https` link (GitHub: only `https://github.com/login/device`), a code-shaped `userCode` (GitHub: only `XXXX-XXXX`), GitHub's `account` only as a login-shaped name and never while signed out, a `message` only when it is one of the host's own fixed reasons (`agents::known_reason`; any other text is dropped and the window words the state itself), `settled` only as a boolean, `signedInVia` only as `"environment"`, `startedNow` only as a boolean, `run` and `startedRun` only as integers in 1..2^53−1 (`startedRun` only with `startedNow: true`). An error is passed on only when it is known: this computer's own transport errors, a grant refusal for an agents call (rebuilt from the host name and device id it names and compared whole) or one of the agents methods' own errors; an older host's task-worded refusal becomes `This device is not allowed to do that on that computer.`, and anything else a generic line for the action (`The computer couldn't start the sign-in.`, `… take the code.`, `… cancel the sign-in.`, `… report its sign-in state.`) without the host's text. It is one line of at most 800 characters with control and direction-changing characters replaced, cut in the middle if longer with its `Next:` steps kept whole. |
-| `remote_cancel_start` | `{ sessionId, startId? }` (the local row; the start is found by `startId` first, since a worktree draft's start has a row of its own) | `{ cancelled, sessionId?, pending? }`. Cancels a start that has no host task yet and puts the row back (also when the host can't be reached); `cancelled: false` with `sessionId`, the local row to stop, when the host had already made the task, which then runs as a mirror; `cancelled: false, pending: true` when the cancel hasn't settled yet (see Starting a task). |
+| `remote_cancel_start` | `{ sessionId, startId?, giveUp? }` (the local row; the start is found by `startId` first, since a worktree draft's start has a row of its own) | `{ cancelled, sessionId?, pending? }`. Cancels a start that has no host task yet and puts the row back; `cancelled: false` with `sessionId`, the local row to stop, when the host had already made the task, which then runs as a mirror; `cancelled: false, pending: true` when the cancel hasn't settled yet, also when the host can't be reached: the start stays pending and the host is asked again once it is back. `giveUp: true` then ends it here at once (see Starting a task). |
 | `remote_starts` | `{}` | `{ pending, linked, failed }`: the start ids of this run of PandaCode. An id in none of them is from before a quit. |
 | `queue_move` | `{ from, to }` | the queue of `to`, a task on another computer. Moves every queued message of `from` behind it in one transaction; moved ones are unattended. |
 

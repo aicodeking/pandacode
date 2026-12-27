@@ -7005,9 +7005,11 @@ async fn send_message(
     moodboard_ids: Option<Vec<String>>,
     origin: Origin,
 ) -> Result<()> {
-    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await
+    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin, None).await
 }
 
+/// `queued`: the queue entry this delivers (`message_queue::send_id`), if any.
+#[allow(clippy::too_many_arguments)]
 async fn send_message_from(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -7016,6 +7018,7 @@ async fn send_message_from(
     image_ids: Option<Vec<String>>,
     moodboard_ids: Option<Vec<String>>,
     origin: Origin,
+    queued: Option<String>,
 ) -> Result<()> {
     if let Some(ids) = moodboard_ids.filter(|ids| !ids.is_empty()) {
         let (store, sid) = (state.store.clone(), session_id.clone());
@@ -7027,7 +7030,7 @@ async fn send_message_from(
         .await?;
         text.push_str(&refs);
     }
-    send_prompt(app, state, session_id, text, image_ids, origin).await
+    send_prompt_once(app, state, session_id, text, image_ids, origin, queued).await
 }
 
 enum PreparedSend {
@@ -7118,6 +7121,20 @@ pub(crate) async fn send_prompt(
     image_ids: Option<Vec<String>>,
     origin: Origin,
 ) -> Result<()> {
+    send_prompt_once(app, state, session_id, text, image_ids, origin, None).await
+}
+
+/// [`send_prompt`] of a queued message (`queued`, its `message_queue::send_id`): a task on another
+/// computer runs it once, however often its delivery is retried.
+async fn send_prompt_once(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    origin: Origin,
+    queued: Option<String>,
+) -> Result<()> {
     let (io, tx) = RunIo::new();
     let route = {
         let (app, sid, stopped) = (app.clone(), session_id.clone(), io.stopped.clone());
@@ -7135,7 +7152,7 @@ pub(crate) async fn send_prompt(
         }
         PreparedSend::Mirror => {
             // Screenshots and images are files on this computer: they are copied to the host first.
-            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await
+            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default(), queued.as_deref()).await
         }
         PreparedSend::Discover(project_id) => {
             let admission = OperationAdmission {

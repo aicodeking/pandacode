@@ -382,8 +382,54 @@ test('Stop on a start whose computer left the account ends with the prompt back 
     (await import('/src/preview-remote.ts' as string)).cancelPreviewRemoteStart(start.sessionId);
     w.__previewEmit('remote://start-progress', { deviceId: start.deviceId, startId: start.startId, repo: null, stage: 'error', percent: null, detail, reason: 'may_have_run' });
   }, text);
-  await expect(page.locator('#composer-area .remote-start-strip').getByRole('alert')).toHaveText(text);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toHaveText(text);
   await expectPromptBack(page, 'Lost for good');
+  // It may run there already, so sending it once more is not called a retry.
+  await expect(strip.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  const starts = () => page.evaluate(() => (window as any).__remoteStarts.length as number);
+  const before = await starts();
+  await strip.getByRole('button', { name: 'Send again anyway' }).click();
+  await expect.poll(starts).toBe(before + 1);
+});
+
+test('Stop while the computer is offline says so and can give the prompt back', async ({ page }) => {
+  await sendAndLose(page, 'Stop it offline');
+  const online = (on: boolean) => page.evaluate(on => (window as any).__remoteOnline('dev-studio', on), on);
+  await online(false);
+  await page.evaluate(() => { (window as any).__remoteCancelStartPending = true; });
+  await page.getByRole('button', { name: 'Stop task' }).click();
+  const strip = page.locator('#composer-area .remote-start-strip'), giveUp = strip.getByRole('button', { name: 'Get my prompt back' });
+  const offline = 'Stopping… Studio iMac is offline. It will be told to stop when it is back.';
+  await expect(strip.getByRole('status')).toHaveText(offline);
+  await expect(prompt(page)).toHaveValue('');
+  // Its text follows the computer, and the button keeps focus meanwhile.
+  await giveUp.focus();
+  await online(true);
+  await expect(strip.getByRole('status')).toHaveText('Stopping… Studio iMac has not confirmed yet.');
+  await expect(giveUp).toBeFocused();
+  await online(false);
+  await expect(strip.getByRole('status')).toHaveText(offline);
+  await expect(giveUp).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(strip.getByRole('alert')).toContainText('Studio iMac has not confirmed the stop and may already be working on it.');
+  await expect(strip.getByRole('button', { name: 'Send again anyway' })).toBeVisible();
+  await expectPromptBack(page, 'Stop it offline');
+  await expect(prompt(page)).toBeFocused();
+  const [start, calls] = await page.evaluate(() => [(window as any).__remoteStarts.at(-1), (window as any).__remoteCancelStarts]);
+  expect(calls.map((call: any) => [call.startId, call.giveUp ?? false])).toEqual([[start.startId, false], [start.startId, true]]);
+});
+
+test('gh signed in there but unused by git: the command shows, with no sign-in button', async ({ page }) => {
+  const text = "GitHub is signed in on Studio iMac, but Git there can't use it. Run this on Studio iMac: sudo -u agent -i gh auth setup-git";
+  await track(page, [], [{ stage: 'error', detail: text, reason: 'gh_git_unset' }]);
+  const strip = page.locator('#composer-area .remote-start-strip');
+  await expect(strip.getByRole('alert')).toHaveText(text);
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+  // Signing in is not what is missing, so a signed-in status changes nothing.
+  await page.evaluate(async () => (await import('/src/remote-progress.ts' as string)).githubSignedIn('dev-studio'));
+  await expect(strip.getByRole('alert')).toHaveText(text);
 });
 
 const startDrafts = (page: Page) => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('pandacode.draft:start:')).length);

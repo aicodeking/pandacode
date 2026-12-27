@@ -1,9 +1,11 @@
 //! Starts not linked yet, beside `mirror.rs`: Stop while images upload (no row exists then), what a
-//! pending start blocks, the retries on a reachable host, and a started task this computer can't save.
-use super::{cancel_outcome, client, commit, end_failed, failed, remote, resume_start, settle_cancel, Cancel, Committed, Launch, PendingStart, Viewer, START_POLL, START_TIMEOUT};
+//! pending start blocks, the retries on a reachable host, a started task this computer can't save, and
+//! starts that end without the host's word (a sign-out, a stop nobody confirmed).
+use super::{cancel_outcome, client, commit, end_failed, failed, remote, resume_start, settle_cancel, start_row, start_state, subscribe_soon, Cancel, StartState, Committed, Launch, PendingStart, Viewer, START_POLL, START_TIMEOUT};
 use crate::remote::{grants::complete_list, routes, Inner};
 use crate::{AppState, Result};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,25 +33,89 @@ pub(super) fn may_have_run(host: &str, why: &str) -> String {
 pub(super) struct Upload {
     draft: Option<String>,
     cancel: Arc<Notify>,
+    signed_out: bool,
+}
+
+/// A start the user gave up on: its computer, and whether a call that stops it there is under way.
+pub(super) struct GivenUp {
+    device: String,
+    busy: bool,
+}
+
+/// Why an upload ended with this computer's sign-out: no task was made.
+const UPLOAD_SIGNED_OUT: &str = "This computer signed out before the task was sent.";
+
+impl PendingStart {
+    /// It ends without the host's word: nothing more is asked or linked for it.
+    pub(super) fn over(&self) -> bool {
+        self.signed_out || self.ending
+    }
 }
 
 impl Viewer {
+    /// What a sign-out leaves: nothing of the old account but its starts, which still block their
+    /// queues until [`end_signed_out`] ends them. Uploads end at once.
+    pub(in crate::remote) fn signed_out(self) -> Self {
+        let mut left = Self { starts: self.starts, uploads: self.uploads, ended: self.ended, ..Default::default() };
+        left.starts.values_mut().for_each(|start| start.signed_out = true);
+        for upload in left.uploads.values_mut() {
+            upload.signed_out = true;
+            upload.cancel.notify_one();
+        }
+        left
+    }
+
+    /// The start of `local`, unless it is ending.
+    pub(super) fn open_start(&self, local: &str) -> Option<&PendingStart> {
+        self.starts.get(local).filter(|start| !start.over())
+    }
+
+    /// Whether the caller is the one to end this start. It stays pending until its row is put back.
+    pub(super) fn claim_end(&mut self, local: &str, start_id: &str) -> bool {
+        self.starts.get_mut(local).filter(|start| start.start_id == start_id).is_some_and(|start| !std::mem::replace(&mut start.ending, true))
+    }
+
     /// Whether a start of `id`, the draft it was sent from or its own row, has not linked or failed yet.
     pub(crate) fn starting(&self, id: &str) -> bool {
         let sent_from = |draft: &Option<String>| draft.as_deref() == Some(id);
         self.starts.contains_key(id) || self.starts.values().any(|start| sent_from(&start.draft)) || self.uploads.values().any(|upload| sent_from(&upload.draft))
     }
 
+    /// Notes that a stopped start is given up on; its row and itself, to be ended.
+    fn give_up(&mut self, local: &str, start_id: Option<&str>) -> Option<(String, PendingStart)> {
+        let row = start_row(self, local, start_id)?;
+        let start = self.open_start(&row).filter(|start| start.cancelling)?.clone();
+        self.given_up.insert(start.start_id.clone(), GivenUp { device: start.device.clone(), busy: false });
+        Some((row, start))
+    }
+
+    /// The starts to stop on hosts that are online, with no call for them under way (now one is).
+    fn ready_given_up(&mut self, online: &HashSet<String>) -> Vec<(String, String)> {
+        self.given_up.iter_mut().filter(|(_, entry)| !entry.busy && online.contains(&entry.device)).map(|(start_id, entry)| {
+            entry.busy = true;
+            (start_id.clone(), entry.device.clone())
+        }).collect()
+    }
+
     /// Registers a start before anything of it runs, so Stop finds it from its first moment.
     pub(super) fn begin_upload(&mut self, start_id: &str, draft: Option<String>) -> Arc<Notify> {
         let cancel = Arc::new(Notify::new());
-        self.uploads.insert(start_id.to_owned(), Upload { draft, cancel: cancel.clone() });
+        self.uploads.insert(start_id.to_owned(), Upload { draft, cancel: cancel.clone(), signed_out: false });
         cancel
     }
 
-    /// The row is made next, under the same lock: refused when Stop ended the upload first.
+    /// The row is made next, under the same lock: refused when Stop or a sign-out ended the upload first.
     pub(super) fn end_upload(&mut self, start_id: &str) -> Result<()> {
-        self.uploads.remove(start_id).map(|_| ()).ok_or_else(|| crate::remote::start::CANCELLED.to_string())
+        if self.uploads.get(start_id).is_none_or(|upload| upload.signed_out) {
+            return Err(crate::remote::start::CANCELLED.into());
+        }
+        self.uploads.remove(start_id);
+        Ok(())
+    }
+
+    /// The error of an upload that ended with `error`, which a sign-out may have caused.
+    fn upload_error(&self, start_id: &str, error: String) -> String {
+        if self.uploads.get(start_id).is_some_and(|upload| upload.signed_out) { UPLOAD_SIGNED_OUT.into() } else { error }
     }
 
     /// The start still uploading named by `start_id`, else sent from `local`: its id and draft.
@@ -110,7 +176,7 @@ pub(super) async fn commit_stoppable(app: &tauri::AppHandle, request: Launch) ->
     let (start_id, device, draft) = (request.start_id.clone().unwrap_or_default(), request.device.clone(), request.draft.clone());
     let cancel = remote(app).lock().viewer.begin_upload(&start_id, draft.clone());
     let uploading = Uploading(app, &start_id);
-    let outcome = unless_stopped(&cancel, commit(app, request)).await;
+    let outcome = unless_stopped(&cancel, commit(app, request)).await.map_err(|error| remote(app).lock().viewer.upload_error(&start_id, error));
     if let Err(error) = &outcome {
         hold(app, draft.as_deref(), error);
         remote(app).lock().viewer.ended.insert(start_id.clone(), false);
@@ -174,6 +240,81 @@ pub(super) fn end_left(app: &tauri::AppHandle) {
     }
 }
 
+/// Ends every start a sign-out or a change of relay cut off (`Inner::clear_sign_in`), once its lock is
+/// released: the host can't be asked any more, so the prompt comes back with a note to check there.
+pub(in crate::remote) fn end_signed_out(app: &tauri::AppHandle) {
+    let gone = cut_off(&remote(app).lock().viewer);
+    for (local, start) in gone {
+        let error = may_have_run(&crate::remote::device_label(&start.device), SIGNED_OUT_MEANWHILE);
+        end_failed(app, &app.state::<AppState>(), &local, &start, &error, Some(MAY_HAVE_RUN));
+    }
+}
+
+const SIGNED_OUT_MEANWHILE: &str = "was starting this when this computer signed out";
+
+fn cut_off(viewer: &Viewer) -> Vec<(String, PendingStart)> {
+    viewer.starts.iter().filter(|(_, start)| start.signed_out).map(|(local, start)| (local.clone(), start.clone())).collect()
+}
+
+/// Ends a stopped start whose host has not confirmed the stop: the prompt comes back now, and the host
+/// is told to stop it when it can be reached ([`stop_given_up`]).
+// ponytail: kept in memory, so a quit forgets it and the text says so; save it with the store if that bites.
+pub(super) fn give_up(app: &tauri::AppHandle, state: &AppState, local: &str, start_id: Option<&str>) -> Result<Value> {
+    let Some((row, start)) = remote(app).lock().viewer.give_up(local, start_id) else { return Err("That task is not starting.".into()) };
+    end_failed(app, state, &row, &start, &given_up_text(&crate::remote::device_label(&start.device)), Some(MAY_HAVE_RUN));
+    subscribe_soon(app);
+    Ok(json!({"cancelled": true}))
+}
+
+fn given_up_text(host: &str) -> String {
+    format!("{host} has not confirmed the stop and may already be working on it. PandaCode tells it to stop when it is back, unless you quit PandaCode or sign out first. {CHECK_THERE}")
+}
+
+/// Tells the online hosts to stop the starts the user gave up on.
+pub(super) fn stop_given_up(app: &tauri::AppHandle, online: &HashSet<String>) {
+    let ready = remote(app).lock().viewer.ready_given_up(online);
+    for (start_id, device) in ready {
+        tauri::async_runtime::spawn(stop_there(app.clone(), start_id, device));
+    }
+}
+
+async fn stop_there(app: tauri::AppHandle, start_id: String, device: String) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut tries = 0;
+    while !stop_round(&start_id, |method, params| client::call(&app, &device, method, params)).await {
+        let direct = routes::direct(&device);
+        let pause = {
+            let state = remote(&app);
+            let mut inner = state.lock();
+            let pause = ask_again(reachable(&inner, &device, direct), tries, deadline.saturating_duration_since(Instant::now()));
+            // Gone with a sign-out: nobody can be asked any more.
+            let Some(entry) = inner.viewer.given_up.get_mut(&start_id) else { return };
+            entry.busy = pause.is_some();
+            pause
+        };
+        let Some(pause) = pause else { return };
+        tries += 1;
+        tokio::time::sleep(pause).await;
+    }
+    remote(&app).lock().viewer.given_up.remove(&start_id);
+}
+
+/// One try at stopping a start on its host: cancelled, or its task stopped. True once there is nothing
+/// left to stop (or the host won't be told).
+pub(in crate::remote) async fn stop_round<F: Future<Output = Result<Value>>>(start_id: &str, ask: impl Fn(&'static str, Value) -> F) -> bool {
+    let session = match cancel_outcome(&ask("task.cancelStart", json!({"startId": start_id})).await) {
+        Cancel::Cancelled | Cancel::Refused(_) => return true,
+        Cancel::Pending => return false,
+        Cancel::Started(session) => session,
+        Cancel::Unsupported | Cancel::TooLate => match start_state(&ask("task.startStatus", json!({"startId": start_id})).await) {
+            StartState::Done(session, _) => session,
+            StartState::Failed(_) => return true,
+            StartState::Running | StartState::Unreachable => return false,
+        },
+    };
+    !matches!(ask("task.stop", json!({"sessionId": session})).await, Err(error) if client::unanswered(&error))
+}
+
 /// After a cancel that settled nothing: asks again now, not at the next subscribe round. A start whose
 /// own call still waits for its reply (`busy`) keeps waiting beside it.
 pub(super) fn follow_cancel(app: &tauri::AppHandle, local: &str) {
@@ -190,7 +331,7 @@ async fn cancel_until_heard(app: tauri::AppHandle, local: String) {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut tries = 0;
     loop {
-        let Some(PendingStart { device, start_id, .. }) = remote(&app).lock().viewer.starts.get(&local).filter(|start| start.cancelling).cloned() else { return };
+        let Some(PendingStart { device, start_id, .. }) = remote(&app).lock().viewer.open_start(&local).filter(|start| start.cancelling).cloned() else { return };
         let direct = routes::direct(&device);
         let Some(pause) = ask_again(reachable(&remote(&app).lock(), &device, direct), tries, deadline.saturating_duration_since(Instant::now())) else { return };
         tries += 1;
@@ -241,7 +382,7 @@ mod tests {
     use std::cell::RefCell;
 
     fn pending(start_id: &str, draft: &str) -> PendingStart {
-        PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some(draft.into()), created: true, cancel: Default::default(), busy: true, cancelling: false }
+        PendingStart { device: "host".into(), start_id: start_id.into(), draft: Some(draft.into()), created: true, busy: true, ..Default::default() }
     }
 
     fn queued(store: &Store, session: &str) -> Vec<String> {
@@ -340,8 +481,75 @@ mod tests {
         let (text, reason) = super::super::start_error("dev-unnamed", LOST_TRACK.into());
         assert!(text.ends_with(" lost track of this start and may already be working on it. Check there before you send it again."), "{text}");
         assert_eq!(reason, Some(MAY_HAVE_RUN));
-        // An older host's refusal is as before.
+        // An older host, or one that refuses the question, hasn't said how it went either.
+        for refused in ["Unknown method.", "Remote control is off on this computer."] {
+            assert_eq!(super::super::start_state(&Err(refused.into())), forgotten);
+        }
+        // A first request the host refuses still fails with the host's reason.
         assert_eq!(super::super::start_error("dev-unnamed", "Unknown method.".into()), ("Unknown method.".into(), None));
+    }
+
+    /// Two starts of worktree drafts (one asked about, one whose own call still waits and which is being
+    /// stopped) and an upload, when this computer signs out.
+    #[tokio::test]
+    async fn signing_out_during_a_start_ends_it_and_leaves_no_row() {
+        use super::super::{after_start, AfterStart};
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let mut inner = Inner { token: Some("t".into()), ..Default::default() };
+        let rows = ["s1", "s2"].map(|start_id| {
+            let store = state.store.lock().unwrap();
+            let mut request = Launch { device: "host".into(), project_id: project.clone(), prompt: "Build it".into(), provider: "claude".into(), model: "sonnet".into(), start_id: Some(start_id.into()), ..Default::default() };
+            let (local, created, _) = super::super::commit_row(&mut inner, &store, &mut request, &Default::default()).unwrap();
+            assert!(created);
+            (local, start_id)
+        });
+        inner.viewer.starts.get_mut(&rows[0].0).unwrap().busy = false;
+        inner.viewer.starts.get_mut(&rows[1].0).unwrap().cancelling = true;
+        let upload = inner.viewer.begin_upload("s3", Some("draft".into()));
+
+        assert!(!inner.clear_sign_in(Some("old")) && cut_off(&inner.viewer).is_empty(), "a stale token ends nothing");
+        assert!(inner.clear_sign_in(Some("t")));
+        let gone = cut_off(&inner.viewer);
+        assert_eq!(gone.len(), 2);
+        // The upload ends by itself, without a row and without claiming that it may have run.
+        assert_eq!(unless_stopped(&upload, std::future::pending::<Result<()>>()).await, Err(CANCELLED.to_string()));
+        assert!(inner.viewer.end_upload("s3").is_err() && inner.viewer.starting("draft"), "blocked until its queue is held");
+        assert_eq!(inner.viewer.upload_error("s3", CANCELLED.into()), UPLOAD_SIGNED_OUT);
+        // Nothing is asked or linked meanwhile, not even by the waiting call's own reply.
+        assert!(super::super::ready_starts(&mut inner.viewer, &HashSet::from(["host".to_string()])).is_empty());
+        assert_eq!(after_start(&mut inner.viewer, &rows[1].0, "s2", Ok("h1".into())), AfterStart::Settled);
+
+        for (local, start) in gone {
+            assert!(inner.viewer.starting(&local), "pending until its row is put back");
+            assert!(inner.viewer.claim_end(&local, &start.start_id) && !inner.viewer.claim_end(&local, &start.start_id), "one failure frame");
+            assert_eq!(abandon(&state, &local, start.created, &may_have_run("Studio", SIGNED_OUT_MEANWHILE)), std::slice::from_ref(&local));
+            assert!(state.store.lock().unwrap().session(&local).is_err(), "no row left");
+        }
+        assert_eq!(may_have_run("Studio", SIGNED_OUT_MEANWHILE), "Studio was starting this when this computer signed out and may already be working on it. Check there before you send it again.");
+        // Every sign-out ends them, after its lock.
+        let (remote, relay, mirror) = (include_str!("../remote.rs"), include_str!("relay_connect.rs"), include_str!("mirror.rs"));
+        assert!(remote.contains("clear_sign_in(used) {\n        return;\n    }\n    mirror::starts::end_signed_out(app);"));
+        for change in ["switch_local(&remote(app), relay, signed_in)?;", "rollback_local(&remote(app), previous);"] {
+            assert!(relay.contains(&format!("{change}\n    super::mirror::starts::end_signed_out(app);")), "{change}");
+        }
+        let ended = &mirror[mirror.find("\nfn end_failed(").unwrap()..];
+        assert!(ended.find("claim_end(").unwrap() < ended.find("not_started(").unwrap());
+    }
+
+    #[test]
+    fn giving_up_a_stop_ends_the_start_and_keeps_telling_the_host() {
+        let mut viewer = Viewer::default();
+        viewer.starts.insert("copy".into(), pending("s1", "draft"));
+        assert!(viewer.give_up("draft", Some("s1")).is_none(), "only one the user stopped");
+        viewer.starts.get_mut("copy").unwrap().cancelling = true;
+        let (row, start) = viewer.give_up("draft", Some("s1")).unwrap();
+        assert_eq!((row.as_str(), start.start_id.as_str()), ("copy", "s1"));
+        let online = |id: &str| HashSet::from([id.to_string()]);
+        assert!(viewer.ready_given_up(&online("other")).is_empty(), "its host is still away");
+        assert_eq!(viewer.ready_given_up(&online("host")), [("s1".to_string(), "host".to_string())]);
+        assert!(viewer.ready_given_up(&online("host")).is_empty(), "one call at a time");
+        assert!(given_up_text("Studio").ends_with(CHECK_THERE), "a kept row shows it as it is");
+        assert!(include_str!("mirror.rs").contains("    resume_starts(app, &online);\n    starts::stop_given_up(app, &online);"));
     }
 
     #[tokio::test]

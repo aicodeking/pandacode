@@ -485,7 +485,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                 let (context, image_ids) = crate::bots::gateway::queued_prompt(&entry.attachments);
                 let images = (!image_ids.is_empty()).then_some(image_ids);
                 println!("serve: sending the next queued message to {session_id}");
-                if let Err(error) = crate::send_message(
+                if let Err(error) = crate::send_message_from(
                     app.clone(),
                     app.state::<AppState>(),
                     session_id.clone(),
@@ -493,6 +493,7 @@ pub(crate) fn drain_queue(app: tauri::AppHandle, session_id: String) {
                     images,
                     None,
                     crate::turn_origin::Origin::from_unattended(entry.unattended),
+                    Some(message_queue::entry_send_id(&entry)),
                 )
                 .await
                 {

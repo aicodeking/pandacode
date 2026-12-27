@@ -475,7 +475,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       const ownRun = started.has(k) && run?.run === startedRun[k];
       const deviceCode = DEVICE_CODE.includes(agent.provider);
       if (run?.url && ownRun && active(run) && (!deviceCode || run.userCode) && !opened.has(`${k} ${run.run} ${run.url}`)) { opened.add(`${k} ${run.run} ${run.url}`); toOpen.push([k, run.url, deviceCode ? run.userCode : undefined]); }
-      if (run?.state === 'done' && watched.has(k) && agent.provider === 'github') { githubSignedIn(deviceId); if (fromStrip.delete(deviceId)) retryHint.add(k); }
+      // However it was signed in there (a terminal, another device), its failed starts only need Retry now.
+      if (agent.provider === 'github' && agent.signedIn === true) githubSignedIn(deviceId);
+      if (run?.state === 'done' && watched.has(k) && agent.provider === 'github' && fromStrip.delete(deviceId)) retryHint.add(k);
       // "Signed in … press Retry" holds only while the row is signed in.
       if (agent.signedIn !== true) retryHint.delete(k);
       if (run?.state === 'done' && watched.has(k)) { watched.delete(k); started.delete(k); delete codes[k]; host.notify(`${agent.name} is signed in on ${nameOf(deviceId)}`); }

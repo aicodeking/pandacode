@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn unattended_sends_carry_into_team_runs_and_agent_started_turns() {
         let lib = include_str!("../lib.rs");
-        let send = body(lib, "pub(crate) async fn send_prompt(");
+        let send = body(lib, "async fn send_prompt_once(");
         let team = &send[send.find("architect::architect_start_from(").expect("the team branch keeps the origin")..];
         let args = team[..team.find(".await").unwrap()].trim_end_matches(')').trim_end_matches(',');
         assert!(args.ends_with(",origin"), "{team:.200}");

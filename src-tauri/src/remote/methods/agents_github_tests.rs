@@ -417,6 +417,19 @@ exit 1
     }
 
     #[tokio::test]
+    async fn a_failed_start_asks_gh_itself_and_leaves_no_old_answer() {
+        let _one = one_at_a_time().await;
+        let gh = FakeGh::new("out", "ok");
+        assert_eq!(cached_github_status().await, (Some(false), None));
+        // Signed in on that computer meanwhile, outside PandaCode.
+        std::fs::write(gh.0.join("state"), "modern").unwrap();
+        assert_eq!(github_signed_in_now().await, Some(true));
+        assert_eq!(cached_github_status().await, (Some(true), Some("octocat".into())), "Settings agrees");
+        std::fs::write(gh.0.join("state"), "timeout").unwrap();
+        assert_eq!(github_signed_in_now().await, None, "gh couldn't check it");
+    }
+
+    #[tokio::test]
     async fn a_sign_out_that_fails_after_the_logout_ran_is_still_recorded_once() {
         let _one = one_at_a_time().await;
         let host = GhHost { switched: true, ..GhHost::new(Scope::Full) };

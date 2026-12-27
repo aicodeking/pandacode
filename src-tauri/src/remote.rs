@@ -194,7 +194,8 @@ impl Inner {
     }
 
     /// Forgets the sign-in and stops the socket. With `used`, only while that is still the
-    /// token: a refusal of an old token must not sign out a newer sign-in.
+    /// token: a refusal of an old token must not sign out a newer sign-in. When it did, call
+    /// `mirror::starts::end_signed_out` once the lock is released.
     fn clear_sign_in(&mut self, used: Option<&str>) -> bool {
         if used.is_some_and(|used| self.token.as_deref() != Some(used)) {
             return false;
@@ -213,7 +214,8 @@ impl Inner {
         self.presence = false;
         self.attested_key = None;
         self.subscribers.clear();
-        self.viewer = Default::default();
+        // Its pending starts stay, marked, until the caller ends them (`mirror::starts::end_signed_out`).
+        self.viewer = std::mem::take(&mut self.viewer).signed_out();
         self.catalog = Default::default();
         self.uploads = Default::default();
         true
@@ -352,6 +354,7 @@ fn sign_out_local(app: &tauri::AppHandle, used: Option<&str>) {
     if !remote.lock().clear_sign_in(used) {
         return;
     }
+    mirror::starts::end_signed_out(app);
     if let Err(error) = secrets::remove_token(&remote.dir) {
         eprintln!("{error}");
     }

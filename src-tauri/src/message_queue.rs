@@ -256,6 +256,17 @@ pub(crate) fn move_to_mirror(store: &Store, from: &str, to: &str) -> Result<Vec<
     })
 }
 
+/// The id another computer knows this entry's message by, the same on every retry. An edit makes it
+/// another message: the host may have run the old one already.
+pub(crate) fn send_id(id: &str, digest: turn_origin::Digest) -> String {
+    let digest: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    format!("{id}.{digest}")
+}
+
+pub(crate) fn entry_send_id(entry: &QueuedMessage) -> String {
+    send_id(&entry.id, turn_origin::entry_digest(&entry.text, &entry.attachments))
+}
+
 /// Removes and returns an entry for delivery, so it can only ever be sent once.
 /// The entry's id and origin are recorded, so the `send_message` that delivers it (naming the
 /// entry) keeps that origin (`turn_origin::send_origin`): the webview delivers queued entries
@@ -597,7 +608,21 @@ pub async fn steer_task(
     attended: Option<bool>,
 ) -> Result<serde_json::Value> {
     let unattended = steer_unattended(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, queue_entry_id.as_deref(), attended)?;
+    if let Some(reply) = steer_entry_there(&app, &state, &session_id, &text, queue_entry_id.as_deref()).await? {
+        return Ok(reply);
+    }
     steer_task_from(app, state, session_id, text, Origin::from_unattended(unattended)).await
+}
+
+/// Steers a queued entry into a task on another computer under the entry's own send id: if the reply is
+/// lost and the entry is sent later, the host still runs it once. None for a task that runs here.
+async fn steer_entry_there(app: &tauri::AppHandle, state: &AppState, session_id: &str, text: &str, queue_entry_id: Option<&str>) -> Result<Option<serde_json::Value>> {
+    let (Some(id), text) = (queue_entry_id, text.trim()) else { return Ok(None) };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let queued = entry_send_id(&get(&*state.store.lock().map_err(|e| e.to_string())?, id)?);
+    crate::remote::mirror::sends::route_once(app, state, session_id, "task.steer", serde_json::json!({"text": text}), Some(&queued)).await
 }
 
 /// A webview steer's origin: a queued entry's steer takes the entry's recorded origin, and is

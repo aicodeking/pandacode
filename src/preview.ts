@@ -2002,6 +2002,13 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     if (w.__remoteCancelStartFail) throw new Error(w.__remoteCancelStartFail);
     if (w.__remoteCancelStartHold) await new Promise<void>(resolve => { w.__remoteCancelStartRelease = () => { w.__remoteCancelStartHold = false; resolve(); }; });
     const { cancelPreviewRemoteStart } = await import('./preview-remote');
+    // Native code ends it here at once: the failure's frame, then the row is a draft again.
+    if (args.giveUp) {
+      const started = (w.__remoteStarts ?? []).at(-1) ?? {};
+      emit('remote://start-progress', { deviceId: started.deviceId, startId: args.startId, repo: null, stage: 'error', percent: null, detail: 'Studio iMac has not confirmed the stop and may already be working on it. PandaCode tells it to stop when it is back, unless you quit PandaCode or sign out first. Check there before you send it again.', reason: 'may_have_run' });
+      cancelPreviewRemoteStart(String(args.sessionId), args.startId);
+      return { cancelled: true } as T;
+    }
     // `__remoteCancelStartPending`: the host has not answered; `__remoteCancelStartFailLater()` then ends the start with an error frame.
     if (w.__remoteCancelStartPending) {
       w.__remoteCancelStartPending = false;

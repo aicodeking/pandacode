@@ -109,6 +109,14 @@ pub(super) async fn github_status() -> GithubState {
     state
 }
 
+/// Whether gh is signed in here right now (`None`: it didn't say in time), for a start whose git found
+/// no credentials. Nothing is kept, so the next status shown in Settings is fresh too.
+pub(crate) async fn github_signed_in_now() -> Option<bool> {
+    let status = read_github_status(GH_STATUS_WAIT).await;
+    bump_github_status(None);
+    status.and_then(|status| status.state.0)
+}
+
 /// [`github_status`], or its kept answer.
 pub(super) async fn cached_github_status() -> GithubState {
     let kept = github_cache().kept.clone().filter(|(until, _)| std::time::Instant::now() < *until);

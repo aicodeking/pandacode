@@ -88,11 +88,11 @@ async function failOnGh(page: Page, detail: string, { github = true, reason = 'g
 }
 
 const RAW = 'To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.';
-const KNOWN = "GitHub isn't signed in on Studio iMac for the user PandaCode runs as (agent). Sign in from Settings → Connections → Remote access → Agent sign-in, or run: sudo -u agent -i gh auth login";
-const UNKNOWN = "GitHub isn't signed in on Studio iMac for the user PandaCode runs as. Sign in from Settings → Connections → Remote access → Agent sign-in, or run `gh auth login` on Studio iMac as that user.";
+const KNOWN = "GitHub isn't signed in on Studio iMac for the user PandaCode runs as (agent). Sign in from Settings → Connections → Remote access → Agent sign-in, or run this on Studio iMac: sudo -u agent -i gh auth login";
+const UNKNOWN = "GitHub isn't signed in on Studio iMac for the user PandaCode runs as. Sign in from Settings → Connections → Remote access → Agent sign-in, or run this on Studio iMac as that user: gh auth login";
 
 /** What native code makes of an older host's raw gh error. */
-const OLDER = "Studio iMac runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on Studio iMac, or run `gh auth login` on Studio iMac as the user PandaCode runs as.";
+const OLDER = "Studio iMac runs an older PandaCode that can't sign GitHub in from here. Update PandaCode on Studio iMac, or run this on Studio iMac as the user PandaCode runs as: gh auth login";
 
 test('a start that failed on gh’s sign-in offers Sign in to GitHub, which opens that computer’s GitHub row', async ({ page }) => {
   const strip = await failOnGh(page, KNOWN);
@@ -125,7 +125,8 @@ test('the gh failed-start strip wraps its whole reason, names the computer once 
   await expect(text).toHaveText(KNOWN);
   await expect(text).toHaveAttribute('title', KNOWN);
   await expect(strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' })).toBeVisible();
-  expect(await strip.evaluate(el => (el.textContent ?? '').split('Studio iMac').length - 1)).toBe(2);
+  // Where it isn't signed in, where to run the command, and the button; no device label before them.
+  expect(await strip.evaluate(el => (el.textContent ?? '').split('Studio iMac').length - 1)).toBe(3);
   expect(await strip.evaluate(el => el.textContent ?? '')).not.toContain('’');
   // Not cut: its whole text fits its box (it wraps onto more lines).
   expect(await text.evaluate(el => el.scrollWidth <= el.clientWidth && getComputedStyle(el).whiteSpace !== 'nowrap')).toBe(true);
@@ -224,6 +225,20 @@ test('the failed start itself says GitHub is signed in now, for that computer on
   const strip = page.locator('#composer-area .remote-start-strip');
   const panel = await signInFromStrip(page);
   await expect(panel.locator('[data-agent-row="dev-studio:github"]')).toContainText('Signed in');
+  await page.getByRole('button', { name: /^back/i }).click();
+  await expect(strip.getByRole('alert')).toHaveText('GitHub is now signed in on Studio iMac. Press Retry to start the task.');
+  await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await expect(strip.getByRole('button', { name: /Sign in to GitHub/ })).toHaveCount(0);
+});
+
+test('GitHub signed in outside PandaCode: the next status changes the failed start', async ({ page }) => {
+  const strip = await failOnGh(page, KNOWN);
+  await expect(strip.getByRole('alert')).toHaveText(KNOWN);
+  // `gh auth login` in a terminal on that computer.
+  await page.evaluate(() => { (window as any).__agentSignedIn = ['dev-studio:github']; });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Connections', exact: true }).click(); await page.getByRole('tab', { name: 'Remote access' }).click();
+  await expect(page.locator('[data-agent-row="dev-studio:github"]')).toContainText('Signed in');
   await page.getByRole('button', { name: /^back/i }).click();
   await expect(strip.getByRole('alert')).toHaveText('GitHub is now signed in on Studio iMac. Press Retry to start the task.');
   await expect(strip.getByRole('button', { name: 'Retry' })).toBeVisible();

@@ -13,7 +13,7 @@ export type RemoteStartStage = 'connecting' | 'finding' | 'downloading' | 'prepa
 /** `remote://start-progress`, validated natively (`remote/start.rs` `progress_payload`). */
 export interface RemoteStartProgress { deviceId: string; startId?: string | null; repo?: string | null; stage: Exclude<RemoteStartStage, 'connecting'>; percent?: number | null; detail?: string | null;
   /** Why it failed, when native code knows: `gh_signed_out`, `gh_host_outdated` (that computer is also too old to be
-   * signed in from here), `not_saved` (it ran there, could not be saved here and was stopped), or `may_have_run` (nobody can say how it ended); `detail` is then this
+   * signed in from here), `gh_git_unset` (gh is signed in there, but git there doesn't use it), `not_saved` (it ran there, could not be saved here and was stopped), or `may_have_run` (nobody can say how it ended); `detail` is then this
    * app's own text, never the host's. This window's own `gh_signed_in`: signed in since (`githubSignedIn`). */
   reason?: string | null;
   /** Made from a reply's bare text: a host's own frame that gave a reason wins (it can name the user to sign in as). */
@@ -22,6 +22,8 @@ export interface RemoteStartProgress { deviceId: string; startId?: string | null
   attached?: boolean }
 export interface RemoteStart {
   sessionId: string; deviceId: string; device: string; repo: string | null; stage: RemoteStartStage; percent: number | null; detail: string | null; reason?: string | null; retry?: () => void; onStage?: (start: RemoteStart) => void; cancelling?: boolean; startId?: string;
+  /** Stop reached no confirmation yet (`remote_cancel_start` answered `pending`); `offline`: that computer can't be told now. `giveUp` ends the start here. */
+  unconfirmed?: boolean; offline?: boolean; giveUp?: () => void;
   /** The start's reply was lost (`pending`): the mirror row exists, its host task may not yet. `attached`: it does now. */
   waiting?: boolean; attached?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
 }
@@ -95,12 +97,12 @@ export function startStageText(start: Pick<RemoteStart, 'stage' | 'repo' | 'perc
 }
 
 /** Reasons whose text is a whole sentence that names the computer: shown without "Could not start:". */
-const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_signed_in', 'not_saved', 'may_have_run'];
+const OWN_TEXT = ['gh_signed_out', 'gh_host_outdated', 'gh_git_unset', 'gh_signed_in', 'not_saved', 'may_have_run'];
 
-/** GitHub was signed in on `deviceId` (Settings → Agent sign-in): its starts that failed on that only need Retry now. */
+/** GitHub is signed in on `deviceId` (any status Settings → Agent sign-in reads says so, however it was signed in): its starts that failed on that only need Retry now. */
 export function githubSignedIn(deviceId: string): void {
   for (const [id, start] of starts) {
-    if (start.deviceId !== deviceId || start.stage !== 'error' || start.reason !== 'gh_signed_out') continue;
+    if (start.deviceId !== deviceId || start.stage !== 'error' || !['gh_signed_out', 'gh_host_outdated'].includes(start.reason ?? '')) continue;
     starts.set(id, { ...start, reason: 'gh_signed_in', detail: `GitHub is now signed in on ${start.device}. Press Retry to start the task.` });
   }
   syncRemoteStartStrip();
@@ -108,10 +110,24 @@ export function githubSignedIn(deviceId: string): void {
 
 export const remoteStart = (sessionId: string): RemoteStart | undefined => starts.get(sessionId);
 
+/** Which computers are reachable changed: a stop one of them has not confirmed says which it waits for. */
+export function syncStartPresence(online: (deviceId: string) => boolean): void {
+  for (const start of starts.values()) if (start.unconfirmed) start.offline = !online(start.deviceId);
+  syncRemoteStartStrip();
+}
+
+/** A stop nobody confirmed yet, with a way to have the prompt back meanwhile. */
+function stoppingStrip(start: RemoteStart): string {
+  const text = start.offline ? `Stopping… ${start.device} is offline. It will be told to stop when it is back.` : `Stopping… ${start.device} has not confirmed yet.`;
+  return `<div class="remote-start-strip ds-status-row" data-stage="stopping" data-wrap><span class="remote-start-status ds-status-row-main" role="status"><span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span><span class="remote-start-text ds-status-row-text">${escape(text)}</span></span><button type="button" class="ds-btn" data-remote-start="give-up"><span>Get my prompt back</span></button></div>`;
+}
+
 /** The strip above a New task's composer while it starts on another computer, or ''.
- * A start whose stages show in the transcript's turn (`onStage`) shows here only its failure. */
+ * A start whose stages show in the transcript's turn (`onStage`) shows here only its failure and an unconfirmed Stop. */
 export function remoteStartStrip(sessionId: string): string {
-  const start = starts.get(sessionId); if (!start || (start.onStage && start.stage !== 'error')) return '';
+  const start = starts.get(sessionId);
+  if (start?.cancelling && start.unconfirmed && start.stage !== 'error') return stoppingStrip(start);
+  if (!start || (start.onStage && start.stage !== 'error')) return '';
   const failed = start.stage === 'error', determinate = start.stage === 'downloading' && start.percent != null;
   const lead = failed && start.reason === 'gh_signed_in' ? icon('check').replace('<svg ', '<svg data-state-tone="success" ') : failed ? icon('alert').replace('<svg ', '<svg data-state-tone="danger" ') : '<span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span>';
   const step = failed ? '' : ` aria-description="Step ${STAGES.indexOf(start.stage) + 1} of ${STAGES.length - 1}"`;
@@ -122,7 +138,7 @@ export function remoteStartStrip(sessionId: string): string {
   const gh = failed && OWN_TEXT.includes(start.reason ?? '') && Boolean(start.detail);
   const github = gh && start.reason === 'gh_signed_out' ? `<button type="button" class="remote-start-retry ds-btn" data-action="remote-github-sign-in" data-device="${escape(start.deviceId)}">${icon('github')}<span>Sign in to GitHub on ${escape(start.device)}</span></button>` : '';
   const text = gh ? start.detail! : startStageText(start);
-  const actions = failed ? `${github}<button type="button" class="remote-start-retry ds-btn" data-remote-start="retry">${icon('refresh')}<span>Retry</span></button><button type="button" class="remote-start-dismiss ds-status-row-icon" data-remote-start="dismiss" aria-label="Dismiss" title="Dismiss">${icon('close')}</button>` : '';
+  const actions = failed ? `${github}<button type="button" class="remote-start-retry ds-btn" data-remote-start="retry">${icon('refresh')}<span>${start.reason === 'may_have_run' ? 'Send again anyway' : 'Retry'}</span></button><button type="button" class="remote-start-dismiss ds-status-row-icon" data-remote-start="dismiss" aria-label="Dismiss" title="Dismiss">${icon('close')}</button>` : '';
   return `<div class="remote-start-strip ds-status-row" data-stage="${start.stage}"${gh ? ' data-gh' : ''}><span class="remote-start-status ds-status-row-main" role="${failed ? 'alert' : 'status'}"${step}>${lead}<span class="remote-start-text ds-status-row-text"${failed ? ` title="${escape(gh ? text : `${start.device} · ${text}`)}"` : ''}>${gh ? '' : `<span class="remote-start-device">${escape(start.device)}</span> · `}${escape(text)}</span></span>${bar}${actions}</div>`;
 }
 
@@ -131,7 +147,17 @@ export function syncRemoteStartStrip(): void {
   const composer = document.querySelector('#composer-area #composer'), old = document.querySelector<HTMLElement>('#composer-area .remote-start-strip');
   const id = document.querySelector<HTMLTextAreaElement>('#prompt')?.dataset.sessionId;
   const markup = id ? remoteStartStrip(id) : '';
-  if (old) { if (old.outerHTML !== markup) { if (markup) old.outerHTML = markup; else old.remove(); } }
+  if (old) {
+    const template = document.createElement('template'); template.innerHTML = markup;
+    const next = template.content.firstElementChild;
+    // Unchanged: left alone, so nothing is read out twice. Changed: the same button keeps focus.
+    if (!next) old.remove();
+    else if (!old.isEqualNode(next)) {
+      const focused = old.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.remoteStart : undefined;
+      old.replaceWith(next);
+      if (focused) next.querySelector<HTMLElement>(`[data-remote-start="${focused}"]`)?.focus({ preventScroll: true });
+    }
+  }
   else if (markup && composer) composer.insertAdjacentHTML('beforebegin', markup);
   watch();
 }
@@ -235,6 +261,8 @@ document.addEventListener('click', event => {
   if (!button || !id) return;
   event.preventDefault(); event.stopPropagation();
   const start = starts.get(id);
+  // The start ends with its failure's frame, which replaces the strip; the prompt comes back to the box.
+  if (button.dataset.remoteStart === 'give-up') { start?.giveUp?.(); document.querySelector<HTMLElement>('#prompt')?.focus({ preventScroll: true }); return; }
   clearRemoteStart(id);
   if (button.dataset.remoteStart !== 'retry') return;
   if (start?.retry) start.retry();

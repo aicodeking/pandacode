@@ -29,6 +29,7 @@ mod github;
 mod handlers;
 mod provider;
 use github::*;
+pub(crate) use github::github_signed_in_now;
 pub(crate) use handlers::METHODS;
 use provider::{uses_gh, CODEX_NO_CODE, GITHUB_NO_CODE};
 pub(crate) use provider::{provider, Provider, PROVIDERS};
