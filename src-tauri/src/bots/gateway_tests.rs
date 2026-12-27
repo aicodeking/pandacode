@@ -428,7 +428,7 @@ const CHANNEL_WORK: &str = "Work requested in #launch:\n\nship it";
 const BOT_WORK: &str = "Message from Scout:\n\ndo it";
 const PRIVATE: &str = "just between us";
 const RESUME: &str = "Continue where you left off.";
-const MOVED: &str = "Continue where you left off. (Moved to the connection “Work” because the default Claude setup reached its usage limit.)";
+const MOVED: &str = "Continue where you left off. (Moved to the connection “Work” because the default Claude Code setup reached its usage limit.)";
 
 /// Writer's desktop thread with a channel delivery `d` and Scout's message `m` waiting for it.
 fn collaboration() -> (Store, String, std::path::PathBuf) {
@@ -590,8 +590,56 @@ fn a_private_turn_during_a_hold_fails_the_held_request_and_publishes_nothing() {
 }
 
 #[test]
+fn copied_notice_with_private_text_ends_the_hold() {
+    for private in [format!("{MOVED} My question?"), MOVED.replace("Work", "Work and my question?"),
+                    MOVED.replace(" setup", " setup and my question?"), MOVED.to_lowercase()] {
+        let (store, session, root) = collaboration();
+        for (prompt, status) in [(CHANNEL_WORK, DELIVERY), (BOT_WORK, MESSAGE)] {
+            shared_channels::promote_taken(&store, &session, prompt).unwrap();
+            run(&store, &session, prompt, "held", "", None);
+            let updates = clean_end(&store, &session, &private, "secret", None);
+            assert_eq!(text_of(&store, status), "failed", "{private}");
+            assert_eq!(text_of(&store, REPLIES), "");
+            assert!(updates.iter().all(|text| !text.contains("secret")));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn reply_stops_at_a_copied_notice_with_a_private_question() {
+    let (store, session, root) = collaboration();
+    let turn = store.start_turn_message(&session, CHANNEL_WORK).unwrap();
+    store.message(&session, "assistant", "public").unwrap();
+    store.message(&session, "user", &format!("{MOVED} My question?")).unwrap();
+    store.message(&session, "assistant", "secret").unwrap();
+    assert_eq!(shared_channels::latest_reply(&store, &session, turn).unwrap(), "public");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn channel_stop_follows_resumes_only_until_a_private_prompt() {
+    let (store, session, root) = collaboration();
+    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    run(&store, &session, CHANNEL_WORK, "held", "", None);
+    let matches = || shared_channels::matches_delivery(&store, &session, "d", "Work requested in #launch:", "ship it").unwrap();
+    for prompt in [RESUME, MOVED] {
+        store.message(&session, "user", prompt).unwrap();
+        assert!(matches(), "{prompt}");
+    }
+    store.message(&session, "user", &format!("{MOVED} My question?")).unwrap();
+    assert!(!matches());
+    store.message(&session, "user", RESUME).unwrap();
+    assert!(!matches());
+    clean_end(&store, &session, PRIVATE, "secret", None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_held_request_is_answered_by_its_backup_run_or_its_resume_at_the_reset() {
-    for prompt in [CHANNEL_WORK, RESUME, MOVED] {
+    let named = MOVED.replace("the default Claude Code setup", "“Home” because %_");
+    let target = MOVED.replace("Work", "“Home” because %_");
+    for prompt in [CHANNEL_WORK, RESUME, MOVED, &named, &target] {
         let (store, session, root) = collaboration();
         shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
         run(&store, &session, CHANNEL_WORK, "held", "", None);
@@ -606,7 +654,8 @@ fn a_held_request_is_answered_by_its_backup_run_or_its_resume_at_the_reset() {
     // The words the window and `serve` send at the reset.
     let sends = format!("text = '{RESUME}'");
     assert!(include_str!("../../../src/main.ts").contains(&sends) && include_str!("../headless.rs").contains(RESUME));
-    assert!(include_str!("../../../src/main.ts").contains("`Continue where you left off. (Moved to the connection “${"));
+    let template = MOVED.replace("Work", "${target.name}").replace("the default Claude Code setup", "${from}");
+    assert!(include_str!("../../../src/main.ts").contains(&format!("`{template}`")));
 }
 
 #[test]

@@ -582,19 +582,60 @@ pub(crate) fn markers(store: &Store, session_id: &str) -> Result<Vec<BotMessageM
 pub(crate) fn latest_reply(store: &Store, session_id: &str, turn: i64) -> Result<String> {
     // A steer is another user row, even while the same agent is running.
     let mut statement = store.db.prepare(
-        "SELECT content FROM messages WHERE session_id=?1 AND role='assistant' AND id>?2 AND id<=?5
-         AND NOT EXISTS (SELECT 1 FROM messages u WHERE u.session_id=?1 AND u.role='user'
-                         AND u.id>?2 AND u.id<messages.id AND u.content<>?3 AND u.content NOT LIKE ?4)
-         ORDER BY id"
+        "SELECT id,role,content FROM messages WHERE session_id=?1 AND id>?2 AND id<=?3
+         AND role IN ('user','assistant') ORDER BY id"
     ).map_err(|e|e.to_string())?;
-    let rows = statement.query_map(params![session_id,turn,RESUME,MOVED,message_queue::public_reply_end(session_id)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?.join("\n\n").trim().to_owned())
+    let rows = statement.query_map(params![session_id,turn,message_queue::public_reply_end(session_id)], |r|
+        Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))
+    ).map_err(|e|e.to_string())?;
+    let mut replies = Vec::new();
+    for row in rows {
+        let (id, role, content) = row.map_err(|e|e.to_string())?;
+        if role == "assistant" { replies.push(content); }
+        else if !continuation(store, session_id, id, &content) { break; }
+    }
+    Ok(replies.join("\n\n").trim().to_owned())
 }
 
 /// What a usage limit's resume sends (the window's `continueAfterLimit`, `headless.rs`, a retry).
 const RESUME: &str = "Continue where you left off.";
-/// What continuing on another connection sends instead (`continueOnConnection` in `main.ts`), as a LIKE pattern.
-const MOVED: &str = "Continue where you left off. (Moved to the connection “%";
+
+/// Match the whole continueOnConnection notice. Both slots can contain arbitrary punctuation
+/// or even the delimiter. Unknown names (including deleted connections) stay private.
+fn continuation(store: &Store, session_id: &str, id: i64, content: &str) -> bool {
+    if content == RESUME { return true; }
+    let Some(body) = content.strip_prefix(RESUME)
+        .and_then(|s| s.strip_prefix(" (Moved to the connection “"))
+        .and_then(|s| s.strip_suffix(" reached its usage limit.)")) else { return false };
+    let Ok(provider) = store.provider_at_message(session_id, id) else { return false };
+    let label = crate::providers::PROVIDERS.iter().find(|(key, _)| *key == provider).map_or(provider.as_str(), |(_, name)| *name);
+    let defaults = [label, &provider].map(|name| format!("the default {name} setup"));
+    let names = crate::connections::pool_members(&provider).into_iter().map(|c| c.name);
+    // Gateway fixtures run without the process-wide connection configuration.
+    #[cfg(test)]
+    let names = names.chain(["Work".to_owned(), "“Home” because %_".to_owned()]);
+    let names: HashSet<_> = names.collect();
+    names.iter().any(|target| {
+        body.strip_prefix(target.as_str()).and_then(|rest| rest.strip_prefix("” because "))
+            .is_some_and(|from| defaults.iter().any(|name| name == from) || names.contains(from))
+    })
+}
+
+/// Follow consecutive resumes back to their prompt, from the ending turn or the latest user row for Stop.
+fn request_prompt(store: &Store, session_id: &str, turn: Option<i64>) -> Result<Option<String>> {
+    let mut statement = store.db.prepare(
+        "SELECT id,content FROM messages WHERE session_id=?1 AND role='user' AND id<=?2 ORDER BY id DESC"
+    ).map_err(|e|e.to_string())?;
+    let rows = statement.query_map(params![session_id,turn.unwrap_or(i64::MAX)], |r|
+        Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?))
+    ).map_err(|e|e.to_string())?;
+    for (index, row) in rows.enumerate() {
+        let (id, content) = row.map_err(|e|e.to_string())?;
+        if index == 0 && turn.is_some_and(|turn| turn != id) { return Ok(None); }
+        if !continuation(store, session_id, id, &content) { return Ok(Some(content)); }
+    }
+    Ok(None)
+}
 
 /// The request the run that just ended carried, if any, and the older ones it superseded. Decide it
 /// before anything can start the session's next turn. A run carries a request only when its own
@@ -607,7 +648,7 @@ const MOVED: &str = "Continue where you left off. (Moved to the connection “%"
 pub(crate) fn ended_request(store: &Store, session_id: &str, turn: i64, over: bool) -> (Option<Running>, Vec<Running>) {
     // A goal control has no prompt and changes nothing for a held request.
     if turn == 0 { return (None, Vec::new()); }
-    let prompt: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' AND id<=?2 AND content<>?3 AND content NOT LIKE ?4 AND EXISTS(SELECT 1 FROM messages WHERE id=?2 AND role='user') ORDER BY id DESC LIMIT 1", params![session_id,turn,RESUME,MOVED], |r| r.get(0)).ok();
+    let prompt = request_prompt(store, session_id, Some(turn)).ok().flatten();
     let Ok(mut map) = running().lock() else { return (None, Vec::new()) };
     // Nothing recorded for the session: only a saved request with the prompt's own words is this run's.
     let Some(list) = map.remove(session_id) else {
@@ -790,6 +831,15 @@ pub(crate) async fn post(app:&tauri::AppHandle,channel_id:&str,text:&str,recipie
     Ok(())
 }
 
+pub(super) fn matches_delivery(store: &Store, session_id: &str, delivery_id: &str, assignment_prefix: &str, text: &str) -> Result<bool> {
+    let latest = request_prompt(store, session_id, None)?;
+    Ok(latest.as_deref().is_some_and(|content| {
+        let map = self::running().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = map.get(session_id).and_then(|session| session.claims.iter().rev().find(|claim| claim.prompt == content.trim()));
+        claim.map_or_else(|| prompt_matches(content, assignment_prefix, text), |claim| claim.request == Running::Delivery(delivery_id.to_owned()))
+    }))
+}
+
 /// Stops a channel's unfinished deliveries (only `bots`' ones, when given). A queued assignment
 /// leaves its bot's queue; one already taken from the queue or running stops that bot's turn
 /// when the turn is this assignment. The records stay, marked stopped.
@@ -818,13 +868,7 @@ async fn stop_pending(app:&tauri::AppHandle,channel_id:&str,bots:Option<&[String
                     changed_queues.insert(session_id.clone());
                 }
             } else if status == "in_progress" {
-                let latest: Option<String> = store.db.query_row("SELECT content FROM messages WHERE session_id=?1 AND role='user' ORDER BY id DESC LIMIT 1", [&session_id], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
-                let matches = latest.as_deref().is_some_and(|content| {
-                    let map = self::running().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let claim = map.get(&session_id).and_then(|session| session.claims.iter().rev().find(|claim| claim.prompt == content.trim()));
-                    claim.map_or_else(|| prompt_matches(content, &assignment_prefix, &text), |claim| claim.request == Running::Delivery(delivery_id.clone()))
-                });
-                if matches {
+                if matches_delivery(&store, &session_id, &delivery_id, &assignment_prefix, &text)? {
                     if running.contains(&session_id) {
                         stop_sessions.insert(session_id.clone());
                     } else {

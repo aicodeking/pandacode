@@ -20,9 +20,9 @@ function minisignKey() {
   const keyId = randomBytes(8);
   const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');
   const pubkey = b64(`untrusted comment: minisign public key\n${b64(Buffer.concat([Buffer.from('Ed'), keyId, raw]))}\n`);
-  const signFile = (data, { version: signedVersion = releaseVersion } = {}) => {
+  const signFile = (data, { version: signedVersion = releaseVersion, separator = '\t' } = {}) => {
     const signature = sign(null, createHash('blake2b512').update(data).digest(), privateKey);
-    const comment = signedVersion === null ? 'timestamp:1\tfile:update' : `timestamp:1\tfile:update\tversion:${signedVersion}`;
+    const comment = ['timestamp:1', 'file:update', ...(signedVersion === null ? [] : [`version:${signedVersion}`])].join(separator);
     const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey);
     return b64(`untrusted comment: signature\n${b64(Buffer.concat([Buffer.from('ED'), keyId, signature]))}\ntrusted comment: ${comment}\n${b64(global)}\n`);
   };
@@ -110,6 +110,14 @@ test('a signature without a version binding in its trusted comment fails', async
   await write(`${linux.updaterAsset}.sig`, sig);
   await editManifest(manifest => { manifest.platforms['linux-x86_64'].signature = sig; });
   await assert.rejects(verify, /PandaCode-Linux-x86_64\.AppImage\.sig does not bind a version in its trusted comment \(expected version:1\.2\.3\)/);
+});
+
+test('a valid signature with space-separated trusted fields has no version for Tauri', async (t) => {
+  const { directory, write, verify, editManifest } = await release(t);
+  const sig = key.signFile(await readFile(join(directory, linux.updaterAsset)), { separator: ' ' });
+  await write(`${linux.updaterAsset}.sig`, sig);
+  await editManifest(manifest => { manifest.platforms['linux-x86_64'].signature = sig; });
+  await assert.rejects(verify, /does not bind a version in its trusted comment/);
 });
 
 test('a signature bound to a different version fails', async (t) => {

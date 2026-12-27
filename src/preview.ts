@@ -2572,6 +2572,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
       if (args.automatic && previewQueueHolds.has(entry.sessionId)) { result = null; break; }
+      const expected = args.expected as PreviewQueued | undefined;
+      if (expected && (expected.text !== entry.text || JSON.stringify(expected.attachments) !== JSON.stringify(entry.attachments))) {
+        throw new Error('This queued message was changed. Check it and try again.');
+      }
       (entry.unattended ? previewTakenUnattended : previewTakenAttended).add(entry.id);
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       emit('queue-changed', { sessionId: entry.sessionId });

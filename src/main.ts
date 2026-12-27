@@ -1510,9 +1510,10 @@ const attachments = mountPromptAttachments({
   },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
   // Every change to a thread's prompt attachments is written with its draft, so a restart brings them back.
-  changed: (taskId, edited) => {
+  beginImport: () => state.drafts.beginImport(),
+  changed: (taskId, edited, editOrder) => {
     if (deletedSessions.has(taskId)) return;
-    state.drafts.setAttachments(taskId, attachments.list(taskId), edited);
+    state.drafts.setAttachments(taskId, attachments.list(taskId), edited, editOrder);
   },
   menu: (anchor, items, onSelect) => showChoices(anchor, { title: 'Attach', width: 340, actions: true, items: [...items, { id: 'recipes', label: 'Workflow recipes…', description: 'Queue saved steps', icon: 'play' }, { id: 'wake', label: 'Schedule a wake-up…', description: 'Wake this thread later', icon: 'clock' }], onSelect: id => {
     closeChoiceMenu();

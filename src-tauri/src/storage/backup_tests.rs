@@ -1808,6 +1808,28 @@ fn a_process_on_a_database_behind_a_link_is_seen_under_the_files_own_name() {
 
 #[cfg(unix)]
 #[test]
+fn a_restore_interrupted_after_moving_a_link_target_resumes_through_the_link() {
+    let temp = Temp::new();
+    let db = temp.db();
+    let real = temp.0.join("real.sqlite3");
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    let (live, ids) = store_at(&temp, &real);
+    let copy = make_at(&live, &db, NOW);
+    drop(live);
+    fs::write(&real, b"damaged").unwrap();
+    fs::write(beside(&real, "-wal"), b"old WAL").unwrap();
+    fs::copy(copy, staged(&db)).unwrap();
+    KILL_AFTER_MOVES.set(1);
+    assert!(finish_restore(&db).unwrap_err().contains("killed"));
+    assert!(db.is_symlink() && !real.exists() && beside(&real, "-wal").exists());
+    finish_restore(&db).unwrap();
+    assert_eq!(fs::read_link(&db).unwrap(), real);
+    assert!(has(&real, "sessions", &ids[0]) && !staged(&db).exists());
+    assert_eq!(damaged_times(&temp.0).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_copy_of_a_database_behind_a_link_has_its_newest_commits() {
     let temp = Temp::new();
     fs::create_dir(temp.0.join("elsewhere")).unwrap();

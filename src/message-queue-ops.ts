@@ -68,6 +68,8 @@ export interface QueueDeps {
 
 export function createQueueOps(d: QueueDeps) {
   const { state, deletedSessions, teams, sendFirst } = d;
+  // Stop completion replaces sendFirst with just the id. Keep the clicked content across that handoff.
+  const clicked = new Map<string, Pick<QueuedMessage, 'id' | 'text' | 'attachments'>>();
   /** Per-task reads and mutations that have landed during boot take precedence over the startup snapshot, even when empty. */
   let queueUpdatesDuringBoot: Set<string> | undefined = new Set();
   /** Queue events can land before the restart holds. Retry dispatch once startup has applied those holds. */
@@ -372,15 +374,14 @@ export function createQueueOps(d: QueueDeps) {
   /** Sends this entry now: right away when idle, into the running turn when it can steer, otherwise after stopping the run. */
   async function sendQueuedNow(s: Session, id: string): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
-    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
-    if (!teams.get(s.id) && !entry.attachments.length) {
+    if (d.isRunning(s.id) && !teams.get(s.id) && !entry.attachments.length) {
       // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
       // with no stop and no send.
-      try { return await steerQueued(s, id); } catch {
-        // The run ended meanwhile: send it as the next turn instead.
-        if (!d.isRunning(s.id)) return sendQueuedNow(s, id);
-      }
+      try { return await steerQueued(s, id); } catch { /* Fall back to a new turn. */ }
     }
+    for (const key of clicked.keys()) if (!sendFirst.has(key)) clicked.delete(key);
+    clicked.set(s.id, { id, text: entry.text, attachments: entry.attachments });
+    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
     sendFirst.set(s.id, { id, stopping: true, hold: state.queueHolds.get(s.id) });
     d.runEndings.set(s.id, 'stopped');
     const team = teams.get(s.id) && !s.remoteDevice;
@@ -396,8 +397,10 @@ export function createQueueOps(d: QueueDeps) {
     if (queueDispatchesDuringBoot) { queueDispatchesDuringBoot.add(id); return; }
     await d.ensureBotProjects();
     const task = state.sessions.find(item => item.id === id);
-    const first = sendFirst.get(id), next = queueOf(id).find(item => item.id === first?.id) ?? queueOf(id)[0];
-    if (first && next?.id !== first.id) sendFirst.delete(id);
+    let first = sendFirst.get(id);
+    const next = queueOf(id).find(item => item.id === first?.id) ?? queueOf(id)[0];
+    // The clicked message is gone: what is left goes as it would without the click.
+    if (first && next?.id !== first.id) { sendFirst.delete(id); clicked.delete(id); first = undefined; }
     // The open thread's team may not be known yet: like sendDraft, wait for its load (openThread dispatches again then),
     // so a team thread's message never goes out as a plain one.
     if (id === state.sessionId && d.threadLoading()) return;
@@ -407,9 +410,11 @@ export function createQueueOps(d: QueueDeps) {
     if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) d.renderComposer(); return; }
     state.queueBusy.add(id);
     try {
-      if (next.id === first?.id) sendFirst.delete(id);
+      const expected = first && clicked.get(id);
+      clicked.delete(id);
+      if (first) sendFirst.delete(id);
       const token = queueReadTokens.get(id);
-      const entry = await call<QueuedMessage | null>('queue_take', { id: next.id, automatic: next.id !== first?.id });
+      const entry = await call<QueuedMessage | null>('queue_take', { id: next.id, automatic: !first, ...(expected ? { expected } : {}) });
       if (!entry) {
         // Undo held the queue before the native take. A newer hold event wins over the snapshot.
         const version = d.queueHoldVersion?.(id);
@@ -421,6 +426,15 @@ export function createQueueOps(d: QueueDeps) {
       if (id === state.sessionId) d.resetPrewarm();
       await deliverQueued(task, entry);
     } catch (error) {
+      if (first && /^This queued message was changed\b/.test(errorText(error))) {
+        const token = queueReadTokens.get(id);
+        const fresh = await readQueue(id).catch(() => undefined);
+        if (fresh) applyQueueUpdate(id, token, () => fresh);
+        // Or the next queue event would send the new text by itself.
+        if (!state.queueHolds.has(id)) setQueueHold(id, 'stopped');
+        d.notifyError(errorText(error));
+        return;
+      }
       // Another client (the host window, another tab) took the entry first: show the queue as it is now, no failure.
       if (await queueEntryClaimed(id, next.id, error)) return;
       setQueueHold(id, 'failed'); if (!d.remoteRefusal(task, error)) d.notifyError(errorText(error));

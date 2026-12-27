@@ -499,6 +499,16 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
 
 /// A held automatic take leaves the entry in place. Send now can still take it.
 fn take_for_delivery(store: &Store, id: &str, automatic: bool) -> Result<Option<QueuedMessage>> {
+    take_checked(store, id, automatic, None)
+}
+
+#[derive(Deserialize)]
+pub struct ExpectedMessage {
+    text: String,
+    attachments: serde_json::Value,
+}
+
+fn take_checked(store: &Store, id: &str, automatic: bool, expected: Option<ExpectedMessage>) -> Result<Option<QueuedMessage>> {
     let entry = store.in_transaction_immediate(|| {
         if newly_returned(&store.db, id) {
             return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
@@ -509,6 +519,9 @@ fn take_for_delivery(store: &Store, id: &str, automatic: bool) -> Result<Option<
         }
         if automatic && is_queue_held(&entry.session_id) {
             return Ok(None);
+        }
+        if expected.is_some_and(|seen| seen.text != entry.text || seen.attachments != entry.attachments) {
+            return Err("This queued message was changed. Check it and try again.".into());
         }
         withdraw(store, id).map(Some)
     })?;
@@ -826,10 +839,10 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
 }
 
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String, automatic: Option<bool>) -> Result<Option<QueuedMessage>> {
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String, automatic: Option<bool>, expected: Option<ExpectedMessage>) -> Result<Option<QueuedMessage>> {
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        take_for_delivery(&store, &id, automatic.unwrap_or(false))?
+        take_checked(&store, &id, automatic.unwrap_or(false), expected)?
     };
     if let Some(entry) = &entry {
         let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
@@ -1313,6 +1326,18 @@ mod kill_tests {
         let recipe = &tools[tools.find("async fn run_recipe(").unwrap()..];
         let recipe = &recipe[..recipe.find("\n}\n").unwrap()];
         assert!(recipe.contains(".skip(sent + queued)") && recipe.contains("if earlier.is_none() {\n            crate::message_queue::person_sent("), "a retry frees no hold");
+    }
+
+    #[test]
+    fn send_now_checks_text_and_attachments_before_withdrawing() {
+        let (_data, store, task) = Data::new();
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        update(&store, &entry.id, "edited", &json!([]), Origin::Attended).unwrap();
+        let send = |text: &str, attachments| take_checked(&store, &entry.id, false, Some(ExpectedMessage { text: text.into(), attachments }));
+        assert!(send("original", json!([])).unwrap_err().contains("changed"));
+        assert!(send("edited", json!([{"kind":"path","path":"a"}])).unwrap_err().contains("changed"));
+        assert_eq!(texts(&store, &task), ["edited"]);
+        assert_eq!(send("edited", json!([])).unwrap().unwrap().text, "edited");
     }
 
     #[tokio::test]

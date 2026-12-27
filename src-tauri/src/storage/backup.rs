@@ -752,8 +752,14 @@ const NOT_IN_PLACE: &str = "The database backup could not be put in place";
 fn absent(db: &Path) -> bool {
     match fs::metadata(db) {
         Ok(meta) => meta.len() == 0,
-        // A link to a file that is not there (an unmounted disk) is for SQLite to refuse.
-        Err(error) => missing(&error) && fs::symlink_metadata(db).is_err_and(|error| missing(&error)),
+        // SQLite creates a missing file through a link too. An unmounted disk has no
+        // resolvable parent directory: leave that open for SQLite to refuse.
+        Err(error) if missing(&error) => match fs::symlink_metadata(db) {
+            Err(error) => missing(&error),
+            Ok(meta) => meta.is_symlink() && crate::live_checkpoint::real_path(db)
+                .is_some_and(|path| fs::symlink_metadata(path).is_err_and(|error| missing(&error))),
+        },
+        Err(_) => false,
     }
 }
 
@@ -954,6 +960,19 @@ fn finish_locked(db: &Path) -> Result<()> {
     }
     let finish = || -> io::Result<()> {
         let at: chrono::DateTime<chrono::Utc> = keep_time()?.into();
+        // Keep the decision beside the link, but move SQLite's files at their real names.
+        // Resolve again on a retry, even when the database itself has already moved.
+        let target = if db.is_symlink() {
+            crate::live_checkpoint::real_path(db).ok_or_else(|| io::Error::other("cannot resolve the database path"))?
+        } else {
+            db.to_path_buf()
+        };
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.is_file() => return Err(io::Error::other("the database target is not a plain file")),
+            Err(error) if !missing(&error) => return Err(error),
+            _ => {}
+        }
+        let db = target.as_path();
         let aside = beside(db, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
         for suffix in FILE_SUFFIXES {
             match fs::rename(beside(db, suffix), unused(beside(&aside, suffix))) {
@@ -963,8 +982,27 @@ fn finish_locked(db: &Path) -> Result<()> {
             #[cfg(test)]
             tests::killed_after_a_move()?;
         }
-        fs::rename(&ready, db)?;
-        sync_folder(db.parent())
+        match fs::rename(&ready, db) {
+            // A link can lead to another volume. Keep the decision until the new file
+            // has been installed there by a rename and flushed.
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                let partial = staging(db);
+                remove(&partial)?;
+                fs::copy(&ready, &partial)?;
+                seal(&partial)?;
+                fs::rename(&partial, db)?;
+                sync_folder(db.parent())?;
+                fs::remove_file(&ready)?;
+            }
+            result => {
+                result?;
+                sync_folder(db.parent())?;
+            }
+        }
+        if ready.parent() != db.parent() {
+            sync_folder(ready.parent())?;
+        }
+        Ok(())
     };
     finish().map_err(|error| format!("{NOT_IN_PLACE}: {error}"))
 }

@@ -502,3 +502,53 @@ test('a held send keeps Message not sent over a refused batch’s inserted path'
   assert.deepEqual(inserted, ['/tmp/b.bin']);
   assert.deepEqual(toasts, [['error', 'No images here. Message not sent.']], 'Message not sent stands for the held-back refusal');
 });
+
+for (const scenario of ['stored', 'pending', 'no later edit', 'earlier pending edit', 'failed', 'replacement']) {
+  test(`a slow New task image import respects edit order (${scenario})`, async () => {
+    const { PersistedDrafts } = await import('../src/launch-restore.ts');
+    const { mountPromptAttachments } = await loadPasteModule({ call: '(_, args) => args.dataUrl' });
+    const data = new Map(), due = new Set();
+    const store = {
+      get length() { return data.size; }, key: i => [...data.keys()][i],
+      getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+    };
+    const timer = { wait(run) { due.add(run); return run; }, cancel: run => due.delete(run) };
+    const tick = () => { for (const run of [...due]) { due.delete(run); run(); } };
+    const drafts = new PersistedDrafts(store, () => 100, timer);
+    drafts.newTaskKey = id => id === 'first' || id === 'second' ? 'new:p' : undefined;
+    const attachments = mountPromptAttachments({
+      blocked: () => null, otherImages: () => 0, rerender() {},
+      beginImport: () => drafts.beginImport(),
+      changed: (id, edited, order) => drafts.setAttachments(id, attachments.list(id), edited, order),
+    });
+    drafts.set('first', 'older');
+    const replace = scenario === 'replacement' ? 'original' : undefined;
+    if (replace) attachments.hydrate('first', [image(replace)]);
+    const earlierPending = scenario === 'earlier pending edit';
+    if (earlierPending) tick();
+    drafts.set('second', 'existing');
+    if (!earlierPending) tick();
+    // The stub bridge returns the controlled promise passed in place of the image bytes.
+    const importImage = Promise.withResolvers();
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: importImage.promise, replace });
+    const saved = () => new PersistedDrafts(store, () => 100);
+    assert.equal(saved().get('new:p'), earlierPending ? 'older' : 'existing');
+    if (scenario === 'failed') {
+      importImage.reject(new Error('decode failed'));
+      await assert.rejects(done, /decode failed/);
+      tick();
+      assert.equal(saved().get('new:p'), 'existing');
+      return;
+    }
+    const newer = !earlierPending && scenario !== 'no later edit';
+    if (newer) drafts.set('second', 'newer');
+    if (newer && scenario !== 'pending') tick();
+    importImage.resolve(image('late'));
+    await done;
+    tick();
+    assert.deepEqual(drafts.attachments('first').map(item => item.id), ['late']);
+    const restart = saved();
+    assert.equal(restart.get('new:p'), newer ? 'newer' : 'older');
+    assert.deepEqual(restart.attachments('new:p').map(item => item.id), newer ? [] : ['late']);
+  });
+}

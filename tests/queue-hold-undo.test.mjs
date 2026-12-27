@@ -102,6 +102,7 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
   assert.deepEqual(sent, taken);
 });
 
+const changedSend = 'This queued message was changed. Check it and try again.';
 const changed = 'This queued message was changed. Check it and steer it again.';
 
 function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false } = {}) {
@@ -109,6 +110,7 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
   const state = { sessionId: 't', sessions: [task], queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
   let shown;
+  const sendFirst = new Map();
   const create = mount(async (name, args) => {
     calls.push(name);
     if (name === 'steer_task') {
@@ -120,12 +122,15 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
       if (readFails) throw 'offline';
       return [{ ...entry, text: saved }];
     }
-    if (name === 'queue_take') return { ...entry, text: saved };
+    if (name === 'queue_take') {
+      if (args.expected && args.expected.text !== saved) throw changedSend;
+      return { ...entry, text: saved };
+    }
     if (name === 'send_message') sent.push(args.text);
     if (name === 'queue_holds') return {};
   }, false, () => {}, () => false, String, () => undefined);
   const ops = create({
-    state, deletedSessions: new Set(), teams: new Map(), sendFirst: new Map(), finishingStreams: new Map(),
+    state, deletedSessions: new Set(), teams: new Map(), sendFirst, finishingStreams: new Map(),
     runEndings: new Map(), pendingPromptActivity: new Map(), run: job => jobs.push(job), actionTask: () => task,
     btw: () => ({ event() {}, sent() {}, unsent() {} }), btwMainOf() {}, attachments: { contextFor: () => '', imageIds: () => [] },
     ensureBotProjects: async () => {}, isBotProject: () => false, threadLoading: () => false, isRunning: () => running,
@@ -141,7 +146,13 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
       await ops.queueAction(action, { closest: () => ({ dataset: { queueId: 'q' } }) });
       for (const job of jobs) await job;
     },
-    endRun() { running = false; return ops.dispatchQueue('t'); },
+    async endRun(edit) {
+      if (edit) { saved = edit; await ops.refreshChangedQueue('t'); }
+      running = false;
+      // main.ts retains only the id when the stop completes.
+      if (sendFirst.get('t')?.stopping) sendFirst.set('t', { id: sendFirst.get('t').id });
+      await ops.dispatchQueue('t');
+    },
   };
 }
 
@@ -181,4 +192,28 @@ for (const resume of [true, false]) test(`Cancel edit with a ${resume ? 'resumed
   await q.click('queue-cancel');
   assert.deepEqual(q.sent, resume ? ['original'] : []);
   assert.equal(q.calls.filter(name => name === 'queue_take').length, Number(resume));
+});
+
+for (const stopping of [false, true]) for (const held of [true, false]) test(`Send now refuses a phone edit ${stopping ? 'while stopping' : 'while idle'}${held ? ' and held' : ''}`, async () => {
+  const q = queuedTask({ running: stopping, saved: stopping ? 'original' : 'phone edit', failure: 'Cannot steer' });
+  if (held) q.state.queueHolds.set('t', 'stopped');
+  await q.click('queue-send-now');
+  if (stopping) {
+    assert.equal(q.calls.at(-1), 'stop_session');
+    await q.endRun('phone edit');
+  }
+  assert.deepEqual(q.sent, []);
+  assert.equal(q.shown(), 'phone edit');
+  assert.deepEqual(q.errors, [changedSend]);
+  assert.equal(q.state.queueHolds.get('t'), 'stopped');
+  await q.click('queue-send-now');
+  assert.deepEqual(q.sent, ['phone edit']);
+  assert.equal(q.shown(), undefined);
+});
+
+test('automatic delivery takes the current saved text', async () => {
+  const q = queuedTask({ saved: 'phone edit' });
+  await q.endRun();
+  assert.deepEqual(q.sent, ['phone edit']);
+  assert.deepEqual(q.errors, []);
 });

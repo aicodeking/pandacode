@@ -136,6 +136,8 @@ export class PersistedDrafts extends Map<string, string> {
   private readonly stored = new Map<string, number>();
   /** A New task's id → the project key it is stored under (the latest one typed in owns the key). */
   private readonly claimed = new Map<string, string>();
+  private editOrder = 0;
+  private readonly latestEdit = new Map<string, number>();
   /** Changed drafts waiting for the write timer. */
   private readonly pending = new Set<string>();
   /** The running write window, if any. */
@@ -167,6 +169,9 @@ export class PersistedDrafts extends Map<string, string> {
   /** A New task with no text of its own takes over its project's kept text. */
   override get(id: string): string | undefined { return super.get(id) ?? this.adopt(id); }
 
+  /** Only a successful import counts as an edit, in the order it started. */
+  beginImport(): number { return ++this.editOrder; }
+
   override set(id: string, text: string, edited = true): this {
     if (!this.loaded) return super.set(id, text);
     if (super.get(id) === text) {
@@ -175,6 +180,7 @@ export class PersistedDrafts extends Map<string, string> {
     }
     super.set(id, text);
     this.savedAt.set(id, this.now());
+    if (edited) this.latestEdit.set(id, ++this.editOrder);
     if (!edited && this.superseded(id)) return this;
     if (!this.carried.has(id) && !keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
       this.pending.delete(id);
@@ -198,7 +204,7 @@ export class PersistedDrafts extends Map<string, string> {
 
   /** Replaces a draft's attachments. Written like `set`, at once or within the open write window;
    * a draft left with no text and no attachments is removed from storage. */
-  setAttachments(id: string, items: readonly PromptAttachment[], edited = true): this {
+  setAttachments(id: string, items: readonly PromptAttachment[], edited = true, editOrder?: number): this {
     if (!this.loaded) {
       if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
       return this;
@@ -212,7 +218,9 @@ export class PersistedDrafts extends Map<string, string> {
     }
     // A New task that has not read its project's kept draft yet takes it over with the attachments.
     if (!super.has(id)) this.adopt(id);
-    const superseded = !edited && this.superseded(id);
+    // A late import syncs its chips without taking a newer New task's project key.
+    const superseded = (!edited || editOrder !== undefined) && this.superseded(id, editOrder);
+    if (edited && !superseded) this.latestEdit.set(id, Math.max(this.latestEdit.get(id) ?? 0, editOrder ?? ++this.editOrder));
     if (!superseded) this.claim(id);
     if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
     if (superseded) return this;
@@ -272,6 +280,7 @@ export class PersistedDrafts extends Map<string, string> {
 
   override delete(id: string): boolean {
     this.pending.delete(id);
+    this.latestEdit.delete(id);
     this.savedAt.delete(id);
     this.attached.delete(id);
     this.carried.delete(id);
@@ -287,6 +296,7 @@ export class PersistedDrafts extends Map<string, string> {
    * their next change. */
   clearStored(keep: (id: string) => boolean = () => false): void {
     this.pending.clear();
+    this.latestEdit.clear();
     for (const key of storedKeys(this.store)) safeRemove(this.store, key);
     this.stored.clear(); this.claimed.clear(); this.carried.clear();
     for (const id of [...this.keys()]) if (!keep(id)) { super.delete(id); this.savedAt.delete(id); this.attached.delete(id); }
@@ -336,7 +346,7 @@ export class PersistedDrafts extends Map<string, string> {
 
   /** Command completion and redraws aren't edits. Honor the last pending edit before
    * touching its project key, even if the command still owns the stored copy. */
-  private superseded(id: string): boolean {
+  private superseded(id: string, importOrder?: number): boolean {
     const key = this.newTaskKey(id);
     if (key === undefined) return false;
     const previous = this.claimed.get(id);
@@ -349,8 +359,14 @@ export class PersistedDrafts extends Map<string, string> {
       latest = other;
     }
     if (latest === id) return false;
-    if (latest !== undefined) this.write(latest);
-    for (const [other, owned] of this.claimed) if (owned === key && other !== id) return true;
+    // An import started after the pending edit wins, even if it already owns the key.
+    if (latest !== undefined) {
+      if (importOrder !== undefined && (this.latestEdit.get(latest) ?? 0) < importOrder) this.pending.delete(latest);
+      else this.write(latest);
+    }
+    for (const [other, owned] of this.claimed) {
+      if (owned === key && other !== id) return importOrder === undefined || (this.latestEdit.get(other) ?? 0) > importOrder;
+    }
     return false;
   }
 

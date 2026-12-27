@@ -50,7 +50,10 @@ function attachmentLabel(entry: QueuedMessage): string {
 
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
   if (entry.id === view.editingId) {
-    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">${escape(entry.text)}</textarea>
+    // Resume redraws the composer twice. Carry over only this row's unsaved edit.
+    const editor = document.querySelector<HTMLTextAreaElement>('#composer .queue-edit');
+    const draft = editor?.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId === entry.id ? editor.value : entry.text;
+    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">\n${escape(draft)}</textarea>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
   }
   const preview = escape(entry.text.slice(0, 60));

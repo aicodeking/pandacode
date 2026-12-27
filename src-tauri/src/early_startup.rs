@@ -300,6 +300,39 @@ mod recover_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_database_behind_links_is_offered_and_restored_in_place() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let (dir, file) = damaged();
+        let newest = backup::copies(&file).unwrap().remove(0).path;
+        let older = newest.with_file_name("1700000000000.sqlite3");
+        fs::copy(&newest, &older).unwrap();
+        let before = fs::read(&newest).unwrap();
+        fs::remove_file(&file).unwrap();
+        symlink("disk/hop", &file).unwrap();
+        backup::refuse_lost(&file).unwrap(); // The disk is away.
+        let disk = dir.join("disk");
+        fs::create_dir(&disk).unwrap();
+        symlink("real", disk.join("hop")).unwrap();
+        let error = open_store(&file).err().expect("not opened as new");
+        assert!(backup::is_lost(&error));
+        assert!(recover_store_with(&file, error.clone(), |_| Some(false)).unwrap().is_none());
+        assert!(!disk.join("real").exists());
+        assert_eq!(fs::read(&newest).unwrap(), before);
+        assert_eq!(fs::read(&older).unwrap(), before);
+
+        fs::write(disk.join("real-wal"), b"old WAL").unwrap();
+        let store = recover_store_with(&file, error, |_| Some(true)).unwrap().unwrap();
+        assert_eq!(store.projects().unwrap().len(), 1);
+        drop(store);
+        assert_eq!(fs::read_link(&file).unwrap(), PathBuf::from("disk/hop"));
+        assert_eq!(fs::read_link(disk.join("hop")).unwrap(), PathBuf::from("real"));
+        assert!(fs::read_dir(&disk).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("real.damaged-") && fs::read(entry.path()).unwrap() == b"old WAL"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// The copies are there but cannot be read for a moment. Nothing starts empty, nothing is offered.
     #[test]
     fn copies_that_cannot_be_read_now_stop_the_start_and_change_nothing() {

@@ -387,21 +387,43 @@ pub async fn app_update_download(webview: tauri::Webview, rid: u32, replaces: Op
     Ok(newer)
 }
 
-async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut progress: impl FnMut(u8)) -> Result<u32, String> {
+async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, progress: impl FnMut(u8)) -> Result<u32, String> {
     let update = webview.resources_table().get::<tauri_plugin_updater::Update>(rid).map_err(|e| e.to_string())?;
-    let mut received = 0u64;
-    let mut last = None;
-    let bytes = update.download(|chunk, total| {
-        received += chunk as u64;
+    let bytes = page_download(progress, async |mut on_chunk| {
+        update.download(|size, total| on_chunk.report(size, total), || {}).await.map_err(|e| e.to_string())
+    }).await?;
+    Ok(webview.resources_table().add(Download { update, bytes }))
+}
+
+async fn page_download<F: FnMut(u8)>(
+    progress: F,
+    transfer: impl AsyncFnOnce(PageProgress<F>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let on_chunk = PageProgress { activity: activity.clone(), received: 0, last: None, progress };
+    phone_download(&activity, transfer(on_chunk)).await
+}
+
+struct PageProgress<F> {
+    activity: Arc<tokio::sync::Notify>,
+    received: u64,
+    last: Option<u8>,
+    progress: F,
+}
+
+impl<F: FnMut(u8)> PageProgress<F> {
+    fn report(&mut self, chunk: usize, total: Option<u64>) {
+        // Bytes can arrive without a known total or a change in the displayed percentage.
+        if chunk > 0 { self.activity.notify_one(); }
+        self.received += chunk as u64;
         if let Some(total) = total.filter(|n| *n > 0) {
-            let percent = ((received * 100 + total / 2) / total).min(100) as u8;
-            if last != Some(percent) {
-                last = Some(percent);
-                progress(percent);
+            let percent = ((self.received * 100 + total / 2) / total).min(100) as u8;
+            if self.last != Some(percent) {
+                self.last = Some(percent);
+                (self.progress)(percent);
             }
         }
-    }, || {}).await.map_err(|e| e.to_string())?;
-    Ok(webview.resources_table().add(Download { update, bytes }))
+    }
 }
 
 fn claim_download<R: tauri::Runtime>(
@@ -997,6 +1019,36 @@ mod tests {
             assert!(!read(|state| state.desktop_busy), "{phase:?}");
         }
         assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_page_download_drops_the_transfer_after_a_minute_without_data() {
+        let started = tokio::time::Instant::now();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+        let result = page_download(|_| {}, async move |mut chunk| {
+            tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+            chunk.report(1, None);
+            tokio::time::sleep(DOWNLOAD_IDLE * 2).await;
+            sender.send(()).unwrap();
+            Ok(vec![])
+        }).await;
+        assert_eq!(result.unwrap_err(), "Update download stalled.");
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(90));
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_chunks_keep_the_download_alive_even_when_the_percentage_does_not_change() {
+        let mut reports = vec![];
+        let result = page_download(|percent| reports.push(percent), async |mut chunk| {
+            for size in [1, 1, 1, 997] {
+                tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+                chunk.report(size, Some(1000));
+            }
+            Ok(vec![1])
+        }).await;
+        assert_eq!(result, Ok(vec![1]));
+        assert_eq!(reports, [0, 100]);
     }
 
     #[tokio::test(start_paused = true)]

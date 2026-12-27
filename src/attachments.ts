@@ -14,6 +14,7 @@ export type PromptAttachment = PromptImage | PromptDocument | PromptFolder;
 type AttachmentKind = PromptAttachment['kind'];
 type AttachmentImport = {
   taskId: string;
+  editOrder?: number;
   settled: Promise<boolean>;
   failed: boolean;
   /** A send captured this import (Enter while it ran), so a failure also holds that send. */
@@ -49,7 +50,9 @@ export type AttachmentsHost = {
   pasteText(taskId: string, text: string): boolean;
   rerender(taskId: string): void;
   /** The task's attachment list changed; persist it with the draft. */
-  changed?(taskId: string, edited: boolean): void;
+  changed?(taskId: string, edited: boolean, editOrder?: number): void;
+  /** Reserve the edit's order before any asynchronous reads, without changing the draft. */
+  beginImport?(): number;
   menu(anchor: HTMLElement, items: MenuItem[], onSelect: (id: string) => Promise<void>): Promise<void>;
   projectFiles(): void;
   sketch(taskId: string, existing?: PromptImage): void;
@@ -118,9 +121,9 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     return taskId;
   }
   const list = (taskId: string): PromptAttachment[] => items.get(taskId) ?? [];
-  const set = (taskId: string, next: PromptAttachment[], source: 'edit' | 'sync' | 'hydrate' = 'edit'): void => {
+  const set = (taskId: string, next: PromptAttachment[], source: 'edit' | 'sync' | 'hydrate' = 'edit', editOrder?: number): void => {
     if (next.length) items.set(taskId, next); else items.delete(taskId);
-    if (source !== 'hydrate') host.changed?.(taskId, source === 'edit');
+    if (source !== 'hydrate') host.changed?.(taskId, source === 'edit', editOrder);
   };
   function pendingFor(taskId: string): AttachmentImport[] {
     const owner = resolveId(taskId);
@@ -165,7 +168,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   async function track<T>(taskId: string, work: (entry: AttachmentImport) => Promise<T>): Promise<T> {
     taskId = resolveId(taskId);
     let finish!: (ok: boolean) => void;
-    const entry: AttachmentImport = { taskId, settled: new Promise(resolve => { finish = resolve; }), failed: false, slots: [], changes: [] };
+    const entry: AttachmentImport = { taskId, editOrder: host.beginImport?.(), settled: new Promise(resolve => { finish = resolve; }), failed: false, slots: [], changes: [] };
     const entries = pending.get(taskId) ?? new Set<AttachmentImport>();
     pending.set(taskId, entries);
     entries.add(entry);
@@ -228,7 +231,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         await Promise.all(earlier);
         continue;
       }
-      set(taskId, [...current, attachment]);
+      set(taskId, [...current, attachment], 'edit', work.editOrder);
       if (work.slots.length) work.slots[0] = [];
       work.changes.push({ item: attachment });
       host.rerender(taskId);
@@ -256,7 +259,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     if (source.replace) {
       const current = list(taskId), index = current.findIndex(a => a.id === source.replace);
       if (index >= 0) {
-        set(taskId, current.map((a, i) => i === index ? image : a));
+        set(taskId, current.map((a, i) => i === index ? image : a), 'edit', work.editOrder);
         work.changes.push({ item: image, replaced: current[index] });
         host.rerender(taskId);
         return image;

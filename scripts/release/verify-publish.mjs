@@ -28,17 +28,17 @@ function verifySignatureVersion(sigFile, releaseVersion, updaterAsset) {
   const line = Buffer.from(sigFile.trim(), 'base64').toString('utf8').split(/\r?\n/)[2] ?? '';
   const prefix = 'trusted comment: ';
   if (!line.startsWith(prefix)) throw new Error(`${updaterAsset}.sig has no trusted comment.`);
-  const versions = line
+  // Match tauri-plugin-updater's signed_version: the first version field, separated by tabs.
+  const version = line
     .slice(prefix.length)
-    .split(/\s+/)
-    .filter(token => token.startsWith('version:'))
-    .map(token => token.slice('version:'.length))
-    .filter(Boolean);
-  if (versions.length === 0) {
+    .split('\t')
+    .find(field => field.startsWith('version:'))
+    ?.slice('version:'.length);
+  if (!version) {
     throw new Error(`${updaterAsset}.sig does not bind a version in its trusted comment (expected version:${releaseVersion}).`);
   }
-  if (versions.length > 1 || versions[0] !== releaseVersion) {
-    throw new Error(`${updaterAsset}.sig binds version ${versions.join(', ')}, not ${releaseVersion}.`);
+  if (version !== releaseVersion) {
+    throw new Error(`${updaterAsset}.sig binds version ${version}, not ${releaseVersion}.`);
   }
 }
 
