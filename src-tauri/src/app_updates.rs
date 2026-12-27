@@ -190,7 +190,7 @@ fn bounded(text: &str, max: usize) -> String {
 
 /// Records one check's outcome: a version found, nothing new, or why it failed. A failure clears
 /// the pending version (it may no longer be there) and never leaves a restart promised.
-pub(crate) fn apply_check(state: &mut HostUpdateState, current: &str, outcome: Result<Option<String>, String>) {
+fn apply_check(state: &mut HostUpdateState, current: &str, outcome: Result<Option<String>, String>) {
     if state.restarting() { return; }
     state.published = true;
     if !current.is_empty() {
@@ -527,13 +527,18 @@ pub(crate) struct CheckGate {
 impl CheckGate {
     /// Runs `check` unless another caller finished one while this caller waited, in which case it
     /// answers `None` and the state already holds the shared answer.
-    pub(crate) async fn run<T>(&self, check: impl std::future::Future<Output = T>) -> Option<T> {
+    pub(crate) async fn run(
+        &self,
+        current: &str,
+        check: impl std::future::Future<Output = Result<Option<String>, String>>,
+    ) -> Option<Result<Option<String>, String>> {
         let seen = self.finished.load(Ordering::SeqCst);
         let _turn = self.running.lock().await;
         if self.finished.load(Ordering::SeqCst) != seen {
             return None;
         }
         let outcome = check.await;
+        update(|state| apply_check(state, current, outcome.clone()));
         self.finished.fetch_add(1, Ordering::SeqCst);
         Some(outcome)
     }
@@ -839,21 +844,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checks_that_overlap_share_one_run() {
+    #[allow(clippy::await_holding_lock)]
+    async fn the_shared_check_is_published_before_the_first_caller_resumes() {
+        let _test = test_lock();
+        update(|state| apply_check(state, "1", Ok(None)));
         let gate = CheckGate::default();
-        let runs = std::sync::atomic::AtomicU64::new(0);
-        let work = || async {
-            runs.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            "answer"
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let first = async {
+            let outcome = gate.run("1", async {
+                released.await.unwrap();
+                Ok(Some("2".to_owned()))
+            }).await.unwrap();
+            resumed.await.unwrap();
+            assert_eq!(outcome, Ok(Some("2".into())));
         };
-        let (first, second) = tokio::join!(gate.run(work()), gate.run(work()));
-        // One of the two ran the check; the other shared its answer.
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!([first, second].iter().filter(|outcome| outcome.is_some()).count(), 1);
+        let second = async {
+            assert!(gate.run("1", async { panic!("duplicate check") }).await.is_none());
+            let pending = read(|state| state.pending.clone());
+            resume.send(()).unwrap();
+            pending
+        };
+        // Poll both callers before allowing the request to finish.
+        let (_, shared, _) = tokio::join!(biased; first, second, async { release.send(()).unwrap() });
+        assert_eq!(shared.as_deref(), Some("2"));
         // A caller after the check ran starts a new one.
-        assert_eq!(gate.run(work()).await, Some("answer"));
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.run("1", async { Ok(None) }).await, Some(Ok(None)));
     }
 
     #[test]

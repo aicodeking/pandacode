@@ -1013,21 +1013,63 @@ fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>
             return None;
         }
     }
+    request_by_text(store, session_id, text, status, order).ok()?
+}
+
+/// Before 0.3.200 the queue assigned its own id. Bind the original prompt before
+/// edits can change it. Each updated row excludes that request from the next lookup.
+/// Returns whether any restored entry needs its in-memory hold refreshed.
+pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
+    let db = &store.db;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? > crate::storage::SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let mut query = db.prepare(
+        "SELECT q.id,q.session_id,q.text FROM queued_messages q
+         WHERE (q.text GLOB 'Message from *' OR q.text GLOB 'Work requested in #*')
+         AND NOT EXISTS(SELECT 1 FROM bot_messages WHERE id=q.id)
+         AND NOT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE id=q.id)
+         ORDER BY q.session_id,q.position,q.created_at,q.rowid"
+    )?;
+    let entries = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if entries.is_empty() { return Ok(false); }
+    let restored: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='restored_queue')", [], |row| row.get(0))?;
+    // restored_queue references queued_messages without ON UPDATE CASCADE.
+    if restored { db.execute_batch("PRAGMA defer_foreign_keys=ON")?; }
+    let mut refresh = false;
+    for (old, session, text) in entries {
+        let Some(Running::Message(id) | Running::Delivery(id)) =
+            request_by_text(store, &session, &text, "queued", "created_at,id")? else { continue };
+        db.execute("UPDATE queued_messages SET id=?2 WHERE id=?1", [&old, &id])?;
+        db.execute("UPDATE queue_deliveries SET id=?2 WHERE id=?1", [&old, &id])?;
+        if restored {
+            refresh |= db.execute("UPDATE restored_queue SET id=?2 WHERE id=?1", [&old, &id])? > 0;
+        }
+    }
+    Ok(refresh)
+}
+
+fn request_by_text(store: &Store, session_id: &str, text: &str, status: &str, order: &str) -> rusqlite::Result<Option<Running>> {
+    let Some((_, body)) = text.split_once("\n\n") else { return Ok(None) };
     let (sql, direct) = if text.starts_with("Message from ") {
         ("SELECT m.id,'Message from '||b.name||':',m.text FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status=?2", true)
     } else if text.starts_with("Work requested in #") {
         ("SELECT d.id,'Work requested in #'||c.name||':',m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2", false)
-    } else { return None };
+    } else { return Ok(None) };
     let alias = if direct { "m" } else { "d" };
     let order = order.split(',').map(|column| format!("{alias}.{column}")).collect::<Vec<_>>().join(",");
-    let mut statement = store.db.prepare(&format!("{sql} ORDER BY {order}")).ok()?;
-    let rows = statement.query_map([session_id,status], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).ok()?;
+    let unclaimed = if status == "queued" {
+        format!(" AND NOT EXISTS(SELECT 1 FROM queued_messages q WHERE q.id={alias}.id)")
+    } else { String::new() };
+    let mut statement = store.db.prepare(&format!("{sql}{unclaimed} ORDER BY {order}"))?;
+    let rows = statement.query_map([session_id,status], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
     // Exact bodies win. Resolve appended context by longest matching body.
-    let body_len = text.split_once("\n\n")?.1.len();
-    let (id, _, _) = rows.collect::<rusqlite::Result<Vec<_>>>().ok()?.into_iter()
+    let body_len = body.len();
+    let best = rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
         .filter(|(_, header, body)| prompt_matches(text, header, body))
-        .min_by_key(|(_, _, body)| (body.len() != body_len, std::cmp::Reverse(body.len())))?;
-    Some(if direct { Running::Message(id) } else { Running::Delivery(id) })
+        .min_by_key(|(_, _, body)| (body.len() != body_len, std::cmp::Reverse(body.len())));
+    Ok(best.map(|(id, _, _)| if direct { Running::Message(id) } else { Running::Delivery(id) }))
 }
 
 fn promote(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {

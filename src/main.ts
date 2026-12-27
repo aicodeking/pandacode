@@ -1659,7 +1659,7 @@ async function instruction(task: Session, text: string, asked = overlayOpenReque
     // So does a text whose thread gained or lost attachments since: only those it was given with go along.
     if (prompt.value || asked !== overlayOpenRequest || (intent && (attachments.hasPending(task.id) || !intentHolds({ ...intent, draft: '' })))) { restoreComposerDraft(task, text); return; }
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
-    prompt.value = text; state.drafts.set(task.id, text); await send(intent?.draft);
+    prompt.value = text; state.drafts.set(task.id, text, false); await send(intent?.draft);
   // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
   } else if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
 }
@@ -5769,7 +5769,7 @@ function renderComposer(): void {
   const voiceStatusFocus = document.activeElement?.matches('.voice-pill');
   const oldPrompt = promptField(), bootCaret = bootPrompt.readCaret();
   const oldCompact = oldPrompt ? promptCompactState(oldPrompt) : undefined;
-  if (oldPrompt?.dataset.sessionId && !deletedSessions.has(oldPrompt.dataset.sessionId)) state.drafts.set(oldPrompt.dataset.sessionId, oldPrompt.value);
+  if (oldPrompt?.dataset.sessionId && !deletedSessions.has(oldPrompt.dataset.sessionId)) state.drafts.set(oldPrompt.dataset.sessionId, oldPrompt.value, false);
   // The redraw replaces Steer, its ✕ and pencil, Stop, and Council strip controls; remember which one had focus.
   const sameThread = oldPrompt?.dataset.sessionId === session()?.id;
   const barControl = document.activeElement?.closest<HTMLElement>(`#composer-area :is(.composer-steer-bar [data-action],[data-action="stop"]${sameThread ? ',.council-strip [data-action]' : ''})`)?.dataset.action;
@@ -7809,7 +7809,7 @@ function restoreComposerDraft(s: Session, text: string, submissionId?: number): 
   const shown = prompt?.dataset.sessionId === s.id;
   const current = shown ? prompt.value : state.drafts.get(s.id) ?? '';
   const restored = committedDrafts.restore(s.id, text, current, submissionId);
-  state.drafts.set(s.id, restored.text);
+  state.drafts.set(s.id, restored.text, false);
   if (shown) { applyRestoredDraft(prompt, current, restored.text, restored.at); resizePrompt(); }
 }
 /** Restores an unsent message and its attachments alongside any newer draft. */

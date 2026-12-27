@@ -796,6 +796,72 @@ fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
     assert_eq!(waiting(&db), 0);
 }
 
+// The snapshot keeps A -> B even though the live database turns it off before moving B -> C.
+fn restored_after_moves(two_moves: bool, back_to_a: bool) -> (i64, bool) {
+    let temp = Temp::new();
+    let (store, [a, b]) = store(&temp);
+    let db = temp.db();
+    let (c, d) = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        let project = live.session(&a).unwrap().project_id;
+        let c = live.create_session(&project, "codex", "default", "ask").unwrap().id;
+        let d = live.create_session(&project, "codex", "default", "ask").unwrap().id;
+        for (id, watch, target) in [("original", &a, &b), ("first", &b, &c), ("second", &d, &c)] {
+            if id == "second" && !two_moves {
+                continue;
+            }
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at)
+                VALUES(?1,?2,'t','p','after',?3,'user',1,1)", (id, target, watch)).unwrap();
+        }
+        (c, d)
+    };
+    make_at(&store, &db, NOW);
+    {
+        let live = store.lock().unwrap();
+        live.db.execute("UPDATE task_schedules SET enabled=0 WHERE id='original'", []).unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1,prompt='new' WHERE id='first'", [if back_to_a { &a } else { &d }]).unwrap();
+        if two_moves {
+            live.db.execute("UPDATE task_schedules SET session_id=?1 WHERE id='second'", [&a]).unwrap();
+        }
+    }
+    delete(&store, "sessions", &c);
+    settle(&store, &db);
+    let refresh = refresh_requested(&store.lock().unwrap()).unwrap();
+    drop(store);
+    restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
+    let saved = Connection::open(db).unwrap();
+    assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='original' AND enabled=1 AND kind='after' AND watch_session_id=?1 AND session_id=?2")
+        .unwrap().exists((&a, &b)).unwrap());
+    if !two_moves && !back_to_a {
+        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='first' AND enabled=1 AND kind='after' AND watch_session_id=?1 AND session_id=?2 AND prompt='new'")
+            .unwrap().exists((&b, &d)).unwrap());
+    }
+    let moved = saved.query_row("SELECT count(*) FROM task_schedules WHERE id!='original'", [], |row| row.get(0)).unwrap();
+    (moved, refresh)
+}
+
+#[test]
+fn moved_after_cannot_close_a_loop_with_an_old_schedule() {
+    let (moved, refresh) = restored_after_moves(false, true);
+    assert_eq!(moved, 0, "A -> B -> A");
+    assert!(refresh);
+}
+
+#[test]
+fn moved_after_schedules_cannot_close_a_loop_together() {
+    let (moved, refresh) = restored_after_moves(true, false);
+    assert_eq!(moved, 1, "only one of B -> D and D -> A can join A -> B");
+    assert!(refresh);
+}
+
+#[test]
+fn moved_after_without_a_loop_is_kept() {
+    let (moved, refresh) = restored_after_moves(false, false);
+    assert_eq!(moved, 1);
+    assert!(!refresh);
+}
+
 #[test]
 fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_copy() {
     for (before, edit) in [

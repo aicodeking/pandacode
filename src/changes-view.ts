@@ -314,6 +314,7 @@ export function mountChangesView(host: HTMLElement, deps: ChangesViewDeps): Chan
   /** Takes an entry off the list for good. Its new token turns away a patch or viewer still on its way: mounted into the
    *  detached entry, nothing would ever dispose it. */
   function discard(entry: Entry): void {
+    fitted = undefined;
     drop(entry);
     entry.token++;
     observer.unobserve(entry.el);

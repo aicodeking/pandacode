@@ -8,7 +8,7 @@
 //! whatever the page does.
 
 use super::question::{question_answered, question_opens};
-use super::{apply_check, checks, claim, install_supported_now, phone_download, read, update, InstallClaim, Owner};
+use super::{checks, claim, install_supported_now, phone_download, read, InstallClaim, Owner};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -56,6 +56,34 @@ impl Unsent {
     }
 }
 
+/// Travels with the install job, including when its awaiting task goes away.
+#[derive(Default)]
+pub(crate) struct EditorLock(Option<Box<dyn FnOnce() + Send>>);
+
+impl EditorLock {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn acquire(now: Unsent, warned: &Unsent, lock: impl FnOnce() -> Self) -> Option<Self> {
+        (&now == warned).then(lock)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn new(unlock: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(unlock)))
+    }
+
+    fn restarting(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for EditorLock {
+    fn drop(&mut self) {
+        if let Some(unlock) = self.0.take() {
+            unlock();
+        }
+    }
+}
+
 /// What a download brought: the version the user accepted, or the name of the one that replaced it.
 enum Fetched<P> {
     Offered(P),
@@ -77,7 +105,9 @@ trait Host: Sync {
     fn busy(&self) -> bool;
     /// Downloads `version` and no other.
     fn download(&self, version: &str) -> impl Future<Output = Result<Fetched<Self::Package>, String>> + Send;
-    fn install(&self, package: Self::Package) -> impl Future<Output = Result<(), String>> + Send;
+    /// Compare and lock in one main-thread turn. None means the draft changed or could not be checked.
+    fn lock_editor(&self, warned: &Unsent) -> impl Future<Output = Option<EditorLock>> + Send;
+    fn install(&self, package: Self::Package, editor: EditorLock) -> impl Future<Output = Result<(), String>> + Send;
     /// Says why an install the user asked for did not happen.
     fn tell(&self, message: &str);
 }
@@ -148,32 +178,35 @@ async fn check_without_page(host: &impl Host) -> Option<String> {
 /// Installs `version`, or answers the version to offer in its place. `warned` is the text the user
 /// knows will go; any other text stops the install.
 async fn install_when_idle(host: &impl Host, version: &str, warned: &Unsent) -> Result<Option<String>, String> {
-    if !may_install(host, warned).await? {
+    let unsent = host.unsent().await;
+    if !may_install(host)? {
         return Ok(None);
+    }
+    if unsent.any() && unsent != *warned {
+        return Err(TYPED.to_owned());
     }
     let package = match host.download(version).await? {
         Fetched::Offered(package) => package,
         Fetched::Other(newest) => return Ok((!host.quitting()).then_some(newest)),
     };
     // All of it can change during the download; dropping the package releases its claim.
-    if !may_install(host, warned).await? {
+    let editor = host.lock_editor(warned).await;
+    if !may_install(host)? {
         return Ok(None);
     }
-    host.install(package).await.map(|()| None)
+    host.install(package, editor.ok_or(TYPED)?).await.map(|()| None)
 }
 
 /// False when the app is quitting, which needs no explanation. That and the agents are asked last,
 /// with no wait between the answer and what follows.
-async fn may_install(host: &impl Host, warned: &Unsent) -> Result<bool, String> {
-    let unsent = host.unsent().await;
-    let typed = unsent.any() && unsent != *warned;
+fn may_install(host: &impl Host) -> Result<bool, String> {
     if host.quitting() {
         return Ok(false);
     }
     if host.busy() {
         return Err(BUSY.to_owned());
     }
-    if typed { Err(TYPED.to_owned()) } else { Ok(true) }
+    Ok(true)
 }
 
 /// The answer `ask` gets sent from the main thread, or `unknown` when it could not ask (false),
@@ -234,13 +267,10 @@ impl Host for Desktop {
     }
 
     async fn check(&self) -> Result<Option<String>, String> {
-        match checks().run(self.manifest()).await {
-            Some(found) => {
-                let outcome = found.map(|found| found.map(|found| found.version));
-                let current = self.app.package_info().version.to_string();
-                update(|state| apply_check(state, &current, outcome.clone()));
-                outcome
-            }
+        let current = self.app.package_info().version.to_string();
+        let check = async { self.manifest().await.map(|found| found.map(|update| update.version)) };
+        match checks().run(&current, check).await {
+            Some(outcome) => outcome,
             // A phone's check ended while this one waited: use its answer.
             None => read(|state| state.error.clone().map_or_else(|| Ok(state.pending.clone()), Err)),
         }
@@ -305,11 +335,33 @@ impl Host for Desktop {
         }
     }
 
-    async fn install(&self, (guard, update, bytes): Self::Package) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    async fn lock_editor(&self, warned: &Unsent) -> Option<EditorLock> {
+        let app = self.app.clone();
+        let warned = warned.clone();
+        from_main_thread(None, |answer| {
+            self.app.run_on_main_thread(move || {
+                if !answer.is_closed() {
+                    let _ = answer.send(crate::boot_composer::lock_for_update(app, &warned));
+                }
+            }).is_ok()
+        }).await
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn lock_editor(&self, _warned: &Unsent) -> Option<EditorLock> {
+        Some(EditorLock::default())
+    }
+
+    async fn install(&self, (guard, update, bytes): Self::Package, editor: EditorLock) -> Result<(), String> {
         let app = self.app.clone();
         crate::blocking(move || {
             // A quit can begin while this waits for a thread.
-            if quitting(&app) { Ok(()) } else { guard.install(app, &update, &bytes) }
+            if !quitting(&app) {
+                guard.install(app, &update, &bytes)?;
+                editor.restarting();
+            }
+            Ok(())
         }).await
     }
 
@@ -404,7 +456,18 @@ mod tests {
         Download,
     }
 
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    struct InstallPause {
+        started: oneshot::Sender<()>,
+        proceed: oneshot::Receiver<Result<(), String>>,
+    }
+
     struct Fake {
+        locked: Arc<AtomicBool>,
+        locks: AtomicUsize,
+        pause: Mutex<Option<InstallPause>>,
         page: watch::Sender<bool>,
         /// The step in which the page becomes ready, if it does.
         ready_in: Option<Step>,
@@ -438,6 +501,9 @@ mod tests {
     impl Default for Fake {
         fn default() -> Self {
             Self {
+                locked: Arc::default(),
+                locks: AtomicUsize::default(),
+                pause: Mutex::default(),
                 page: watch::channel(false).0,
                 ready_in: None,
                 in_view: AtomicBool::new(true),
@@ -520,17 +586,82 @@ mod tests {
             self.busy_asked.fetch_add(1, Ordering::SeqCst) >= self.busy_from
         }
         async fn download(&self, version: &str) -> Result<Fetched<String>, String> {
+            assert!(!self.locked.load(Ordering::SeqCst));
             self.step(Step::Download).await;
             let newest = self.released.lock().unwrap().pop().unwrap_or_else(|| version.into());
             Ok(if newest == version { Fetched::Offered(newest) } else { Fetched::Other(newest) })
         }
-        async fn install(&self, version: String) -> Result<(), String> {
+        async fn lock_editor(&self, warned: &Unsent) -> Option<EditorLock> {
+            EditorLock::acquire(self.unsent().await, warned, || {
+                self.locks.fetch_add(1, Ordering::SeqCst);
+                let locked = self.locked.clone();
+                assert!(!locked.swap(true, Ordering::SeqCst));
+                EditorLock::new(move || locked.store(false, Ordering::SeqCst))
+            })
+        }
+        async fn install(&self, version: String, editor: EditorLock) -> Result<(), String> {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.started.send(()).unwrap();
+                pause.proceed.await.unwrap()?;
+            }
             self.installed.lock().unwrap().push(version);
             self.installs.fetch_add(1, Ordering::SeqCst);
+            editor.restarting();
             Ok(())
         }
         fn tell(&self, message: &str) {
             self.told.lock().unwrap().push(message.into());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_read_blocks_edits_through_restart_and_unlocks_on_failure() {
+        for exit in ["restart", "failure", "cancel", "panic"] {
+            let (started, installing) = oneshot::channel();
+            let (finish, proceed) = oneshot::channel();
+            let fake = Arc::new(Fake {
+                pause: Mutex::new(Some(InstallPause { started, proceed })),
+                ..Fake::default()
+            });
+            let host = fake.clone();
+            let task = tokio::spawn(async move { install_when_idle(&*host, "2", &Unsent::Nothing).await });
+            installing.await.unwrap();
+            assert!(fake.locked.load(Ordering::SeqCst), "an edit would be accepted during {exit}");
+            match exit {
+                "cancel" => task.abort(),
+                "panic" => drop(finish),
+                "failure" => finish.send(Err("replacement failed".into())).unwrap(),
+                _ => finish.send(Ok(())).unwrap(),
+            }
+            let result = task.await;
+            match exit {
+                "cancel" => assert!(result.unwrap_err().is_cancelled()),
+                "panic" => assert!(result.unwrap_err().is_panic()),
+                "failure" => assert_eq!(result.unwrap(), Err("replacement failed".into())),
+                _ => assert_eq!(*fake.installed.lock().unwrap(), ["2"]),
+            }
+            assert_eq!(fake.locked.load(Ordering::SeqCst), exit == "restart");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_draft_never_locks_and_a_late_refusal_unlocks() {
+        for fake in [
+            Fake { unsent_from: 1, ..Fake::default() },
+            Fake { busy_from: 1, ..Fake::default() },
+            Fake { quits_in: Some(Step::Download), ..Fake::default() },
+        ] {
+            let result = install_when_idle(&fake, "2", &Unsent::Nothing).await;
+            if fake.unsent_from == 1 {
+                assert_eq!(result, Err(TYPED.into()));
+                assert_eq!(fake.locks.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(result, if fake.quitting() { Ok(None) } else { Err(BUSY.into()) });
+                assert_eq!(fake.locks.load(Ordering::SeqCst), 1);
+            }
+            assert!(!fake.locked.load(Ordering::SeqCst));
+            assert_eq!(fake.counts().2, 0);
         }
     }
 

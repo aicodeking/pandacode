@@ -167,7 +167,7 @@ export class PersistedDrafts extends Map<string, string> {
   /** A New task with no text of its own takes over its project's kept text. */
   override get(id: string): string | undefined { return super.get(id) ?? this.adopt(id); }
 
-  override set(id: string, text: string): this {
+  override set(id: string, text: string, edited = true): this {
     if (!this.loaded) return super.set(id, text);
     if (super.get(id) === text) {
       if (!this.pending.has(id)) this.reclaim(id);
@@ -175,6 +175,7 @@ export class PersistedDrafts extends Map<string, string> {
     }
     super.set(id, text);
     this.savedAt.set(id, this.now());
+    if (!edited && this.superseded(id)) return this;
     if (!this.carried.has(id) && !keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
       this.pending.delete(id);
       this.claim(id, false);
@@ -211,8 +212,10 @@ export class PersistedDrafts extends Map<string, string> {
     }
     // A New task that has not read its project's kept draft yet takes it over with the attachments.
     if (!super.has(id)) this.adopt(id);
-    this.claim(id);
+    const superseded = !items.length && this.superseded(id);
+    if (!superseded) this.claim(id);
     if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
+    if (superseded) return this;
     const had = super.has(id), text = super.get(id) ?? '';
     this.savedAt.set(id, this.now());
     if (!this.carried.has(id) && !keepsDraft(text, items.length)) {
@@ -230,8 +233,11 @@ export class PersistedDrafts extends Map<string, string> {
   /** The draft's text left the composer (a command ran, a message went out), written at once. Attachments that are
    * still the thread's own stay stored; without any the draft is gone. */
   clearText(id: string): void {
+    const superseded = this.superseded(id);
     if (!this.attached.get(id)?.length && !this.carried.has(id)) { this.delete(id); return; }
-    this.set(id, ''); this.write(id);
+    super.set(id, '');
+    this.savedAt.set(id, this.now());
+    if (!superseded) this.write(id);
   }
 
   /** Keeps `text` in storage only, ahead of the draft, while a command that took it out of the composer has yet to
@@ -240,7 +246,7 @@ export class PersistedDrafts extends Map<string, string> {
     if (text === undefined) { if (!this.carried.delete(id)) return; } else this.carried.set(id, text);
     if (!super.has(id)) super.set(id, '');
     this.savedAt.set(id, this.now());
-    this.write(id);
+    if (!this.superseded(id)) this.write(id);
   }
 
   /** Writes every change still waiting for the write timer, at once. */
@@ -326,7 +332,27 @@ export class PersistedDrafts extends Map<string, string> {
 
   /** The task's New task state may have changed (a delivered queued message published it, or a
    * failed first send left it a New task again): its text follows, as on its next keystroke. */
-  reclaim(id: string): void { if (this.loaded) this.claim(id); }
+  reclaim(id: string): void { if (this.loaded && !this.superseded(id)) this.claim(id); }
+
+  /** Command completion and redraws aren't edits. Honor the last pending edit before
+   * touching its project key, even if the command still owns the stored copy. */
+  private superseded(id: string): boolean {
+    const key = this.newTaskKey(id);
+    if (key === undefined) return false;
+    const previous = this.claimed.get(id);
+    if (previous !== undefined && previous !== key) return false; // explicit project move
+    let latest: string | undefined;
+    for (const other of this.pending) {
+      if (this.newTaskKey(other) !== key) continue;
+      // Even when the latest edit already owns the key, no earlier timer may take it back.
+      if (latest !== undefined) this.pending.delete(latest);
+      latest = other;
+    }
+    if (latest === id) return false;
+    if (latest !== undefined) this.write(latest);
+    for (const [other, owned] of this.claimed) if (owned === key && other !== id) return true;
+    return false;
+  }
 
   /** `reclaim` for every thread draft: call after the session list (or a task's draft flag) changed. */
   reclaimAll(): void {

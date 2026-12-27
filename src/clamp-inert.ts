@@ -10,6 +10,7 @@ const ownedReplyInert = new WeakSet<Element>();
 const inertClippedCode = new WeakSet<Element>();
 const inertClippedControls = new WeakSet<Element>();
 const clippedControlsByBody = new WeakMap<Element, Set<Element>>();
+const clampScroll = new WeakMap<Element, AbortController>();
 const pendingReplyInert = new Set<Element>();
 const detachedReplyInert = new Set<WeakRef<Element>>();
 const detachedReplyInertSet = new WeakSet<Element>();
@@ -180,16 +181,22 @@ function replyBodiesFor(root: ParentNode): Element[] {
 function queueReplyInert(root: ParentNode): void {
   let queued = false;
   for (const body of replyBodiesFor(root)) {
-    if (!clippedControlsByBody.has(body) && !body.matches(CLAMPED_REPLY_BODY)) continue;
+    if (!clampScroll.has(body) && !body.matches(CLAMPED_REPLY_BODY)) continue;
     pendingReplyInert.add(body);
     queued = true;
   }
   if (queued && !codeScrollFrame) codeScrollFrame = requestAnimationFrame(flushCodeScroll);
 }
 
-function measureReplyControls(root: ParentNode, clip: DOMRect, clipped: Set<Element>): void {
+function onClampScroll(event: Event): void {
+  queueReplyInert(event.currentTarget as ParentNode);
+}
+
+function measureReplyControls(root: ParentNode, clip: DOMRect, clipped: Set<Element>, signal: AbortSignal): void {
+  // Scroll doesn't cross a shadow boundary. The same listener is deduplicated by EventTarget.
+  root.addEventListener?.('scroll', onClampScroll, { capture: true, passive: true, signal });
   for (const control of root.querySelectorAll(REPLY_CANDIDATES)) {
-    if (control.shadowRoot) measureReplyControls(control.shadowRoot, clip, clipped);
+    if (control.shadowRoot) measureReplyControls(control.shadowRoot, clip, clipped, signal);
     // Code scrollers manage their own focus so partially clipped code stays readable and selectable.
     if (!control.matches(REPLY_INTERACTIVE) || !control.getClientRects().length) continue;
     if (isCodeScrollTarget(control)) continue;
@@ -335,7 +342,14 @@ function flushCodeScroll(): void {
       continue;
     }
     const clipped = new Set<Element>();
-    if (body.matches(CLAMPED_REPLY_BODY)) measureReplyControls(body, body.getBoundingClientRect(), clipped);
+    if (body.matches(CLAMPED_REPLY_BODY)) {
+      let scroll = clampScroll.get(body);
+      if (!scroll) clampScroll.set(body, scroll = new AbortController());
+      measureReplyControls(body, body.getBoundingClientRect(), clipped, scroll.signal);
+    } else {
+      clampScroll.get(body)?.abort();
+      clampScroll.delete(body);
+    }
     for (const control of clippedControlsByBody.get(body) ?? []) {
       if (!controls.has(control)) controls.set(control, false);
     }

@@ -255,6 +255,8 @@ struct Selection {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Edit {
+    #[cfg(target_os = "macos")]
+    update_locked: bool,
     revision: u64,
     selection: Selection,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -370,11 +372,12 @@ fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) ->
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, lock_for_update, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use crate::app_updates::page_fallback::EditorLock;
     use objc2::{
         define_class, msg_send,
         encode::{Encoding, RefEncode},
@@ -417,12 +420,13 @@ mod macos {
 
             #[unsafe(method(performKeyEquivalent:))]
             fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-                self.handle_command(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+                (!self.ivars().get().update_locked && self.handle_command(event)) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
             }
 
             #[unsafe(method(keyDown:))]
             fn key_down(&self, event: &NSEvent) {
-                if self.handle_command(event) {
+                // Escape normally makes a queued message editable again.
+                if self.ivars().get().update_locked || self.handle_command(event) {
                     return;
                 }
                 let modifiers = event.modifierFlags().intersection(
@@ -1232,8 +1236,11 @@ mod macos {
         if let Some(Boot::Detached(snapshot)) = get(key) {
             return Some(snapshot.text);
         }
+        Some(launch_overlay(key, window()?)?.editor().string().to_string())
+    }
+
+    fn launch_overlay(key: usize, window: Window) -> Option<Retained<Overlay>> {
         let _mtm = MainThreadMarker::new()?;
-        let window = window()?;
         let native = window.ns_window().ok()?;
         if native as usize != key {
             return None;
@@ -1241,8 +1248,57 @@ mod macos {
         // The overlay is in the content view both before and after attachment.
         // SAFETY: The main window is live for this main-thread exit request.
         let root = unsafe { native.cast::<NSWindow>().as_ref() }?.contentView()?;
-        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())?;
-        Some(overlay.editor().string().to_string())
+        root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())
+    }
+
+    /// Main thread only. A handoff can remove the overlay while the job runs.
+    /// Look it up again on failure so we never take focus back from the page.
+    pub(crate) fn lock_for_update(app: AppHandle, warned: &Unsent) -> Option<EditorLock> {
+        let mut live = Some(None);
+        let now = LAUNCH_DRAFT.unsent_text(|key| {
+            if let Some(Boot::Detached(snapshot)) = get(key) {
+                return Some(snapshot.text);
+            }
+            live = None;
+            let overlay = launch_overlay(key, app.get_window("main")?)?;
+            let editor = overlay.editor();
+            if editor.hasMarkedText() {
+                return None;
+            }
+            let text = editor.string().to_string();
+            live = Some(Some((key, overlay)));
+            Some(text)
+        });
+        let live = live?;
+        EditorLock::acquire(now, warned, || {
+            let Some((key, overlay)) = live else { return EditorLock::default() };
+            let editor = overlay.editor();
+            let editable = editor.isEditable();
+            let selection = editor.selectedRange();
+            let focused = editor.window().and_then(|window| window.firstResponder())
+                .is_some_and(|view| std::ptr::eq(Retained::as_ptr(&view).cast::<Editor>(), editor));
+            let guard = EditorLock::new(move || {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let Some(overlay) = handle.get_window("main").and_then(|window| launch_overlay(key, window)) else { return };
+                    let editor = overlay.editor();
+                    if !editor.ivars().get().update_locked {
+                        return;
+                    }
+                    editor.update(|edit| edit.update_locked = false);
+                    editor.setEditable(editable);
+                    if focused {
+                        if let Some(window) = editor.window() {
+                            window.makeFirstResponder(Some(editor));
+                        }
+                    }
+                    editor.setSelectedRange(selection);
+                });
+            });
+            editor.update(|edit| edit.update_locked = true);
+            editor.setEditable(false);
+            guard
+        })
     }
 
     pub(crate) fn read(

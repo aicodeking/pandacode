@@ -1247,3 +1247,49 @@ test('carried command text is stored ahead of newer text, stays out of memory, a
   assert.equal(store.getItem('pandacode.draft:a'), null);
   assert.equal(drafts.has('a'), false);
 });
+
+for (const pending of [false, true]) {
+  test(`a delayed New task command leaves the ${pending ? 'pending' : 'stored'} newer draft in charge`, () => {
+    const store = memory(), timer = manualTimer();
+    const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+    const restart = () => newTasks(new PersistedDrafts(store, () => NOW)).get('n2');
+    drafts.set('n1', '/plan map');
+    drafts.clearText('n1');
+    drafts.carry('n1', '/plan map');
+    assert.equal(restart(), '/plan map');
+    const release = () => drafts.carry('n1');
+    drafts.set('n2', 'newer');
+    if (!pending) timer.tick();
+    release();
+    assert.equal(restart(), 'newer');
+    drafts.set('n1', 'map', false); // instruction returned while another task was open
+    drafts.flush();
+    assert.equal(restart(), 'newer');
+    assert.equal(drafts.get('n1'), 'map');
+    drafts.reclaimAll();
+    drafts.set('n1', 'map');
+    drafts.carry('n1', '/plan again');
+    drafts.clearText('n1');
+    drafts.carry('n1');
+    drafts.set('n1', '/plan again', false);
+    drafts.flush();
+    assert.equal(restart(), 'newer');
+    drafts.set('n1', 'typed again');
+    drafts.flush();
+    assert.equal(restart(), 'typed again');
+  });
+}
+
+test('a command release drops an older pending edit when the current owner typed last again', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+  drafts.carry('n1', '/plan map');
+  drafts.set('n2', 'second');
+  timer.tick();
+  drafts.set('n1', 'also pending');
+  drafts.set('n2', 'last');
+  drafts.carry('n1');
+  drafts.flush();
+  assert.equal(newTasks(new PersistedDrafts(store, () => NOW)).get('n2'), 'last');
+  assert.equal(drafts.get('n1'), 'also pending');
+});

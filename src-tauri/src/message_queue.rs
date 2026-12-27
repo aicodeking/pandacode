@@ -189,7 +189,14 @@ impl Drop for SteerGuard {
 /// Lists an entry in `restored_queue` before an agent gets it as a steer. [`save_steer`] deletes the
 /// entry and the mark with it; a kill in between leaves both, so the message comes back held and
 /// is not sent again. False when it was listed already, or cannot be (a newer schema gets no table).
-fn mark_steered(store: &Store, id: &str) -> Result<bool> {
+fn mark_steered(store: &Store, id: &str, text: &str) -> Result<bool> {
+    // The page may still have the text from before a phone edit. SteerGuard blocks
+    // further edits from this check until the agent accepts or refuses the steer.
+    let current = store.db.query_row("SELECT text FROM queued_messages WHERE id=?1", [id], |row| row.get::<_, String>(0))
+        .optional().map_err(|e| e.to_string())?;
+    if current.is_some_and(|saved| saved.trim() != text) {
+        return Err("This queued message was changed. Check it and steer it again.".into());
+    }
     if !store.trackers_usable {
         return Ok(false);
     }
@@ -908,7 +915,7 @@ pub(crate) async fn steer_task_from(
         .transpose()?;
     let marked = match &guard {
         Some(SteerGuard(id)) => {
-            mark_steered(&*state.store.lock().map_err(|e| e.to_string())?, id)?.then_some(id)
+            mark_steered(&*state.store.lock().map_err(|e| e.to_string())?, id, &text)?.then_some(id)
         }
         None => None,
     };
@@ -1308,13 +1315,32 @@ mod kill_tests {
         assert!(recipe.contains(".skip(sent + queued)") && recipe.contains("if earlier.is_none() {\n            crate::message_queue::person_sent("), "a retry frees no hold");
     }
 
+    #[tokio::test]
+    async fn stale_queued_steer_preserves_the_edit_until_retried() {
+        let (_data, store, task) = Data::new();
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        update(&store, &entry.id, " edited ", &json!([]), Origin::Attended).unwrap();
+        {
+            let _guard = SteerGuard::start(entry.id.clone()).unwrap();
+            assert!(mark_steered(&store, &entry.id, "original").unwrap_err().contains("changed"));
+            assert_eq!(texts(&store, &task), [" edited "]);
+            assert!(!is_returned(&store, &entry.id) && !steering(&entry.id));
+        }
+        let _guard = SteerGuard::start(entry.id.clone()).unwrap();
+        assert!(mark_steered(&store, &entry.id, "edited").unwrap());
+        crate::live_checkpoint::delivering(Some(entry.id), async {
+            assert!(save_steer(&store, &task, "edited").unwrap());
+        }).await;
+        assert!(texts(&store, &task).is_empty());
+    }
+
     #[test]
     fn queue_save_waits_for_a_steer_to_fail() {
         let (_data, store, task) = Data::new();
         let entry = add(&store, &task, "original", &json!([])).unwrap();
         let edit = || update(&store, &entry.id, "edited", &json!([]), Origin::Attended);
         let guard = SteerGuard::start(entry.id.clone()).unwrap();
-        assert!(mark_steered(&store, &entry.id).unwrap());
+        assert!(mark_steered(&store, &entry.id, "original").unwrap());
         assert!(edit().is_err());
         assert_eq!(texts(&store, &task), ["original"]);
         unmark_steered(&store, &entry.id).unwrap();
@@ -1322,7 +1348,7 @@ mod kill_tests {
         assert_eq!(edit().unwrap().text, "edited");
         mark_returned(&store, &entry.id).unwrap();
         let guard = SteerGuard::start(entry.id.clone()).unwrap();
-        assert!(!mark_steered(&store, &entry.id).unwrap());
+        assert!(!mark_steered(&store, &entry.id, "edited").unwrap());
         assert!(edit().is_err());
         drop(guard);
         assert!(edit().is_ok());
@@ -1334,7 +1360,7 @@ mod kill_tests {
         for refused in [false, true] {
             let (data, store, task) = Data::new();
             let [steered, next] = ["steer me", "next"].map(|text| add(&store, &task, text, &json!([])).unwrap());
-            assert!(mark_steered(&store, &steered.id).unwrap());
+            assert!(mark_steered(&store, &steered.id, "steer me").unwrap());
             // This process neither holds its queue for it nor counts it as given back.
             assert!(!is_returned(&store, &steered.id) && !is_queue_held(&task));
             hold_returned("other", &task);
@@ -1354,10 +1380,10 @@ mod kill_tests {
     async fn a_saved_steer_takes_its_mark_along_and_a_refused_one_keeps_an_older_mark() {
         let (data, store, task) = Data::new();
         let [saved, returned] = ["saved", "given back"].map(|text| add(&store, &task, text, &json!([])).unwrap());
-        assert!(mark_steered(&store, &saved.id).unwrap());
+        assert!(mark_steered(&store, &saved.id, "saved").unwrap());
         crate::live_checkpoint::delivering(Some(saved.id.clone()), async { assert!(save_steer(&store, &task, "saved").unwrap()) }).await;
         mark_returned(&store, &returned.id).unwrap();
-        assert!(!mark_steered(&store, &returned.id).unwrap(), "not this steer's mark to remove");
+        assert!(!mark_steered(&store, &returned.id, "given back").unwrap(), "not this steer's mark to remove");
         assert!(is_returned(&store, &returned.id));
         drop(store);
         let store = data.open();

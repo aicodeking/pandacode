@@ -529,9 +529,23 @@ fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(Stri
     }
     let sql = format!("UPDATE OR ABORT task_schedules SET {} WHERE id=?1", assignments.join(","));
     match copy.execute(&sql, rusqlite::params_from_iter(values)) {
-        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => Ok(false),
-        result => result.map(|changed| changed != 0),
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => return Ok(false),
+        Ok(0) => return Ok(false),
+        Err(error) => return Err(error),
+        Ok(_) => {}
     }
+    // As in schedules::would_loop, follow enabled after schedules from the target.
+    // Check each move against the snapshot including earlier moves, dropping the one that closes a loop.
+    let removed = copy.execute(
+        "DELETE FROM task_schedules WHERE id=?1 AND enabled=1 AND kind='after' AND watch_session_id IN (
+            WITH RECURSIVE reach(id) AS (
+                SELECT session_id FROM task_schedules WHERE id=?1
+                UNION SELECT t.session_id FROM task_schedules t JOIN reach r ON t.watch_session_id=r.id
+                WHERE t.enabled=1 AND t.kind='after' AND t.id IS NOT ?1
+            ) SELECT id FROM reach
+        )", [id],
+    )?;
+    Ok(removed == 0)
 }
 
 // Both links cascade. The creator already uses SET NULL. Only consult the live store for

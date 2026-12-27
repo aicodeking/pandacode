@@ -70,6 +70,8 @@ If the window has been in view for two minutes without drawing its first usable 
 (`src-tauri/src/app_updates/page_fallback.rs`) checks `latest.json` once and, when there is a newer
 version, offers to install the signed update in a native dialog. It makes no check when this copy cannot
 install updates or the update setting the window last saved is Off; with nothing saved yet, it checks.
+On macOS the launch text box is compared with the text the user was warned about and locked in one step
+on the main thread right before the install; it unlocks if the install does not lead to a restart.
 
 **Keep the private key safe.** Installed apps accept only updates signed by it. If it
 is lost, existing installs can no longer update and people must reinstall a build with
