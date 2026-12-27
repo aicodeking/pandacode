@@ -91,19 +91,24 @@ impl LaunchDraft {
     /// handoff or the expiry, and reports no more than whether it holds text.
     pub(crate) fn unsent_text(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> Unsent {
         let (key, detached) = match *self.0.lock().unwrap() {
-            DraftOwner::None => return Unsent::Nothing,
+            DraftOwner::None => return Unsent::Unreadable(false),
             DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => {
-                return if unsent { Unsent::Unreadable(true) } else { Unsent::Nothing };
+                return Unsent::Unreadable(unsent);
             }
             DraftOwner::Editor(key) => (key, false),
             DraftOwner::Detached(key, _, None) => (key, true),
         };
         // Do not hold the ownership lock while calling AppKit.
-        let text = kept_text(key).filter(|text| !text.trim().is_empty());
+        // Only an empty editor we can read and lock can skip the update warning.
+        let Some(text) = kept_text(key) else { return Unsent::Unreadable(false) };
+        let blank = text.trim().is_empty();
         if detached {
-            return Unsent::Unreadable(text.is_some());
+            Unsent::Unreadable(!blank)
+        } else if blank {
+            Unsent::Nothing
+        } else {
+            Unsent::Text(text)
         }
-        text.map_or(Unsent::Nothing, Unsent::Text)
     }
 
     pub(crate) fn release(&self, key: usize) {
@@ -1387,24 +1392,34 @@ mod tests {
         assert!(draft.unsent(|_| Some("old".into())));
     }
 
-    /// An update offer compares these: text it cannot see changing is never called readable.
     #[test]
-    fn only_the_native_editors_text_can_be_read() {
+    fn launch_ownership_selects_the_update_and_quit_warnings() {
+        use crate::app_updates::page_fallback::offer;
         let draft = LaunchDraft::default();
-        let kept = |text: &str| { let text = text.to_owned(); move |_: usize| Some(text) };
-        assert_eq!(draft.unsent_text(kept("old")), Unsent::Nothing);
+        let check = |kept: Option<&str>, expected: Unsent, quit: bool| {
+            let now = draft.unsent_text(|_| kept.map(str::to_owned));
+            assert_eq!(now, expected);
+            assert_eq!(now.any(), quit);
+            let question = offer("2", &now);
+            assert_eq!(question.contains("unsent text will be lost"), matches!(expected, Unsent::Text(_)));
+            assert_eq!(question.contains("type until PandaCode restarts"), matches!(expected, Unsent::Unreadable(_)));
+        };
+        check(Some("old"), Unsent::Unreadable(false), false);
         draft.install(7);
-        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Text("typed".into()));
-        assert_eq!(draft.unsent_text(kept(" \n")), Unsent::Nothing);
+        check(Some("typed"), Unsent::Text("typed".into()), true);
+        check(Some(" \n"), Unsent::Nothing, false);
+        check(None, Unsent::Unreadable(false), false);
         draft.detach(7, "current");
-        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Unreadable(true));
-        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(false), "a page that never ran cannot report its field");
+        check(Some("typed"), Unsent::Unreadable(true), true);
+        check(Some(""), Unsent::Unreadable(false), false);
         draft.report(7, "current", 1, true);
-        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(true));
+        check(Some(""), Unsent::Unreadable(true), true);
         draft.report(7, "current", 2, false);
-        assert_eq!(draft.unsent_text(kept("typed")), Unsent::Nothing);
-        draft.commit(7, "current", 3, true);
-        assert_eq!(draft.unsent_text(kept("")), Unsent::Unreadable(true));
+        check(Some("typed"), Unsent::Unreadable(false), false);
+        draft.commit(7, "current", 3, false);
+        check(Some("typed"), Unsent::Unreadable(false), false);
+        draft.report(7, "current", 4, true);
+        check(Some(""), Unsent::Unreadable(true), true);
     }
 
     #[test]

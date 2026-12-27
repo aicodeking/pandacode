@@ -112,7 +112,7 @@ trait Host: Sync {
     fn tell(&self, message: &str);
 }
 
-fn offer(version: &str, unsent: &Unsent) -> String {
+pub(crate) fn offer(version: &str, unsent: &Unsent) -> String {
     let warning = match unsent {
         Unsent::Nothing => "",
         Unsent::Text(_) => " Your unsent text will be lost if you install it now.",
@@ -484,6 +484,7 @@ mod tests {
         more_from: usize,
         /// This system cannot read the text.
         unreadable: bool,
+        page_draft: Option<crate::boot_composer::LaunchDraft>,
         unsent_asked: AtomicUsize,
         /// The app starts to quit in this step.
         quits_in: Option<Step>,
@@ -515,6 +516,7 @@ mod tests {
                 unsent_from: usize::MAX,
                 more_from: usize::MAX,
                 unreadable: false,
+                page_draft: None,
                 unsent_asked: AtomicUsize::new(0),
                 quits_in: None,
                 quitting: AtomicBool::new(false),
@@ -572,6 +574,12 @@ mod tests {
         async fn unsent(&self) -> Unsent {
             let asked = self.unsent_asked.fetch_add(1, Ordering::SeqCst);
             self.step(Step::Unsent).await;
+            if let Some(draft) = &self.page_draft {
+                if asked == self.unsent_from {
+                    draft.report(7, "current", 2, true);
+                }
+                return draft.unsent_text(|_| panic!("the page owns the field"));
+            }
             match (self.unreadable, asked >= self.unsent_from, asked >= self.more_from) {
                 (true, ..) => Unsent::Unreadable(true),
                 (_, _, true) => Unsent::Text("typed more".into()),
@@ -593,6 +601,9 @@ mod tests {
         }
         async fn lock_editor(&self, warned: &Unsent) -> Option<EditorLock> {
             EditorLock::acquire(self.unsent().await, warned, || {
+                if self.page_draft.is_some() || self.unreadable {
+                    return EditorLock::default();
+                }
                 self.locks.fetch_add(1, Ordering::SeqCst);
                 let locked = self.locked.clone();
                 assert!(!locked.swap(true, Ordering::SeqCst));
@@ -841,6 +852,22 @@ mod tests {
         // Whoever accepts that gets the update.
         assert_eq!(fake.counts(), (1, 1, 1));
         assert!(fake.told.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_page_field_still_needs_the_warning_until_restart() {
+        for unsent_from in [usize::MAX, 1, 2] {
+            let draft = crate::boot_composer::LaunchDraft::default();
+            draft.install(7);
+            draft.commit(7, "current", 1, false);
+            let fake = never_ready(Fake { page_draft: Some(draft), unsent_from, ..Fake::default() }).await;
+            assert!(fake.prompts.lock().unwrap()[0].contains("type until PandaCode restarts, will be lost"));
+            assert_eq!(fake.locks.load(Ordering::SeqCst), 0);
+            assert_eq!(fake.counts(), (1, 1, usize::from(unsent_from == usize::MAX)));
+            if unsent_from != usize::MAX {
+                assert_eq!(*fake.told.lock().unwrap(), [TYPED]);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

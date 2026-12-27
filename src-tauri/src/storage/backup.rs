@@ -516,7 +516,13 @@ fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(Stri
         if *value != Value::Null {
             // A workflow is a group of schedules, not a foreign key.
             let reference = match name.as_str() {
-                "session_id" | "watch_session_id" | "created_by_session" => "SELECT 1 FROM sessions WHERE id=?1",
+                // Either link cascades when discard_empty_drafts_before runs. By restore
+                // time any draft in this copy may be old enough for the sweep.
+                "session_id" | "watch_session_id" => "SELECT 1 FROM sessions WHERE id=?1 AND NOT (
+                    draft=1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id)
+                    AND id NOT IN (SELECT session_id FROM architect_workers)
+                    AND id NOT IN (SELECT parent_session_id FROM architect_workers))",
+                "created_by_session" => "SELECT 1 FROM sessions WHERE id=?1",
                 "workflow_id" => "SELECT 1 FROM task_schedules WHERE workflow_id=?1",
                 _ => "",
             };
@@ -1015,6 +1021,12 @@ fn finish_settle(settle: rusqlite::Transaction<'_>, now: i64) -> Result<()> {
     settle_wakes(&settle)?;
     if has(&settle, "bot_channels", "enabled")? {
         settle.execute("UPDATE bot_channels SET enabled=0", []).map_err(text)?;
+    }
+    // Older clients can send proactive notifications even with the channel off.
+    for column in ["notify_channel_id", "notify_thread"] {
+        if has(&settle, "bots", column)? {
+            settle.execute(&format!("UPDATE bots SET {column}=NULL"), []).map_err(text)?;
+        }
     }
     if has(&settle, "bot_channels", "web_token")? {
         // As `bots::channels::web::new_token`: 64 hexadecimal digits.

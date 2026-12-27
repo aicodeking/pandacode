@@ -1249,6 +1249,37 @@ test('carried command text is stored ahead of newer text, stays out of memory, a
 });
 
 for (const pending of [false, true]) {
+  test(`a rejected New task command with an image preserves the ${pending ? 'pending' : 'stored'} newer draft`, () => {
+    const store = memory(), timer = manualTimer();
+    const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+    const restart = () => newTasks(new PersistedDrafts(store, () => NOW));
+    const sent = [image('i1')];
+    drafts.set('n1', '/plan old');
+    drafts.setAttachments('n1', sent);
+    drafts.clearText('n1');
+    drafts.carry('n1', '/plan old');
+    drafts.setAttachments('n1', [], false);
+    drafts.set('n2', 'newer');
+    if (!pending) timer.tick();
+    drafts.carry('n1');
+    drafts.reclaim('n1');
+    drafts.set('n1', '/plan old', false);
+    drafts.setAttachments('n1', sent, false);
+    drafts.reclaimAll();
+    drafts.flush();
+    assert.equal(drafts.get('n1'), '/plan old');
+    assert.deepEqual(drafts.attachments('n1'), sent);
+    const saved = restart();
+    assert.equal(saved.get('n2'), 'newer');
+    assert.deepEqual(saved.attachments('n2'), []);
+
+    drafts.setAttachments('n1', [...sent, image('i2')]);
+    drafts.flush();
+    const edited = restart();
+    assert.equal(edited.get('n1'), '/plan old');
+    assert.deepEqual(edited.attachments('n1'), [...sent, image('i2')]);
+  });
+
   test(`a delayed New task command leaves the ${pending ? 'pending' : 'stored'} newer draft in charge`, () => {
     const store = memory(), timer = manualTimer();
     const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));

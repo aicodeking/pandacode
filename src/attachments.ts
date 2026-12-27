@@ -49,7 +49,7 @@ export type AttachmentsHost = {
   pasteText(taskId: string, text: string): boolean;
   rerender(taskId: string): void;
   /** The task's attachment list changed; persist it with the draft. */
-  changed?(taskId: string): void;
+  changed?(taskId: string, edited: boolean): void;
   menu(anchor: HTMLElement, items: MenuItem[], onSelect: (id: string) => Promise<void>): Promise<void>;
   projectFiles(): void;
   sketch(taskId: string, existing?: PromptImage): void;
@@ -118,7 +118,10 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     return taskId;
   }
   const list = (taskId: string): PromptAttachment[] => items.get(taskId) ?? [];
-  const set = (taskId: string, next: PromptAttachment[], persist = true): void => { if (next.length) items.set(taskId, next); else items.delete(taskId); if (persist) host.changed?.(taskId); };
+  const set = (taskId: string, next: PromptAttachment[], source: 'edit' | 'sync' | 'hydrate' = 'edit'): void => {
+    if (next.length) items.set(taskId, next); else items.delete(taskId);
+    if (source !== 'hydrate') host.changed?.(taskId, source === 'edit');
+  };
   function pendingFor(taskId: string): AttachmentImport[] {
     const owner = resolveId(taskId);
     return [...pending].flatMap(([source, work]) => resolveId(source) === owner ? [...work] : []);
@@ -486,7 +489,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     capturePending,
     hasPending: (taskId: string): boolean => pendingFor(taskId).length > 0,
     find: (taskId: string, attachmentId: string) => list(taskId).find(a => a.id === attachmentId),
-    clear: (taskId: string): void => { set(taskId, []); },
+    clear: (taskId: string): void => { set(taskId, [], 'sync'); },
     /** Move a pending draft's attachments and keep its ID valid for imports already in flight. */
     retarget(fromTaskId: string, toTaskId: string): void {
       if (fromTaskId === toTaskId) return;
@@ -497,21 +500,21 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         else aliases.set(source, toTaskId);
       }
       if (pending.has(fromTaskId)) aliases.set(fromTaskId, toTaskId);
-      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)]);
+      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)], 'sync');
       items.delete(fromTaskId);
     },
     remove(taskId: string, attachmentId: string): void { set(taskId, list(taskId).filter(a => a.id !== attachmentId)); host.rerender(taskId); },
     /** Drop the attachments that went out with a message; `restore` returns them if the send fails. */
-    consume(taskId: string, sent: PromptAttachment[]): void { const ids = new Set(sent.map(a => a.id)); set(taskId, list(taskId).filter(a => !ids.has(a.id))); },
-    restore(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length) { set(taskId, [...attachments, ...list(taskId)]); host.rerender(taskId); } },
+    consume(taskId: string, sent: PromptAttachment[]): void { const ids = new Set(sent.map(a => a.id)); set(taskId, list(taskId).filter(a => !ids.has(a.id)), 'sync'); },
+    restore(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length) { set(taskId, [...attachments, ...list(taskId)], 'sync'); host.rerender(taskId); } },
     /** Installs a launch-restored draft's attachments without writing them back: they came from storage. */
-    hydrate(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length && !list(taskId).length) set(taskId, attachments, false); },
+    hydrate(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length && !list(taskId).length) set(taskId, attachments, 'hydrate'); },
     /** Marks attachments whose file is gone (a pruned capture), so their chips say so and they are not sent. */
     markMissing(taskId: string, ids: Iterable<string>): void {
       const gone = new Set(ids);
       if (!gone.size) return;
       const current = list(taskId), next = current.map(item => gone.has(item.id) ? { ...item, missing: true } : item);
-      if (next.some((item, index) => item !== current[index])) { set(taskId, next, false); host.rerender(taskId); }
+      if (next.some((item, index) => item !== current[index])) { set(taskId, next, 'hydrate'); host.rerender(taskId); }
     },
     contextFor,
     imageIds: (attachments: PromptAttachment[]) => attachments.filter((a): a is PromptImage => a.kind === 'image' && !a.missing).map(a => a.id),

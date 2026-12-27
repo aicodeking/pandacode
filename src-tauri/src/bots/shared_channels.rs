@@ -1038,25 +1038,59 @@ pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
     // restored_queue references queued_messages without ON UPDATE CASCADE.
     if restored { db.execute_batch("PRAGMA defer_foreign_keys=ON")?; }
     let mut refresh = false;
-    for (old, session, text) in entries {
-        let Some(Running::Message(id) | Running::Delivery(id)) =
-            request_by_text(store, &session, &text, "queued", "created_at,id")? else { continue };
-        db.execute("UPDATE queued_messages SET id=?2 WHERE id=?1", [&old, &id])?;
-        db.execute("UPDATE queue_deliveries SET id=?2 WHERE id=?1", [&old, &id])?;
+    let mut link = |old: &str, id: &str| -> rusqlite::Result<()> {
+        db.execute("UPDATE queued_messages SET id=?2 WHERE id=?1", [old, id])?;
+        db.execute("UPDATE queue_deliveries SET id=?2 WHERE id=?1", [old, id])?;
         if restored {
-            refresh |= db.execute("UPDATE restored_queue SET id=?2 WHERE id=?1", [&old, &id])? > 0;
+            refresh |= db.execute("UPDATE restored_queue SET id=?2 WHERE id=?1", [old, id])? > 0;
         }
+        Ok(())
+    };
+    let mut unmatched = Vec::new();
+    for (old, session, text) in entries {
+        if let Some(Running::Message(id) | Running::Delivery(id)) =
+            request_by_text(store, &session, &text, "queued", "created_at,id")? {
+            link(&old, &id)?;
+        } else {
+            unmatched.push((old, session, text));
+        }
+    }
+    // A rename loses the header evidence. Require uniqueness in both directions,
+    // counting even shorter bodies that could be followed by generated context.
+    let mut claims = HashMap::new();
+    for (old, session, text) in &unmatched {
+        let direct = text.starts_with("Message from ");
+        let mut candidates = request_rows(store, session, direct, "queued", "created_at,id")?;
+        candidates.retain(|(_, _, body)| entry_matches(text, direct, body));
+        let sole = (candidates.len() == 1).then_some(old);
+        for (id, _, _) in candidates {
+            claims.entry(id).and_modify(|claim| *claim = None).or_insert(sole);
+        }
+    }
+    for (id, old) in claims {
+        if let Some(old) = old { link(old, &id)?; }
     }
     Ok(refresh)
 }
 
 fn request_by_text(store: &Store, session_id: &str, text: &str, status: &str, order: &str) -> rusqlite::Result<Option<Running>> {
     let Some((_, body)) = text.split_once("\n\n") else { return Ok(None) };
-    let (sql, direct) = if text.starts_with("Message from ") {
-        ("SELECT m.id,'Message from '||b.name||':',m.text FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status=?2", true)
-    } else if text.starts_with("Work requested in #") {
-        ("SELECT d.id,'Work requested in #'||c.name||':',m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2", false)
-    } else { return Ok(None) };
+    let direct = text.starts_with("Message from ");
+    if !direct && !text.starts_with("Work requested in #") { return Ok(None); }
+    // Exact bodies win. Resolve appended context by longest matching body.
+    let body_len = body.len();
+    let best = request_rows(store, session_id, direct, status, order)?.into_iter()
+        .filter(|(_, header, body)| prompt_matches(text, header, body))
+        .min_by_key(|(_, _, body)| (body.len() != body_len, std::cmp::Reverse(body.len())));
+    Ok(best.map(|(id, _, _)| if direct { Running::Message(id) } else { Running::Delivery(id) }))
+}
+
+fn request_rows(store: &Store, session_id: &str, direct: bool, status: &str, order: &str) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let sql = if direct {
+        "SELECT m.id,'Message from '||b.name||':',m.text FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status=?2"
+    } else {
+        "SELECT d.id,'Work requested in #'||c.name||':',m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status=?2"
+    };
     let alias = if direct { "m" } else { "d" };
     let order = order.split(',').map(|column| format!("{alias}.{column}")).collect::<Vec<_>>().join(",");
     let unclaimed = if status == "queued" {
@@ -1064,12 +1098,7 @@ fn request_by_text(store: &Store, session_id: &str, text: &str, status: &str, or
     } else { String::new() };
     let mut statement = store.db.prepare(&format!("{sql}{unclaimed} ORDER BY {order}"))?;
     let rows = statement.query_map([session_id,status], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
-    // Exact bodies win. Resolve appended context by longest matching body.
-    let body_len = body.len();
-    let best = rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
-        .filter(|(_, header, body)| prompt_matches(text, header, body))
-        .min_by_key(|(_, _, body)| (body.len() != body_len, std::cmp::Reverse(body.len())));
-    Ok(best.map(|(id, _, _)| if direct { Running::Message(id) } else { Running::Delivery(id) }))
+    rows.collect()
 }
 
 fn promote(store: &Store, session_id: &str, text: &str, entry: Option<&str>) -> Option<Running> {

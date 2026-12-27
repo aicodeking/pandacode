@@ -198,7 +198,7 @@ export class PersistedDrafts extends Map<string, string> {
 
   /** Replaces a draft's attachments. Written like `set`, at once or within the open write window;
    * a draft left with no text and no attachments is removed from storage. */
-  setAttachments(id: string, items: readonly PromptAttachment[]): this {
+  setAttachments(id: string, items: readonly PromptAttachment[], edited = true): this {
     if (!this.loaded) {
       if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
       return this;
@@ -212,7 +212,7 @@ export class PersistedDrafts extends Map<string, string> {
     }
     // A New task that has not read its project's kept draft yet takes it over with the attachments.
     if (!super.has(id)) this.adopt(id);
-    const superseded = !items.length && this.superseded(id);
+    const superseded = !edited && this.superseded(id);
     if (!superseded) this.claim(id);
     if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);
     if (superseded) return this;

@@ -445,6 +445,7 @@ fn bot_channels_of_a_restored_copy_are_off_and_old_web_links_are_dead() {
         store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('bot','b',?1,'codex','default','ask',1,1)", [project]).unwrap();
         store.db.execute_batch("INSERT INTO bot_channels(id,bot_id,kind,enabled,web_token,created_at) VALUES('chat','bot','telegram',1,NULL,1),('page','bot','web',1,'old-link',1),('other','bot','web',1,'other-link',1);
             INSERT INTO bot_pairings(channel_id,sender_id,sender_name,status,code,created_at) VALUES('chat','42','Sam','approved','1234',1)").unwrap();
+        crate::bots::set_notify_target(&store, "bot", Some("chat"), Some("42")).unwrap();
     }
     make_at(&live, &db, NOW);
     drop(live);
@@ -452,6 +453,7 @@ fn bot_channels_of_a_restored_copy_are_off_and_old_web_links_are_dead() {
     restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
     let store = Store::open(&db).unwrap();
     let channels = crate::bots::channels::list(&store, "bot").unwrap();
+    assert!(store.db.prepare("SELECT 1 FROM bots WHERE id='bot' AND notify_channel_id IS NULL AND notify_thread IS NULL").unwrap().exists([]).unwrap());
     assert_eq!(channels.len(), 3);
     assert!(channels.iter().all(|channel| !channel.enabled), "startup connects only channels that are on");
     // Nor does a check-in or a finished run write to whoever was paired then.
@@ -922,6 +924,40 @@ fn a_moved_step_loses_its_predecessor_in_the_same_rewrite() {
     assert!(!has(&copy, "task_schedules", "first"));
     assert!(!has(&copy, "task_schedules", "second"));
     assert!(refresh_requested(&store.lock().unwrap()).unwrap());
+}
+
+#[test]
+fn a_schedule_moved_to_a_draft_in_the_copy_survives_the_startup_sweep() {
+    for column in ["session_id", "watch_session_id"] {
+        let temp = Temp::new();
+        let (store, [a, b]) = store(&temp);
+        let db = temp.db();
+        let destination = {
+            let live = store.lock().unwrap();
+            record_deletions(&live).unwrap();
+            let pair = if column == "session_id" { (&a, &b) } else { (&b, &a) };
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at)
+                VALUES('moved',?1,'t','p','after',?2,'user',1,1)", pair).unwrap();
+            let new = live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap();
+            live.mark_draft(&new.id).unwrap().id
+        };
+        let copy = make_at(&store, &db, NOW);
+        assert!(has(&copy, "sessions", &destination));
+        {
+            let live = store.lock().unwrap();
+            live.message(&destination, "user", "published").unwrap();
+            live.db.execute(&format!("UPDATE task_schedules SET {column}=?1"), [&destination]).unwrap();
+        }
+        delete(&store, "sessions", &a);
+        settle(&store, &db);
+        assert!(refresh_requested(&store.lock().unwrap()).unwrap(), "{column}");
+        make_at(&store, &db, NOW + 1);
+        drop(store);
+        restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
+        let saved = Store::open(&db).unwrap();
+        saved.discard_empty_drafts_before(i64::MAX).unwrap();
+        assert!(saved.db.prepare(&format!("SELECT 1 FROM task_schedules WHERE id='moved' AND {column}=?1")).unwrap().exists([&destination]).unwrap());
+    }
 }
 
 #[test]

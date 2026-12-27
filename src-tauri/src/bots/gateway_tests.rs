@@ -789,6 +789,70 @@ fn queued_requests_survive_sender_and_channel_renames() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn legacy_queue_renamed_sender_receives_one_reply() {
+    let (store, session, root) = collaboration();
+    let asker = text_of(&store, "SELECT source_bot_id FROM bot_messages WHERE id='m'");
+    message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
+    store.db.execute("UPDATE bots SET name='Renamed' WHERE name='Scout'", []).unwrap();
+    super::super::startup_prepare(&store).unwrap();
+    let entry = message_queue::take(&store, "m").unwrap();
+    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    let turn = store.start_turn_message(&session, &entry.text).unwrap();
+    let (request, others) = shared_channels::ended_request(&store, &session, turn, true);
+    assert!(others.is_empty());
+    let request = request.unwrap();
+    let update = shared_channels::settle(&store, &request, "completed", "done").0.unwrap();
+    assert_eq!(update.bot_id, asker);
+    assert_eq!(update.text, "Update from Writer:\n\ndone");
+    assert!(shared_channels::settle(&store, &request, "completed", "again").0.is_none());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_queue_renamed_channel_receives_one_reply() {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some("old"), &session, WITH_HISTORY, &json!([])).unwrap();
+    store.db.execute("UPDATE bot_shared_channels SET name='renamed'", []).unwrap();
+    super::super::startup_prepare(&store).unwrap();
+    let entry = message_queue::take(&store, "d").unwrap();
+    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    assert!(clean_end(&store, &session, &entry.text, "done", None).is_empty());
+    assert_eq!(text_of(&store, REPLIES), "done");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_queue_reserves_exact_senders_before_matching_old_names() {
+    for both_renamed in [false, true] {
+        let (store, session, root) = collaboration();
+        let input = super::super::BotInput { name: "Reader".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
+        let reader = super::super::create(&store, &input, &root).unwrap();
+        let from = super::super::thread_session(&store, &reader, "desktop", "desktop", "You").unwrap().0;
+        store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',?1,target_bot_id,?2,target_session_id,'desktop','desktop',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", [&reader.id,&from]).unwrap();
+        message_queue::add_as(&store, Some("old1"), &session, &BOT_WORK.replace("Scout", "Reader"), &json!([])).unwrap();
+        message_queue::add_as(&store, Some("old2"), &session, BOT_WORK, &json!([])).unwrap();
+        store.db.execute("UPDATE bots SET name='New '||name WHERE name='Reader' OR (?1 AND name='Scout')", [both_renamed]).unwrap();
+        super::super::startup_prepare(&store).unwrap();
+        let queue = message_queue::list(&store, Some(&session)).unwrap();
+        assert_eq!((&*queue[0].id, &*queue[1].id), if both_renamed { ("old1", "old2") } else { ("n", "m") });
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn legacy_queue_ambiguous_context_also_blocks_the_shorter_entry() {
+    let (store, session, root) = collaboration();
+    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?1,'queued',1,2,2 FROM bot_messages WHERE id='m'", ["do it\n\nFile: report"]).unwrap();
+    message_queue::add_as(&store, Some("short"), &session, BOT_WORK, &json!([])).unwrap();
+    message_queue::add_as(&store, Some("long"), &session, &format!("{BOT_WORK}\n\nFile: report"), &json!([])).unwrap();
+    store.db.execute("UPDATE bots SET name='Renamed' WHERE name='Scout'", []).unwrap();
+    super::super::startup_prepare(&store).unwrap();
+    let queue = message_queue::list(&store, Some(&session)).unwrap();
+    assert_eq!((&*queue[0].id, &*queue[1].id), ("short", "long"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn saved_request(
     id: &str,
     prompt: &str,

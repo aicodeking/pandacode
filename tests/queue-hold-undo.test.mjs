@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 
 const source = readFileSync(new URL('../src/message-queue-ops.ts', import.meta.url), 'utf8');
-const mount = new Function('call', 'webMode', 'onQueueReorder', 'limitActive', 'errorText', stripTypeScriptTypes(
+const mount = new Function('call', 'webMode', 'onQueueReorder', 'limitActive', 'errorText', 'remoteStart', stripTypeScriptTypes(
   source.replace(/^import .*$/gm, '').replace('export function createQueueOps', 'function createQueueOps')
 ) + '\nreturn createQueueOps;');
 
@@ -100,4 +100,85 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
     assert.deepEqual(taken, []);
   } else assert.deepEqual(taken, result === 'nothing asked' ? [] : ['new']);
   assert.deepEqual(sent, taken);
+});
+
+const changed = 'This queued message was changed. Check it and steer it again.';
+
+function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false } = {}) {
+  const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
+  const state = { sessionId: 't', sessions: [task], queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
+  const calls = [], errors = [], jobs = [], steered = [], sent = [];
+  let shown;
+  const create = mount(async (name, args) => {
+    calls.push(name);
+    if (name === 'steer_task') {
+      steered.push(args.text);
+      if (steered.length === 1) throw failure;
+      return { id: 'live' };
+    }
+    if (name === 'queue_list') {
+      if (readFails) throw 'offline';
+      return [{ ...entry, text: saved }];
+    }
+    if (name === 'queue_take') return { ...entry, text: saved };
+    if (name === 'send_message') sent.push(args.text);
+    if (name === 'queue_holds') return {};
+  }, false, () => {}, () => false, String, () => undefined);
+  const ops = create({
+    state, deletedSessions: new Set(), teams: new Map(), sendFirst: new Map(), finishingStreams: new Map(),
+    runEndings: new Map(), pendingPromptActivity: new Map(), run: job => jobs.push(job), actionTask: () => task,
+    btw: () => ({ event() {}, sent() {}, unsent() {} }), btwMainOf() {}, attachments: { contextFor: () => '', imageIds: () => [] },
+    ensureBotProjects: async () => {}, isBotProject: () => false, threadLoading: () => false, isRunning: () => running,
+    configuringSession: () => false, resetPrewarm() {}, sentPrompt: () => ({ id: -1 }), stream: () => ({}),
+    renderComposer() { shown = ops.queueOf('t')[0]?.text; }, renderTranscript() {}, renderNavigation() {}, render() {},
+    dropMirrorPrompt() {}, remoteRefusal: () => false, notify() {}, notifyError: text => errors.push(text),
+  });
+  ops.finishBootQueues();
+  ops.setQueue('t', [entry]);
+  return {
+    state, calls, errors, steered, sent, shown: () => shown,
+    async click(action) {
+      await ops.queueAction(action, { closest: () => ({ dataset: { queueId: 'q' } }) });
+      for (const job of jobs) await job;
+    },
+    endRun() { running = false; return ops.dispatchQueue('t'); },
+  };
+}
+
+for (const action of ['queue-send-now', 'queue-steer']) test(`${action} shows the phone edit and waits for another click`, async () => {
+  const q = queuedTask({ saved: 'phone edit', failure: action === 'queue-steer' ? 'Entry changed' : changed });
+  await q.click(action);
+  assert.deepEqual(q.calls, ['steer_task', 'queue_list']);
+  assert.equal(q.shown(), 'phone edit');
+  assert.deepEqual(q.errors, [action === 'queue-steer' ? 'Entry changed' : changed]);
+  await q.click('queue-send-now');
+  assert.deepEqual(q.steered, ['original', 'phone edit']);
+  assert.equal(q.calls.at(-1), 'queue_take_steered');
+  assert.equal(q.shown(), undefined);
+});
+
+test('Send now respects a changed-message refusal even if the refresh fails', async () => {
+  const q = queuedTask({ readFails: true });
+  await q.click('queue-send-now');
+  assert.deepEqual(q.calls, ['steer_task', 'queue_list']);
+  assert.deepEqual(q.errors, [changed]);
+});
+
+test('Send now stops and sends when a run cannot steer unchanged text', async () => {
+  const q = queuedTask({ failure: 'Cannot steer' });
+  await q.click('queue-send-now');
+  assert.equal(q.calls.at(-1), 'stop_session');
+  await q.endRun();
+  assert.deepEqual(q.sent, ['original']);
+});
+
+for (const resume of [true, false]) test(`Cancel edit with a ${resume ? 'resumed' : 'held'} queue`, async () => {
+  const q = queuedTask({ running: false });
+  q.state.queueEditing = 'q';
+  q.state.queueHolds.set('t', 'stopped');
+  if (resume) await q.click('queue-resume');
+  assert.ok(!q.calls.includes('queue_take'));
+  await q.click('queue-cancel');
+  assert.deepEqual(q.sent, resume ? ['original'] : []);
+  assert.equal(q.calls.filter(name => name === 'queue_take').length, Number(resume));
 });

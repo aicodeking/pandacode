@@ -189,7 +189,13 @@ function queueReplyInert(root: ParentNode): void {
 }
 
 function onClampScroll(event: Event): void {
-  queueReplyInert(event.currentTarget as ParentNode);
+  const root = event.currentTarget as ParentNode;
+  if (!replyBodiesFor(root).some(body => body.matches(CLAMPED_REPLY_BODY))) return;
+  queueReplyInert(root);
+  const roots = new Set<Node>([root]);
+  for (const pre of observedCodeScroll) {
+    if (isInsideAnyRoot(roots, pre)) pendingCodeScroll.add(pre);
+  }
 }
 
 function measureReplyControls(root: ParentNode, clip: DOMRect, clipped: Set<Element>, signal: AbortSignal): void {

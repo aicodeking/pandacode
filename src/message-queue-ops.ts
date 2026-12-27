@@ -321,8 +321,18 @@ export function createQueueOps(d: QueueDeps) {
       await mutateQueue(s.id, () => call('queue_take_steered', { id }), () => queueOf(s.id).filter(item => item.id !== id));
     } catch (error) {
       // The agent-facing refusal is for agents; the person at this Mac reads why, and the entry stays queued.
-      if (!/^Not delivered:/.test(errorText(error))) throw error;
-      notSteered.set(id, NOT_FROM_YOU); d.notifyError(NOT_FROM_YOU);
+      const reason = errorText(error);
+      if (/^Not delivered:/.test(reason)) {
+        notSteered.set(id, NOT_FROM_YOU); d.notifyError(NOT_FROM_YOU); return;
+      }
+      // Send now must not stop the run and take text edited elsewhere. Respect native's refusal
+      // even if the refresh fails or the edit has already been undone.
+      const token = queueReadTokens.get(s.id);
+      const fresh = await readQueue(s.id).catch(() => undefined);
+      const saved = fresh?.find(item => item.id === id);
+      if (!/^This queued message was changed\b/.test(reason) && (!saved || saved.text === entry.text)) throw error;
+      if (fresh) applyQueueUpdate(s.id, token, () => fresh);
+      d.notifyError(reason);
     } finally { steeringQueued.delete(id); refreshComposer(s); }
   }
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
@@ -350,7 +360,7 @@ export function createQueueOps(d: QueueDeps) {
     if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (d.remoteRefusal(s, error)) return; if (!d.isRunning(s.id)) d.run(dispatchQueue(s.id)); throw error; });
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
     if (action === 'queue-edit') { state.queueEditing = id; refreshComposer(s); document.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus(); return; }
-    if (action === 'queue-cancel') { state.queueEditing = ''; refreshComposer(s); return; }
+    if (action === 'queue-cancel') { state.queueEditing = ''; refreshComposer(s); return dispatchQueue(s.id); }
     if (action === 'queue-save') return saveQueueEdit(s);
     if (action === 'queue-remove') {
       await mutateQueue(s.id, () => call('queue_remove', { id }), () => queueOf(s.id).filter(item => item.id !== id));
