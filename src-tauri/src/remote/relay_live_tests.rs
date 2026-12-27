@@ -229,8 +229,14 @@ async fn run() {
     };
     let (approved, ()) = tokio::join!(poll, approve);
     drop(forward);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "the approval port closes with the pairing");
+    // The aborted accept task drops its listener when it is next scheduled, which a busy machine can delay.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approval port closes with the pairing");
     let (token, account) = approved.unwrap();
     assert_eq!(config::parse_token(&token).unwrap().dev, device_id);
     assert_eq!((account.id.clone(), account.login.as_str()), (format!("local:{relay_id}"), RELAY_NAME));
