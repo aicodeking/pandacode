@@ -2866,7 +2866,10 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             let result = loop {
                 let result = activity(&shell.terms, &shell.id).unwrap();
-                if result.running == busy || std::time::Instant::now() >= deadline {
+                // A new child is still named "sh" until its exec, and already counts as running.
+                let settled = result.running == busy
+                    && (!busy || result.process_names.iter().any(|name| name == "sleep"));
+                if settled || std::time::Instant::now() >= deadline {
                     break result;
                 }
                 std::thread::sleep(Duration::from_millis(10));
