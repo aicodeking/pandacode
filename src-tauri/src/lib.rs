@@ -4931,7 +4931,14 @@ async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(())
 }
 #[tauri::command]
-fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>) {
+fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>, resume: Option<bool>) {
+    // The user's own Resume: follow-ups of a start on another computer that made no task may run here.
+    if !held && resume == Some(true) && !remote::mirror::starts::starting(&app, &session_id) {
+        let released = app.state::<AppState>().store.lock().map_err(|e| e.to_string()).and_then(|store| store.run_queue_here(&session_id));
+        if let Err(error) = released {
+            eprintln!("Could not resume the queue of {session_id}: {error}");
+        }
+    }
     let effective = message_queue::normalize_hold_reason(reason.as_deref());
     let seq = message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective));
     let event = if held {
@@ -7005,9 +7012,11 @@ async fn send_message(
     moodboard_ids: Option<Vec<String>>,
     origin: Origin,
 ) -> Result<()> {
-    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin).await
+    send_message_from(app, state, session_id, text, image_ids, moodboard_ids, origin, None).await
 }
 
+/// `queued`: the queue entry this delivers (`message_queue::send_id`), if any.
+#[allow(clippy::too_many_arguments)]
 async fn send_message_from(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -7016,6 +7025,7 @@ async fn send_message_from(
     image_ids: Option<Vec<String>>,
     moodboard_ids: Option<Vec<String>>,
     origin: Origin,
+    queued: Option<String>,
 ) -> Result<()> {
     if let Some(ids) = moodboard_ids.filter(|ids| !ids.is_empty()) {
         let (store, sid) = (state.store.clone(), session_id.clone());
@@ -7027,7 +7037,7 @@ async fn send_message_from(
         .await?;
         text.push_str(&refs);
     }
-    send_prompt(app, state, session_id, text, image_ids, origin).await
+    send_prompt_once(app, state, session_id, text, image_ids, origin, queued).await
 }
 
 enum PreparedSend {
@@ -7118,6 +7128,20 @@ pub(crate) async fn send_prompt(
     image_ids: Option<Vec<String>>,
     origin: Origin,
 ) -> Result<()> {
+    send_prompt_once(app, state, session_id, text, image_ids, origin, None).await
+}
+
+/// [`send_prompt`] of a queued message (`queued`, its `message_queue::send_id`): a task on another
+/// computer runs it once, however often its delivery is retried.
+async fn send_prompt_once(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    image_ids: Option<Vec<String>>,
+    origin: Origin,
+    queued: Option<String>,
+) -> Result<()> {
     let (io, tx) = RunIo::new();
     let route = {
         let (app, sid, stopped) = (app.clone(), session_id.clone(), io.stopped.clone());
@@ -7135,7 +7159,7 @@ pub(crate) async fn send_prompt(
         }
         PreparedSend::Mirror => {
             // Screenshots and images are files on this computer: they are copied to the host first.
-            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await
+            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default(), queued.as_deref()).await
         }
         PreparedSend::Discover(project_id) => {
             let admission = OperationAdmission {
@@ -14521,6 +14545,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         remote::mirror::remote_team,
         remote::mirror::remote_worker_messages,
         remote::mirror::remote_cancel_start,
+        remote::mirror::starts::remote_starts,
         remote::routes::remote_reconnect,
         remote::grants::remote_device_grants,
         remote::grants::remote_set_device_grant,
@@ -14579,6 +14604,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         message_queue::queue_remove,
         message_queue::queue_take_steered,
         message_queue::queue_reorder,
+        message_queue::queue_move,
         message_queue::queue_take,
         message_queue::queue_restore,
         message_queue::steer_task,

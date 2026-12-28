@@ -12,7 +12,8 @@ type SteerStatus = 'pending' | 'delivered' | 'failed';
 /** `own`: this window sent it (`steer`), so a failed one is queued again as attended. */
 interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean }
 type SteerEvent = { sessionId: string; text: string; data?: unknown };
-export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
+/** `here`: the click said "Run on this computer", so an entry meant for another one may run here. */
+export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason; here?: boolean };
 /** A made-up turn's origin (no queue id): a click's (`attended`) or an automatic follow-up's (takes the run's). */
 export type SendOrigin = { attended: true } | { followUp: true };
 const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
@@ -113,6 +114,11 @@ export function createQueueOps(d: QueueDeps) {
     return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
       entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
   }
+  /** Follow-ups typed while a start ran go to the task it made (a worktree draft's start makes a row of its own), all in
+   * one native step. Native moved those it knew when the start linked; this takes any typed since. */
+  async function moveQueue(from: string, to: string): Promise<void> {
+    await mutateQueue(from, () => mutateQueue(to, () => call<QueuedMessage[]>('queue_move', { from, to }), moved => moved), () => []);
+  }
   function reconcileRestartQueue(id: string, entries: QueuedMessage[]): void {
     const saved = restartQueueEntries.get(id); if (!saved) return;
     const surviving = new Set(entries.filter(entry => saved.has(entry.id)).map(entry => entry.id));
@@ -147,8 +153,9 @@ export function createQueueOps(d: QueueDeps) {
     setQueue(id, fresh, true);
     d.renderComposer();
   }
-  /** Native team wakes only need to know whether the desktop is holding the queue. */
-  function setQueueHold(sessionId: string, reason?: HoldReason): void {
+  /** Native team wakes only need to know whether the desktop is holding the queue. `resume`: the user's own Resume, which
+   * also lets the follow-ups of a start on another computer that made no task run here. */
+  function setQueueHold(sessionId: string, reason?: HoldReason, resume = false): void {
     const prev = state.queueHolds.get(sessionId);
     const wasHeld = prev !== undefined;
     const held = reason !== undefined && !deletedSessions.has(sessionId)
@@ -157,7 +164,7 @@ export function createQueueOps(d: QueueDeps) {
     if (held) state.queueHolds.set(sessionId, reason);
     else { state.queueHolds.delete(sessionId); restartQueueEntries.delete(sessionId); }
     if (held && (!wasHeld || prev !== reason)) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
-    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false }).catch(() => undefined);
+    if (!held && wasHeld) void call('set_queue_hold', { sessionId, held: false, ...(resume ? { resume } : {}) }).catch(() => undefined);
   }
   /** Queues from an earlier launch wait for an explicit Resume. */
   function restoreRestartQueues(queued: unknown): void {
@@ -272,8 +279,6 @@ export function createQueueOps(d: QueueDeps) {
   async function steerQueued(s: Session, id: string): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry || steeringQueued.has(id)) return;
     if (entry.attachments.length) { d.notify('Queued messages with attachments are sent after the run.'); return; }
-    const starting = remoteStart(s.id);
-    if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
     // Refused once already: it waits for the run to end rather than failing on every click.
     if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
     steeringQueued.add(id); refreshComposer(s);
@@ -308,6 +313,11 @@ export function createQueueOps(d: QueueDeps) {
   async function queueAction(action: string, element: HTMLElement): Promise<void> {
     const s = d.actionTask(element); if (!s) return;
     const id = element.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId ?? '';
+    if (action === 'queue-steer' || action === 'queue-send-now') {
+      // Nothing runs yet, and what is queued goes to that computer.
+      const starting = remoteStart(s.id);
+      if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
+    }
     if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (d.remoteRefusal(s, error)) return; if (!d.isRunning(s.id)) d.run(dispatchQueue(s.id)); throw error; });
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
     if (action === 'queue-edit') { state.queueEditing = id; refreshComposer(s); document.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus(); return; }
@@ -318,18 +328,18 @@ export function createQueueOps(d: QueueDeps) {
       refreshComposer(s);
       return;
     }
-    if (action === 'queue-resume') { setQueueHold(s.id); refreshComposer(s); await dispatchQueue(s.id); }
+    if (action === 'queue-resume') { setQueueHold(s.id, undefined, true); refreshComposer(s); await dispatchQueue(s.id, true); }
   }
   /** Sends this entry now: right away when idle, into the running turn when it can steer, otherwise after stopping the run. */
   async function sendQueuedNow(s: Session, id: string): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
-    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
+    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id, here: entry.elsewhere }); return dispatchQueue(s.id); }
     if (!teams.get(s.id) && !entry.attachments.length) {
       // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
       // with no stop and no send.
       try { return await steerQueued(s, id); } catch {
         // The run ended meanwhile: send it as the next turn instead.
-        if (!d.isRunning(s.id)) return sendQueuedNow(s, id);
+        if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
       }
     }
     sendFirst.set(s.id, { id, stopping: true, hold: state.queueHolds.get(s.id) });
@@ -339,7 +349,7 @@ export function createQueueOps(d: QueueDeps) {
     d.notify('Stopping the run to send this message…');
   }
   /** Sends a task's next queued message once it is idle and its queue is not held (Send now skips the hold). */
-  async function dispatchQueue(id: string): Promise<void> {
+  async function dispatchQueue(id: string, resume = false): Promise<void> {
     if (!queueOf(id).length) return;
     // A browser tab never drains on its own: the desktop window (or the headless host) already does, and two
     // drainers would race for the same entry. Explicit Send now (sendFirst) still goes out from here.
@@ -357,7 +367,7 @@ export function createQueueOps(d: QueueDeps) {
     state.queueBusy.add(id);
     try {
       if (next.id === first?.id) sendFirst.delete(id);
-      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id }),
+      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id, ...(resume || (next.id === first?.id && first.here) ? { resume: true } : {}) }),
         claimed => queueOf(id).filter(item => item.id !== claimed.id));
       if (id === state.sessionId) d.resetPrewarm();
       await deliverQueued(task, entry);
@@ -417,7 +427,7 @@ export function createQueueOps(d: QueueDeps) {
   }
   return {
     steeringQueued, notSteered,
-    queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, reloadOpenQueue, setQueueHold,
+    queueOf, setQueue, mutateQueue, addQueueEntry, moveQueue, refreshChangedQueue, reloadOpenQueue, setQueueHold,
     restoreRestartQueues, finishBootQueues,
     steers, steer, steerEvent, forgetSteers, steerOrQueue, saveQueueEdit, refreshComposer, queueAction,
     dispatchQueue, deliverQueued,

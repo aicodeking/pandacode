@@ -258,6 +258,7 @@ pub(crate) mod model_audit;
 mod pandaos_lock;
 mod project_icons;
 mod queued_unattended;
+mod remote_start_copy;
 mod schema_v38;
 mod sessions;
 mod sql;
@@ -267,7 +268,7 @@ mod subagents;
 pub(crate) use subagents::ListedChildRow;
 use helpers::{recover_after_restart, set_steady_storage_pragmas, tracked_recovery};
 pub(crate) use helpers::with_migration_pragmas;
-pub(crate) use sql::active_goal_pred;
+pub(crate) use sql::{active_goal_pred, QUEUED_COLUMNS};
 pub(crate) use helpers::{
     resolve_workspace_root, run_savepoint, serialize_subagent, ImmediateTxError, RollbackGuard,
 };
@@ -557,6 +558,7 @@ impl Store {
         repair_v38_objects(&mut db, version)?;
         pandaos_lock::ensure_install_lock_columns(&mut db, path)?;
         queued_unattended::ensure_column(&mut db)?;
+        remote_start_copy::ensure_column(&mut db)?;
         // The schedule agent pin (#496) is additive like the version 38 objects:
         // `user_version` stays at 37, and every read-write open adds the columns an
         // older database lacks.

@@ -5,8 +5,8 @@
 //! start are not run. `remote::bench::live_two_computers` covers those on real computers.
 use super::config::{Access, Link};
 use super::mirror::{self, AfterStart, Cancel, Launch, Reconcile, StartState};
-use super::{client, crypto, host, orchestrate, start, tests::device, Inner};
-use crate::storage::Store;
+use super::{client, crypto, host, orchestrate, socket, start, tests::device, Inner};
+use crate::{message_queue, storage::Store};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,7 @@ fn launch(viewer: &mut Viewer) -> (String, Value) {
     let mut request = Launch { device: "studio".into(), project_id: viewer.project.clone(), prompt: "Run the tests".into(), provider: "codex".into(), model: "default".into(), worktree: true, parent: Some(viewer.parent.clone()), title: Some("Linux tests".into()), ..Default::default() };
     let (local, created, start_id) = mirror::commit_row(&mut viewer.inner, &viewer.store, &mut request, &Arc::new(Notify::new())).unwrap();
     assert!(created);
-    assert_eq!(start_id.as_deref(), Some(local.as_str()), "a machine thread's start goes by its own id");
+    assert_eq!(start_id, local, "a machine thread's start goes by its own id");
     (local.clone(), mirror::start_body(request, "orbit-labs/orbit", Some("main"), Some(&local), &[]))
 }
 
@@ -132,9 +132,10 @@ fn status(store: &Store, id: &str) -> String {
 
 fn linked_session(viewer: &mut Viewer, local: &str, reply: crate::Result<Value>) -> (String, bool) {
     let started = reply.and_then(|reply| mirror::started_session(&reply));
-    match mirror::after_start(&mut viewer.inner.viewer, local, true, started) {
-        AfterStart::Link { session, stop_now } => {
+    match mirror::after_start(&mut viewer.inner.viewer, local, local, started) {
+        AfterStart::Link(session) => {
             mirror::link(&viewer.store, local, &session).unwrap();
+            let stop_now = viewer.inner.viewer.starts.remove(local).is_some_and(|start| start.cancelling);
             (session, stop_now)
         }
         other => panic!("{other:?}"),
@@ -201,7 +202,7 @@ async fn a_stop_while_cloning_cancels_the_start_and_leaves_the_thread_stopped() 
     assert_eq!(status(&viewer.store, &local), "interrupted", "stopped, not an error or deleted");
     assert_eq!(host::start_status_of(VIEWER, &local)["state"], "failed");
     // Its late reply changes nothing.
-    assert!(matches!(mirror::after_start(&mut viewer.inner.viewer, &local, true, Err(start::CANCELLED.to_string())), AfterStart::Failed(_)));
+    assert!(matches!(mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(start::CANCELLED.to_string())), AfterStart::Failed(_)));
     assert_eq!(mirror::record_not_started(&viewer.store, &local, start::CANCELLED), Ok(false));
     assert!(viewer.store.messages(&local, None).unwrap().is_empty(), "no error reply");
 }
@@ -232,8 +233,8 @@ async fn a_lost_reply_is_recovered_by_asking_how_the_start_went() {
     let gate = Gate::new(At::AfterCommit);
     let running = task_start(&computer, &params, Some(gate.clone()));
     // The call times out here; the host goes on.
-    let lost = mirror::after_start(&mut viewer.inner.viewer, &local, true, Err(client::TIMED_OUT.to_string()));
-    assert_eq!(lost, AfterStart::Lost(Some(local.clone())));
+    let lost = mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(client::TIMED_OUT.to_string()));
+    assert_eq!(lost, AfterStart::Lost);
     assert!(!viewer.inner.viewer.starts[&local].busy, "the next subscribe round may ask");
     assert_eq!(status(&viewer.store, &local), "running");
     gate.reached.notified().await;
@@ -248,6 +249,153 @@ async fn a_lost_reply_is_recovered_by_asking_how_the_start_went() {
     viewer.inner.viewer.starts.remove(&local);
     mirror::link(&viewer.store, &local, &session).unwrap();
     assert_eq!(mirror::of(&viewer.store, &local).unwrap().unwrap().session, session);
+}
+
+/// One resume round for the start of `local`, whose host is listed online: `task.startStatus` goes to
+/// the outbox and, if it got there, the host answers.
+fn resume_round(viewer: &mut Viewer, local: &str) {
+    let online = std::collections::HashSet::from(["studio".to_string()]);
+    assert_eq!(mirror::ready_starts(&mut viewer.inner.viewer, &online), [(local.to_owned(), local.to_owned())], "a round asks about it");
+    let reply = socket::queue_frame(&viewer.inner, "task.startStatus".into()).map(|()| host::start_status_of(VIEWER, local));
+    match mirror::start_state(&reply) {
+        StartState::Unreachable => {
+            let wait = mirror::starts::pause(&mut viewer.inner, local, local, false, 0, std::time::Duration::from_secs(60));
+            assert_eq!(wait.is_some(), viewer.inner.connected, "without a socket it waits for the reconnect instead of asking on");
+        }
+        StartState::Done(session, _) => {
+            mirror::link(&viewer.store, local, &session).unwrap();
+            viewer.inner.viewer.starts.remove(local);
+        }
+        StartState::Failed(error) => {
+            mirror::record_not_started(&viewer.store, local, &error).unwrap();
+            viewer.inner.viewer.starts.remove(local);
+        }
+        StartState::Running => panic!("the host was let finish first"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_survives_this_computers_own_disconnect() {
+    let (mut viewer, computer) = (viewer(), host_computer());
+    let (local, params) = launch(&mut viewer);
+    let gate = Gate::new(At::AfterCommit);
+    let running = task_start(&computer, &params, Some(gate.clone()));
+    gate.reached.notified().await;
+    // This computer's socket drops: the reply is lost, and presence still says the host is online.
+    (viewer.inner.outbox, viewer.inner.connected) = (None, false);
+    assert_eq!(mirror::after_start(&mut viewer.inner.viewer, &local, &local, Err(client::LOST.to_string())), AfterStart::Lost);
+    assert!(viewer.inner.devices.iter().any(|d| d.id == "studio" && d.online));
+    resume_round(&mut viewer, &local);
+    assert!(viewer.inner.viewer.starts.contains_key(&local), "the start is kept");
+    assert_eq!(status(&viewer.store, &local), "running");
+    assert!(viewer.store.messages(&local, None).unwrap().is_empty(), "no error is shown");
+
+    // Reconnected; the host has finished making its task.
+    let (outbox, _frames) = tokio::sync::mpsc::channel(8);
+    (viewer.inner.outbox, viewer.inner.connected) = (Some(outbox), true);
+    gate.open.notify_one();
+    let session = running.await.unwrap().unwrap()["sessionId"].as_str().unwrap().to_owned();
+    resume_round(&mut viewer, &local);
+    assert_eq!(mirror::of(&viewer.store, &local).unwrap().unwrap().session, session, "linked to the first task");
+    assert!(!viewer.inner.viewer.starts.contains_key(&local));
+    assert_eq!(computer.tasks(), 1, "and no other was made");
+}
+
+/// Delivers the mirror's next queued message as the window and the headless queue do: taken, sent under
+/// its send id, run by the host's own once-per-send. A `lost` reply puts the entry back.
+async fn deliver_next(viewer: &Viewer, computer: &HostComputer, local: &str, lost: bool) {
+    let next = message_queue::list(&viewer.store, Some(local)).unwrap().remove(0);
+    let entry = message_queue::take(&viewer.store, &next.id).unwrap();
+    let queued = message_queue::entry_send_id(&entry);
+    assert_eq!(crate::turn_origin::taken_digest(&entry.id).map(|digest| message_queue::send_id(&entry.id, digest)), Some(queued.clone()), "the window's send names the same one");
+    let params = json!({"sessionId": mirror::of(&viewer.store, local).unwrap().unwrap().session, "text": entry.text, "imageIds": [], "sendId": mirror::sends::next_id(&queued)});
+    let host::Call::Send { session_id, text, send_id, .. } = host::parse(true, "task.send", &params).unwrap() else { panic!("not a send") };
+    host::once_per_send(host::send_key(VIEWER, &session_id, send_id.as_deref()), async {
+        computer.store.lock().unwrap().message(&session_id, "user", &text).unwrap();
+        Ok(json!({"queued": false}))
+    })
+    .await
+    .unwrap();
+    assert!(!mirror::sends::note(&queued, lost.then_some(client::LOST)) || !lost);
+    if lost {
+        message_queue::restore(&viewer.store, &entry).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_whose_reply_was_lost_runs_once_there() {
+    let (mut viewer, computer) = (viewer(), host_computer());
+    let (local, params) = launch(&mut viewer);
+    let reply = task_start(&computer, &params, None).await.unwrap();
+    let (session, _) = linked_session(&mut viewer, &local, reply);
+    let prompts = |text: &str| computer.store.lock().unwrap().messages(&session, None).unwrap().iter().filter(|m| m.role == "user" && m.content == text).count();
+    // Two entries with the same words are two messages.
+    for _ in 0..2 {
+        message_queue::add(&viewer.store, &local, "Then deploy it", &json!([])).unwrap();
+    }
+    deliver_next(&viewer, &computer, &local, true).await;
+    assert_eq!(message_queue::list(&viewer.store, Some(&local)).unwrap().len(), 2, "back in its queue");
+    deliver_next(&viewer, &computer, &local, false).await;
+    assert_eq!(prompts("Then deploy it"), 1, "the retry runs nothing");
+    // Edited after a lost reply, it is another message: the edit is not swallowed.
+    deliver_next(&viewer, &computer, &local, true).await;
+    assert_eq!(prompts("Then deploy it"), 2, "the second entry is its own");
+    let entry = message_queue::list(&viewer.store, Some(&local)).unwrap().remove(0);
+    message_queue::update(&viewer.store, &entry.id, "Then deploy it twice", &json!([]), crate::turn_origin::Origin::Unattended).unwrap();
+    deliver_next(&viewer, &computer, &local, false).await;
+    assert_eq!((prompts("Then deploy it"), prompts("Then deploy it twice")), (2, 1));
+    // The real sends take the same way.
+    let squash = |source: &str| source.split_whitespace().collect::<String>();
+    assert!(squash(include_str!("../headless.rs")).contains("Some(message_queue::entry_send_id(&entry)),)"));
+    assert!(squash(include_str!("../turn_launch.rs")).contains("message_queue::send_id(id,crate::turn_origin::taken_digest(id)?)"));
+    assert!(squash(include_str!("mirror.rs")).contains("sends::route_once(app,state,local,\"task.send\",json!({\"text\":text,\"imageIds\":image_ids}),queued)"));
+}
+
+/// A host's definite error ends the id (it may answer the same for an hour); a lost reply never does.
+#[test]
+fn a_send_id_changes_only_after_the_host_refused_it() {
+    let id = "entry-refused.0";
+    assert!(!mirror::sends::note(id, Some(client::TIMED_OUT)) && !mirror::sends::note(id, Some(socket::OFFLINE)));
+    assert_eq!(mirror::sends::next_id(id), id);
+    assert!(mirror::sends::note(id, None), "it went through after a lost reply: the mirror asks how the task stands");
+    assert!(!mirror::sends::note(id, Some("Claude Code is not installed.")));
+    assert_eq!(mirror::sends::next_id(id), "entry-refused.0.1");
+    assert!(!mirror::sends::note(id, None));
+    assert_eq!(mirror::sends::next_id(id), id, "forgotten once delivered");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_the_user_gave_up_on_is_stopped_when_its_host_is_back() {
+    use mirror::starts::Round;
+    let (mut viewer, computer) = (viewer(), host_computer());
+    let (local, params) = launch(&mut viewer);
+    let stops = Mutex::new(Vec::new());
+    let ask = |method: &'static str, params: Value| {
+        let start_id = params["startId"].as_str().unwrap_or_default();
+        std::future::ready(match method {
+            "task.cancelStart" => host::cancel_start_of(VIEWER, start_id),
+            "task.startStatus" => Ok(host::start_status_of(VIEWER, start_id)),
+            "task.stop" => {
+                stops.lock().unwrap().push(params["sessionId"].as_str().unwrap().to_owned());
+                Ok(json!({}))
+            }
+            other => panic!("{other}"),
+        })
+    };
+    // Away, or still making the task: it is asked again.
+    assert_eq!(mirror::starts::stop_round(&local, |_, _| std::future::ready(Err(socket::OFFLINE.to_string()))).await, Round::Again);
+    let gate = Gate::new(At::AfterCommit);
+    let making = task_start(&computer, &params, Some(gate.clone()));
+    gate.reached.notified().await;
+    assert_eq!(mirror::starts::stop_round(&local, ask).await, Round::Again);
+    gate.open.notify_one();
+    let session = making.await.unwrap().unwrap()["sessionId"].as_str().unwrap().to_owned();
+    assert!(stops.lock().unwrap().is_empty());
+    assert_eq!(mirror::starts::stop_round(&local, ask).await, Round::Over);
+    // An older host can't cancel, but can say which task to stop.
+    let older = |method: &'static str, params: Value| if method == "task.cancelStart" { std::future::ready(Err("Unknown method.".to_string())) } else { ask(method, params) };
+    assert_eq!(mirror::starts::stop_round(&local, older).await, Round::Over);
+    assert_eq!(*stops.lock().unwrap(), [session.clone(), session]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

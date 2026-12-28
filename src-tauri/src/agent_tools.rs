@@ -1517,7 +1517,7 @@ for await (const line of createInterface({input: process.stdin})) {
 
     #[test]
     fn a_queue_lists_previews_that_fit_one_page() {
-        let entry = |text: String| crate::message_queue::QueuedMessage { id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), position: 49, text, attachments: json!([{"name":"a".repeat(1024)}]), created_at: i64::MAX, updated_at: i64::MAX, unattended: false };
+        let entry = |text: String| crate::message_queue::QueuedMessage { id: uuid::Uuid::new_v4().to_string(), session_id: uuid::Uuid::new_v4().to_string(), position: 49, text, attachments: json!([{"name":"a".repeat(1024)}]), created_at: i64::MAX, updated_at: i64::MAX, unattended: false, elsewhere: false };
         let full = queue_previews((0..50).map(|_| entry("\"\n".repeat(1 << 20))).collect());
         assert!(serde_json::to_vec(&full).unwrap().len() <= TOOL_PAGE_BYTES, "{}", serde_json::to_vec(&full).unwrap().len());
         assert_eq!(full[0]["truncated"], true);

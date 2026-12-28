@@ -95,6 +95,11 @@ pub(crate) fn delivered(queue_entry_id: Option<&str>) {
     }
 }
 
+/// The content digest an entry was taken with, while its delivery is under way.
+pub(crate) fn taken_digest(entry_id: &str) -> Option<Digest> {
+    lock(&TAKEN).get(entry_id).map(|(_, digest, _)| *digest)
+}
+
 /// A taken entry goes back to its queue: whether it is unattended. An entry native code never
 /// handed out is, and so is one restored to another task or with other content than it was
 /// taken with (the webview names the id, but never lifts other text onto it).

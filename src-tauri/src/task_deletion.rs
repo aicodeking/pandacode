@@ -77,6 +77,12 @@ fn delete_owned(store: &Store, sid: &str, expected: &[String]) -> Result<()> {
 }
 
 pub(crate) fn delete_state(state: &AppState, sid: &str) -> Result<DeletedSessions> {
+    delete_state_if(state, sid, |_| Ok(true))?.ok_or_else(|| "The task changed. Try again.".into())
+}
+
+/// [`delete_state`], when `may` (asked under the same store lock as the deletion, so nothing
+/// changes in between) allows it; `Ok(None)` when it does not, with nothing deleted.
+pub(crate) fn delete_state_if(state: &AppState, sid: &str, may: impl FnOnce(&Store) -> Result<bool>) -> Result<Option<DeletedSessions>> {
     // Agent, harness, team and Jev admissions share this lock. No process or
     // filesystem operations happen here; running work must be stopped first.
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
@@ -104,10 +110,13 @@ pub(crate) fn delete_state(state: &AppState, sid: &str) -> Result<DeletedSession
         );
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
+    if !may(&store)? {
+        return Ok(None);
+    }
     delete_owned(&store, sid, &ids)?;
-    Ok(DeletedSessions {
+    Ok(Some(DeletedSessions {
         deleted_session_ids: ids,
-    })
+    }))
 }
 
 /// Deletes the rows, then the app-data files of every deleted task (progress snapshots), best effort.

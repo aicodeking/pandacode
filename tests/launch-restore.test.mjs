@@ -1224,3 +1224,31 @@ test('stored attachments count toward DRAFTS_BYTE_BUDGET', () => {
   assert.deepEqual(JSON.parse(store.getItem(DRAFT_PREFIX + 'image-only')).a, [image('last', { thumbnail: onlyThumb })]);
   assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'image-only')).text, '');
 });
+
+test('a note on a project’s New task text lasts through relaunches until the text is cleared or sent', () => {
+  const key = 'new:p1', store = memory(), launch = () => new PersistedDrafts(store, () => NOW);
+  const opened = (id = 'task') => { const drafts = launch(); drafts.newTaskKey = asked => asked === id ? key : undefined; return drafts; };
+  launch().set(key, 'sent there').setNote(key, 'It may be running there.');
+  assert.equal(launch().note(key), 'It may be running there.');
+  // The New task that takes the text over has the note too, also after an edit and another quit.
+  const first = opened('first');
+  assert.equal(first.get('first'), 'sent there');
+  first.set('first', 'sent there, edited');
+  assert.equal(first.note('first'), 'It may be running there.');
+  const second = opened('second');
+  assert.equal(second.note('second'), 'It may be running there.');
+  assert.equal(second.get('second'), 'sent there, edited');
+  // Cleared: gone at once and for good.
+  second.set('second', '');
+  assert.equal(second.note('second'), undefined);
+  second.set('second', 'something else');
+  assert.equal(opened('third').note('third'), undefined);
+  // Sent (the draft is deleted): the same. A note needs a text to stay with, and a malformed one is dropped.
+  const sent = opened('sent').setNote('sent', 'x');
+  sent.get('sent'); sent.setNote('sent', 'x'); sent.delete('sent');
+  assert.equal(store.getItem(DRAFT_PREFIX + key), null);
+  assert.equal(launch().setNote(key, 'x').note(key), undefined);
+  store.setItem(DRAFT_PREFIX + key, JSON.stringify({ t: NOW, text: 'kept', note: 7 }));
+  assert.equal(launch().note(key), undefined);
+  assert.equal(launch().get(key), 'kept');
+});

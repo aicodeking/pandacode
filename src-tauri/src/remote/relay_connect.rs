@@ -628,6 +628,7 @@ async fn remove_device_if_live(build: &config::Build, token: &str, device: &str)
 /// An error ([`ROLLBACK_UNSAVED`]) when the old token could not be written back.
 async fn rollback(app: &tauri::AppHandle, previous: &Previous, keep: Option<config::SshTarget>) -> Result<()> {
     let restored = rollback_local(&remote(app), previous);
+    super::mirror::starts::end_signed_out(app);
     after_switch_keeping(app, keep).await;
     restored
 }
@@ -673,6 +674,7 @@ async fn switch(app: &tauri::AppHandle, relay: Option<config::RelayOverride>, si
 async fn switch_in(app: &tauri::AppHandle, relay: Option<config::RelayOverride>, signed_in: Option<SignedIn>) -> Result<(Previous, Option<config::Build>)> {
     let old_build = config::build();
     let previous = switch_local(&remote(app), relay, signed_in)?;
+    super::mirror::starts::end_signed_out(app);
     after_switch(app).await;
     Ok((previous, old_build))
 }

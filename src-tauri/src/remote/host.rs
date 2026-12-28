@@ -2168,7 +2168,7 @@ fn sent_ids() -> &'static StdMutex<SentIds> {
 }
 
 /// The memory key of a prompt with a `sendId`: per viewer and per task (or bot).
-fn send_key(from: &str, scope: &str, send_id: Option<&str>) -> Option<String> {
+pub(super) fn send_key(from: &str, scope: &str, send_id: Option<&str>) -> Option<String> {
     send_id.map(|id| format!("{from}\n{scope}\n{id}"))
 }
 
@@ -2380,7 +2380,7 @@ fn settle(result: Result<Value>) -> (Result<Value>, bool) {
 /// first still runs waits for it. Failures are not remembered (the prompt did not go), so a
 /// retry, or a waiter whose first run failed, tries again; unless the run marked its failure
 /// with [`saved_failure`] (it went partway), which a retry gets back.
-async fn once_per_send(key: Option<String>, run: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
+pub(super) async fn once_per_send(key: Option<String>, run: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
     let Some(key) = key else { return settle(run.await).0 };
     let marker = loop {
         match claim_send(&key) {

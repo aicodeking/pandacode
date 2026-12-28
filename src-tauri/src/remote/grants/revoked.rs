@@ -11,7 +11,7 @@ use super::{Grants, Peer, Scope};
 use crate::remote::{socket::MAX_PRESENCE_DEVICES, Device};
 
 /// Whether `devices` is the account's whole list as the latest presence frame gave it.
-pub(super) fn complete_list(presence: bool, devices: &[Device], own_id: &str) -> bool {
+pub(in crate::remote) fn complete_list(presence: bool, devices: &[Device], own_id: &str) -> bool {
     presence && !own_id.is_empty() && devices.len() < MAX_PRESENCE_DEVICES && devices.iter().any(|device| device.id == own_id)
 }
 

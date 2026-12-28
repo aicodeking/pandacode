@@ -153,8 +153,63 @@ pub(super) use {restarting_session, restarting_sources, retained_session, unreta
 pub(super) const INTERRUPT_SESSIONS_SQL: &str = concat!("UPDATE sessions SET status='interrupted',task_stage='in_progress',completed_at=NULL,restart_interrupted=1-stop_requested WHERE ", restarting_session!());
 /// Archived or explicitly stopped tasks do not contribute to the crash notice.
 pub(super) const COUNT_RESTART_INTERRUPTED_SQL: &str = concat!("SELECT COUNT(*) FROM sessions WHERE ", restarting_session!(), " AND stop_requested=0 AND archived=0");
+/// A remote start's leftover row that may be deleted, the one rule for both deleters: restart
+/// cleanup ([`DELETE_UNSTARTED_COPIES_SQL`]) and a failed start's (`remote::mirror_sweep`, through
+/// [`UNSTARTED_COPY_SQL`]). Only a row `remote::mirror::mirror_row` made fresh for a start and
+/// marked with that start's `last_prompt_at` in `remote_start_copy` (cleared when it is linked to its
+/// host task; a row an older build sent from since no longer matches). Its prompt was never this
+/// row's: until the start links, the window keeps the typed text in its own draft storage
+/// (`keepStartDraft`, src/remote-progress.ts) and gives it back to the project's New task,
+/// after a quit too. The row must also hold nothing of its own: no
+/// messages, no queued follow-up, no description, no title the user or a parent gave it, not a
+/// machine thread, no team or architect links. A reused draft is never marked, so it may hold the
+/// only copy of a prompt and keeps the reset. Rows from builds before the marker are unmarked and
+/// keep the reset to a draft too.
+macro_rules! unstarted_copy {
+    () => {
+        concat!("remote_start_copy>0 AND remote_start_copy=last_prompt_at AND remote_device IS NOT NULL AND remote_session IS NULL AND draft=0 AND ", readable_text!("remote_device"), "
+    AND id NOT IN (SELECT session_id FROM machine_threads)
+    AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id)
+    AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)
+    AND NOT EXISTS(SELECT 1 FROM architect_workers WHERE session_id=sessions.id OR parent_session_id=sessions.id)
+    AND NOT EXISTS(SELECT 1 FROM architect_teams WHERE session_id=sessions.id)
+    AND COALESCE(task_description,'')='' AND title_origin IS NOT 'manual'")
+    };
+}
+/// Restart cleanup of remote starts that never got their host task ([`unstarted_copy`]), before
+/// [`RESET_REMOTE_STARTS_SQL`] turns every other one back into a draft.
+pub(super) const DELETE_UNSTARTED_COPIES_SQL: &str = concat!("DELETE FROM sessions WHERE ", unstarted_copy!());
+/// Whether the row `?1` is one [`unstarted_copy`] lets a failed start delete.
+pub(super) const UNSTARTED_COPY_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", unstarted_copy!(), ")");
+/// `remote_session` of a row whose start on another computer made no task, while it has follow-ups queued
+/// for it (`Store::queue_elsewhere`). Kept until the user acts, however often PandaCode restarts.
+pub(super) const UNSTARTED: &str = "unstarted";
+macro_rules! unstarted_mark {
+    () => {
+        "remote_session=CASE WHEN EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id) THEN 'unstarted' END"
+    };
+}
 /// Through `sessions_remote_pending`. An unreadable `remote_device` is kept, never cleared.
-pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,status='idle',draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+pub(super) const RESET_REMOTE_STARTS_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',", unstarted_mark!(), ",draft=NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) WHERE remote_device IS NOT NULL AND remote_session IS NULL AND id NOT IN (SELECT session_id FROM machine_threads) AND ", readable_text!("remote_device"));
+/// A reused draft whose start did not happen is a draft of this computer again.
+pub(super) const RELEASE_REUSED_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,status='idle',draft=1,", unstarted_mark!(), " WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL");
+macro_rules! queue_elsewhere {
+    () => {
+        "remote_device IS NULL AND remote_session IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id AND role='user')"
+    };
+}
+/// `Store::queue_elsewhere`.
+pub(super) const QUEUE_ELSEWHERE_SQL: &str = concat!("SELECT ", queue_elsewhere!(), " FROM sessions WHERE id=?1");
+/// A queued entry's columns; the last is `Store::queue_elsewhere` of its task.
+pub(crate) const QUEUED_COLUMNS: &str = concat!("id,session_id,position,text,attachments,created_at,updated_at,unattended,COALESCE((SELECT ", queue_elsewhere!(), " FROM sessions WHERE id=queued_messages.session_id),0)");
+/// `Store::keep_unstarted`'s row.
+pub(super) const KEEP_UNSTARTED_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',", unstarted_mark!(), ",draft=0 WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL");
+/// Linked drafts with late follow-ups, and the one row of that host task they belong to.
+pub(super) const LINKED_DRAFT_QUEUES_SQL: &str = "SELECT d.id,m.id FROM sessions d JOIN sessions m ON m.remote_session=d.remote_session AND m.remote_device IS NOT NULL WHERE d.draft=1 AND d.remote_device IS NULL AND d.remote_session IS NOT NULL AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=d.id) GROUP BY d.id HAVING COUNT(*)=1";
+/// A draft with queued follow-ups (a remote start that failed, was cut off, or linked to a row that is gone)
+/// becomes a listed task: a draft is listed nowhere and swept at launch, its queue with it. The queue keeps
+/// or gets its mark, so nothing sends it here by itself. Through `sessions_draft`.
+pub(super) const PUBLISH_QUEUED_DRAFTS_SQL: &str = "UPDATE sessions SET draft=0,remote_session=CASE WHEN remote_device IS NULL THEN COALESCE(remote_session,'unstarted') ELSE remote_session END WHERE draft=1 AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)";
 /// Through `sessions_active_goal`, whose predicate this repeats word for word. The CASE reads
 /// `$.status` only from RFC 8259 text (`json_valid` without flags, as the goal code checks), so a
 /// malformed `goal_state` is skipped rather than failing the statement, whatever order SQLite

@@ -1133,10 +1133,12 @@ const previewRunOrigins = new Map<string, boolean>();
 const previewTakenUnattended = new Set<string>(), previewTakenAttended = new Set<string>();
 const previewFollowUp = (sessionId: string, followUp: unknown) => followUp === true && (previewRunOrigins.get(sessionId) ?? true);
 const previewSendUnattended = (sessionId: string, args: Record<string, unknown>) => (args.queueEntryId ? !previewTakenAttended.has(String(args.queueEntryId)) : args.followUp !== true && args.attended !== true) || previewFollowUp(sessionId, args.followUp);
-type PreviewQueued = { id: string; sessionId: string; position: number; text: string; attachments: unknown[]; createdAt: number; updatedAt: number; unattended: boolean };
+type PreviewQueued = { id: string; sessionId: string; position: number; text: string; attachments: unknown[]; createdAt: number; updatedAt: number; unattended: boolean; elsewhere?: boolean };
 function previewQueue(): PreviewQueued[] {
   try { return (JSON.parse(localStorage.getItem('pandacode.preview.queue') ?? '[]') as PreviewQueued[]).filter(e => sessions.some(task => task.id === e.sessionId)).sort((a, b) => a.sessionId.localeCompare(b.sessionId) || a.position - b.position); } catch { return []; }
 }
+/** Native's mark on a task whose start on another computer made no task, kept with its entries here. */
+function markPreviewQueue(sessionId: string, elsewhere: boolean): void { savePreviewQueue(previewQueue().map(e => e.sessionId === sessionId ? { ...e, elsewhere } : e)); }
 function savePreviewQueue(queue: PreviewQueued[]): void { try { localStorage.setItem('pandacode.preview.queue', JSON.stringify(queue)); } catch { /* preview only */ } }
 /** Sample conversations from Claude Code, Codex and ZCode for the Import conversations window. */
 const previewImportables: Record<'claude' | 'codex' | 'zcode', { id: string; title: string; folder: string; updatedAt: number; messages: number | null; model: string | null }[]> = {
@@ -1994,20 +1996,29 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     const repo = previewGithub.status(args.projectId).repo, behind = w.__remoteBehind ?? {};
     return { repo: repo?.nameWithOwner ?? null, branch: git.branch, ahead: behind.ahead ?? 0, dirty: behind.dirty ?? false, pushed: behind.pushed ?? true } as T;
   }
+  // Another page's starts (`__remotePendingStarts`, `__remoteLinkedStarts`): a preview reload keeps none of its own.
+  if (command === 'remote_starts') { const w = window as any; return { pending: w.__remotePendingStarts ?? [], linked: w.__remoteLinkedStarts ?? [], failed: [] } as T; }
   if (command === 'remote_cancel_start') {
     const w = window as any;
     (w.__remoteCancelStarts ??= []).push(args);
     if (w.__remoteCancelStartFail) throw new Error(w.__remoteCancelStartFail);
     if (w.__remoteCancelStartHold) await new Promise<void>(resolve => { w.__remoteCancelStartRelease = () => { w.__remoteCancelStartHold = false; resolve(); }; });
     const { cancelPreviewRemoteStart } = await import('./preview-remote');
+    // Native code ends it here at once: the failure's frame, then the row is a draft again.
+    if (args.giveUp) {
+      const started = (w.__remoteStarts ?? []).at(-1) ?? {};
+      emit('remote://start-progress', { deviceId: started.deviceId, startId: args.startId, repo: null, stage: 'error', percent: null, detail: 'Studio iMac has not confirmed the stop and may already be working on it. PandaCode keeps trying to stop it until nothing is left to stop there, you quit PandaCode or sign out. Check there before you send it again.', reason: 'may_have_run' });
+      cancelPreviewRemoteStart(String(args.sessionId), args.startId);
+      return { cancelled: true } as T;
+    }
     // `__remoteCancelStartPending`: the host has not answered; `__remoteCancelStartFailLater()` then ends the start with an error frame.
     if (w.__remoteCancelStartPending) {
       w.__remoteCancelStartPending = false;
       const started = (w.__remoteStarts ?? []).at(-1) ?? {};
-      w.__remoteCancelStartFailLater = () => { emit('remote://start-progress', { deviceId: started.deviceId, startId: started.startId ?? null, repo: null, stage: 'error', percent: null, detail: 'Start cancelled.' }); cancelPreviewRemoteStart(String(args.sessionId)); };
+      w.__remoteCancelStartFailLater = () => { emit('remote://start-progress', { deviceId: started.deviceId, startId: started.startId ?? null, repo: null, stage: 'error', percent: null, detail: 'Start cancelled.' }); cancelPreviewRemoteStart(String(args.sessionId), args.startId); };
       return { cancelled: false, pending: true } as T;
     }
-    if (!cancelPreviewRemoteStart(String(args.sessionId))) throw new Error('This remote start is no longer active.');
+    if (!cancelPreviewRemoteStart(String(args.sessionId), args.startId)) throw new Error('This remote start is no longer active.');
     return { cancelled: true } as T;
   }
   if (command === 'remote_workspace_image') {
@@ -2021,8 +2032,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     if (!target) throw new Error('That computer is offline.');
     ((window as any).__remoteStarts ??= []).push(args);
     // The host's stages (finding, downloading…), shown by src/remote-progress.ts; may fail on request.
-    await previewRemoteStart({ ...args, repo: previewGithub.status(args.projectId).repo?.nameWithOwner }, emit);
-    const s = args.sessionId ? session(args.sessionId) : await invoke<Session>('create_session', { projectId: args.projectId, provider: args.provider, model: args.model, mode: args.mode });
+    // `__remoteStartCopy`: like a worktree draft's start, it makes a row of its own, which goes if the start fails.
+    const copy = (window as any).__remoteStartCopy ? await invoke<Session>('create_session', { projectId: args.projectId, provider: args.provider, model: args.model, mode: args.mode }) : undefined;
+    if (copy) { session(copy.id).status = 'running'; emit('sessions-changed', {}); }
+    const dropCopy = () => { if (!copy) return; sessions = sessions.filter(task => task.id !== copy.id); emit('sessions-deleted', { sessionIds: [copy.id] }); emit('sessions-changed', {}); };
+    await previewRemoteStart({ ...args, sessionId: copy?.id ?? args.sessionId, repo: previewGithub.status(args.projectId).repo?.nameWithOwner }, emit).catch(error => { dropCopy(); markPreviewQueue(args.sessionId, true); emit('queue-changed', { sessionId: args.sessionId }); throw error; });
+    const s = copy ? session(copy.id) : args.sessionId ? session(args.sessionId) : await invoke<Session>('create_session', { projectId: args.projectId, provider: args.provider, model: args.model, mode: args.mode });
     Object.assign(session(s.id), { projectId: args.projectId, provider: args.provider, model: args.model, mode: args.mode, reasoningEffort: args.effort, remoteDevice: { id: target.deviceId, name: target.name }, worktreeBranch: args.branch });
     mirrorSynced.set(s.id, id);
     const w = window as any;
@@ -2032,11 +2047,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       Object.assign(session(s.id), { status: 'running', draft: false });
       emit('remote://start-progress', { deviceId: args.deviceId, startId: args.startId ?? null, repo: null, stage: 'starting', percent: null, detail: `Waiting for ${target.name}…` });
       const { holdPreviewRemoteStart } = await import('./preview-remote');
-      holdPreviewRemoteStart(String(args.sessionId ?? args.startId ?? ''), () => { Object.assign(session(s.id), { remoteDevice: null, status: 'idle', draft: true }); emit('sessions-changed', {}); });
+      holdPreviewRemoteStart(s.id, () => { if (copy) { dropCopy(); return; } Object.assign(session(s.id), { remoteDevice: null, status: 'idle', draft: true }); emit('sessions-changed', {}); });
       // `note`: the worktree note `task.startStatus` carries for the resumed start (remote/mirror.rs `resume_start`).
-      w.__remoteStartAttach = async (note?: string) => { holdPreviewRemoteStart(String(args.sessionId ?? args.startId ?? ''), undefined); session(s.id).status = 'idle'; await invoke('send_message', { sessionId: s.id, text: args.prompt, imageIds: args.imageIds ?? [] }); emit('sessions-changed', {}); if (note) emit('remote://start-note', { sessionId: s.id, note }); };
+      w.__remoteStartAttach = async (note?: string) => { holdPreviewRemoteStart(s.id, undefined); session(s.id).status = 'idle'; await invoke('send_message', { sessionId: s.id, text: args.prompt, imageIds: args.imageIds ?? [] }); emit('sessions-changed', {}); if (note) emit('remote://start-note', { sessionId: s.id, note }); };
       emit('sessions-changed', {});
-      return { sessionId: s.id } as T;
+      return { sessionId: s.id, pending: true } as T;
     }
     await invoke('send_message', { sessionId: s.id, text: args.prompt, imageIds: args.imageIds ?? [] });
     emit('sessions-changed', {});
@@ -2532,6 +2547,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       const { sessionId } = args, held = Boolean(args.held), reason = args.reason ?? 'stopped';
       if (held) previewQueueHolds.set(sessionId, reason);
       else previewQueueHolds.delete(sessionId);
+      if (!held && args.resume) markPreviewQueue(sessionId, false);
       emit('queue-changed', { sessionId, held, holdSeq: ++previewHoldSeq, ...(held ? { reason } : {}) });
       break;
     }
@@ -2568,7 +2584,18 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       emit('queue-changed', { sessionId: args.sessionId });
       result = previewQueue().filter(e => e.sessionId === args.sessionId); break;
     }
+    case 'queue_move': {
+      if (!session(args.to).remoteDevice) throw new Error('Queued messages only move to a task on another computer.');
+      const queue = previewQueue(), next = Math.max(-1, ...queue.filter(e => e.sessionId === args.to).map(e => e.position)) + 1;
+      queue.filter(e => e.sessionId === args.from).forEach((entry, at) => Object.assign(entry, { sessionId: args.to, position: next + at, unattended: true }));
+      savePreviewQueue(queue);
+      for (const sessionId of [args.from, args.to]) emit('queue-changed', { sessionId });
+      result = previewQueue().filter(e => e.sessionId === args.to); break;
+    }
     case 'queue_take': {
+      const taken = previewQueue().find(e => e.id === args.id);
+      if (taken?.elsewhere && !args.resume) throw new Error('This message was meant for another computer and was not sent. Choose Run on this computer, or remove it.');
+      if (taken?.elsewhere) markPreviewQueue(taken.sessionId, false);
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
       (entry.unattended ? previewTakenUnattended : previewTakenAttended).add(entry.id);

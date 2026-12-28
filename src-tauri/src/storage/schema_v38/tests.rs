@@ -3,7 +3,7 @@
 use super::super::sql::{
     COUNT_RESTART_INTERRUPTED_SQL, DISCARD_EMPTY_DRAFTS_SQL, DUE_LIMIT_RESUMES_SQL,
     IMPORTED_TASK_SQL, INTERRUPT_TEAMS_SQL, PAUSE_GOALS_SQL, PROJECT_LINKS_SQL, PROMPT_ACTIVITY_SQL,
-    RESET_REMOTE_STARTS_SQL, SEARCH_TASKS_SQL, SETTLE_ARCHIVED_SQL, USER_TURNS_SQL,
+    PUBLISH_QUEUED_DRAFTS_SQL, RESET_REMOTE_STARTS_SQL, SEARCH_TASKS_SQL, SETTLE_ARCHIVED_SQL, USER_TURNS_SQL,
 };
 use super::super::tests_sessions::empty_session;
 use super::super::*;
@@ -390,6 +390,7 @@ fn hot_queries_use_their_indexes() {
     check(LEGACY_PROMPT_CUTOFF_SQL, "architect_team_meta_legacy_cutoff");
     check(COUNT_RESTART_INTERRUPTED_SQL, "sessions_active_status");
     check(RESET_REMOTE_STARTS_SQL, "sessions_remote_pending");
+    check(PUBLISH_QUEUED_DRAFTS_SQL, "sessions_draft");
     check(PAUSE_GOALS_SQL, "sessions_active_goal");
     check(crate::agent_updates::ACTIVE_GOAL_SQL, "sessions_active_goal");
     check(SETTLE_ARCHIVED_SQL, "sessions_archived");

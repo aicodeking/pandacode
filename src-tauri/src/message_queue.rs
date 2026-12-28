@@ -108,6 +108,10 @@ pub struct QueuedMessage {
     /// no host computer tools. Native code alone sets it; a value from the webview is ignored.
     #[serde(default)]
     pub unattended: bool,
+    /// Meant for another computer, so nothing sends it here by itself ([`Store::queue_elsewhere`] when it was
+    /// read). The window only shows it.
+    #[serde(default)]
+    pub elsewhere: bool,
 }
 
 fn validate(text: &str, attachments: &serde_json::Value) -> Result<String> {
@@ -134,10 +138,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedMessage> {
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
         unattended: r.get(7)?,
+        elsewhere: r.get(8)?,
     })
 }
 
-const COLUMNS: &str = "id,session_id,position,text,attachments,created_at,updated_at,unattended";
+use crate::storage::QUEUED_COLUMNS as COLUMNS;
 
 pub(crate) fn list(store: &Store, session_id: Option<&str>) -> Result<Vec<QueuedMessage>> {
     // One statement per shape, so a task's queue reads `queued_messages_session`.
@@ -231,6 +236,42 @@ pub(crate) fn reorder(store: &Store, session_id: &str, ids: &[String]) -> Result
     list(store, Some(session_id))
 }
 
+/// Gives `to` everything `from` has queued, after its own entries, so each is in exactly one queue
+/// whatever fails. They become unattended: `to` runs on another computer, where nothing sent from here
+/// may count as typed at this one. Call it inside a transaction.
+pub(crate) fn move_entries(db: &rusqlite::Connection, from: &str, to: &str) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let position = |sql: &str, id: &str| db.query_row(sql, [id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string());
+    let next = position("SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?1", to)?;
+    let first = position("SELECT COALESCE(MIN(position),0) FROM queued_messages WHERE session_id=?1", from)?;
+    db.execute("UPDATE queued_messages SET session_id=?2,position=position+?3,unattended=1 WHERE session_id=?1", params![from, to, next - first]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// [`move_entries`] for the window: only to a task on another computer. `to`'s queue afterwards.
+pub(crate) fn move_to_mirror(store: &Store, from: &str, to: &str) -> Result<Vec<QueuedMessage>> {
+    store.in_transaction_immediate(|| {
+        if store.session(to)?.remote_device.is_none() {
+            return Err("Queued messages only move to a task on another computer.".into());
+        }
+        move_entries(&store.db, from, to)?;
+        list(store, Some(to))
+    })
+}
+
+/// The id another computer knows this entry's message by, the same on every retry. An edit makes it
+/// another message: the host may have run the old one already.
+pub(crate) fn send_id(id: &str, digest: turn_origin::Digest) -> String {
+    let digest: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+    format!("{id}.{digest}")
+}
+
+pub(crate) fn entry_send_id(entry: &QueuedMessage) -> String {
+    send_id(&entry.id, turn_origin::entry_digest(&entry.text, &entry.attachments))
+}
+
 /// Removes and returns an entry for delivery, so it can only ever be sent once.
 /// The entry's id and origin are recorded, so the `send_message` that delivers it (naming the
 /// entry) keeps that origin (`turn_origin::send_origin`): the webview delivers queued entries
@@ -242,6 +283,24 @@ pub(crate) fn take(store: &Store, id: &str) -> Result<QueuedMessage> {
     let digest = turn_origin::entry_digest(&entry.text, &entry.attachments);
     turn_origin::mark_taken(&entry.id, &entry.session_id, digest, turn_origin::Origin::from_unattended(entry.unattended));
     Ok(entry)
+}
+
+/// [`take`] for the window, unless the entry is for another computer ([`Store::queue_elsewhere`]). `resume`:
+/// the user asked for it to run here (Resume, Send now).
+pub(crate) fn take_here(store: &Store, id: &str, resume: bool) -> Result<QueuedMessage> {
+    let session_id = get(store, id)?.session_id;
+    if resume {
+        store.run_queue_here(&session_id)?;
+    }
+    if store.queue_elsewhere(&session_id)? {
+        // Its task was made there: the window's Run on this computer is refused too, a message in the task is not.
+        return Err(if store.queue_linked(&session_id)? {
+            "This message was meant for a task on another computer and was not sent. Send a message in this task to run it here, or remove it."
+        } else {
+            "This message was meant for another computer and was not sent. Choose Run on this computer, or remove it."
+        }.into());
+    }
+    take(store, id)
 }
 
 /// `queue_restore`'s entry from the webview with its origin as native code recorded it: an
@@ -277,7 +336,8 @@ pub(crate) fn take_all_ready(
         let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
         for entry in rows {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !ready(&entry) {
+            // Meant for another computer: a wake here never takes it ([`Store::queue_elsewhere`]).
+            if entry.elsewhere || !ready(&entry) {
                 break;
             }
             entries.push(entry);
@@ -518,11 +578,30 @@ pub async fn queue_reorder(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(entries)
 }
 
+/// Moves the follow-ups typed while a start ran to the row it made, in one transaction.
 #[tauri::command]
-pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<QueuedMessage> {
+pub async fn queue_move(app: tauri::AppHandle, state: State<'_, AppState>, from: String, to: String) -> Result<Vec<QueuedMessage>> {
+    let entries = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        move_to_mirror(&store, &from, &to)?
+    };
+    for id in [&from, &to] {
+        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": id }));
+    }
+    crate::headless::queue_changed(&app, &to);
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn queue_take(app: tauri::AppHandle, state: State<'_, AppState>, id: String, resume: Option<bool>) -> Result<QueuedMessage> {
+    let session_id = get(&*state.store.lock().map_err(|e| e.to_string())?, &id)?.session_id;
+    // Another page may not know the start: its follow-ups are for the other computer.
+    if crate::remote::mirror::starts::starting(&app, &session_id) {
+        return Err("This task is still starting on another computer; the message stays queued.".into());
+    }
     let entry = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        take(&store, &id)?
+        take_here(&store, &id, resume == Some(true))?
     };
     let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": entry.session_id }));
     Ok(entry)
@@ -553,7 +632,21 @@ pub async fn steer_task(
     attended: Option<bool>,
 ) -> Result<serde_json::Value> {
     let unattended = steer_unattended(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, queue_entry_id.as_deref(), attended)?;
+    if let Some(reply) = steer_entry_there(&app, &state, &session_id, &text, queue_entry_id.as_deref()).await? {
+        return Ok(reply);
+    }
     steer_task_from(app, state, session_id, text, Origin::from_unattended(unattended)).await
+}
+
+/// Steers a queued entry into a task on another computer under the entry's own send id: if the reply is
+/// lost and the entry is sent later, the host still runs it once. None for a task that runs here.
+async fn steer_entry_there(app: &tauri::AppHandle, state: &AppState, session_id: &str, text: &str, queue_entry_id: Option<&str>) -> Result<Option<serde_json::Value>> {
+    let (Some(id), text) = (queue_entry_id, text.trim()) else { return Ok(None) };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let queued = entry_send_id(&get(&*state.store.lock().map_err(|e| e.to_string())?, id)?);
+    crate::remote::mirror::sends::route_once(app, state, session_id, "task.steer", serde_json::json!({"text": text}), Some(&queued)).await
 }
 
 /// A webview steer's origin: a queued entry's steer takes the entry's recorded origin, and is

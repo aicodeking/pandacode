@@ -43,8 +43,8 @@ import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
-import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
-import { createQueueOps } from './message-queue-ops';
+import { queueFocus, queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
+import { createQueueOps, type SendFirst } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
@@ -144,9 +144,9 @@ import { createThreadFind } from './thread-find';
 import { captureAccountSwitches, captureTools, fillMatchingToolBodies, hydrateToolBody, dispatchHeld, findCounter, lastHandoff, markupShared, mergeTaskDetails, restoreAccountSwitches, restoreToolViews, rowViews, takeAccountSwitch, turnMessages, type AccountSwitchView, type HeldQueueHost, type ToolView } from './transcript-host';
 import { installPointerDrag } from './pointer-drag';
 import type { RemoteHost, RemoteRepoCheck, RemoteStatus, RemoteTarget } from './remote-types';
-import type { RemoteStart } from './remote-progress';
+import { dropStartDraft, keepStartDraft, newStartId, restoreStartDraft, settleStartDrafts, threadDrafts, unsentNote, type RemoteStart, type StartsReply, type UnsentStart } from './remote-progress';
 import type { RoutingMode, RoutingStatus } from './model-routing';
-import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, trackRemoteStart } from './remote-target';
+import { CONNECT_SETUP, LOCAL, PANDAOS_CONNECT, behindDialog, behindText, cancelledRemoteStart, clearRemoteStart, computerControl, computerItems, lastSeenText, remoteStart, remoteStartAttached, remoteStartStrip, startStageText, syncStartPresence, trackRemoteStart } from './remote-target';
 import './cloud-agents.css';
 import { SETUP_CHOICE, cloudActionItems, cloudIcon, cloudProvider, cloudStrip, deleteMachineDialog, harnessRefusal, type CloudStage, type CloudTarget } from './cloud-agents';
 import { botsBarHtml, botsListHtml, botsPanelHeadHtml, markAllBotsRead, moveBot, pinnedBots, setBotPinned, storedSidebarView, storeSidebarView, syncSeen, type BotSignals, type SidebarView } from './sidebar-bots';
@@ -2333,7 +2333,7 @@ function draftKept(id: string): boolean {
   const prompt = promptField();
   const typed = prompt?.dataset.sessionId === id ? prompt.value : state.drafts.get(id) ?? '';
   const projectFiles = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id);
-  return planningTasks.has(id) || voiceDictation.ownsThread(id) || btwPanel.hasUnlinkedDraft(id) || Boolean(typed.trim()) || Boolean(projectFiles?.length) || attachments.hasPending(id) || Boolean(attachments.list(id).length) || Boolean(state.browserAttachments.get(id)?.length) || Boolean(state.moodboardAttachments.get(id)?.length);
+  return planningTasks.has(id) || voiceDictation.ownsThread(id) || btwPanel.hasUnlinkedDraft(id) || Boolean(typed.trim()) || Boolean(projectFiles?.length) || attachments.hasPending(id) || Boolean(attachments.list(id).length) || Boolean(state.browserAttachments.get(id)?.length) || Boolean(state.moodboardAttachments.get(id)?.length) || queueOf(id).length > 0;
 }
 function discardDraft(id: string): void {
   state.sessions = state.sessions.filter(task => task.id !== id);
@@ -5743,6 +5743,7 @@ function renderComposer(): void {
   // The redraw replaces Steer, its ✕ and pencil, Stop, and Council strip controls; remember which one had focus.
   const sameThread = oldPrompt?.dataset.sessionId === session()?.id;
   const barControl = document.activeElement?.closest<HTMLElement>(`#composer-area :is(.composer-steer-bar [data-action],[data-action="stop"]${sameThread ? ',.council-strip [data-action]' : ''})`)?.dataset.action;
+  const startControl = sameThread ? document.activeElement?.closest<HTMLElement>('#composer-area [data-remote-start]')?.dataset.remoteStart : undefined;
   const hadSteerBar = sameThread && Boolean(document.querySelector('#composer-area .composer-steer-bar'));
   if (state.sharedChannelId) {
     voiceDictation.bind(null);
@@ -5783,7 +5784,8 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const queueControl = sameThread ? queueFocus($('#composer-area')) : undefined;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, starting: startingOn(s.id), agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -5822,7 +5824,7 @@ function renderComposer(): void {
   rememberComposerTools(toolbarHtml.tools);
   $('#composer-area').insertAdjacentHTML('afterbegin', '<div id="bot-failover-bar"></div>');
   if (approvalSlot) $('#approval-bar').replaceWith(approvalSlot);
-  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNotes.has(s.id) ? `<div class="composer-inline-note">${escape(composerNotes.get(s.id))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
+  $('#composer').insertAdjacentHTML('beforebegin', '<div id="machine-orchestration"></div>' + cloudStrip(s) + remoteStartStrip(s.id) + remoteMissingNote(s) + (composerNote(s) ? `<div class="composer-inline-note">${escape(composerNote(s))}</div>` : '') + (running && !teamHeld(s.id) ? '' : limitBanner(s, Date.now(), limitAlternatives(s), teamHeld(s.id))));
   if (orchestrationSlot) $('#machine-orchestration').replaceWith(orchestrationSlot);
   renderApprovalBar(); renderBotFailover(); syncOrchestration();
   mountComposerInputs(); approvalFocus?.(); questionFocus?.();
@@ -5857,6 +5859,8 @@ function renderComposer(): void {
     again?.focus({ preventScroll: true });
     if (document.activeElement !== again) prompt?.focus({ preventScroll: true });
   }
+  queueControl?.();
+  if (startControl) (document.querySelector<HTMLElement>(`#composer-area [data-remote-start="${startControl}"]`) ?? prompt)?.focus({ preventScroll: true });
   // Dictation binds once, to the final prompt node (the reused one on a same-thread refresh), before its focus returns.
   voiceDictation.bind(prompt);
   if (voiceStatusFocus) document.querySelector<HTMLElement>('#composer-area .voice-pill:not([hidden])')?.focus({ preventScroll: true });
@@ -7589,7 +7593,7 @@ const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
 const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
-const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
+const sendFirst = new Map<string, SendFirst>();
 // Queue state, steering and delivery (src/message-queue-ops.ts).
 const queueOps = createQueueOps({
   state, deletedSessions, teams, runEndings, sendFirst, finishingStreams, pendingPromptActivity, attachments,
@@ -7600,7 +7604,7 @@ const queueOps = createQueueOps({
   resetPrewarm, nextTransientId: () => transientId--, stream, deleteStream: setLiveStream, projectFileText, btwMainOf, btwContext,
   noteQueueHold: id => { queueHoldVersion.set(id, ++queueClock); },
 });
-const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;
+const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, moveQueue, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;
 type SendOrigin = import('./message-queue-ops').SendOrigin;
 // Snapshot requests and live events share an order, even when their replies arrive out of order.
 let queueClock = 0;
@@ -7946,15 +7950,25 @@ const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferen
 function remoteSlashUnavailable(action: string): boolean { return action.startsWith('console:') || mirrorLocalSlash.has(action); }
 /** One line above the prompt for the task, kept across composer redraws until the next send. */
 const composerNotes = new Map<string, string>();
+/** The task's note, else the one stored with its draft: why a start's prompt came back (`giveBackStart`). */
+const composerNote = (s: Session): string | undefined => composerNotes.get(s.id) ?? (remoteStart(s.id)?.reason === 'may_have_run' ? undefined : state.drafts.note(s.id));
+// While the strip says a start may have run, its stored note waits; Dismiss shows it.
+document.addEventListener('click', event => {
+  if ((event.target as Element | null)?.closest?.('[data-remote-start="dismiss"]')) queueMicrotask(() => { const s = session(); if (s) syncComposerNote(s); });
+});
 function showComposerNote(s: Session, text: string): void {
   composerNotes.set(s.id, text);
   if (s.id !== state.sessionId) return;
   syncComposerNote(s); announce(text);
 }
-function clearComposerNote(s: Session): void { if (composerNotes.delete(s.id) && s.id === state.sessionId) syncComposerNote(s); }
+function clearComposerNote(s: Session): void {
+  if (!composerNotes.has(s.id) && !state.drafts.note(s.id)) return;
+  composerNotes.delete(s.id); state.drafts.setNote(s.id);
+  if (s.id === state.sessionId) syncComposerNote(s);
+}
 function syncComposerNote(s: Session): void {
   const composer = document.querySelector('#composer'), old = document.querySelector<HTMLElement>('#composer-area .composer-inline-note:not(.remote-missing-note)');
-  const text = composerNotes.get(s.id), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
+  const text = composerNote(s), markup = text ? `<div class="composer-inline-note">${escape(text)}</div>` : '';
   if (old) { if (old.outerHTML !== markup) { if (markup) old.outerHTML = markup; else old.remove(); } }
   else if (markup && composer) composer.insertAdjacentHTML('beforebegin', markup);
 }
@@ -8313,7 +8327,7 @@ const btwPanel = createLazyBtwPanel({
   releaseStream: unobserveStreamThought,
   aboveHtml: side => {
     const running = isRunning(side.id);
-    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
+    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, starting: startingOn(side.id), agentName: provider(side.provider)?.name });
   },
   toolsHtml: shown => {
     // Before the side thread exists, the choices apply to the one /btw creates (btwDraftTask).
@@ -10227,6 +10241,9 @@ function clearDraftAttachments(id: string): void {
 }
 function moveDraftAttachments(fromId: string, toId: string): void {
   attachments.retarget(fromId, toId);
+  const note = composerNotes.get(fromId);
+  if (note) composerNotes.set(toId, note);
+  composerNotes.delete(fromId);
   const projectFiles = fromId === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(fromId);
   if (projectFiles?.length) pendingDrafts.parkedDraftFiles.set(toId, projectFiles);
   pendingDrafts.parkedDraftFiles.delete(fromId);
@@ -10250,7 +10267,7 @@ function releasePlaceholder(id: string): string {
 function bindPendingDraft(pending: PendingDraft, created: Session, again = false): boolean {
   const discarded = deletedSessions.has(pending.id), index = state.sessions.findIndex(task => task.id === pending.id);
   const sideDraft = btwDrafts.get(pending.id);
-  const typed = releasePlaceholder(pending.id);
+  const note = state.drafts.note(pending.id), typed = releasePlaceholder(pending.id);
   if (discarded && !again) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
   const waiting = draftWaitingSends.get(pending.id);
@@ -10264,7 +10281,7 @@ function bindPendingDraft(pending: PendingDraft, created: Session, again = false
   btwPanel.moveUnlinkedDraft(pending.id, created.id);
   voiceDictation.migrateThread(pending.id, created.id);
   state.sessions = index >= 0 ? [...state.sessions.slice(0, index), created, ...state.sessions.slice(index)] : [created, ...state.sessions];
-  if (typed) state.drafts.set(created.id, typed);
+  if (typed) state.drafts.set(created.id, typed).setNote(created.id, note);
   // The shown prompt now belongs to the created draft, so the redraw that opens it keeps its text, focus and caret.
   const prompt = promptField();
   if (prompt?.dataset.sessionId === pending.id) {
@@ -10282,11 +10299,11 @@ function abandonPendingDraft(pending: PendingDraft): void {
   if (voiceDictation.ownsThread(pending.id)) voiceDictation.invalidate('Dictation cancelled because the task could not be created.');
   const keep = draft && draftKept(draft.id);
   if (shown && state.attachments.length) pendingDrafts.parkedDraftFiles.set(pending.id, state.attachments);
-  const typed = releasePlaceholder(pending.id);
+  const note = state.drafts.note(pending.id), typed = releasePlaceholder(pending.id);
   if (keep) {
-    pendingDrafts.retryDrafts.set(draft.id, { id: draft.id, projectId: draft.projectId, provider: draft.provider, typed });
+    pendingDrafts.retryDrafts.set(draft.id, { id: draft.id, projectId: draft.projectId, provider: draft.provider, typed, note });
     if (typed) {
-      state.drafts.set(NEW_TASK_DRAFT + draft.projectId, typed);
+      state.drafts.set(NEW_TASK_DRAFT + draft.projectId, typed).setNote(NEW_TASK_DRAFT + draft.projectId, note);
       state.drafts.flush();
     }
   } else clearDraftAttachments(pending.id);
@@ -10351,7 +10368,8 @@ async function createChat(from: Session | undefined, press?: CreationPress | Pic
       if (from.id !== state.sessionId || deletedSessions.has(from.id)) return;
       const prompt = promptField(), open = prompt?.dataset.sessionId === from.id;
       const typed = open ? prompt!.value : state.drafts.get(from.id) ?? '';
-      if (typed) state.drafts.set(created.id, typed);
+      const note = state.drafts.note(from.id);
+      if (typed) state.drafts.set(created.id, typed).setNote(created.id, note);
       state.drafts.delete(from.id);
       if (open) prompt!.value = '';
       attachments.restore(created.id, attachments.list(from.id)); attachments.clear(from.id);
@@ -11404,6 +11422,7 @@ function syncRemoteConnection(): void {
   if (old?.querySelector('span')?.textContent !== text) announce(text);
   if (old) old.outerHTML = markup; else region.insertAdjacentHTML('beforeend', markup);
 }
+const remoteOnline = (deviceId: string): boolean => remoteTargets.some(target => target.deviceId === deviceId && target.online);
 async function refreshRemoteTargets(signedIn: boolean): Promise<void> {
   remoteSignedIn = signedIn;
   if (signedIn) {
@@ -11414,6 +11433,7 @@ async function refreshRemoteTargets(signedIn: boolean): Promise<void> {
   const chosen = remoteTargets.find(item => item.deviceId === remoteChoice);
   if (chosen) remoteChoiceName = chosen.name;
   for (const target of remoteTargets) if (target.online) remoteRetryErrors.delete(target.deviceId);
+  syncStartPresence(remoteOnline);
   syncPairingPrompt(signedIn);
   // The chip and status update in place; the prompt is redrawn only when what it offers changes,
   // so presence never closes an open @ menu, a picker or an IME composition.
@@ -11452,7 +11472,7 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
   if (current) { current.status = 'Stopping…'; current.revision++; }
   renderStream(); renderComposer();
   try {
-    const reply = await call<{ cancelled: boolean; pending?: boolean }>('remote_cancel_start', { sessionId: starting.mirrorId ?? s.id });
+    const reply = await call<{ cancelled: boolean; pending?: boolean; sessionId?: string }>('remote_cancel_start', { sessionId: starting.mirrorId ?? s.id, startId: starting.startId });
     if (reply.cancelled) {
       // The draft comes back to the composer; no run ended, so nothing may report one.
       if (previousEnding) runEndings.set(s.id, previousEnding); else runEndings.delete(s.id);
@@ -11460,12 +11480,17 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
       return;
     }
     // The host has not answered yet: Stopping… stays until the start fails or attaches (sendRemote then stops it).
-    if (reply.pending) return;
+    if (reply.pending) {
+      starting.unconfirmed = true;
+      starting.giveUp = () => run(call('remote_cancel_start', { sessionId: starting.mirrorId ?? s.id, startId: starting.startId, giveUp: true }));
+      syncStartPresence(remoteOnline);
+      return;
+    }
     // Too late to cancel: the host made the task, so it is stopped like any run.
-    starting.cancelling = false; remoteStartCancels.delete(s.id); remoteStartAttached(starting.mirrorId ?? s.id);
+    starting.cancelling = false; remoteStartCancels.delete(s.id); remoteStartAttached(s.id);
     if (current) { current.status = 'Stopping agent'; current.revision++; clearAgentInputs(current); }
     renderStream(); renderComposer();
-    await call('stop_session', { attended: true, sessionId: starting.mirrorId ?? s.id });
+    await call('stop_session', { attended: true, sessionId: reply.sessionId ?? starting.mirrorId ?? s.id });
   } catch (error) {
     starting.cancelling = false; remoteStartCancels.delete(s.id);
     if (previousEnding) runEndings.set(s.id, previousEnding); else runEndings.delete(s.id);
@@ -11473,6 +11498,8 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
     renderStream(); renderComposer(); throw error;
   }
 }
+/** The computer that is still starting this task, or undefined. */
+function startingOn(id: string): string | undefined { const start = remoteStart(id); return start && start.stage !== 'error' ? start.device : undefined; }
 async function stopTask(s: Session): Promise<void> {
   const starting = remoteStart(s.id);
   if (starting && starting.stage !== 'error') return stopRemoteStart(s, starting);
@@ -11606,7 +11633,17 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   const imageIds = [...browserItems.filter(a => a.kind === 'screenshot').map(a => a.id), ...attachments.imageIds(promptItems)];
   if (imageIds.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
   const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  // Stored until the start links, so quitting meanwhile brings the prompt back at the next launch.
+  const startId = newStartId(s.id);
+  keepStartDraft(state.drafts, startId, s.projectId, draft, promptItems);
   clearComposerDraft(s);
+  // A prompt that may be running there keeps its warning through a reload or a quit, whichever comes first: the start's
+  // last frame or the prompt's return. It goes once that computer confirmed the stop.
+  const keepWarning = () => {
+    const reason = remoteStart(s.id)?.reason;
+    if (reason === 'may_have_run') state.drafts.setNote(s.id, unsentNote({ unsure: true }));
+    else if (reason === 'stop_confirmed') clearComposerNote(s);
+  };
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
   try {
@@ -11621,7 +11658,10 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     // stages until the host's events stream in. Saved history gets the host's copy of the
     // prompt after the run (remote/mirror.rs); until then `mirrorPrompts` keeps this one.
     const sentAt = Date.now(), sent: Message = { id: transientId--, sessionId: s.id, role: 'user', content, createdAt: sentAt };
-    const before = { status: s.status, taskStage: s.taskStage };
+    // `draft` too: a sessions reload that lands after a failure keeps an unlisted task only while it is a draft.
+    // `remoteDevice`: a start that waited was listed as that computer's task. Left on, sending again would skip the
+    // Run on choice and run the prompt here.
+    const before = { status: s.status, taskStage: s.taskStage, draft: s.draft, remoteDevice: s.remoteDevice };
     addMirrorPrompt(s.id, sent, 0);
     const live = stream(s.id); live.lastPromptAt = sentAt; live.startedAt = Math.min(live.startedAt, sentAt); live.status = `Connecting to ${target.name}…`;
     s.status = 'running'; s.taskStage = 'in_progress';
@@ -11631,6 +11671,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       stickTranscript();
     }
     const onStage = (start: RemoteStart) => {
+      keepWarning();
       // Once the agent has said or done something, its own status wins over a late stage.
       if (start.stage === 'error' || remoteStartCancels.has(s.id) || state.streams.get(s.id) !== live || live.text || live.tools.length) return;
       noteStreamEvent(s.id);
@@ -11638,12 +11679,18 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       if (state.sessionId === s.id) renderStream();
     };
     // A failure shows in the strip above the composer with Retry, so it is not also a toast.
-    const started = await trackRemoteStart(s.id, target, startId => call<{ sessionId: string; note?: string }>('remote_start_task', {
+    const started = await trackRemoteStart(s.id, target, () => { if (queueOf(s.id).length && state.sessionId === s.id) renderComposer(); return call<{ sessionId: string; note?: string }>('remote_start_task', {
       // The empty New task draft becomes the mirror, so no stray draft is left behind.
       sessionId: s.id, deviceId: target.deviceId, projectId: s.projectId, prompt: content, provider: s.provider, model: s.model, mode: s.mode,
       effort: s.reasoningEffort ?? null, worktree: Boolean(s.worktreePath), branch: s.worktreeBranch || state.git?.branch || check.branch || null, startId, imageIds,
-    }), undefined, onStage).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
+    }); }, undefined, onStage, startId).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
     accepted = Boolean(started);
+    if (accepted) dropStartDraft(state.drafts, startId);
+    // Follow-ups typed for the other computer never run here by themselves: a start that worked releases them there,
+    // and one with a row of its own only once they moved to it.
+    // Nor by a Send now clicked before the start and still waiting.
+    if (!started) sendFirst.delete(s.id);
+    if (!started || started.sessionId === s.id) setQueueHold(s.id, accepted ? undefined : remoteStartCancels.has(s.id) ? 'stopped' : 'failed');
     if (!started || started.sessionId !== s.id) {
       // The prompt leaves the transcript: back to the composer on failure, to the mirror's own row otherwise.
       dropMirrorPrompt(s.id, sent);
@@ -11656,6 +11703,8 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
         if (state.sessionId === s.id) render(); else renderNavigation();
         return;
       }
+      try { await moveQueue(s.id, started.sessionId); setQueueHold(s.id, undefined); }
+      catch (error: unknown) { setQueueHold(s.id, 'failed'); notifyError(errorText(error)); }
       addMirrorPrompt(started.sessionId, { ...sent, sessionId: started.sessionId }, 0);
       if (!state.streams.has(started.sessionId)) {
         noteStreamEvent(started.sessionId);
@@ -11681,12 +11730,24 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       await call('stop_session', { attended: true, sessionId });
     }
   } finally {
-    if (!accepted) restoreComposerDraft(s, draft);
+    if (!accepted) {
+      restoreComposerDraft(s, draft);
+      state.drafts.setAttachments(s.id, attachments.list(s.id)); keepWarning(); state.drafts.flush(); dropStartDraft(state.drafts, startId);
+    }
     configuringSessions.delete(s.id); remoteStartCancels.delete(s.id);
     if (remoteChecks.delete(s.id) && s.id === state.sessionId) renderComposer();
     finishSubmit();
     if (request !== undefined) endOpen(request);
   }
+}
+/** A stored prompt whose start never linked goes back to the open New task it came from, else to its project's text,
+ * with a note that says why. */
+function giveBackStart(start: UnsentStart): void {
+  const open = session();
+  if (!open || (open.id !== start.sessionId && !(open.draft && open.projectId === start.projectId))) { restoreStartDraft(state.drafts, start); return; }
+  restoreComposer(open, start.text, start.attachments, []);
+  const note = unsentNote(start); if (!note) return;
+  state.drafts.setNote(open.id, note); syncComposerNote(open); announce(note);
 }
 /** The sidebar shows tasks or bots; the bar at its bottom switches between them. */
 let sidebarView: SidebarView = storedSidebarView();
@@ -12216,6 +12277,8 @@ async function action(name: string, element: HTMLElement): Promise<void> {
       break;
     }
     case 'settings-page': await showSettings(element.dataset.id as import('./settings').SettingsSection); if (element.dataset.reveal) revealSetting(element.dataset.reveal); break;
+    // A remote start failed because gh isn't signed in there: Agent sign-in, at that computer's GitHub row.
+    case 'remote-github-sign-in': await showSettings('remote'); (await import('./remote-agent-login')).revealGithubSignIn(element.dataset.device ?? ''); break;
     case 'wallpaper-settings': await showWallpaperSettings(); break;
     case 'provider-connections': await showProviderConnections(); break;
     case 'opencode-models': await showOpenCodeModels(); break;
@@ -12507,6 +12570,9 @@ document.addEventListener('input', event => {
     if (!editing) pendingPromptResize = undefined;
     resizePrompt(false, editing);
     if (input.dataset.sessionId && !deletedSessions.has(input.dataset.sessionId)) state.drafts.set(input.dataset.sessionId, input.value);
+    // A note stored with the text goes when the text is cleared.
+    const task = input.value.trim() ? undefined : session();
+    if (task && task.id === input.dataset.sessionId && document.querySelector('#composer-area .composer-inline-note')) syncComposerNote(task);
   }
   if (input.id === 'shared-channel-prompt' && state.sharedChannelId) state.drafts.set(channelDraftKey(state.sharedChannelId), input.value);
   if (input.id === 'sidebar-filter') { state.query = input.value; renderNavigation(); }
@@ -13224,6 +13290,7 @@ const agentUpdates = initializeAgentUpdates({
 window.addEventListener('pagehide', () => agentUpdates.dispose(), { once: true });
 // A New task's text is kept per project, since its draft session does not outlive the launch.
 state.drafts.newTaskKey = id => { const task = taskOf(id); return task?.draft ? NEW_TASK_DRAFT + task.projectId : undefined; };
+const startDraftsSettled = settleStartDrafts(state.drafts, () => call<StartsReply>('remote_starts'), giveBackStart);
 expireDraftsWhileRunning(state.drafts);
 flushDraftsOnLeave(state.drafts);
 bootMark('pre-shell');
@@ -13295,9 +13362,11 @@ bootPending = runStartup({
   },
   finishStartupHydration: async queues => {
     projectsListed = true;
+    // Before the New task open at exit opens again, which takes its project's text.
+    await startDraftsSettled;
     projectFilterMenu?.setItems(projectFilterItems());
     // The list leaves out older threads, so ask before dropping their drafts.
-    void dropDeletedDrafts(state.drafts, ids => call<string[]>('sessions_missing', { ids }));
+    void dropDeletedDrafts(threadDrafts(state.drafts), ids => call<string[]>('sessions_missing', { ids }));
     // Confirm a potentially orphaned draft against the registry's IDs before removing it.
     if (Array.isArray(state.projects)) {
       const listedProjectIds = new Set(state.projects.map(project => project.id));

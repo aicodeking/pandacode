@@ -117,30 +117,35 @@ function handle(command: string, args: Record<string, any>, emit: (name: string,
  * Tests steer it: `__remoteStartStep` (ms per step, default 250), `__remoteStartManual` (each
  * step waits for `__remoteStartNext()`), `__remoteStartFail` (an error text sent at preparing). */
 const activeStarts = new Map<string, () => void>();
+/** Start id → the row it is starting. */
+const startRows = new Map<string, string>();
 /** A start whose reply was lost waits here until cancelled (or `undefined` once it attached). */
 export function holdPreviewRemoteStart(sessionId: string, cancel: (() => void) | undefined): void {
   if (cancel) activeStarts.set(sessionId, () => { activeStarts.delete(sessionId); cancel(); }); else activeStarts.delete(sessionId);
 }
-export function cancelPreviewRemoteStart(sessionId: string): boolean {
-  const cancel = activeStarts.get(sessionId); if (!cancel) return false;
+/** By row id or, like native code, by start id. */
+export function cancelPreviewRemoteStart(sessionId: string, startId?: string): boolean {
+  const cancel = activeStarts.get(startRows.get(startId ?? '') ?? sessionId) ?? activeStarts.get(sessionId); if (!cancel) return false;
   cancel(); return true;
 }
 export async function previewRemoteStart(args: Record<string, any>, emit: (name: string, payload: unknown) => void): Promise<void> {
   const w = window as any, repo = args.repo ?? 'orbit-labs/orbit', key = String(args.sessionId ?? args.startId ?? '');
+  if (args.startId) startRows.set(args.startId, key);
   const step = () => new Promise<void>((resolve, reject) => {
     const cancel = () => { activeStarts.delete(key); if (w.__remoteStartManual) w.__remoteStartNext = undefined; reject(new Error('Remote start cancelled.')); };
     const next = () => { if (activeStarts.get(key) === cancel) activeStarts.delete(key); resolve(); };
     activeStarts.set(key, cancel);
     if (w.__remoteStartManual) w.__remoteStartNext = next; else setTimeout(next, w.__remoteStartStep ?? 250);
   });
-  const send = (stage: string, percent: number | null = null, detail: string | null = null) => emit('remote://start-progress', { deviceId: args.deviceId, startId: args.startId ?? null, repo, stage, percent, detail });
+  const send = (stage: string, percent: number | null = null, detail: string | null = null, reason?: string) => emit('remote://start-progress', { deviceId: args.deviceId, startId: args.startId ?? null, repo, stage, percent, detail, ...(reason ? { reason } : {}) });
   try {
     await step();
     for (const [stage, percent] of [['finding', null], ['downloading', null], ['downloading', 12], ['downloading', 58], ['downloading', 100], ['preparing', null]] as const) {
       send(stage, percent); await step();
     }
+    // `__remoteStartFailReason`: the error frame's `reason` (`gh_signed_out`), absent when unset.
     const failure = w.__remoteStartFail;
-    if (failure) { w.__remoteStartFail = undefined; send('error', null, failure); throw new Error(failure); }
+    if (failure) { const reason = w.__remoteStartFailReason; w.__remoteStartFail = w.__remoteStartFailReason = undefined; send('error', null, failure, reason); throw new Error(failure); }
     // `__remoteStartBusy`: the host's checkout was busy, so it reports the worktree it used instead.
     send('starting', null, w.__remoteStartBusy ?? null); await step();
   } finally { activeStarts.delete(key); }

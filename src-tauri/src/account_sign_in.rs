@@ -97,7 +97,7 @@ impl Failure {
     fn from_output(text: &str, answer: Option<&str>) -> Self {
         if text.contains("device code login is not enabled") {
             Failure::DeviceAuthOff
-        } else if ["unexpected argument", "unrecognized option", "unrecognized argument", "unknown option", "Found argument"].iter().any(|t| text.contains(t)) {
+        } else if ["unexpected argument", "unrecognized option", "unrecognized argument", "unknown option", "unknown flag", "Found argument"].iter().any(|t| text.contains(t)) {
             Failure::Outdated
         } else if REFUSED.iter().any(|t| answer.unwrap_or(text).contains(t)) {
             Failure::Rejected
@@ -207,6 +207,51 @@ pub(crate) fn device_code(text: &str) -> Option<String> {
     labelled_code(text).or_else(|| shaped_code(text))
 }
 
+/// Which CLI [`drive_cli`] reads: Claude Code and Codex (allowlisted links, their code layouts), or
+/// gh, whose only link is [`GITHUB_DEVICE`] and only code GitHub's shape ([`github_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cli {
+    Agent,
+    Github,
+}
+
+impl Cli {
+    fn url(self, text: &str) -> Option<String> {
+        match self {
+            Cli::Agent => sign_in_url(text),
+            Cli::Github => github_url(text),
+        }
+    }
+
+    fn code(self, text: &str) -> Option<String> {
+        match self {
+            Cli::Agent => device_code(text),
+            Cli::Github => github_code(text),
+        }
+    }
+}
+
+/// [`GITHUB_DEVICE`] once printed in full (whitespace after it), exactly: no other link, query or path.
+fn github_url(text: &str) -> Option<String> {
+    let after = &text[text.find(GITHUB_DEVICE)? + GITHUB_DEVICE.len()..];
+    after.starts_with(char::is_whitespace).then(|| GITHUB_DEVICE.to_owned())
+}
+
+/// GitHub's device page, the only link `gh auth login --web` may show (an exact match, not a host).
+pub(crate) const GITHUB_DEVICE: &str = "https://github.com/login/device";
+
+/// The code `gh auth login --web` prints on the label's own line (`! First copy your one-time code:
+/// ABCD-1234`), once printed in full: GitHub's shape exactly, two groups of four capitals or digits.
+fn github_code(text: &str) -> Option<String> {
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"one-time code: (\S+)\s").unwrap());
+    LABEL.captures(text).map(|found| found[1].to_owned()).filter(|code| github_code_shaped(code))
+}
+
+/// GitHub's one-time code shape exactly: `XXXX-XXXX`, capitals or digits.
+pub(crate) fn github_code_shaped(text: &str) -> bool {
+    text.len() == 9 && text.bytes().enumerate().all(|(at, b)| if at == 4 { b == b'-' } else { b.is_ascii_uppercase() || b.is_ascii_digit() })
+}
+
 fn labelled_code(text: &str) -> Option<String> {
     let after = &text[text.find("one-time code")?..];
     let mut lines = after.split_inclusive('\n').skip(1);
@@ -298,7 +343,12 @@ const REFUSED: &[&str] = &["wasn't accepted", "not accepted", "Invalid code", "i
 /// on cancel, timeout or a code it doesn't read. With [`Group::Whole`] its process group goes too,
 /// however it ends; with [`Group::ChildOnly`] nothing but the CLI is touched. `Ok` means the CLI
 /// exited successfully. Start it with [`prepare`] and the same `group`.
-pub(crate) async fn drive(mut child: Child, mut control: UnboundedReceiver<Control>, timeout: Duration, group: Group, emit: impl Fn(Seen<'_>), open: impl Fn(&str)) -> std::result::Result<(), Failure> {
+pub(crate) async fn drive(child: Child, control: UnboundedReceiver<Control>, timeout: Duration, group: Group, emit: impl Fn(Seen<'_>), open: impl Fn(&str)) -> std::result::Result<(), Failure> {
+    drive_cli(Cli::Agent, child, control, timeout, group, emit, open).await
+}
+
+/// [`drive`] for `cli`'s output.
+pub(crate) async fn drive_cli(cli: Cli, mut child: Child, mut control: UnboundedReceiver<Control>, timeout: Duration, group: Group, emit: impl Fn(Seen<'_>), open: impl Fn(&str)) -> std::result::Result<(), Failure> {
     let (sender, mut chunks) = unbounded_channel::<Vec<u8>>();
     let pipes: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [child.stdout.take().map(|s| Box::new(s) as _), child.stderr.take().map(|s| Box::new(s) as _)];
     for mut pipe in pipes.into_iter().flatten() {
@@ -329,7 +379,7 @@ pub(crate) async fn drive(mut child: Child, mut control: UnboundedReceiver<Contr
                     seen.extend_from_slice(&chunk);
                 }
                 let text = strip_ansi(&String::from_utf8_lossy(&seen));
-                let found = url.is_none().then(|| sign_in_url(&text)).flatten();
+                let found = url.is_none().then(|| cli.url(&text)).flatten();
                 if let Some(found) = &found {
                     // Both CLIs say "browser" when they open it themselves.
                     if !text.contains("browser") {
@@ -337,7 +387,7 @@ pub(crate) async fn drive(mut child: Child, mut control: UnboundedReceiver<Contr
                     }
                     url = Some(found.clone());
                 }
-                let code = user_code.is_none().then(|| device_code(&text)).flatten();
+                let code = user_code.is_none().then(|| cli.code(&text)).flatten();
                 if code.is_some() {
                     user_code = code.clone();
                 }

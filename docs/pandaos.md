@@ -428,11 +428,14 @@ reach; see [Remote access → Windows](remote-access.md#windows-the-tunnels-loca
    grants](headless.md#granting-from-the-command-line).
 7. **Sign the server's agents in.** Once this computer has Full access on the server (step 6:
    `sudo panda-connect grant <device-id> full`, or the desktop menu **PandaCode Connect › Change
-   device access › Full**), Settings → Connections → Remote access → **Agent sign-in** lists Claude Code and Codex on the server with their login state. **Sign in on**
+   device access › Full**), Settings → Connections → Remote access → **Agent sign-in** lists Claude Code, Codex and GitHub (`gh`) on the server with their login state. **Sign in on**
    (next to the server's name) runs the sign-in on the server for the setup its agents use, and opens the sign-in
    page in this computer's browser: Codex shows a one-time code to enter there (its device-code
    sign-in; turn on device code sign-in in ChatGPT's security settings if it says it is off),
-   Claude Code's page shows a code to paste back into the field. No SSH or terminal on the server.
+   Claude Code's page shows a code to paste back into the field, and GitHub shows gh's one-time code
+   for `https://github.com/login/device`. GitHub signs in as the user PandaCode runs as (`agent`),
+   the one that clones projects for remote tasks, so `sudo -u agent -i gh auth login` over SSH is no
+   longer needed. No SSH or terminal on the server.
    See [Remote access → Agent sign-in](remote-access.md#agent-sign-in).
 
 A computer the relay already lists can connect again only from the same PandaCode (it proves it

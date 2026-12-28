@@ -44,6 +44,9 @@ const STABLE: Duration = Duration::from_secs(30);
 pub(super) const MAX_FRAME: usize = 256 * 1024;
 /// The error a call gets when the relay (or a direct link) refused it for the frame rate.
 pub(super) const RATE_LIMITED: &str = "Too many requests to that computer. Try again in a moment.";
+/// This computer's own socket is down, or its outbox is full: the frame never left.
+pub(super) const NOT_CONNECTED: &str = "Not connected to the relay.";
+pub(super) const BACKLOG: &str = "Too much is waiting to go to the relay. Try again in a moment.";
 const PEER_QUEUE: usize = 64;
 const MAX_PEERS: usize = 64;
 const MAX_STARTS: usize = 4;
@@ -1121,12 +1124,14 @@ fn seal_and_send(app: &tauri::AppHandle, to: &str, key: &crypto::Key, message: &
 
 /// Queues a sealed frame on the relay socket.
 pub(super) fn relay(app: &tauri::AppHandle, frame: String) -> Result<()> {
-    let state = remote(app);
-    let inner = state.lock();
-    let outbox = inner.outbox.as_ref().ok_or("Not connected to the relay.")?;
+    queue_frame(&remote(app).lock(), frame)
+}
+
+pub(super) fn queue_frame(inner: &Inner, frame: String) -> Result<()> {
+    let outbox = inner.outbox.as_ref().ok_or(NOT_CONNECTED)?;
     outbox.try_send(frame).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => "Too much is waiting to go to the relay. Try again in a moment.",
-        mpsc::error::TrySendError::Closed(_) => "Not connected to the relay.",
+        mpsc::error::TrySendError::Full(_) => BACKLOG,
+        mpsc::error::TrySendError::Closed(_) => NOT_CONNECTED,
     })?;
     Ok(())
 }
