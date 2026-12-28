@@ -105,7 +105,7 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
 const changedSend = 'This queued message was changed. Check it and try again.';
 const changed = 'This queued message was changed. Check it and steer it again.';
 
-function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered } = {}) {
+function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered, beforeRead } = {}) {
   const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
   const state = { sessionId: 't', sessions: [task], queueEditing: new Map(), queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
@@ -123,10 +123,12 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
       return takeSteered;
     }
     if (name === 'queue_list') {
+      await beforeRead?.();
       if (readFails) throw 'offline';
       return [{ ...entry, text: saved }];
     }
     if (name === 'queue_take') {
+      if (beforeRead) assert.equal(args.automatic, true);
       if (args.expected && args.expected.text !== saved) throw changedSend;
       return { ...entry, text: saved };
     }
@@ -180,6 +182,24 @@ for (const action of ['queue-send-now', 'queue-steer']) test(`${action} shows th
   assert.equal(q.calls.at(-1), 'queue_take_steered');
   assert.equal(q.shown(), undefined);
 });
+
+for (const action of ['queue-steer', 'queue-send-now']) for (const held of [false, true]) {
+  test(`${action} refused during run end leaves the edited message ${held ? 'held' : 'sent once'}`, async () => {
+    const reading = Promise.withResolvers(), release = Promise.withResolvers();
+    const q = queuedTask({ saved: 'phone edit', beforeRead: () => { reading.resolve(); return release.promise; } });
+    const click = q.click(action);
+    await reading.promise;
+    if (held) q.state.queueHolds.set('t', 'stopped');
+    await q.endRun();
+    assert.deepEqual(q.calls, ['steer_task', 'queue_list']);
+    release.resolve();
+    await click;
+    assert.deepEqual(q.errors, [changed]);
+    assert.deepEqual(q.sent, held ? [] : ['phone edit']);
+    assert.deepEqual(q.calls, ['steer_task', 'queue_list', ...(held ? [] : ['queue_take', 'send_message'])]);
+    assert.equal(q.shown(), held ? 'phone edit' : undefined);
+  });
+}
 
 test('Send now respects a changed-message refusal even if the refresh fails', async () => {
   const q = queuedTask({ readFails: true });

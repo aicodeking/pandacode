@@ -419,20 +419,32 @@ pub(crate) fn insert(store: &Store, session_id: &str, text: &str, attachments: &
 fn insert_as(store: &Store, id: Option<&str>, session_id: &str, text: &str, attachments: &serde_json::Value, origin: Origin) -> Result<QueuedMessage> {
     store.require_session(session_id)?;
     let encoded = validate(text, attachments)?;
-    let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1").and_then(|mut query| query.query_row([session_id], |r| r.get(0))).map_err(|e| e.to_string())?;
-    if count >= MAX_PER_TASK {
-        return Err(format!("A task can queue up to {MAX_PER_TASK} messages."));
-    }
-    let id = id.map_or_else(crate::storage::id, str::to_owned);
-    let now = crate::storage::now();
-    store
-        .db
-        .prepare_cached(
-            "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?5,?6)",
-        )
-        .and_then(|mut insert| insert.execute(params![id, session_id, text, encoded, now, origin.is_unattended()]))
+    store.in_transaction_immediate(|| {
+        let count: i64 = store.db.prepare_cached("SELECT COUNT(*) FROM queued_messages WHERE session_id=?1").and_then(|mut query| query.query_row([session_id], |r| r.get(0))).map_err(|e| e.to_string())?;
+        if count >= MAX_PER_TASK {
+            return Err(format!("A task can queue up to {MAX_PER_TASK} messages."));
+        }
+        let id = id.map_or_else(crate::storage::id, str::to_owned);
+        let now = crate::storage::now();
+        store
+            .db
+            .prepare_cached(
+                "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,(SELECT COALESCE(MAX(position),-1)+1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?5,?6)",
+            )
+            .and_then(|mut insert| insert.execute(params![id, session_id, text, encoded, now, origin.is_unattended()]))
+            .map_err(|e| e.to_string())?;
+        publish_queued_task(store, session_id)?;
+        get(store, &id)
+    })
+}
+
+// Older versions sweep drafts without messages, even during delivery of the
+// first prompt. Publish in the same transaction as every queue insertion.
+pub(crate) fn publish_queued_task(store: &Store, session_id: &str) -> Result<()> {
+    store.db.prepare_cached("UPDATE sessions SET draft=0 WHERE id=?1 AND draft=1")
+        .and_then(|mut publish| publish.execute([session_id]))
         .map_err(|e| e.to_string())?;
-    get(store, &id)
+    Ok(())
 }
 
 /// Rewrites an entry. `origin` is the editor's: an edit from anywhere but this Mac
@@ -713,6 +725,7 @@ pub(crate) fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMes
         )
         .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now(), entry.unattended]))
         .map_err(|e| e.to_string())?;
+        publish_queued_task(store, &entry.session_id)?;
         crate::live_checkpoint::restore_delivery(store, entry, &encoded)?;
         crate::bots::shared_channels::undo_remove(store, entry)
     })?;

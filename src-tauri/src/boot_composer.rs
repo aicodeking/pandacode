@@ -357,8 +357,9 @@ fn can_commit(
     staged_token: &str,
     staged_revision: u64,
     composing: bool,
+    update_locked: bool,
 ) -> bool {
-    token == staged_token && revision == staged_revision && !composing
+    token == staged_token && revision == staged_revision && !composing && !update_locked
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -368,9 +369,9 @@ enum Expiry<T> {
     Detach(T),
 }
 
-fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) -> Expiry<T> {
+fn expiry_action<T>(active: Option<T>, update_locked: bool, is_composing: impl FnOnce(&T) -> bool) -> Expiry<T> {
     match active {
-        Some(active) if is_composing(&active) => Expiry::Retry,
+        Some(active) if update_locked || is_composing(&active) => Expiry::Retry,
         Some(active) => Expiry::Detach(active),
         None => Expiry::Inactive,
     }
@@ -1200,7 +1201,8 @@ mod macos {
             Some(Boot::Active(active)) if active.token == token => Some(active),
             _ => None,
         };
-        let active = match expiry_action(active, |active| active.overlay.editor().hasMarkedText()) {
+        let update_locked = active.as_ref().is_some_and(|active| active.overlay.editor().ivars().get().update_locked);
+        let active = match expiry_action(active, update_locked, |active| active.overlay.editor().hasMarkedText()) {
             Expiry::Inactive => return,
             Expiry::Retry => {
                 schedule_expiry(handle, key, token, COMPOSITION_RECHECK);
@@ -1347,6 +1349,7 @@ mod macos {
                     token,
                     revision,
                     snapshot.composing,
+                    active.overlay.editor().ivars().get().update_locked,
                 ) {
                     return rejected(snapshot);
                 }
@@ -1356,7 +1359,7 @@ mod macos {
                 finish_removal(key, active);
             }
             Some(Boot::Detached(snapshot)) => {
-                if !can_commit(&snapshot.token, snapshot.revision, token, revision, false) {
+                if !can_commit(&snapshot.token, snapshot.revision, token, revision, false, false) {
                     return rejected(snapshot);
                 }
                 forget(key);
@@ -1524,6 +1527,7 @@ mod tests {
             edit.revision,
             "window",
             before,
+            false,
             false
         ));
         assert!(!can_commit(
@@ -1531,6 +1535,7 @@ mod tests {
             edit.revision,
             "other",
             edit.revision,
+            false,
             false
         ));
         assert!(!can_commit(
@@ -1538,28 +1543,40 @@ mod tests {
             edit.revision,
             "window",
             edit.revision,
-            true
+            true,
+            false
         ));
         assert!(can_commit(
             "window",
             edit.revision,
             "window",
             edit.revision,
+            false,
             false
         ));
     }
 
     #[test]
+    fn update_lock_delays_commit_and_expiry_until_unlock() {
+        let commit = |locked| can_commit("window", 1, "window", 1, false, locked);
+        let expire = |locked| expiry_action(Some("window"), locked, |_| false);
+        assert!(!commit(true));
+        assert_eq!(expire(true), Expiry::Retry);
+        assert!(commit(false));
+        assert_eq!(expire(false), Expiry::Detach("window"));
+    }
+
+    #[test]
     fn boot_expiry_retries_until_marked_text_settles() {
         let marked = std::cell::Cell::new(true);
-        let attempt = || expiry_action(Some(&marked), |marked| marked.get());
+        let attempt = || expiry_action(Some(&marked), false, |marked| marked.get());
         assert_eq!(attempt(), Expiry::Retry);
         assert_eq!(attempt(), Expiry::Retry);
 
         marked.set(false);
         assert_eq!(attempt(), Expiry::Detach(&marked));
         assert_eq!(
-            expiry_action(None::<bool>, |_| unreachable!()),
+            expiry_action(None::<bool>, false, |_| unreachable!()),
             Expiry::Inactive
         );
     }

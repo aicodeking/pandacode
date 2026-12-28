@@ -491,6 +491,22 @@ test('after a refusal, an unattended entry offers no Send now and says how to se
   await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
 });
 
+test('leaving a New task keeps its queued first message', async ({ page }) => {
+  await page.locator('.new-task-button').click();
+  await expect(prompt(page)).not.toHaveAttribute('data-session-id', /^(session-1$|pending-draft:)/);
+  await expect(prompt(page)).toBeEnabled();
+  const sessionId = await prompt(page).getAttribute('data-session-id');
+  await page.evaluate(async sessionId => {
+    const invoke = (window as any).__queueInvoke;
+    await invoke('set_queue_hold', { sessionId, held: true, reason: 'failed' });
+    await invoke('queue_add', { sessionId, text: 'First message', attachments: [] });
+  }, sessionId);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['First message']);
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+  expect((await calls(page, 'discard_draft')).map(call => call.args.sessionId)).not.toContain(sessionId);
+});
+
 test('a queue edit survives leaving the thread, including an empty edit', async ({ page }) => {
   await startRun(page);
   await prompt(page).fill('Original');

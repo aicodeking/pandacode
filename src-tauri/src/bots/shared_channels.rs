@@ -280,16 +280,16 @@ pub(crate) fn settle_posts(store: &Store, message_ids: &[String]) -> Result<()> 
 pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
     let direct = store.in_transaction_immediate(|| {
         store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())?;
-        // Legacy queues may use unrelated ids. Only check a direct message's own row.
+        // An older queue entry with the same words could be a private message.
         let rollback = RollbackGuard::new(&store.db);
         let mut errors = Vec::new();
         let mut statement = store.db.prepare(
-            "SELECT m.id,m.text,q.text FROM bot_messages m JOIN queued_messages q
+            "SELECT m.id,m.text,q.text FROM bot_messages m LEFT JOIN queued_messages q
              ON q.id=m.id AND q.session_id=m.target_session_id WHERE m.status='queued'"
         ).map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))).map_err(|e| e.to_string())?;
         for (id, body, prompt) in collect_recovery_rows(rows, &rollback, &mut errors)? {
-            if !entry_matches(&prompt, true, &body) {
+            if !prompt.is_some_and(|text| entry_matches(&text, true, &body)) {
                 fail_edited_message(store, &id).map_err(|e| e.to_string())?;
             }
         }
@@ -334,7 +334,7 @@ fn reconcile_interrupted_deliveries(store: &Store) -> Result<Vec<String>> {
 fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
     let rollback = RollbackGuard::new(&store.db);
     let mut session_errors = Vec::new();
-    // A queued assignment whose queue entry is gone was taken just before PandaCode closed.
+    // Only the original entry in this session can keep an assignment queued.
     let queued: Vec<(String,String,String)> = {
         let mut statement = store.db.prepare("SELECT d.id,d.session_id,m.text FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id WHERE d.status='queued'").map_err(|e| e.to_string())?;
         let rows = statement.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e| e.to_string())?;
@@ -465,17 +465,6 @@ pub(crate) fn recent_history(store: &Store, channel_id: &str, message_id: &str) 
     }).collect::<Vec<_>>();
     lines.reverse();
     Ok(lines.join("\n"))
-}
-
-fn prompt_matches(content: &str, sender_prefix: &str, text: &str) -> bool {
-    let Some((header, body)) = content.split_once("\n\n") else { return false };
-    if header != sender_prefix { return false; }
-    body == text || body.strip_prefix(text).and_then(|tail| tail.strip_prefix("\n\n")).is_some_and(|context| {
-        context.starts_with("Bot brief:\n")
-            || ["Attached image: ", "Document context: ", "Folder context: ", "File: "].iter().any(|prefix| context.starts_with(prefix))
-            || header.strip_prefix("Work requested in ").and_then(|name| name.strip_suffix(':'))
-                .is_some_and(|name| context == "Brief" || context.starts_with(&format!("Recent messages in {name} (context, oldest first):\n")))
-    })
 }
 
 /// `created_at` is shared by every delivery of one post or retry, so a failure early in a
@@ -961,12 +950,16 @@ pub(crate) fn requeue_taken(store: &Store, session_id: &str, entry: &str, text: 
 }
 
 // A rename changes the name in the header, never its kind or the request body.
-fn entry_matches(prompt: &str, direct: bool, body: &str) -> bool {
-    let Some((header, _)) = prompt.split_once("\n\n") else { return false };
+fn entry_matches(prompt: &str, direct: bool, text: &str) -> bool {
+    let Some((header, body)) = prompt.split_once("\n\n") else { return false };
     let prefix = if direct { "Message from " } else { "Work requested in #" };
-    header.strip_prefix(prefix).and_then(|name| name.strip_suffix(':'))
-        .is_some_and(|name| !name.trim().is_empty() && !name.contains(['\r', '\n']))
-        && prompt_matches(prompt, header, body)
+    let Some(name) = header.strip_prefix(prefix).and_then(|name| name.strip_suffix(':')) else { return false };
+    if name.trim().is_empty() || name.contains(['\r', '\n']) { return false; }
+    body == text || body.strip_prefix(text).and_then(|tail| tail.strip_prefix("\n\n")).is_some_and(|context| {
+        context.starts_with("Bot brief:\n")
+            || ["Attached image: ", "Document context: ", "Folder context: ", "File: "].iter().any(|prefix| context.starts_with(prefix))
+            || (!direct && (context == "Brief" || context.starts_with(&format!("Recent messages in #{name} (context, oldest first):\n"))))
+    })
 }
 
 fn fail_edited_message(store: &Store, id: &str) -> rusqlite::Result<usize> {
@@ -1063,115 +1056,6 @@ fn find_request(store: &Store, session_id: &str, text: &str, entry: &str, status
     if entry_matches(text, matches!(request, Running::Message(_)), &body) { return Some(request); }
     if status == "queued" { fail_edited_request(store, &request).ok()?; }
     None
-}
-
-/// Before 0.3.200 the queue assigned its own id. Bind the original prompt before
-/// edits can change it. Reserve exact headers before considering renames.
-/// Returns whether any restored entry needs its in-memory hold refreshed.
-pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
-    let db = &store.db;
-    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? > crate::storage::SCHEMA_VERSION {
-        return Ok(false);
-    }
-    let mut query = db.prepare(
-        "SELECT q.id,q.session_id,q.text,q.attachments<>'[]' FROM queued_messages q
-         WHERE (q.text GLOB 'Message from *' OR q.text GLOB 'Work requested in #*')
-         AND NOT EXISTS(SELECT 1 FROM bot_messages WHERE id=q.id)
-         AND NOT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries WHERE id=q.id)
-         ORDER BY q.session_id,q.position,q.created_at,q.rowid"
-    )?;
-    let entries = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_,bool>(3)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let restored: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='restored_queue')", [], |row| row.get(0))?;
-    // restored_queue references queued_messages without ON UPDATE CASCADE.
-    if restored && !entries.is_empty() { db.execute_batch("PRAGMA defer_foreign_keys=ON")?; }
-    let mut refresh = false;
-    let mut link = |old: &str, id: &str| -> rusqlite::Result<()> {
-        db.execute("UPDATE queued_messages SET id=?2 WHERE id=?1", [old, id])?;
-        db.execute("UPDATE queue_deliveries SET id=?2 WHERE id=?1", [old, id])?;
-        if restored {
-            refresh |= db.execute("UPDATE restored_queue SET id=?2 WHERE id=?1", [old, id])? > 0;
-        }
-        Ok(())
-    };
-    // An old queue may be missing a removed twin. Pair complete groups in
-    // order only. Overlapping groups (a body that looks like context) and
-    // incomplete ones must not donate a request to the rename pass either.
-    // An attachment proves an edit, but its entry still counts against possible twins.
-    let mut groups = HashMap::<Vec<String>, Vec<String>>::new();
-    let mut reserved = HashSet::new();
-    let mut overlap = HashSet::new();
-    let mut unmatched = Vec::new();
-    for (old, session, text, edited) in entries {
-        let direct = text.starts_with("Message from ");
-        let mut candidates = legacy_requests(store, &session, direct)?;
-        candidates.retain(|(_, header, body, _)| prompt_matches(&text, header, body));
-        // A reordered twin is harmless only when both answers go to the same destination.
-        let ambiguous = edited || candidates.windows(2).any(|pair| pair[0].2 != pair[1].2 || pair[0].3 != pair[1].3);
-        let ids: Vec<_> = candidates.into_iter().map(|(id, _, _, _)| id).collect();
-        if ambiguous { overlap.extend(ids.iter().cloned()); }
-        if ids.is_empty() {
-            unmatched.push((old, session, text, edited));
-            continue;
-        }
-        groups.entry(ids).or_default().push(old);
-    }
-    for id in groups.keys().flatten() {
-        if !reserved.insert(id.clone()) { overlap.insert(id.clone()); }
-    }
-    for (ids, old) in groups {
-        if ids.len() == old.len() && !ids.iter().any(|id| overlap.contains(id)) {
-            for (old, id) in old.iter().zip(ids) { link(old, &id)?; }
-        }
-    }
-    // A rename loses the header evidence. Require uniqueness in both directions,
-    // counting even shorter bodies that could be followed by generated context.
-    let mut claims = HashMap::new();
-    for (old, session, text, edited) in &unmatched {
-        let direct = text.starts_with("Message from ");
-        let mut candidates = legacy_requests(store, session, direct)?;
-        candidates.retain(|(_, _, body, _)| entry_matches(text, direct, body));
-        let sole = (!edited && candidates.len() == 1 && !reserved.contains(&candidates[0].0)).then_some(old);
-        for (id, _, _, _) in candidates {
-            claims.entry(id).and_modify(|claim| *claim = None).or_insert(sole);
-        }
-    }
-    for (id, old) in claims {
-        if let Some(old) = old { link(old, &id)?; }
-    }
-    // Now only linked rows and deliveries owned by another live host can
-    // still be queued. Never leave a removed or ambiguous request claimable
-    // by a later private message, even after another restart.
-    let now = crate::storage::now();
-    db.execute("UPDATE bot_messages AS m SET status='failed',updated_at=?1 WHERE status='queued'
-        AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE id=m.id AND session_id=m.target_session_id)
-        AND NOT EXISTS(SELECT 1 FROM queue_deliveries WHERE id=m.id AND session_id=m.target_session_id)", [now])?;
-    let mut failed = db.prepare("UPDATE bot_shared_channel_deliveries AS d SET status='failed',updated_at=?1 WHERE status='queued'
-        AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE id=d.id AND session_id=d.session_id)
-        AND NOT EXISTS(SELECT 1 FROM queue_deliveries WHERE id=d.id AND session_id=d.session_id)
-        RETURNING message_id")?;
-    let posts = failed.query_map([now], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for post in posts { settle_post(store, &post)?; }
-    Ok(refresh)
-}
-
-type LegacyRequest = (String, String, String, (String, String, String));
-
-fn legacy_requests(store: &Store, session_id: &str, direct: bool) -> rusqlite::Result<Vec<LegacyRequest>> {
-    let sql = if direct {
-        "SELECT m.id,'Message from '||b.name||':',m.text,m.source_bot_id,m.source_channel_id,m.source_external_id
-         FROM bot_messages m JOIN bots b ON b.id=m.source_bot_id WHERE m.target_session_id=?1 AND m.status='queued'
-         AND NOT EXISTS(SELECT 1 FROM queued_messages q WHERE q.id=m.id) ORDER BY m.created_at,m.id"
-    } else {
-        "SELECT d.id,'Work requested in #'||c.name||':',m.text,d.channel_id,'',''
-         FROM bot_shared_channel_deliveries d JOIN bot_shared_channel_messages m ON m.id=d.message_id
-         JOIN bot_shared_channels c ON c.id=d.channel_id WHERE d.session_id=?1 AND d.status='queued'
-         AND NOT EXISTS(SELECT 1 FROM queued_messages q WHERE q.id=d.id) ORDER BY d.created_at,d.id"
-    };
-    let mut statement = store.db.prepare(sql)?;
-    let rows = statement.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, (r.get(3)?, r.get(4)?, r.get(5)?))))?;
-    rows.collect()
 }
 
 /// Mark the gateway's explicit request in progress before launch, so Stop sees it.

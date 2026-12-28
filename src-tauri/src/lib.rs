@@ -5115,12 +5115,11 @@ async fn discard_draft(app: tauri::AppHandle, window: tauri::WebviewWindow, sess
     }
     blocking(move || {
         let state = app.state::<AppState>();
-        if !state.store.lock().map_err(|e| e.to_string())?.is_empty_draft(&session_id)? {
-            return Ok(false);
+        let discarded = task_deletion::discard_empty(&state, &session_id)?;
+        if discarded {
+            providers::discard_warm_agent(&session_id);
         }
-        task_deletion::delete_state(&state, &session_id)?;
-        providers::discard_warm_agent(&session_id);
-        Ok(true)
+        Ok(discarded)
     })
     .await
 }

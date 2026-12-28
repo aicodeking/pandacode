@@ -135,6 +135,7 @@ test('latest.json must exist and match the version, notes, URLs and signatures',
     ['url', manifest => { manifest.platforms['linux-aarch64'].url = 'https://example.com/x'; }, /URL for linux-aarch64/],
     ['signature', manifest => { manifest.platforms['windows-x86_64'].signature = 'c2ln'; }, /signature for windows-x86_64 differs/],
     ['platform', manifest => { delete manifest.platforms['darwin-x86_64']; }, /no entry for darwin-x86_64/],
+    ['extra platform', manifest => { manifest.platforms['windows-x86_64-nsis'] = manifest.platforms['windows-x86_64']; }, /unsupported platform windows-x86_64-nsis/],
   ]) {
     await t.test(name, async (t) => {
       const { verify, editManifest } = await release(t);

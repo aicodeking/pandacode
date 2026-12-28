@@ -840,6 +840,7 @@ fn queued_requests_survive_sender_and_channel_renames() {
         message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
     }
     store.db.execute_batch("UPDATE bots SET name='Renamed' WHERE name='Scout'; UPDATE bot_shared_channels SET name='renamed'").unwrap();
+    super::super::startup_prepare(&store).unwrap();
     for (id, prompt, destination) in [("d", CHANNEL_WORK, REPLIES), ("m", BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
         let entry = message_queue::take(&store, id).unwrap();
         let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
@@ -847,70 +848,6 @@ fn queued_requests_survive_sender_and_channel_renames() {
         assert_eq!(updates.len(), usize::from(id == "m"));
         assert_eq!(text_of(&store, destination), "done");
     }
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn legacy_queue_renamed_sender_receives_one_reply() {
-    let (store, session, root) = collaboration();
-    let asker = text_of(&store, "SELECT source_bot_id FROM bot_messages WHERE id='m'");
-    message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
-    store.db.execute("UPDATE bots SET name='Renamed' WHERE name='Scout'", []).unwrap();
-    super::super::startup_prepare(&store).unwrap();
-    let entry = message_queue::take(&store, "m").unwrap();
-    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    let turn = start(&store, &session, &entry.text, Some(Launch::Request(request)));
-    let (request, others) = shared_channels::ended_request(&store, &session, turn, true);
-    assert!(others.is_empty());
-    let request = request.unwrap();
-    let update = shared_channels::settle(&store, &request, "completed", "done").0.unwrap();
-    assert_eq!(update.bot_id, asker);
-    assert_eq!(update.text, "Update from Writer:\n\ndone");
-    assert!(shared_channels::settle(&store, &request, "completed", "again").0.is_none());
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn legacy_queue_renamed_channel_receives_one_reply() {
-    let (store, session, root) = collaboration();
-    message_queue::add_as(&store, Some("old"), &session, WITH_HISTORY, &json!([])).unwrap();
-    store.db.execute("UPDATE bot_shared_channels SET name='renamed'", []).unwrap();
-    super::super::startup_prepare(&store).unwrap();
-    let entry = message_queue::take(&store, "d").unwrap();
-    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    assert!(clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None).is_empty());
-    assert_eq!(text_of(&store, REPLIES), "done");
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn legacy_queue_reserves_exact_senders_before_matching_old_names() {
-    for both_renamed in [false, true] {
-        let (store, session, root) = collaboration();
-        let input = super::super::BotInput { name: "Reader".into(), provider: "claude".into(), model: "default".into(), mode: "ask".into(), ..Default::default() };
-        let reader = super::super::create(&store, &input, &root).unwrap();
-        let from = super::super::thread_session(&store, &reader, "desktop", "desktop", "You").unwrap().0;
-        store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',?1,target_bot_id,?2,target_session_id,'desktop','desktop',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", [&reader.id,&from]).unwrap();
-        message_queue::add_as(&store, Some("old1"), &session, &BOT_WORK.replace("Scout", "Reader"), &json!([])).unwrap();
-        message_queue::add_as(&store, Some("old2"), &session, BOT_WORK, &json!([])).unwrap();
-        store.db.execute("UPDATE bots SET name='New '||name WHERE name='Reader' OR (?1 AND name='Scout')", [both_renamed]).unwrap();
-        super::super::startup_prepare(&store).unwrap();
-        let queue = message_queue::list(&store, Some(&session)).unwrap();
-        assert_eq!((&*queue[0].id, &*queue[1].id), if both_renamed { ("old1", "old2") } else { ("n", "m") });
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
-
-#[test]
-fn legacy_queue_ambiguous_context_also_blocks_the_shorter_entry() {
-    let (store, session, root) = collaboration();
-    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?1,'queued',1,2,2 FROM bot_messages WHERE id='m'", ["do it\n\nFile: report"]).unwrap();
-    message_queue::add_as(&store, Some("short"), &session, BOT_WORK, &json!([])).unwrap();
-    message_queue::add_as(&store, Some("long"), &session, &format!("{BOT_WORK}\n\nFile: report"), &json!([])).unwrap();
-    store.db.execute("UPDATE bots SET name='Renamed' WHERE name='Scout'", []).unwrap();
-    super::super::startup_prepare(&store).unwrap();
-    let queue = message_queue::list(&store, Some(&session)).unwrap();
-    assert_eq!((&*queue[0].id, &*queue[1].id), ("short", "long"));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -1048,75 +985,59 @@ fn rewritten_assignment_cannot_claim_another_waiting_request_by_text() {
     assert_eq!(text_of(&store, DELIVERY), "failed");
 }
 
-fn legacy_queue_edit(prompt: &str, status: &str) {
-    let (store, session, root) = collaboration();
-    message_queue::add(&store, &session, prompt, &json!([])).unwrap();
-    super::super::startup_prepare(&store).unwrap();
-    let id = &message_queue::list(&store, Some(&session)).unwrap()[0].id;
-    let edited = format!("{prompt}\n{PRIVATE}");
-    message_queue::update(&store, id, &edited, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
-    let before = text_of(&store, status);
-    let entry = message_queue::take(&store, id).unwrap();
-    assert_eq!(entry.text, edited);
-    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(id));
-    let updates = clean_end(&store, &session, &entry.text, request.map(Launch::Request), "private answer", None);
-    let _ = std::fs::remove_dir_all(root);
-    assert!(updates.is_empty());
-    assert_eq!(text_of(&store, REPLIES), "");
-    assert_eq!(before, "failed");
-}
-
-#[test]
-fn legacy_queue_channel_edit_stays_private() {
-    legacy_queue_edit(WITH_HISTORY, DELIVERY);
-}
-
-#[test]
-fn legacy_queue_direct_edit_stays_private() {
-    legacy_queue_edit("Message from Scout:\n\ndo it\n\nFile: report", MESSAGE);
-}
-
-#[test]
-fn legacy_queue_identical_requests_pair_in_order() {
-    let (store, session, root) = collaboration();
-    store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
-    for id in ["old2", "old1"] {
-        message_queue::add_as(&store, Some(id), &session, BOT_WORK, &json!([])).unwrap();
+fn assert_unlinked(store: &Store, session: &str, prompt: &str, status: &str) {
+    for _ in 0..2 {
+        super::super::startup_prepare(store).unwrap();
+        let queue = message_queue::list(store, Some(session)).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!((&*queue[0].id, &*queue[0].text), ("old", prompt));
+        assert_eq!(text_of(store, status), "failed");
+        if status == DELIVERY {
+            assert_eq!(text_of(store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed");
+        }
     }
-    super::super::startup_prepare(&store).unwrap();
-    let queue = message_queue::list(&store, Some(&session)).unwrap();
-    assert_eq!((&*queue[0].id, &*queue[1].id), ("m", "n"));
-    message_queue::update(&store, "m", PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
-    assert_eq!(text_of(&store, MESSAGE), "failed");
-    let entry = message_queue::take(&store, "n").unwrap();
-    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    assert_eq!(clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None).len(), 1);
-    assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='n'"), "done");
-    let _ = std::fs::remove_dir_all(root);
+    let entry = message_queue::take(store, "old").unwrap();
+    assert_eq!(shared_channels::promote_entry(store, session, &entry.text, Some(&entry.id)), None);
 }
 
 #[test]
-fn legacy_queue_restored_assignment_survives_two_startups_and_replies() {
+fn identical_legacy_channel_entry_stays_private() {
     let (store, session, root) = collaboration();
     message_queue::add_as(&store, Some("old"), &session, WITH_HISTORY, &json!([])).unwrap();
-    store.db.execute_batch(crate::storage::backup::RESTORED_QUEUE).unwrap();
-    store.db.execute("INSERT INTO restored_queue VALUES('old')", []).unwrap();
-    for _ in 0..2 {
-        super::super::startup_prepare(&store).unwrap();
-        assert_eq!(text_of(&store, "SELECT id FROM restored_queue"), "d");
-        assert_eq!(text_of(&store, DELIVERY), "queued");
-    }
-    assert!(message_queue::is_queue_held(&session));
-    message_queue::set_queue_held(&session, false);
-    let entry = message_queue::take(&store, "d").unwrap();
-    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None);
-    assert_eq!(text_of(&store, REPLIES), "done");
+    assert_unlinked(&store, &session, WITH_HISTORY, DELIVERY);
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn legacy_queue_fallback_cannot_take_another_entrys_request() {
+fn removed_legacy_assignment_cannot_claim_private_document_context() {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some("removed"), &session, CHANNEL_WORK, &json!([])).unwrap();
+    store.db.execute("DELETE FROM queued_messages WHERE id='removed'", []).unwrap();
+    let private = "Work requested in #other:\n\nship it\n\nDocument context: payroll\nprivate details";
+    message_queue::add_as(&store, Some("old"), &session, private, &json!([])).unwrap();
+    assert_unlinked(&store, &session, private, DELIVERY);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn delivery_committed_before_enqueue_cannot_claim_older_private_entry() {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some("old"), &session, CHANNEL_WORK, &json!([])).unwrap();
+    store.db.execute("UPDATE bot_shared_channel_deliveries SET created_at=(SELECT created_at+1 FROM queued_messages WHERE id='old')", []).unwrap();
+    assert_unlinked(&store, &session, CHANNEL_WORK, DELIVERY);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn identical_legacy_direct_message_stays_private() {
+    let (store, session, root) = collaboration();
+    message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
+    assert_unlinked(&store, &session, BOT_WORK, MESSAGE);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn wrong_id_cannot_take_another_entrys_request() {
     let (store, session, root) = collaboration();
     message_queue::add_as(&store, Some("m"), &session, BOT_WORK, &json!([])).unwrap();
     assert!(shared_channels::promote_entry(&store, &session, BOT_WORK, Some("other")).is_none());
@@ -1125,49 +1046,24 @@ fn legacy_queue_fallback_cannot_take_another_entrys_request() {
 }
 
 #[test]
-fn legacy_queue_link_is_atomic_and_skips_newer_schemas() {
+fn restored_legacy_queue_keeps_order_attachments_and_hold() {
     let (store, session, root) = collaboration();
+    let attachments = json!([{"kind":"image","id":"private"}]);
+    message_queue::add_as(&store, Some("first"), &session, PRIVATE, &attachments).unwrap();
     message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
-    store.db.execute_batch(
-        "INSERT INTO queue_deliveries SELECT id,session_id,'owner',text,attachments,created_at,updated_at,unattended FROM queued_messages;
-         CREATE TRIGGER refuse_link BEFORE UPDATE OF id ON queue_deliveries
-         BEGIN SELECT RAISE(ABORT,'refused'); END;"
-    ).unwrap();
-    for (setup, expected) in [("", "old"), ("DROP TRIGGER refuse_link; PRAGMA user_version=39", "old"), ("PRAGMA user_version=37", "m")] {
-        store.db.execute_batch(setup).unwrap();
+    message_queue::mark_returned(&store, "old").unwrap();
+    crate::storage::backup::hold_restored(&store);
+    for _ in 0..2 {
         super::super::startup_prepare(&store).unwrap();
-        assert_eq!(text_of(&store, "SELECT id FROM queued_messages"), expected);
-        assert_eq!(text_of(&store, "SELECT id FROM queue_deliveries"), expected);
-        assert_eq!(text_of(&store, MESSAGE), "queued");
-    }
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn queue_ownership_legacy_missing_twin_and_orphan_stay_private() {
-    for restored in [Some(false), Some(true), None] {
-        let (store, session, root) = collaboration();
-        if let Some(held) = restored {
-            store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'web','other',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
-            message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
-            if held {
-                message_queue::mark_returned(&store, "old").unwrap();
-                crate::storage::backup::hold_restored(&store);
-            }
-        }
-        for _ in 0..2 { super::super::startup_prepare(&store).unwrap(); }
-        if let Some(held) = restored {
-            assert_eq!(text_of(&store, "SELECT id FROM queued_messages"), "old");
-            assert_eq!(message_queue::is_queue_held(&session), held);
-            message_queue::set_queue_held(&session, false);
-            let entry = message_queue::take(&store, "old").unwrap();
-            assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, Some(&entry.id)), None);
-        }
-        assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, None), None);
-        assert!(clean_end(&store, &session, BOT_WORK, None, PRIVATE, None).is_empty());
+        let queue = message_queue::list(&store, Some(&session)).unwrap();
+        assert_eq!((&*queue[0].id, &*queue[1].id), ("first", "old"));
+        assert_eq!(queue[0].attachments, attachments);
+        assert_eq!(text_of(&store, "SELECT id FROM restored_queue"), "old");
+        assert!(message_queue::is_queue_held(&session));
         assert_eq!(text_of(&store, MESSAGE), "failed");
-        let _ = std::fs::remove_dir_all(root);
     }
+    message_queue::set_queue_held(&session, false);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -1209,32 +1105,6 @@ fn queue_ownership_steer_keeps_original_claim_and_private_edit() {
     assert!(clean_end(&store, &session, PRIVATE, None, "secret", None).is_empty());
     assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='m'"), "public");
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn identity_reversed_legacy_twins_cannot_swap_channels_or_threads() {
-    for direct in [false, true] {
-        let (store, session, root) = collaboration();
-        let prompt = if direct {
-            store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,'other',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
-            BOT_WORK
-        } else {
-            let writer = text_of(&store, "SELECT bot_id FROM bot_shared_channel_deliveries");
-            let other = shared_channels::create(&store, "launch", &[writer]).unwrap();
-            store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('other',?1,'user','ship it','queued',2)", [&other.id]).unwrap();
-            store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) SELECT 'e',?1,'other',bot_id,session_id,'queued',2,2 FROM bot_shared_channel_deliveries WHERE id='d'", [&other.id]).unwrap();
-            CHANNEL_WORK
-        };
-        for id in ["first", "second"] {
-            message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
-        }
-        let reversed = ["second".into(), "first".into()];
-        message_queue::reorder(&store, &session, &reversed).unwrap();
-        for _ in 0..2 { super::super::startup_prepare(&store).unwrap(); }
-        assert_eq!(message_queue::list(&store, Some(&session)).unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(), reversed);
-        assert_eq!(text_of(&store, if direct { "SELECT group_concat(status) FROM bot_messages" } else { "SELECT group_concat(status) FROM bot_shared_channel_messages" }), "failed,failed");
-        let _ = std::fs::remove_dir_all(root);
-    }
 }
 
 #[test]

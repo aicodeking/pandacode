@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletedSessions {
     pub deleted_session_ids: Vec<String>,
@@ -55,7 +55,7 @@ fn candidates(store: &Store, sid: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-fn delete_owned(store: &Store, sid: &str, expected: &[String]) -> Result<()> {
+fn delete_owned(store: &Store, sid: &str, expected: &[String], only_empty: bool) -> Result<bool> {
     let transaction =
         rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -63,6 +63,10 @@ fn delete_owned(store: &Store, sid: &str, expected: &[String]) -> Result<()> {
     // runtime registries were inspected. Only this exact ownership set is removed.
     if candidates(store, sid)? != expected {
         return Err("The team changed. Review the task again before deleting it.".into());
+    }
+    // A message may have been queued since the caller looked, also by another process.
+    if only_empty && !store.is_empty_draft(sid)? {
+        return Ok(false);
     }
     // Parent deletion cascades the ownership mapping, not the worker sessions.
     // Delete children first, preserving unrelated conversations and forks.
@@ -73,10 +77,23 @@ fn delete_owned(store: &Store, sid: &str, expected: &[String]) -> Result<()> {
         delete.execute([id]).map_err(|e| e.to_string())?;
     }
     drop(delete);
-    transaction.commit().map_err(|e| e.to_string())
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 pub(crate) fn delete_state(state: &AppState, sid: &str) -> Result<DeletedSessions> {
+    delete_checked(state, sid, false).map(|deleted| deleted.unwrap_or_default())
+}
+
+/// Deletes a New task that still holds nothing; false when it has work or never was a draft.
+pub(crate) fn discard_empty(state: &AppState, sid: &str) -> Result<bool> {
+    if !state.store.lock().map_err(|e| e.to_string())?.is_empty_draft(sid)? {
+        return Ok(false);
+    }
+    delete_checked(state, sid, true).map(|deleted| deleted.is_some())
+}
+
+fn delete_checked(state: &AppState, sid: &str, only_empty: bool) -> Result<Option<DeletedSessions>> {
     // Agent, harness, team and Jev admissions share this lock. No process or
     // filesystem operations happen here; running work must be stopped first.
     let agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
@@ -104,10 +121,9 @@ pub(crate) fn delete_state(state: &AppState, sid: &str) -> Result<DeletedSession
         );
     }
     let store = state.store.lock().map_err(|e| e.to_string())?;
-    delete_owned(&store, sid, &ids)?;
-    Ok(DeletedSessions {
+    Ok(delete_owned(&store, sid, &ids, only_empty)?.then_some(DeletedSessions {
         deleted_session_ids: ids,
-    })
+    }))
 }
 
 /// Deletes the rows, then the app-data files of every deleted task (progress snapshots), best effort.
@@ -363,14 +379,37 @@ mod tests {
         let parent = task(&store, &project);
         let expected = candidates(&store, &parent).unwrap();
         let child = owned_worker(&store, &parent, &project);
-        assert!(delete_owned(&store, &parent, &expected)
+        assert!(delete_owned(&store, &parent, &expected, false)
             .unwrap_err()
             .contains("team changed"));
         let expected = candidates(&store, &parent).unwrap();
         store.status(&child, "running").unwrap();
-        assert!(delete_owned(&store, &parent, &expected).is_err());
+        assert!(delete_owned(&store, &parent, &expected, false).is_err());
         assert!(store.session(&parent).is_ok());
         assert!(store.session(&child).is_ok());
+    }
+
+    #[test]
+    fn a_new_task_that_got_a_queued_message_after_the_check_is_not_discarded() {
+        let (state, project) = test_state();
+        let store = state.store.lock().unwrap();
+        let sid = task(&store, &project);
+        store.db.execute("UPDATE sessions SET draft=1 WHERE id=?1", [&sid]).unwrap();
+        assert!(store.is_empty_draft(&sid).unwrap());
+        let expected = candidates(&store, &sid).unwrap();
+        // The message arrives between the caller's check and the deletion.
+        store
+            .db
+            .execute(
+                "INSERT INTO queued_messages (id,session_id,position,text,created_at,updated_at) VALUES ('q',?1,1,'hello','now','now')",
+                [&sid],
+            )
+            .unwrap();
+        assert!(!delete_owned(&store, &sid, &expected, true).unwrap());
+        assert!(store.session(&sid).is_ok());
+        store.db.execute("DELETE FROM queued_messages WHERE id='q'", []).unwrap();
+        assert!(delete_owned(&store, &sid, &expected, true).unwrap());
+        assert!(store.session(&sid).is_err());
     }
 
     #[test]

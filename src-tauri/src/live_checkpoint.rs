@@ -455,6 +455,7 @@ fn give_back_message(store: &Store, id: &str, sid: &str, owner: &str) -> Result<
         "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended)
          SELECT id,session_id,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages q WHERE q.session_id=d.session_id),?2,?3,created_at,updated_at,unattended
          FROM queue_deliveries d WHERE id=?1 ON CONFLICT(id) DO NOTHING", [id, &prompt, &attachments]).map_err(text)?;
+    crate::message_queue::publish_queued_task(store, sid)?;
     store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [id]).map_err(text)?;
     store.db.execute("DELETE FROM queue_deliveries WHERE id=?1 AND session_id=?2 AND owner=?3", [id, sid, owner]).map_err(text)?;
     // Last: it passes over its own errors, and one of a full disk ends the transaction, after which
@@ -494,6 +495,45 @@ mod tests {
     }
 
     #[test]
+    fn rollback_sweep_keeps_a_new_tasks_taken_and_waiting_steps() {
+        let (data, store, sid) = Data::new();
+        assert!(store.mark_draft(&sid).unwrap().draft);
+        let first = message_queue::add_as(&store, Some("first"), &sid, "one", &json!([])).unwrap();
+        message_queue::add(&store, &sid, "two", &json!([])).unwrap();
+        message_queue::take(&store, &first.id).unwrap();
+        drop(store);
+
+        // 0.3.199 (8b0b7162), before any current startup repair.
+        let old = rusqlite::Connection::open(data.db()).unwrap();
+        old.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        assert_eq!(old.execute("DELETE FROM sessions WHERE draft=1 AND created_at<?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)", [i64::MAX]).unwrap(), 0);
+        drop(old);
+
+        let store = data.open();
+        assert_eq!(queued(&store, &sid), ["one", "two"]);
+        assert_eq!(count(&store, "queue_deliveries"), 0);
+        assert!(message_queue::is_queue_held(&sid));
+        message_queue::set_queue_held(&sid, false);
+    }
+
+    #[test]
+    fn first_queued_prompt_still_names_the_published_task() {
+        let (_data, store, sid) = Data::new();
+        let draft = store.mark_draft(&sid).unwrap();
+        let first = message_queue::insert(&store, &sid, "Write the notes", &json!([]), Origin::Attended).unwrap();
+        let published = store.session(&sid).unwrap();
+        assert!(!published.draft);
+        assert_eq!(published.title, draft.title);
+        assert_eq!(published.last_prompt_at, None);
+        message_queue::take(&store, &first.id).unwrap();
+        deliver(&store, &first.id, &sid, &first.text);
+        let sent = store.session(&sid).unwrap();
+        assert_eq!(sent.title, first.text);
+        assert!(sent.last_prompt_at.is_some());
+        assert!(!sent.draft);
+    }
+
+    #[test]
     fn restart_keeps_work_on_new_tasks_visible_before_the_sweep() {
         let (data, store, sid) = Data::new();
         let project = store.mark_draft(&sid).unwrap().project_id;
@@ -507,6 +547,10 @@ mod tests {
         message_queue::add(&store, &waiting, "waiting", &json!([])).unwrap();
         store.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at)
             VALUES('step',?1,'t','p','after',?2,'user',1,1)", (&target, &watch)).unwrap();
+        // Older writers left tasks with queue work unpublished.
+        store.db.execute("UPDATE sessions SET draft=1", []).unwrap();
+        assert!(!store.is_empty_draft(&target).unwrap());
+        assert!(!store.is_empty_draft(&watch).unwrap());
         drop(store);
         let store = data.open();
         let listed = store.sessions().unwrap();
@@ -530,6 +574,10 @@ mod tests {
         let entry = message_queue::add(&store, &sid, "sending", &json!([])).unwrap();
         message_queue::take(&store, &entry.id).unwrap();
         message_queue::add(&store, &other, "waiting", &json!([])).unwrap();
+        // Simulate rows written by an older version.
+        store.db.execute("UPDATE sessions SET draft=1", []).unwrap();
+        assert!(!store.is_empty_draft(&sid).unwrap());
+        assert!(!store.is_empty_draft(&other).unwrap());
         assert_eq!(store.discard_empty_drafts_before(i64::MAX).unwrap(), 0);
         assert_eq!(count(&store, "queue_deliveries"), 1);
         assert_eq!(queued(&store, &other), ["waiting"]);

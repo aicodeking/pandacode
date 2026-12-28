@@ -25,6 +25,7 @@ export interface QueueState {
   sessions: Session[];
   messages: Message[];
   queues: Map<string, QueuedMessage[]>;
+  pendingQueueAdds?: Map<string, number>;
   queueHolds: Map<string, HoldReason>;
   queueBusy: Set<string>;
   queueEditing: Map<string, QueueEdit>;
@@ -114,9 +115,17 @@ export function createQueueOps(d: QueueDeps) {
     return result;
   }
   /** Every caller is the person at this Mac (the composer, a steer of theirs that did not land): attended. */
-  function addQueueEntry(id: string, text: string, attachments: QueuedMessage['attachments'] = []): Promise<QueuedMessage> {
-    return mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
-      entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
+  async function addQueueEntry(id: string, text: string, attachments: QueuedMessage['attachments'] = []): Promise<QueuedMessage> {
+    // The composer clears before queue_add resolves. Several submissions can overlap.
+    const pending = state.pendingQueueAdds ??= new Map<string, number>();
+    pending.set(id, (pending.get(id) ?? 0) + 1);
+    try {
+      return await mutateQueue(id, () => call<QueuedMessage>('queue_add', { sessionId: id, text, attachments, attended: true }),
+        entry => [...queueOf(id).filter(item => item.id !== entry.id), entry]);
+    } finally {
+      const remaining = pending.get(id)! - 1;
+      if (remaining) pending.set(id, remaining); else pending.delete(id);
+    }
   }
   function reconcileRestartQueue(id: string, entries: QueuedMessage[]): void {
     const saved = restartQueueEntries.get(id); if (!saved) return;
@@ -312,13 +321,14 @@ export function createQueueOps(d: QueueDeps) {
     }
   }
   /** Steers a queued entry; it leaves the queue only once the running turn has taken it. */
-  async function steerQueued(s: Session, id: string): Promise<void> {
+  async function steerQueued(s: Session, id: string, sendNow = false): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry || steeringQueued.has(id)) return;
     if (entry.attachments.length) { d.notify('Queued messages with attachments are sent after the run.'); return; }
     const starting = remoteStart(s.id);
     if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
     // Refused once already: it waits for the run to end rather than failing on every click.
     if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
+    let fallingBack = false;
     steeringQueued.add(id); refreshComposer(s);
     try {
       await steer(s, entry.text, entry.text, undefined, id);
@@ -338,10 +348,17 @@ export function createQueueOps(d: QueueDeps) {
       const token = queueReadTokens.get(s.id);
       const fresh = await readQueue(s.id).catch(() => undefined);
       const saved = fresh?.find(item => item.id === id);
-      if (!/^This queued message was changed\b/.test(reason) && (!saved || saved.text === entry.text)) throw error;
+      if (!/^This queued message was changed\b/.test(reason) && (!saved || saved.text === entry.text)) {
+        fallingBack = sendNow;
+        throw error;
+      }
       if (fresh) applyQueueUpdate(s.id, token, () => fresh);
       d.notifyError(reason);
-    } finally { steeringQueued.delete(id); refreshComposer(s); }
+    } finally {
+      steeringQueued.delete(id); refreshComposer(s);
+      // Run end may have skipped this entry during the reread. Send now owns its own fallback.
+      if (!fallingBack && !d.isRunning(s.id) && queueOf(s.id).some(item => item.id === id)) d.run(dispatchQueue(s.id));
+    }
   }
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
     if (!s) return;
@@ -368,7 +385,7 @@ export function createQueueOps(d: QueueDeps) {
   async function queueAction(action: string, element: HTMLElement): Promise<void> {
     const s = d.actionTask(element); if (!s) return;
     const id = element.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId ?? '';
-    if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (d.remoteRefusal(s, error)) return; if (!d.isRunning(s.id)) d.run(dispatchQueue(s.id)); throw error; });
+    if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (!d.remoteRefusal(s, error)) throw error; });
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
     if (action === 'queue-edit') {
       const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
@@ -392,7 +409,7 @@ export function createQueueOps(d: QueueDeps) {
     if (d.isRunning(s.id) && !teams.get(s.id) && !entry.attachments.length) {
       // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
       // with no stop and no send.
-      try { return await steerQueued(s, id); } catch { /* Fall back to a new turn. */ }
+      try { return await steerQueued(s, id, true); } catch { /* Fall back to a new turn. */ }
     }
     for (const key of clicked.keys()) if (!sendFirst.has(key)) clicked.delete(key);
     clicked.set(s.id, { id, text: entry.text, attachments: entry.attachments });

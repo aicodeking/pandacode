@@ -258,6 +258,7 @@ const state = {
   projectFilter: localStorage.getItem('pandacode.projectFilter') ?? '', collapsedFolders: readCollapsed(localStorage, 'pandacode.collapsedFolders'), expandedFolders: new Set<string>(),
   /** Follow-ups typed while an agent works, per task, in delivery order; mirrored from native storage. */
   queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: new Map<string, QueueEdit>(), queueBusy: new Set<string>(),
+  pendingQueueAdds: new Map<string, number>(),
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
@@ -2361,6 +2362,7 @@ function carryCommand(id: string, text: string): () => void {
   };
 }
 function draftKept(id: string): boolean {
+  if (state.queues?.get(id)?.length || state.pendingQueueAdds?.has(id) || state.queueBusy?.has(id)) return true;
   const prompt = promptField();
   const typed = prompt?.dataset.sessionId === id ? prompt.value : state.drafts.get(id) ?? '';
   const projectFiles = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id);
@@ -12970,6 +12972,8 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
     const entries = await call<QueuedMessage[]>('queue_list', { sessionId: id });
     if (queueListVersion.get(id) !== seq || deletedSessions.has(id)) return;
     setQueue(id, entries);
+    // Native publishes a New task when it saves the first queued message, even if delivery is held.
+    if (entries.length && taskOf(id)?.draft) run(reloadSessions());
     if (id === state.sessionId) renderComposer();
     if (staleHold || payload.held !== true) await dispatchQueue(id);
   })())));

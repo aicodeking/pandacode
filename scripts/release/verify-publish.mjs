@@ -66,6 +66,9 @@ async function verifyManifest(directory, names, { releaseVersion, notes, reposit
   catch (error) { throw new Error(`${MANIFEST} is not valid JSON: ${error.message}`); }
   if (manifest?.version !== releaseVersion) throw new Error(`${MANIFEST} names version ${manifest?.version}, not ${releaseVersion}.`);
   if (manifest.notes !== notes.trim()) throw new Error(`${MANIFEST} notes differ from the release notes.`);
+  for (const target of Object.keys(manifest.platforms ?? {})) {
+    if (!Object.hasOwn(targets, target)) throw new Error(`${MANIFEST} contains unsupported platform ${target}.`);
+  }
   for (const [target, { updaterAsset }] of Object.entries(targets)) {
     const entry = manifest.platforms?.[target];
     if (!entry) throw new Error(`${MANIFEST} has no entry for ${target}.`);

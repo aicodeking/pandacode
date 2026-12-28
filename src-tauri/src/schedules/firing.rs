@@ -101,6 +101,12 @@ pub(super) fn agent_plan(schedule: &TaskSchedule, target: crate::SendTarget, clo
     }
 }
 
+fn delivery_agent_plan(store: &Store, schedule: &TaskSchedule) -> Result<AgentPlan> {
+    let target = crate::send_target(store, &schedule.session_id)?;
+    let cloud = crate::cloud_agents::load(store, &schedule.session_id)?.is_some();
+    Ok(agent_plan(schedule, target, cloud))
+}
+
 fn started(agent: Option<&str>) -> (&'static str, String) {
     ("started", agent.map(|agent| format!("Started a turn on {agent}")).unwrap_or_else(|| "Started a turn".to_owned()))
 }
@@ -288,7 +294,7 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
         }
         // A schedule pinned to an agent cannot switch a thread a team, another computer or a
         // cloud machine runs: those own their harness, so say why instead of sending anyway.
-        let plan = agent_plan(schedule, crate::send_target(&store, &schedule.session_id)?, crate::cloud_agents::transport::is_cloud(&schedule.session_id));
+        let plan = delivery_agent_plan(&store, schedule)?;
         if let AgentPlan::Skip(reason) = plan {
             let run = record_run(&store, schedule, now, "skipped", reason, manual)?;
             drop(store);
@@ -819,6 +825,43 @@ mod tests {
         ).unwrap();
         assert_eq!(failures, 0);
         assert!(get(&store, &schedule.id).unwrap().enabled);
+    }
+
+    #[test]
+    fn automatic_one_shot_plans_with_the_held_store_and_releases_it() {
+        for (cloud, expected) in [(false, AgentPlan::Keep), (true, AgentPlan::Skip(AGENT_CLOUD_SKIP))] {
+            let (state, project) = crate::concurrent_task_tests::test_state();
+            let now = crate::storage::now();
+            let due = now + 1_000;
+            let schedule = {
+                let store = state.store.lock().unwrap();
+                let session = store.create_session(&project, "codex", "default", "ask").unwrap();
+                if cloud {
+                    crate::cloud_agents::save(&store, &session.id, Some(&Default::default())).unwrap();
+                }
+                let once = create(&store, &ScheduleInput {
+                    session_id: session.id, prompt: "Check build".into(), kind: "once".into(),
+                    run_at: Some(due), agent_provider: cloud.then(|| "codex".into()),
+                    agent_model: cloud.then(|| "default".into()), ..Default::default()
+                }, "user", None, now).unwrap();
+                take_checked_due(&store, due, &(&once.id, &once.session_id)).unwrap().unwrap()
+            };
+            let (done, finished) = std::sync::mpsc::channel();
+            let worker = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let plan = {
+                        let store = crate::run_requests::lock_store(&state.store).unwrap();
+                        delivery_agent_plan(&store, &schedule).unwrap()
+                    };
+                    done.send(plan).unwrap();
+                })
+            };
+            let plan = finished.recv_timeout(std::time::Duration::from_secs(20)).expect("schedule planning blocked");
+            assert!(state.store.try_lock().is_ok());
+            worker.join().unwrap();
+            assert_eq!(plan, expected);
+        }
     }
 
     /// A pinned-agent fire on an idle thread switches the harness under one store lock (#585): it

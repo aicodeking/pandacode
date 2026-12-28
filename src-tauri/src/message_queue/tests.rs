@@ -27,6 +27,23 @@ fn reject_commits(store: &Store) {
 }
 
 #[test]
+fn refused_take_preserves_the_new_task_and_its_queue_on_discard() {
+    let (store, task) = store();
+    let draft = store.mark_draft(&task).unwrap();
+    let empty = store.create_session(&draft.project_id, "claude", "sonnet", "full").unwrap();
+    store.mark_draft(&empty.id).unwrap();
+    let entry = add(&store, &task, "first", &json!([])).unwrap();
+    let stale = ExpectedMessage { text: "changed".into(), attachments: json!([]) };
+    assert!(take_checked(&store, &entry.id, false, Some(stale)).is_err());
+    assert!(!store.is_empty_draft(&task).unwrap());
+    assert!(store.is_empty_draft(&empty.id).unwrap());
+    assert_eq!(store.discard_empty_drafts().unwrap(), 1);
+    assert!(store.session(&empty.id).is_err());
+    assert!(!store.session(&task).unwrap().draft);
+    assert_eq!(get(&store, &entry.id).unwrap().text, "first");
+}
+
+#[test]
 fn withdraw_preserves_queue_when_row_decoding_fails() {
     let (store, task) = store();
     store.db.execute(
@@ -269,7 +286,9 @@ fn only_real_deliveries_are_counted() {
     assert!(withdraw(&store, &raced.id).is_err(), "withdrawn once");
     let removed = list(&store, Some(&task)).unwrap().remove(0);
     remove(&store, &removed.id).unwrap();
+    assert!(store.mark_draft(&task).unwrap().draft);
     reinsert(&store, &removed).unwrap();
+    assert!(!store.session(&task).unwrap().draft);
     assert_eq!(deliveries(&task), 0, "an Undo's reinsert is not a delivery either");
     take(&store, &first.id).unwrap();
     assert_eq!(deliveries(&task), 1);

@@ -397,7 +397,7 @@ mod tests {
         assert!(super::checked_environment(Vec::new()).unwrap().is_empty());
     }
 
-    /// Whether a `let … store.lock()` guard bound in `body` (one function, up to a call) is
+    /// Whether a store guard bound in `body` (one function, up to a call) is
     /// still in scope at its end: its block has not closed, and an `if let`/`while let` guard
     /// only inside its own block.
     fn store_guard_open(body: &str) -> bool {
@@ -407,7 +407,8 @@ mod tests {
             offset += line.len();
             let trimmed = line.trim_start();
             // A guard taken inside a closure (`|state| …store.lock()…`) ends with the closure.
-            let bound = trimmed.find("let ").zip(trimmed.find("store.lock()")).is_some_and(|(at, lock)| at < lock && !trimmed[at..lock].contains('|'));
+            let lock = ["store.lock()", "lock_store(", "write_then_lock("].iter().filter_map(|pattern| trimmed.find(pattern)).min();
+            let bound = trimmed.find("let ").zip(lock).is_some_and(|(at, lock)| at < lock && !trimmed[at..lock].contains('|'));
             if !bound {
                 return false;
             }
@@ -425,6 +426,13 @@ mod tests {
 
     #[test]
     fn the_guard_scan_sees_held_and_released_store_locks() {
+        for lock in ["crate::run_requests::lock_store(&state.store)", "crate::task_mode_gate::write_then_lock(&state.store)"] {
+            assert!(store_guard_open(&format!("fn a() {{\n    let store = {lock}?;\n    x(\n")));
+            assert!(!store_guard_open(&format!("fn a() {{\n    {{\n        let store = {lock}?;\n    }}\n    x(\n")));
+            assert!(store_guard_open(&format!("fn a() {{\n    if let Ok(store) = {lock} {{\n        x(\n")));
+            assert!(!store_guard_open(&format!("fn a() {{\n    if let Ok(store) = {lock} {{\n    }}\n    x(\n")));
+            assert!(!store_guard_open(&format!("fn a() {{\n    let s = app.state().and_then(|state| load(&*{lock}.ok()?));\n    x(\n")));
+        }
         assert!(store_guard_open("fn a() {\n    let store = state.store.lock()?;\n    x(\n"));
         assert!(store_guard_open("fn a() {\n    if let Ok(store) = state.store.lock() {\n        x(\n"));
         assert!(!store_guard_open("fn a() {\n    let s = {\n        let store = state.store.lock()?;\n        y\n    };\n    x(\n"));

@@ -1638,14 +1638,6 @@ pub(crate) fn startup_prepare(store: &Store) -> Result<()> {
     if let Err(error) = upgraded {
         eprintln!("Could not upgrade the bots table: {error}");
     }
-    if store.trackers_usable {
-        match store.in_transaction_immediate(|| shared_channels::link_legacy_queue(store).map_err(|e| e.to_string())) {
-            // Early startup already held these queues under the old entry ids.
-            Ok(true) => crate::storage::backup::hold_restored(store),
-            Ok(false) => {}
-            Err(error) => eprintln!("Could not link old queued bot requests: {error}"),
-        }
-    }
     shared_channels::reconcile_in_progress(store)
 }
 
