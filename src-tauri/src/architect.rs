@@ -2404,6 +2404,7 @@ pub(crate) fn start_state(
     if crate::app_updates::installing() {
         return Err(crate::APP_INSTALL_ERROR.into());
     }
+    crate::agent_updates::ensure_not_installing()?;
     let store = state.store.lock().map_err(|e| e.to_string())?;
     refuse_install_team(&store, session_id)?;
     let design_summary = design_mode::validate_checkout_summary(
@@ -2606,6 +2607,7 @@ pub(crate) fn control_state(state: &AppState, session_id: &str, action: &str) ->
                 }
             }
             "resume" => {
+                crate::agent_updates::ensure_not_installing()?;
                 refuse_install_team(&store, session_id)?;
                 if active(&team.status)
                     || agents.contains_key(session_id)
@@ -4101,6 +4103,13 @@ pub(super) fn wake_scheduler(app: tauri::AppHandle) {
                     Err(error) if error == crate::APP_INSTALL_ERROR => {
                         crate::app_updates::wait_for_install().await;
                     }
+                    Err(error) if error == crate::agent_updates::INSTALL_ERROR => {
+                        // No completion signal for CLI installs. Wait outside the locks,
+                        // then retry admission before reserving any work.
+                        while crate::agent_updates::ensure_not_installing().is_err() {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        }
+                    }
                     Err(error) => {
                         eprintln!("Architect scheduler: {error}");
                         idle = true;
@@ -4832,6 +4841,7 @@ fn reserve_runnable_wave(
         if crate::app_updates::installing() {
             return Err(crate::APP_INSTALL_ERROR.into());
         }
+        crate::agent_updates::ensure_not_installing()?;
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let teams = SchedulerRead::Snapshots.read(&store)?
             .into_iter()

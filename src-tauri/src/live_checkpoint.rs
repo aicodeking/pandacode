@@ -222,8 +222,9 @@ pub(crate) fn watch(changed: Arc<Notify>, save: impl Fn() + Send + Sync + 'stati
 
 /// Adds a part, and drops the parts older than the newest text a saved reply keeps.
 pub(crate) fn save(store: &Store, sid: &str, part: &Part) -> Result<()> {
-    // Without its lock a reply goes on unprotected: it is still in memory and saved at its end.
-    let Ok(Some(owner)) = owner(store) else { return Ok(()) };
+    // A lock error must leave the cursor in place for retry. Only permanent opt-out
+    // consumes the part without writing it, so later ticks still copy just the delta.
+    let Some(owner) = owner(store)? else { return Ok(()) };
     // Replies are numbered by one counter for the whole process (`LiveCursor::try_append`), so
     // this never touches what an earlier run in this thread could not save.
     let old = if part.end == part.text.len() { i64::MAX } else { part.end as i64 - LIVETAIL_MAX_BYTES as i64 };
@@ -1100,6 +1101,22 @@ mod tests {
         message_queue::set_queue_held(&sid, false);
     }
 
+    #[test]
+    fn checkpoint_retries_the_entire_reply_after_a_lock_error() {
+        let (data, store, sid) = Data::new();
+        let live = data.db().with_added_extension("live");
+        fs::write(&live, "blocked").unwrap();
+        let run = Run::new(store, &sid);
+        run.text("first ");
+        let failed = crate::checkpoint_live_reply(&run.store, &sid, &run.reply);
+        fs::remove_file(live).unwrap();
+        run.text("second");
+        assert!(run.checkpoint());
+        drop(run);
+        assert_eq!(rows(&data.open(), &sid, "assistant"), ["first second"]);
+        assert!(failed.is_err());
+    }
+
     /// Something sits where the lock folder belongs, so nobody can lock a file there.
     #[test]
     fn a_message_that_cannot_be_protected_stays_queued_until_it_can_be() {
@@ -1116,7 +1133,7 @@ mod tests {
         let other = store.create_session(&store.session(&sid).unwrap().project_id, "claude", "sonnet", "full").unwrap().id;
         let run = Run::new(store, &other);
         run.text("reply");
-        run.checkpoint();
+        assert!(crate::checkpoint_live_reply(&run.store, &other, &run.reply).is_err());
         run.finish().unwrap();
         assert_eq!(run.replies(), ["reply"]);
         // The next take tries again.

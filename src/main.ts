@@ -44,7 +44,7 @@ import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
 import { queuePanel, waitingStatus, type QueueEdit, type HoldReason, type QueuedMessage } from './message-queue';
-import { createQueueOps } from './message-queue-ops';
+import { createQueueOps, type SendFirst } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
@@ -7627,7 +7627,7 @@ const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
 const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
-const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
+const sendFirst = new Map<string, SendFirst>();
 // Queue state, steering and delivery (src/message-queue-ops.ts).
 const queueOps = createQueueOps({
   state, deletedSessions, teams, runEndings, sendFirst, finishingStreams, pendingPromptActivity, attachments,
@@ -8827,8 +8827,10 @@ function onAgent(event: AgentEvent): void {
     const first = sendFirst.get(sessionId);
     if (first?.stopping) sendFirst.set(sessionId, { id: first.id });
     if (!webMode && !(s && botProjects.has(s.projectId))) {
-      if (first?.stopping && ending === 'stopped') setQueueHold(sessionId, first.hold);
-      else if (ending) setQueueHold(sessionId, ending);
+      if (first?.stopping && ending === 'stopped') {
+        // A phone may have held or resumed this queue while we waited for Stop.
+        if (first.holdVersion === queueHoldVersion.get(sessionId)) setQueueHold(sessionId, first.hold);
+      } else if (ending) setQueueHold(sessionId, ending);
     }
     scheduleLimitResumes();
     if (s && botProjects.has(s.projectId)) {

@@ -105,7 +105,13 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
 const changedSend = 'This queued message was changed. Check it and try again.';
 const changed = 'This queued message was changed. Check it and steer it again.';
 
-function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered, beforeRead, undo, update } = {}) {
+const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+const finishStop = new Function('sessionId', 'sendFirst', 'setQueueHold', 'queueHoldVersion', `
+  const webMode = false, s = null, ending = 'stopped';
+  ${main.slice(main.indexOf('const first = sendFirst.get(sessionId);'), main.indexOf('scheduleLimitResumes();', main.indexOf('const first = sendFirst.get(sessionId);')))}
+`);
+
+function queuedTask({ native, web = false, running = true, saved = 'original', failure = changed, readFails = false, takeSteered, beforeRead, undo, update } = {}) {
   const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
   const state = { sessionId: 't', sessions: [task], queueEditing: new Map(), queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
@@ -113,6 +119,7 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
   const sendFirst = new Map();
   const create = mount(async (name, args) => {
     calls.push(name);
+    if (native?.[name]) return native[name](args);
     if (name === 'steer_task') {
       steered.push(args.text);
       if (failure && steered.length === 1) throw failure;
@@ -141,7 +148,7 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
     if (name === 'send_message') sent.push(args.text);
     if (name === 'queue_holds' && undo) { undo.reading.resolve(); return undo.snapshot.promise; }
     if (name === 'queue_holds') return {};
-  }, false, () => {}, () => false, String, () => undefined);
+  }, web, () => {}, () => false, String, () => undefined);
   const ops = create({
     state, deletedSessions: new Set(), teams: new Map(), sendFirst, finishingStreams: new Map(),
     queueHoldVersion: () => holdVersion, noteQueueHold: () => { ++holdVersion; },
@@ -169,8 +176,7 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
     async endRun(edit) {
       if (edit) { saved = edit; await ops.refreshChangedQueue('t'); }
       running = false;
-      // main.ts retains only the id when the stop completes.
-      if (sendFirst.get('t')?.stopping) sendFirst.set('t', { id: sendFirst.get('t').id });
+      if (sendFirst.get('t')?.stopping) finishStop('t', sendFirst, ops.setQueueHold, { get: () => holdVersion });
       await ops.dispatchQueue('t');
     },
   };
@@ -323,4 +329,86 @@ test('queue refresh forgets only departed Not steered reasons', async () => {
   q.ops.notSteered.set('gone', 'removed');
   await q.ops.refreshChangedQueue('t');
   assert.deepEqual([...q.ops.notSteered], [['q', 'retained']]);
+});
+
+for (const change of ['Undo', 'Resume', 'none', 'still held']) test(`Send now during stop respects ${change}`, async () => {
+  const q = queuedTask({ failure: 'cannot steer' });
+  if (change === 'Resume' || change === 'still held') q.ops.setQueueHold('t', 'failed');
+  await q.click('queue-send-now');
+  assert.ok(q.calls.includes('stop_session'));
+  if (change === 'Undo') q.ops.setQueueHold('t', 'stopped');
+  if (change === 'Resume') await q.resumeEvent();
+  await q.endRun();
+  await q.settle();
+  assert.deepEqual(q.sent, ['original']);
+  assert.equal(q.state.queueHolds.get('t'), change === 'Undo' ? 'stopped' : change === 'still held' ? 'failed' : undefined);
+});
+
+for (const action of ['queue-steer', 'queue-send-now']) test(`${action} never retries an accepted unsaved steer`, async () => {
+  const q = queuedTask({ native: { steer_task: () => ({ id: 'live', unsaved: true }) } });
+  await q.click(action);
+  await q.endRun();
+  assert.deepEqual(q.calls, ['steer_task', 'set_queue_hold']);
+  assert.equal(q.errors.length, 1);
+  assert.equal(q.state.queueHolds.get('t'), 'failed');
+  assert.equal(q.shown(), 'original');
+});
+
+test('a mirrored steer blocks the other client without polling until native cleanup', async () => {
+  const accepted = Promise.withResolvers();
+  let takes = 0;
+  const native = {
+    steer_task: () => accepted.promise,
+    // Bound the old polling loop by allowing a second take to demonstrate the duplicate.
+    queue_take: () => ++takes === 1 ? null : { id: 'q', text: 'original', attachments: [] },
+    queue_list: () => [],
+  };
+  const tab = queuedTask({ native, web: true }), desktop = queuedTask({ native });
+  const click = tab.click('queue-steer');
+  await desktop.endRun();
+  accepted.resolve({ id: 'remote' });
+  await desktop.ops.refreshChangedQueue('t');
+  await click;
+  assert.equal(takes, 1);
+  assert.deepEqual(desktop.sent, []);
+  assert.equal(tab.calls.filter(name => name === 'steer_task').length, 1);
+});
+
+test('a direct unsaved steer keeps its sent bubble and never queues the text', async () => {
+  const q = queuedTask({ native: { steer_task: () => ({ id: 'live', unsaved: true }) } });
+  await q.ops.steerOrQueue(q.state.sessions[0], 'direct');
+  assert.deepEqual(q.calls, ['steer_task']);
+  assert.equal(q.state.messages.length, 1);
+  assert.equal(q.errors.length, 1);
+});
+
+test('a refusal event during a blocked take wakes the desktop once', async () => {
+  const reading = Promise.withResolvers(), release = Promise.withResolvers();
+  let takes = 0;
+  const q = queuedTask({ native: {
+    queue_take: () => ++takes === 1 ? null : { id: 'q', text: 'original', attachments: [] },
+    queue_holds: () => { reading.resolve(); return release.promise; },
+  } });
+  const ending = q.endRun();
+  await reading.promise;
+  await q.ops.refreshChangedQueue('t');
+  release.resolve({});
+  await ending;
+  assert.equal(takes, 2);
+  assert.deepEqual(q.sent, ['original']);
+});
+
+test('Send now cannot stop a steer another client is still delivering', async () => {
+  const q = queuedTask({ failure: 'This message is already being steered.' });
+  await q.click('queue-send-now');
+  assert.ok(!q.calls.includes('stop_session'));
+});
+
+test('Send now never stops a run for a message another client already delivered', async () => {
+  const gone = 'This queued message was already sent or removed.';
+  const q = queuedTask({ failure: gone, native: { queue_list: () => [] } });
+  await q.click('queue-send-now');
+  assert.ok(!q.calls.includes('stop_session'));
+  assert.deepEqual(q.errors, [gone]);
+  assert.equal(q.state.queues.get('t')?.length ?? 0, 0);
 });

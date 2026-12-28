@@ -745,3 +745,44 @@ fn queue_ownership_edited_steer_drops_only_its_own_recovery_mark() {
     assert!(take_steered(&store, &entry.id, Some("sent")).unwrap());
     assert_eq!(deliveries(&task), 1);
 }
+
+#[test]
+fn steering_blocks_single_and_batch_drains_until_refusal() {
+    let (store, task) = store();
+    let [entry, next] = ["first", "second"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+    let guard = SteerGuard::start(entry.id.clone()).unwrap();
+    assert!(mark_steered(&store, &entry.id, "first").unwrap());
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert!(take_for_delivery(&store, &next.id, true).unwrap().is_none());
+    assert!(take(&store, &entry.id).is_err());
+    {
+        let tx = store.db.unchecked_transaction().unwrap();
+        assert!(take_all_ready(&tx, &task, |_| true).unwrap().is_empty());
+    }
+    unmark_steered(&store, &entry.id).unwrap();
+    drop(guard);
+    assert_eq!(take_for_delivery(&store, &entry.id, true).unwrap(), Some(entry));
+}
+
+#[tokio::test]
+async fn accepted_steer_survives_cleanup_failure() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "accepted", &json!([])).unwrap();
+    let guard = SteerGuard::start(entry.id.clone()).unwrap();
+    assert!(mark_steered(&store, &entry.id, "accepted").unwrap());
+    store.db.execute_batch("CREATE TRIGGER refused BEFORE DELETE ON queued_messages BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+    crate::live_checkpoint::delivering(Some(entry.id.clone()), async {
+        for saved in [save_steer(&store, &task, "accepted"), take_steered(&store, &entry.id, Some("accepted"))] {
+            assert_eq!(saved.as_ref().unwrap_err(), "full");
+            let mut reply = json!({"id":"live", "mode":"live"});
+            assert!(settle_accepted(&mut reply, saved, &task, Some(&guard)).is_some());
+            assert_eq!(reply, json!({"id":"live", "mode":"live", "unsaved":true}));
+        }
+    }).await;
+    drop(guard);
+    assert_eq!(queue_hold_reason(&task).as_deref(), Some("failed"));
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert!(is_returned(&store, &entry.id));
+    assert_eq!(get(&store, &entry.id).unwrap(), entry);
+    set_queue_hold_state(&task, false, None);
+}

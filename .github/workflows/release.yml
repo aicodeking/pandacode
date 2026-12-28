@@ -422,6 +422,10 @@ jobs:
             $2 == ref "^{}" { peeled = $1 }
             END { print (peeled ? peeled : tag) }
           ' <<< "$tag_refs")
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ -z "$tag_commit" ]; then
+            echo "::error::Remote tag v$VERSION no longer exists. Refusing to recreate it."
+            exit 1
+          fi
           if [ -n "$tag_commit" ] && [ "$tag_commit" != "$GITHUB_SHA" ]; then
             echo "::error::Remote tag v$VERSION points to $tag_commit, but the release was built from $GITHUB_SHA."
             exit 1

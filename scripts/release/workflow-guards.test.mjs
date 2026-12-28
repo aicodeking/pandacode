@@ -126,6 +126,32 @@ test('the release gate needs green CI, a green smoke and a complete dry run of t
   }
 });
 
+test('desktop releases only create a missing tag on a branch run', { skip: process.platform === 'win32' }, () => {
+  const publish = readFileSync(`${WORKFLOWS}release.yml`, 'utf8')
+    .split('      - name: Create GitHub Release\n        run: |\n')[1].split('\n  npm:')[0].replace(/^ {10}/gm, '');
+  const mocks = `ls() { :; }
+  git() {
+    [[ "$*" == "ls-remote --tags origin refs/tags/v1 refs/tags/v1^{}" ]] || exit 2
+    printf '%s' "$REFS"
+  }
+  gh() { echo "gh $*" >&2; }\n`;
+  const run = (type, refs) => spawnSync('bash', ['-e', '-c', mocks + publish], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, VERSION: '1', GITHUB_SHA: 'built', GITHUB_REF_TYPE: type, REFS: refs },
+  });
+  const tag = 'refs/tags/v1';
+  for (const [type, refs] of [['branch', ''], ['tag', `built\t${tag}`], ['tag', `object\t${tag}\nbuilt\t${tag}^{}`]]) {
+    const created = run(type, refs);
+    assert.equal(created.status, 0, created.stdout + created.stderr);
+    assert.match(created.stderr, /^gh release create v1 .* --target built/);
+  }
+  for (const [type, refs] of [['tag', ''], ['branch', `other\t${tag}`], ['tag', `object\t${tag}\nother\t${tag}^{}`]]) {
+    const refused = run(type, refs);
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.match(refused.stdout, /^::error::/);
+    assert.doesNotMatch(refused.stderr, /^gh /m);
+  }
+});
+
 test('mobile-release.yml names the repository for gh outside the checkout', () => {
   assert.match(readFileSync(`${WORKFLOWS}mobile-release.yml`, 'utf8').split('\n  publish:\n')[1], /\n {4}env:\n[\s\S]*? {6}GH_REPO: \$\{\{ github\.repository \}\}\n[\s\S]*?\n {4}steps:/);
 });

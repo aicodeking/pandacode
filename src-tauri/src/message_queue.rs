@@ -179,6 +179,7 @@ impl SteerGuard {
 
 impl Drop for SteerGuard {
     fn drop(&mut self) {
+        STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
         IN_FLIGHT
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -194,7 +195,7 @@ fn mark_steered(store: &Store, id: &str, text: &str) -> Result<bool> {
     // further edits from this check until the agent accepts or refuses the steer.
     let current = store.db.query_row("SELECT text FROM queued_messages WHERE id=?1", [id], |row| row.get::<_, String>(0))
         .optional().map_err(|e| e.to_string())?;
-    if current.is_some_and(|saved| saved.trim() != text) {
+    if current.ok_or("This queued message was already sent or removed.")?.trim() != text {
         return Err("This queued message was changed. Check it and steer it again.".into());
     }
     if !store.trackers_usable {
@@ -526,8 +527,16 @@ pub struct ExpectedMessage {
     attachments: serde_json::Value,
 }
 
+// An entry with an older recovery mark (or no tracker) is protected by the guard alone.
+fn being_steered(id: &str) -> bool {
+    steering(id) || IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+}
+
 fn take_checked(store: &Store, id: &str, automatic: bool, expected: Option<ExpectedMessage>) -> Result<Option<QueuedMessage>> {
     let entry = store.in_transaction_immediate(|| {
+        if being_steered(id) {
+            return Ok(None);
+        }
         if newly_returned(&store.db, id) {
             return Err("PandaCode stopped before this message was sent. Check the thread, then resume the queue.".into());
         }
@@ -537,6 +546,17 @@ fn take_checked(store: &Store, id: &str, automatic: bool, expected: Option<Expec
         }
         if automatic && is_queue_held(&entry.session_id) {
             return Ok(None);
+        }
+        // The host and bot drains use take() without an expected message. Only an
+        // explicit click may skip a steer earlier in the queue.
+        if (automatic || expected.is_none()) && (!IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            || !STEERING.lock().unwrap_or_else(PoisonError::into_inner).is_empty()) {
+            let mut earlier = store.db.prepare_cached("SELECT id FROM queued_messages WHERE session_id=?1 AND position<=?2")
+                .map_err(|e| e.to_string())?;
+            let ids = earlier.query_map(params![entry.session_id, entry.position], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            for id in ids {
+                if being_steered(&id.map_err(|e| e.to_string())?) { return Ok(None); }
+            }
         }
         if expected.is_some_and(|seen| seen.text != entry.text || seen.attachments != entry.attachments) {
             return Err("This queued message was changed. Check it and try again.".into());
@@ -583,7 +603,7 @@ pub(crate) fn take_all_ready(
         let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
         for entry in rows {
             let entry = entry.map_err(|e| e.to_string())?;
-            if newly_returned(transaction, &entry.id) || !ready(&entry) {
+            if being_steered(&entry.id) || newly_returned(transaction, &entry.id) || !ready(&entry) {
                 break;
             }
             entries.push(entry);
@@ -856,7 +876,7 @@ pub async fn queue_remove(app: tauri::AppHandle, state: State<'_, AppState>, id:
     Ok(())
 }
 
-// A routed steer releases its edit guard before the page confirms delivery.
+// Older hosts may still leave cleanup to the page. Repeating a completed take is harmless.
 #[tauri::command]
 pub async fn queue_take_steered(app: tauri::AppHandle, state: State<'_, AppState>, id: String, text: Option<String>) -> Result<bool> {
     let (session_id, taken) = {
@@ -973,22 +993,24 @@ pub(crate) async fn steer_task_from(
     text: String,
     origin: Origin,
 ) -> Result<serde_json::Value> {
-    let text = text.trim().to_owned();
+    let queued_text = text;
+    let text = queued_text.trim().to_owned();
     if text.is_empty() {
         return Err("Write a message to steer with.".into());
     }
-    let guard = crate::live_checkpoint::delivered_entry()
-        .map(SteerGuard::start)
-        .transpose()?;
-    let marked = match &guard {
-        Some(SteerGuard(id)) => {
-            mark_steered(&*state.store.lock().map_err(|e| e.to_string())?, id, &text)?.then_some(id)
+    // Register under the store lock so no take can slip between validation and marking.
+    let (guard, marked) = match crate::live_checkpoint::delivered_entry() {
+        Some(id) => {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            let guard = SteerGuard::start(id)?;
+            let marked = mark_steered(&store, &guard.0, &text)?;
+            (Some(guard), marked)
         }
-        None => None,
+        None => (None, false),
     };
     let mut routed = false;
     let sent = async {
-        // The other computer saves the message. Keep the mark until the page takes the entry.
+        // The other computer saves the message. This host owns the queue entry.
         if let Some(reply) = claim_steer(&state, crate::remote::route(
             &app,
             &state,
@@ -1034,25 +1056,55 @@ pub(crate) async fn steer_task_from(
     .await;
     // Refused, never handed over, or not answered in time (it may have gone after all): the entry
     // stays queued and goes later, as the error says.
-    if let (Err(_), Some(id)) = (&sent, marked) {
+    if let (Err(_), true, Some(SteerGuard(id))) = (&sent, marked, &guard) {
         if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| unmark_steered(&store, id)) {
             eprintln!("PandaCode: could not settle a steer that did not go: {error}");
         }
     }
-    let reply = sent?;
-    if routed {
-        return Ok(reply);
+    let mut reply = sent;
+    let mut failed_hold = None;
+    if let Ok(accepted) = &mut reply {
+        // Acceptance is final even if the store lock, transcript or queue cleanup fails.
+        let saved = if accepted.get("unsaved").and_then(|v| v.as_bool()) == Some(true) {
+            // The other host accepted it but could not save it. Preserve our recovery copy.
+            Ok(false)
+        } else if routed {
+            match &guard {
+                Some(SteerGuard(id)) => state.store.lock().map_err(|e| e.to_string())
+                    .and_then(|store| take_steered(&store, id, Some(&queued_text))),
+                None => Ok(false),
+            }
+        } else {
+            let _mode_gate = crate::task_mode_gate::write();
+            state.store.lock().map_err(|e| e.to_string()).and_then(|store| save_steer(&store, &session_id, &text))
+        };
+        failed_hold = settle_accepted(accepted, saved, &session_id, guard.as_ref());
     }
-    // ponytail: saved on acceptance; a steer later reported `failed` stays in the transcript.
-    let _mode_gate = crate::task_mode_gate::write();
-    let taken = save_steer(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text)?;
-    if taken {
-        if let Some(id) = marked {
-            STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    if guard.is_some() {
+        drop(guard);
+        if let Some(seq) = failed_hold {
+            let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id, "held": true, "reason": "failed", "holdSeq": seq }));
+        } else {
+            // Run end may have skipped the entry while the steer was in flight.
+            let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
+            crate::headless::queue_changed(&app, &session_id);
+            crate::bots::gateway::queue_released(&app, &session_id);
         }
-        let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
     }
-    Ok(reply)
+    reply
+}
+
+fn settle_accepted(reply: &mut serde_json::Value, saved: Result<bool>, session: &str, queued: Option<&SteerGuard>) -> Option<u64> {
+    if let Err(error) = saved {
+        eprintln!("PandaCode: could not save an accepted steer: {error}");
+        if !reply.is_object() { *reply = serde_json::json!({ "steered": true }); }
+        reply["unsaved"] = true.into();
+    }
+    let guard = queued?;
+    if reply.get("unsaved").and_then(|v| v.as_bool()) != Some(true) { return None; }
+    // This process already knows about the mark. A deliberate Resume need not discover it again.
+    RETURNED.lock().unwrap_or_else(PoisonError::into_inner).insert(guard.0.clone());
+    Some(set_queue_hold_state(session, true, Some("failed")))
 }
 
 const STEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
