@@ -12,7 +12,8 @@ type SteerStatus = 'pending' | 'delivered' | 'failed';
 /** `own`: this window sent it (`steer`), so a failed one is queued again as attended. */
 interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean }
 type SteerEvent = { sessionId: string; text: string; data?: unknown };
-export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason };
+/** `here`: the click said "Run on this computer", so an entry meant for another one may run here. */
+export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason; here?: boolean };
 /** A made-up turn's origin (no queue id): a click's (`attended`) or an automatic follow-up's (takes the run's). */
 export type SendOrigin = { attended: true } | { followUp: true };
 const STEER_LOST = 'The agent could not take that message, and the queue was full, so it was not delivered and not queued.';
@@ -278,8 +279,6 @@ export function createQueueOps(d: QueueDeps) {
   async function steerQueued(s: Session, id: string): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry || steeringQueued.has(id)) return;
     if (entry.attachments.length) { d.notify('Queued messages with attachments are sent after the run.'); return; }
-    const starting = remoteStart(s.id);
-    if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
     // Refused once already: it waits for the run to end rather than failing on every click.
     if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
     steeringQueued.add(id); refreshComposer(s);
@@ -314,6 +313,11 @@ export function createQueueOps(d: QueueDeps) {
   async function queueAction(action: string, element: HTMLElement): Promise<void> {
     const s = d.actionTask(element); if (!s) return;
     const id = element.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId ?? '';
+    if (action === 'queue-steer' || action === 'queue-send-now') {
+      // Nothing runs yet, and what is queued goes to that computer.
+      const starting = remoteStart(s.id);
+      if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
+    }
     if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (d.remoteRefusal(s, error)) return; if (!d.isRunning(s.id)) d.run(dispatchQueue(s.id)); throw error; });
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
     if (action === 'queue-edit') { state.queueEditing = id; refreshComposer(s); document.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus(); return; }
@@ -329,13 +333,13 @@ export function createQueueOps(d: QueueDeps) {
   /** Sends this entry now: right away when idle, into the running turn when it can steer, otherwise after stopping the run. */
   async function sendQueuedNow(s: Session, id: string): Promise<void> {
     const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
-    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
+    if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id, here: entry.elsewhere }); return dispatchQueue(s.id); }
     if (!teams.get(s.id) && !entry.attachments.length) {
       // A refusal (an unattended entry into a run with computer tools) is settled in steerQueued: it stays queued,
       // with no stop and no send.
       try { return await steerQueued(s, id); } catch {
         // The run ended meanwhile: send it as the next turn instead.
-        if (!d.isRunning(s.id)) return sendQueuedNow(s, id);
+        if (!d.isRunning(s.id)) { sendFirst.set(s.id, { id }); return dispatchQueue(s.id); }
       }
     }
     sendFirst.set(s.id, { id, stopping: true, hold: state.queueHolds.get(s.id) });
@@ -363,7 +367,7 @@ export function createQueueOps(d: QueueDeps) {
     state.queueBusy.add(id);
     try {
       if (next.id === first?.id) sendFirst.delete(id);
-      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id, ...(resume || next.id === first?.id ? { resume: true } : {}) }),
+      const entry = await mutateQueue(id, () => call<QueuedMessage>('queue_take', { id: next.id, ...(resume || (next.id === first?.id && first.here) ? { resume: true } : {}) }),
         claimed => queueOf(id).filter(item => item.id !== claimed.id));
       if (id === state.sessionId) d.resetPrewarm();
       await deliverQueued(task, entry);

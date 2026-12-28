@@ -1828,14 +1828,14 @@ async fn link_started(app: &tauri::AppHandle, state: &AppState, local: &str, sta
         return starts::stop_unseen(app, start);
     }
     // The remote lock, then the store's, as `commit` takes them: no newer start gets the row in between.
-    let link = || attach_own(&remote(app).lock().viewer, state, local, start, session);
+    let mut cancelling = false;
+    let link = || attach_own(&mut remote(app).lock().viewer, state, local, start, session).map(|was| cancelling = was);
     let linked = starts::link_or_stop(&super::device_label(device), link, START_POLL, || client::call(app, device, "task.stop", json!({"sessionId": session}))).await;
     if matches!(linked, Linked::Running(_)) && replaced() {
         return starts::stop_unseen(app, start);
     }
     match &linked {
         Linked::Saved => {
-            let cancelling = remote(app).lock().viewer.end(local, start_id, true, None);
             follow(app, local, stop.unwrap_or(cancelling));
             for id in draft.iter().map(String::as_str).filter(|draft| *draft != local).chain([local]) {
                 let _ = app.emit("queue-changed", json!({"sessionId": id}));
@@ -1940,12 +1940,14 @@ pub(super) fn started_session(reply: &Value) -> Result<String> {
     reply["sessionId"].as_str().filter(|id| host::valid_id(id).is_ok()).map(str::to_owned).ok_or_else(|| "The other computer did not start the task.".to_string())
 }
 
-/// [`attach`] for a start that still is its row's ([`Viewer::may_link`]).
-fn attach_own(viewer: &Viewer, state: &AppState, local: &str, start: &PendingStart, session: &str) -> Result<()> {
+/// [`attach`] for a start that still is its row's ([`Viewer::may_link`]), which ends with it: a give-up or a
+/// sign-out right after can't hand back the prompt of a task that runs. Whether the user had stopped it.
+fn attach_own(viewer: &mut Viewer, state: &AppState, local: &str, start: &PendingStart, session: &str) -> Result<bool> {
     if !viewer.may_link(local, &start.start_id) {
         return Err("its row has another start".into());
     }
-    attach(state, local, session, start.draft.as_deref())
+    attach(state, local, session, start.draft.as_deref())?;
+    Ok(viewer.end(local, &start.start_id, true, None))
 }
 
 /// Links a mirror row to its host task, unless it already is, and gives it the follow-ups queued

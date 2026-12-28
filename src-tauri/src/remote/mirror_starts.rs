@@ -794,15 +794,19 @@ mod tests {
             store.db.execute("UPDATE sessions SET remote_device='host',status='running',draft=0 WHERE id=?1", [&row]).unwrap();
             row
         };
-        let (viewer, old) = sent_again(&row);
+        let (mut viewer, old) = sent_again(&row);
         assert!(!viewer.may_link(&row, "s1") && viewer.may_link(&row, "s2"));
-        assert!(attach_own(&viewer, &state, &row, &old, "h1").is_err());
+        assert!(attach_own(&mut viewer, &state, &row, &old, "h1").is_err());
         assert!(!state.store.lock().unwrap().start_linked(&row).unwrap());
         // Nor does its round go on with the newer start's calls.
         let mut inner = Inner { viewer, ..Default::default() };
         assert_eq!(pause(&mut inner, &row, "s1", false, 0, Duration::from_secs(60)), None);
         assert!(inner.viewer.starts[&row].busy);
-        attach_own(&inner.viewer, &state, &row, &inner.viewer.starts[&row], "h2").unwrap();
+        let newer = inner.viewer.starts[&row].clone();
+        attach_own(&mut inner.viewer, &state, &row, &newer, "h2").unwrap();
+        // It ended with the link, under one lock: a give-up or a sign-out after it can't hand its prompt back.
+        assert!(inner.viewer.give_up(&row, Some("s2")).is_none() && !inner.viewer.claim_end(&row, "s2"), "running there");
+        assert!(cut_off(&inner.viewer.signed_out()).is_empty());
         assert_eq!(super::super::of(&state.store.lock().unwrap(), &row).unwrap().unwrap().session, "h2");
     }
 
