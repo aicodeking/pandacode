@@ -196,6 +196,36 @@ fn batch_take_respects_usage_limits_and_stays_within_its_session() {
     assert_eq!(list(&store, None).unwrap(), [elsewhere]);
 }
 
+/// A team's wake leaves follow-ups meant for another computer where they are, until the user runs them here.
+#[test]
+fn a_wake_never_takes_a_queue_meant_for_another_computer() {
+    let (store, task) = store();
+    let queued = add(&store, &task, "there", &json!([])).unwrap();
+    let wake = || {
+        let transaction = store.db.unchecked_transaction().unwrap();
+        let taken = take_all_ready(&transaction, &task, |_| true).unwrap();
+        transaction.commit().unwrap();
+        taken
+    };
+    for mark in ["unstarted", "h1"] {
+        store.db.execute("UPDATE sessions SET remote_session=?2 WHERE id=?1", [task.as_str(), mark]).unwrap();
+        assert!(wake().is_empty(), "{mark}");
+        assert_eq!(list(&store, Some(&task)).unwrap().len(), 1);
+        // The refusal names what works: Resume runs only an unstarted one here.
+        let refusal = |resume| take_here(&store, &queued.id, resume).unwrap_err();
+        if mark == "unstarted" {
+            assert_eq!(refusal(false), "This message was meant for another computer and was not sent. Choose Run on this computer, or remove it.");
+        } else {
+            for resume in [false, true] {
+                assert_eq!(refusal(resume), "This message was meant for a task on another computer and was not sent. Send a message in this task to run it here, or remove it.");
+            }
+        }
+    }
+    store.db.execute("UPDATE sessions SET remote_session='unstarted' WHERE id=?1", [&task]).unwrap();
+    store.run_queue_here(&task).unwrap();
+    assert_eq!(wake(), [queued]);
+}
+
 #[test]
 fn queues_keep_order_and_survive_reorder_edit_and_take() {
     let (store, task) = store();

@@ -2594,7 +2594,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'queue_take': {
       const taken = previewQueue().find(e => e.id === args.id);
-      if (taken?.elsewhere && !args.resume) throw new Error('This message was queued for a task on another computer and stays queued. Remove it, or send a message in this task to run it here.');
+      if (taken?.elsewhere && !args.resume) throw new Error('This message was meant for another computer and was not sent. Choose Run on this computer, or remove it.');
       if (taken?.elsewhere) markPreviewQueue(taken.sessionId, false);
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');

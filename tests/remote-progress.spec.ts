@@ -330,11 +330,15 @@ for (const copy of [false, true]) for (const stopped of [false, true]) test(`a f
   await sendToStudio(page, 'Build it there');
   for (let step = 0; step < 6; step++) await next(page);
   await queueFollowUp(page, 'Then deploy it there');
+  await expectWaitsForStart(page);
   await page.waitForFunction(() => typeof (window as any).__remoteStartNext === 'function');
   if (stopped) await page.getByRole('button', { name: 'Stop task' }).click();
   else {
+    await queued(page).getByRole('button', { name: 'Edit queued message 1' }).focus();
     await page.evaluate(() => { (window as any).__remoteStartFail = 'No room'; });
     await next(page);
+    await expectMeantElsewhere(page);
+    expect(await page.evaluate(() => document.activeElement === document.body), 'focus is not lost when the buttons come back').toBe(false);
   }
   await expect(prompt(page)).toHaveValue('Build it there');
   await expect(queued(page)).toContainText('Then deploy it there');
@@ -350,6 +354,22 @@ for (const copy of [false, true]) for (const stopped of [false, true]) test(`a f
   await expectMeantElsewhere(page);
   await runHere(page).click();
   await expectSentHere(page, state.draft);
+});
+
+async function expectWaitsForStart(page: Page) {
+  await expect(page.locator('#composer .queue-hold')).toHaveText('Sends after Studio iMac starts the task.');
+  await expect(page.locator('#composer .queue-panel').getByRole('button', { name: /Steer|Send now|Resume|Run on this computer/ })).toHaveCount(0);
+  await expect(queued(page).getByRole('button', { name: 'Remove queued message 1' })).toBeVisible();
+}
+test('a follow-up left by a failed start waits again when the task is sent again', async ({ page }) => {
+  await sendToStudio(page, 'Build it there');
+  for (let step = 0; step < 6; step++) await next(page);
+  await queueFollowUp(page, 'Then deploy it there');
+  await page.evaluate(() => { (window as any).__remoteStartFail = 'No room'; });
+  await next(page);
+  await expectMeantElsewhere(page);
+  await page.locator('#composer-area .remote-start-strip').getByRole('button', { name: 'Retry' }).click();
+  await expectWaitsForStart(page);
 });
 
 const runHere = (page: Page) => page.locator('#composer .queue-panel').getByRole('button', { name: 'Run on this computer', exact: true });

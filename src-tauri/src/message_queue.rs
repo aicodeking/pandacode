@@ -293,7 +293,12 @@ pub(crate) fn take_here(store: &Store, id: &str, resume: bool) -> Result<QueuedM
         store.run_queue_here(&session_id)?;
     }
     if store.queue_elsewhere(&session_id)? {
-        return Err("This message was queued for a task on another computer and stays queued. Remove it, or send a message in this task to run it here.".into());
+        // Its task was made there: the window's Run on this computer is refused too, a message in the task is not.
+        return Err(if store.queue_linked(&session_id)? {
+            "This message was meant for a task on another computer and was not sent. Send a message in this task to run it here, or remove it."
+        } else {
+            "This message was meant for another computer and was not sent. Choose Run on this computer, or remove it."
+        }.into());
     }
     take(store, id)
 }
@@ -331,7 +336,8 @@ pub(crate) fn take_all_ready(
         let rows = statement.query_map([session_id], row).map_err(|e| e.to_string())?;
         for entry in rows {
             let entry = entry.map_err(|e| e.to_string())?;
-            if !ready(&entry) {
+            // Meant for another computer: a wake here never takes it ([`Store::queue_elsewhere`]).
+            if entry.elsewhere || !ready(&entry) {
                 break;
             }
             entries.push(entry);

@@ -43,7 +43,7 @@ import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
-import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
+import { queueFocus, queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
 import { createQueueOps, type SendFirst } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
@@ -5784,7 +5784,8 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const queueControl = sameThread ? queueFocus($('#composer-area')) : undefined;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, starting: startingOn(s.id), agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -5858,6 +5859,7 @@ function renderComposer(): void {
     again?.focus({ preventScroll: true });
     if (document.activeElement !== again) prompt?.focus({ preventScroll: true });
   }
+  queueControl?.();
   if (startControl) (document.querySelector<HTMLElement>(`#composer-area [data-remote-start="${startControl}"]`) ?? prompt)?.focus({ preventScroll: true });
   // Dictation binds once, to the final prompt node (the reused one on a same-thread refresh), before its focus returns.
   voiceDictation.bind(prompt);
@@ -8325,7 +8327,7 @@ const btwPanel = createLazyBtwPanel({
   releaseStream: unobserveStreamThought,
   aboveHtml: side => {
     const running = isRunning(side.id);
-    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
+    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, starting: startingOn(side.id), agentName: provider(side.provider)?.name });
   },
   toolsHtml: shown => {
     // Before the side thread exists, the choices apply to the one /btw creates (btwDraftTask).
@@ -11496,6 +11498,8 @@ async function stopRemoteStart(s: Session, starting: NonNullable<ReturnType<type
     renderStream(); renderComposer(); throw error;
   }
 }
+/** The computer that is still starting this task, or undefined. */
+function startingOn(id: string): string | undefined { const start = remoteStart(id); return start && start.stage !== 'error' ? start.device : undefined; }
 async function stopTask(s: Session): Promise<void> {
   const starting = remoteStart(s.id);
   if (starting && starting.stage !== 'error') return stopRemoteStart(s, starting);
@@ -11675,11 +11679,11 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
       if (state.sessionId === s.id) renderStream();
     };
     // A failure shows in the strip above the composer with Retry, so it is not also a toast.
-    const started = await trackRemoteStart(s.id, target, () => call<{ sessionId: string; note?: string }>('remote_start_task', {
+    const started = await trackRemoteStart(s.id, target, () => { if (queueOf(s.id).length && state.sessionId === s.id) renderComposer(); return call<{ sessionId: string; note?: string }>('remote_start_task', {
       // The empty New task draft becomes the mirror, so no stray draft is left behind.
       sessionId: s.id, deviceId: target.deviceId, projectId: s.projectId, prompt: content, provider: s.provider, model: s.model, mode: s.mode,
       effort: s.reasoningEffort ?? null, worktree: Boolean(s.worktreePath), branch: s.worktreeBranch || state.git?.branch || check.branch || null, startId, imageIds,
-    }), undefined, onStage, startId).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
+    }); }, undefined, onStage, startId).catch((error: unknown) => { if (!remoteStartCancels.has(s.id)) console.error(error); return undefined; });
     accepted = Boolean(started);
     if (accepted) dropStartDraft(state.drafts, startId);
     // Follow-ups typed for the other computer never run here by themselves: a start that worked releases them there,

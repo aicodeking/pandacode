@@ -1913,7 +1913,8 @@ kept and asked about again after the reconnect. Only a first `task.start` that w
   task of a linked draft, or `unstarted` from the moment a draft is sent until its start links (a reused draft gets it when its start fails). At launch a linked draft's late
   follow-ups go to the row of that host task; every other such queue stays under its row, listed as a task. Its entries
   carry `elsewhere: true` in `queue_list`, so the window shows `Meant for another computer. Not sent.` and calls
-  Resume and Send now **Run on this computer**. Either runs an `unstarted` queue here; a message sent in
+  Resume and Send now **Run on this computer**. While the start is pending it shows neither, nor Steer, only
+  `Sends after <computer> starts the task.` Either runs an `unstarted` queue here (a linked draft's is refused, with a text that says what works); a message sent in
   the task itself lets either run after it. A phone or another computer has no Resume: there, send a message in the task (`task.send`), or remove the queued one
   (`queue.remove`).
 - Every start that was accepted ends with one `remote://start-progress` event: `attached: true` or

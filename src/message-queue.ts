@@ -43,6 +43,8 @@ export interface QueueView {
   steering: ReadonlySet<string>;
   /** Entries whose last steer did not land, with the reason (shown as a "Not steered" badge). */
   notSteered?: ReadonlyMap<string, string>;
+  /** The computer a pending start of this task is on: nothing runs yet, so no entry can be steered, sent or resumed. */
+  starting?: string;
   /** Name of the agent holding the queue, for "Waiting – {name} is working". */
   agentName?: string;
 }
@@ -68,10 +70,10 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
   // (the switch alone: computer tools are offered without Accessibility, and a steer into such a run is refused).
   // ponytail: read at render time, so a flip shows on the composer's next render, not at once.
   const marks = entry.unattended === true ? unattendedMarks()?.(entry.id, failure) : undefined;
-  const steer = !marks?.refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${marks?.steerTitle ?? 'Steer message'}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
+  const steer = !view.starting && !marks?.refused && view.running && view.steerable && !view.busy && !entry.attachments.length ? `<button type="button" class="queue-now" data-action="queue-steer" title="${marks?.steerTitle ?? 'Steer message'}" aria-label="Steer now: ${preview}">${icon('spark')}<span>Steer</span></button>` : '';
   // Refused into this run: Send now could only repeat the refusal. The badge's help says how to send it as the user's.
   const here = Boolean(entry.elsewhere) && !view.running;
-  const sendNow = view.sendable && !view.busy && !(marks?.refused && view.running) ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${here ? RUN_HERE : !view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="${here ? RUN_HERE : 'Send now'}: ${preview}">${icon('forward')}<span>${here ? RUN_HERE : 'Send now'}</span></button>` : '';
+  const sendNow = !view.starting && view.sendable && !view.busy && !(marks?.refused && view.running) ? `<button type="button" class="queue-now" data-action="queue-send-now" title="${here ? RUN_HERE : !view.running ? 'Send this now' : view.steerable && !entry.attachments.length ? 'Send into the running turn' : 'Stop the run and send this next'}" aria-label="${here ? RUN_HERE : 'Send now'}: ${preview}">${icon('forward')}<span>${here ? RUN_HERE : 'Send now'}</span></button>` : '';
   const movable = !view.busy && view.entries.length > 1;
   const reorder = movable ? 'Drag to reorder, or press Alt with an arrow key.' : '';
   // The "Not started here" badge already carries the refusal in its help text.
@@ -95,9 +97,24 @@ export function queuePanel(view: QueueView): string {
   // Running: its start is still pending, or this is another run.
   const elsewhere = !view.running && view.entries.some(entry => entry.elsewhere);
   const resume = view.hold === 'limited' && !elsewhere ? '' : `<button type="button" class="queue-resume" data-action="queue-resume" ${view.busy ? 'disabled' : ''}>${elsewhere ? RUN_HERE : view.running ? 'Resume after this run' : 'Resume'}</button>`;
-  const status = view.hold || elsewhere ? `<span class="queue-hold">${elsewhere ? ELSEWHERE_LABEL : HOLD_LABEL[view.hold!]}</span>${resume}`
+  const status = view.starting ? `<span class="queue-hold">Sends after ${escape(view.starting)} starts the task.</span>` : view.hold || elsewhere ? `<span class="queue-hold">${elsewhere ? ELSEWHERE_LABEL : HOLD_LABEL[view.hold!]}</span>${resume}`
     : `<span class="queue-next">${view.running ? waitingStatus(view.agentName) : `${SPINNER}Sending next…`}</span>`;
   return `<section class="queue-panel" aria-label="Queued messages"><header class="queue-heading"><strong>Queued</strong><span class="queue-count">${count}</span>${status}</header><ol class="queue-list">${view.entries.map((entry, index) => row(entry, index, view)).join('')}</ol></section>`;
+}
+
+/** Remembers the queue control that has focus in `root`. The result, called after a redraw, gives focus back to that
+ * control, or to its row (the first one for the heading's button) when it is gone. */
+export function queueFocus(root: ParentNode & Node): (() => void) | undefined {
+  const active = document.activeElement as HTMLElement | null;
+  if (!active?.closest('.queue-panel') || !root.contains(active)) return undefined;
+  const id = active.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId, action = active.dataset.action;
+  return () => {
+    if (active.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
+    const row = root.querySelector<HTMLElement>(id ? `.queue-row[data-queue-id="${CSS.escape(id)}"]` : '.queue-row');
+    const scope = id ? row : root.querySelector<HTMLElement>('.queue-heading');
+    const again = action ? scope?.querySelector<HTMLElement>(`button[data-action="${action}"]:not(:disabled)`) : null;
+    (again ?? row)?.focus({ preventScroll: true });
+  };
 }
 
 /** The order of ids once `id` has moved to `target`: dragged down it lands after that row, dragged up before it. */

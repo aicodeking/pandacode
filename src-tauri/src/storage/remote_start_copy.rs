@@ -79,6 +79,11 @@ impl super::Store {
         self.db.query_row(super::sql::QUEUE_ELSEWHERE_SQL, [id], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
+    /// Whether a queue kept from running here belongs to a start that linked, so [`Self::run_queue_here`] leaves it.
+    pub(crate) fn queue_linked(&self, id: &str) -> Result<bool> {
+        self.db.query_row("SELECT remote_device IS NULL AND remote_session IS NOT NULL AND remote_session<>?2 FROM sessions WHERE id=?1", [id, super::sql::UNSTARTED], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
     /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)
     /// becomes an idle task of this computer that shows `error`. A row that is linked, or already
     /// put back, stays as it is.
