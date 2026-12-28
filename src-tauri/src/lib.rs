@@ -7197,6 +7197,7 @@ fn prepare_send_from(
         tx,
         stopped,
         RunAdmission {
+            desktop_send: !origin.is_unattended(),
             computer_tools: computer::tools::admission_marks(origin, cloud),
             ..RunAdmission::default()
         },
@@ -7359,6 +7360,8 @@ struct RunAdmission<'a> {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// A failed turn run again (`retry_last_turn`): its saved prompt row is reused.
     retry: Option<RetryTurn>,
+    /// A direct desktop send can carry the limit banner’s connection notice.
+    desktop_send: bool,
     /// The run may offer host computer tools, decided at admission (fails closed: true unless
     /// the turn is unattended or a cloud run), so unattended steers are refused from the moment
     /// the run is registered, before its tool host exists.
@@ -7723,6 +7726,7 @@ fn prepare_task_run_locked(
     // Use the earlier title to decide whether Claude needs per-turn metadata.
     let previous_auto_title = prospective_claude_title(store, &session).map(str::to_owned);
     let turn_started = std::time::Instant::now();
+    let bot_launch = bots::shared_channels::launch_for(store, &session_id, &text, !images.is_empty(), admission.desktop_send);
     let turn_message_id = if let Some(retry) = admission.retry.as_ref() {
         // The saved prompt row of the failed turn is reused: the claim changes the task's
         // status and re-runs that row, saving no new one.
@@ -7832,6 +7836,7 @@ fn prepare_task_run_locked(
     let last_event = agent.last_event.clone();
     let output = agent.output.clone();
     // Marked under the agents lock, before the run is visible to a steer.
+    bots::shared_channels::bind_turn(store, &session_id, turn_message_id, &text, bot_launch);
     let computer_run = turn_origin::computer_run(&session_id, admission.computer_tools);
     agents.insert(session_id.clone(), agent);
     Ok(PreparedRun {
@@ -8218,6 +8223,7 @@ async fn launch_operation_admitted(
                 cloud_attach,
                 kind,
                 retry,
+                desktop_send: false,
                 computer_tools,
             },
         )

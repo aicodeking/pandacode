@@ -243,17 +243,12 @@ fn allow_team_turn(store: &Store, bot: &Bot, session_id: &str) -> Result<()> {
     crate::local_models::require_saved_team_review(store, session_id)
 }
 
-#[cfg(test)]
-pub(super) fn claim_turn(store: &Store, bot: &Bot, session_id: &str, text: &str) -> Result<(bool, Option<super::shared_channels::Running>)> {
-    claim_entry(store, bot, session_id, text, None)
-}
-
 /// Re-checks [`allow_team_turn`] under the lock that reads the team: a team saved since the early
 /// check must not start its full-access workers from a bot that is not Full. The store lock is not
 /// held through the launch, which awaits. Passing here means no team is saved, so the turn launches
 /// as a plain task; a team saved after this point is refused by that launch's own admission check
 /// (`architect::validate_admission`: "Start this task using its architect team controls.").
-fn claim_entry(store: &Store, bot: &Bot, session_id: &str, text: &str, entry: Option<&str>) -> Result<(bool, Option<super::shared_channels::Running>)> {
+pub(super) fn claim_entry(store: &Store, bot: &Bot, session_id: &str, text: &str, entry: Option<&str>) -> Result<(bool, Option<super::shared_channels::Running>)> {
     // Both checks run before the promotion, so a refusal or an unreadable team leaves the bot
     // message or channel assignment queued and only the remembered images need clearing.
     let is_team = allow_team_turn(store, bot, session_id).and_then(|()| crate::architect::load(store, session_id));
@@ -349,11 +344,14 @@ async fn launch_turn(app: &tauri::AppHandle, bot: &Bot, session_id: &str, text: 
     super::failover::remember_images(session_id, &image_ids);
     super::failover::before_turn(app, bot, session_id);
     let (is_team, request) = claim_entry(&*state.store.lock().map_err(|e| e.to_string())?, bot, session_id, &text, entry)?;
-    let launched = if is_team {
-        crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
-    } else {
-        crate::launch_unattended(app.clone(), state, session_id.to_owned(), Some(text), Some(image_ids), Some(bot.project_id.clone())).await
+    let launch = async {
+        if is_team {
+            crate::architect::architect_start_in_project(app.clone(), state, session_id.to_owned(), text, Some(image_ids), Some(bot.project_id.clone())).await
+        } else {
+            crate::launch_unattended(app.clone(), state, session_id.to_owned(), Some(text), Some(image_ids), Some(bot.project_id.clone())).await
+        }
     };
+    let launched = super::shared_channels::launching(request.clone().map(super::shared_channels::Launch::Request), launch).await;
     if launched.is_err() {
         super::failover::clear_images(session_id);
         if let (Some(request), Ok(store)) = (&request, app.state::<AppState>().store.lock()) { super::shared_channels::launch_failed(&store, session_id, request); }
@@ -729,7 +727,13 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
         // computer tools (`computer::tools`).
         let (context, image_ids) = queued_prompt(&entry.attachments);
         let prompt = format!("{}{context}", entry.text);
-        let delivery = super::shared_channels::promote_entry(&store, session_id, &prompt, Some(&entry.id));
+        let delivery = if entry.attachments.as_array().is_some_and(Vec::is_empty) {
+            super::shared_channels::promote_entry(&store, session_id, &prompt, Some(&entry.id))
+        } else {
+            // A bot request never includes an attachment, even on a restored queue.
+            let _ = super::shared_channels::fail_edited_entry(&store, session_id, &entry.id);
+            None
+        };
         Some((entry, delivery, prompt, image_ids))
     }));
     if let Some((entry, delivery, prompt, image_ids)) = taken {
@@ -737,6 +741,7 @@ async fn send_next(app: &tauri::AppHandle, bot: &Bot, thread: &super::Thread, se
         super::failover::before_turn(app, bot, session_id);
         super::failover::remember_images(session_id, &image_ids);
         let launch = crate::launch_unattended(app.clone(), app.state::<AppState>(), session_id.to_owned(), Some(prompt), Some(image_ids), Some(bot.project_id.clone()));
+        let launch = super::shared_channels::launching(delivery.clone().map(super::shared_channels::Launch::Request), launch);
         let launched = crate::live_checkpoint::delivering(Some(entry.id.clone()), launch).await;
         // A channel Stop that landed between the take and the launch stops the turn it missed.
         let stopped = launched.is_ok() && delivery.as_ref().is_some_and(|request| state.store.lock().is_ok_and(|store| super::shared_channels::delivery_stopped(&store, request)));
@@ -1185,7 +1190,7 @@ mod policy_tests {
             rusqlite::params![task.id, r#"{"config":{"workers":[{"provider":"local"}]}}"#]).unwrap();
         assert_eq!(allow_team_turn(&store, &bot, &task.id).unwrap_err(),
             crate::local_models::LOCAL_WORKERS_REQUIRE_DESKTOP);
-        assert!(claim_turn(&store, &bot, &task.id, "fixture").is_err());
+        assert!(claim_entry(&store, &bot, &task.id, "fixture", None).is_err());
     }
 
     #[test]

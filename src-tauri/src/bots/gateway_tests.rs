@@ -446,21 +446,34 @@ fn collaboration() -> (Store, String, std::path::PathBuf) {
     (store, session, root)
 }
 
+use shared_channels::{Launch, Running};
+
+fn start(store: &Store, session: &str, prompt: &str, launch: Option<Launch>) -> i64 {
+    let turn = store.start_turn_message(session, prompt).unwrap();
+    shared_channels::bind_turn(store, session, turn, prompt, launch);
+    turn
+}
+
+fn backup(store: &Store, session: &str) -> Option<Launch> {
+    let previous = store.db.query_row("SELECT max(id) FROM messages WHERE session_id=?1 AND role='user'", [session], |row| row.get(0)).unwrap();
+    Some(Launch::Backup(previous))
+}
+
 /// A run of `prompt` that ends as in `bots::run_finished`: the queue sends `next` before the run is
 /// settled. A `held` run failed and moved to a backup model or a hold, which settles nothing yet.
 /// Returns the updates sent to other bots.
-fn run(store: &Store, session: &str, prompt: &str, outcome: &str, reply: &str, next: Option<&str>) -> Vec<String> {
-    let turn = store.start_turn_message(session, prompt).unwrap();
+fn run(store: &Store, session: &str, prompt: &str, launch: Option<Launch>, outcome: &str, reply: &str, next: Option<(&str, &str)>) -> Vec<String> {
+    let turn = start(store, session, prompt, launch);
     let (request, superseded) = shared_channels::ended_request(store, session, turn, outcome != "held");
-    if let Some(next) = next { assert!(shared_channels::promote_taken(store, session, next).is_some()); }
+    if let Some((id, next)) = next { assert!(shared_channels::promote_entry(store, session, next, Some(id)).is_some()); }
     superseded.into_iter().map(|request| (request, "failed", ""))
         .chain(request.filter(|_| outcome != "held").map(|request| (request, outcome, reply)))
         .filter_map(|(request, outcome, reply)| shared_channels::settle(store, &request, outcome, reply).0)
         .map(|update| update.text).collect()
 }
 
-fn clean_end(store: &Store, session: &str, prompt: &str, reply: &str, next: Option<&str>) -> Vec<String> {
-    run(store, session, prompt, "completed", reply, next)
+fn clean_end(store: &Store, session: &str, prompt: &str, launch: Option<Launch>, reply: &str, next: Option<(&str, &str)>) -> Vec<String> {
+    run(store, session, prompt, launch, "completed", reply, next)
 }
 
 fn text_of(store: &Store, sql: &str) -> String {
@@ -473,11 +486,11 @@ const REPLIES: &str = "SELECT COALESCE(group_concat(text,'|'),'') FROM bot_share
 #[test]
 fn a_private_reply_is_never_published_as_the_next_channel_requests_answer() {
     let (store, session, root) = collaboration();
-    assert!(clean_end(&store, &session, PRIVATE, "private words", Some(CHANNEL_WORK)).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "private words", Some(("d", CHANNEL_WORK))).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("in_progress".into(), String::new()));
-    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped", None).is_empty());
+    assert!(clean_end(&store, &session, CHANNEL_WORK, Some(Launch::Request(Running::Delivery("d".into()))), "shipped", None).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
-    assert!(clean_end(&store, &session, PRIVATE, "more private words", None).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "more private words", None).is_empty());
     assert_eq!(text_of(&store, REPLIES), "shipped", "published once");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -485,11 +498,11 @@ fn a_private_reply_is_never_published_as_the_next_channel_requests_answer() {
 #[test]
 fn a_private_reply_is_never_sent_as_the_next_bot_messages_update() {
     let (store, session, root) = collaboration();
-    assert!(clean_end(&store, &session, PRIVATE, "private words", Some(BOT_WORK)).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "private words", Some(("m", BOT_WORK))).is_empty());
     assert_eq!(text_of(&store, MESSAGE), "in_progress");
-    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", None), ["Update from Writer:\n\ndid it"]);
+    assert_eq!(clean_end(&store, &session, BOT_WORK, Some(Launch::Request(Running::Message("m".into()))), "did it", None), ["Update from Writer:\n\ndid it"]);
     assert_eq!(text_of(&store, MESSAGE), "completed");
-    assert!(clean_end(&store, &session, PRIVATE, "more private words", None).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "more private words", None).is_empty());
     assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='m'"), "did it");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -497,10 +510,10 @@ fn a_private_reply_is_never_sent_as_the_next_bot_messages_update() {
 #[test]
 fn each_tracked_request_gets_its_own_runs_reply() {
     let (store, session, root) = collaboration();
-    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", Some(CHANNEL_WORK)), ["Update from Writer:\n\ndid it"]);
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    assert_eq!(clean_end(&store, &session, BOT_WORK, Some(Launch::Request(request)), "did it", Some(("d", CHANNEL_WORK))), ["Update from Writer:\n\ndid it"]);
     assert_eq!((text_of(&store, MESSAGE), text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "in_progress".into(), String::new()));
-    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped", None).is_empty());
+    assert!(clean_end(&store, &session, CHANNEL_WORK, Some(Launch::Request(Running::Delivery("d".into()))), "shipped", None).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -508,15 +521,15 @@ fn each_tracked_request_gets_its_own_runs_reply() {
 #[test]
 fn a_failed_run_keeps_its_request_until_it_is_settled() {
     let (store, session, root) = collaboration();
-    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
     // The run failed and moved to a backup model or a hold: nothing settles, the record stays.
-    assert!(run(&store, &session, CHANNEL_WORK, "held", "", None).is_empty());
+    assert!(run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "held", "", None).is_empty());
     assert_eq!(text_of(&store, DELIVERY), "in_progress");
-    assert!(clean_end(&store, &session, CHANNEL_WORK, "shipped by the backup", None).is_empty());
+    assert!(clean_end(&store, &session, CHANNEL_WORK, backup(&store, &session), "shipped by the backup", None).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped by the backup".into()));
     // A failure that settles marks its own request failed and publishes nothing.
-    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-    let updates = run(&store, &session, BOT_WORK, "failed", "half an answer", None);
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    let updates = run(&store, &session, BOT_WORK, Some(Launch::Request(request)), "failed", "half an answer", None);
     assert!(updates[0].starts_with("Update from Writer:\n\nI couldn't finish"));
     assert_eq!((text_of(&store, MESSAGE), text_of(&store, REPLIES)), ("failed".into(), "shipped by the backup".into()));
     let _ = std::fs::remove_dir_all(&root);
@@ -526,11 +539,11 @@ fn a_failed_run_keeps_its_request_until_it_is_settled() {
 fn a_stopped_request_never_takes_the_next_runs_place() {
     let (store, session, root) = collaboration();
     // The channel's Stop already settled its request.
-    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
+    shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
     store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id='d'", []).unwrap();
-    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-    assert_eq!(clean_end(&store, &session, BOT_WORK, "did it", None), ["Update from Writer:\n\ndid it"]);
-    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    assert_eq!(clean_end(&store, &session, BOT_WORK, Some(Launch::Request(request)), "did it", None), ["Update from Writer:\n\ndid it"]);
+    assert!(clean_end(&store, &session, PRIVATE, None, "private words", None).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("stopped".into(), String::new()));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -548,14 +561,14 @@ fn an_ended_runs_request_is_decided_before_the_gateway_can_start_the_next() {
 #[test]
 fn a_run_stopped_in_the_bots_thread_stops_its_request_and_no_private_reply_answers_it() {
     let (store, session, root) = collaboration();
-    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-    assert!(run(&store, &session, CHANNEL_WORK, "stopped", "half shipped", None).is_empty());
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    assert!(run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "stopped", "half shipped", None).is_empty());
     // Both stopped, so the channel offers Continue.
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'")), ("stopped".into(), "stopped".into()));
-    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-    assert!(run(&store, &session, BOT_WORK, "stopped", "half done", None).is_empty(), "no update for a stopped request");
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    assert!(run(&store, &session, BOT_WORK, Some(Launch::Request(request)), "stopped", "half done", None).is_empty(), "no update for a stopped request");
     assert_eq!(text_of(&store, MESSAGE), "stopped");
-    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "private words", None).is_empty());
     assert_eq!((text_of(&store, REPLIES), text_of(&store, "SELECT COALESCE(result,'') FROM bot_messages")), (String::new(), String::new()));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -563,7 +576,7 @@ fn a_run_stopped_in_the_bots_thread_stops_its_request_and_no_private_reply_answe
 #[test]
 fn a_stopped_private_run_leaves_waiting_requests_alone() {
     let (store, session, root) = collaboration();
-    assert!(run(&store, &session, PRIVATE, "stopped", "private words", None).is_empty());
+    assert!(run(&store, &session, PRIVATE, None, "stopped", "private words", None).is_empty());
     assert_eq!((text_of(&store, DELIVERY), text_of(&store, MESSAGE)), ("queued".into(), "queued".into()));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -572,18 +585,18 @@ fn a_stopped_private_run_leaves_waiting_requests_alone() {
 fn a_private_turn_during_a_hold_fails_the_held_request_and_publishes_nothing() {
     for outcome in ["completed", "held", "failed", "stopped"] {
         let (store, session, root) = collaboration();
-        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-        run(&store, &session, CHANNEL_WORK, "held", "", None);
-        assert!(run(&store, &session, PRIVATE, outcome, "private words", None).is_empty());
+        let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+        run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "held", "", None);
+        assert!(run(&store, &session, PRIVATE, None, outcome, "private words", None).is_empty());
         assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("failed".into(), String::new()), "{outcome}");
         // Nor does what continues the private turn, on a backup model or at the reset.
-        clean_end(&store, &session, PRIVATE, "private words", None);
-        clean_end(&store, &session, RESUME, "more private words", None);
+        clean_end(&store, &session, PRIVATE, None, "private words", None);
+        clean_end(&store, &session, RESUME, shared_channels::launch_for(&store, &session, RESUME, false, true), "more private words", None);
         assert_eq!(text_of(&store, REPLIES), "", "{outcome}");
         // The bot that asked hears that it failed, never the private words.
-        shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-        run(&store, &session, BOT_WORK, "held", "", None);
-        let updates = run(&store, &session, PRIVATE, outcome, "private words", None);
+        let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+        run(&store, &session, BOT_WORK, Some(Launch::Request(request)), "held", "", None);
+        let updates = run(&store, &session, PRIVATE, None, outcome, "private words", None);
         assert!(updates.len() == 1 && updates[0].contains("I couldn't finish"), "{outcome}: {updates:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -594,10 +607,10 @@ fn copied_notice_with_private_text_ends_the_hold() {
     for private in [format!("{MOVED} My question?"), MOVED.replace("Work", "Work and my question?"),
                     MOVED.replace(" setup", " setup and my question?"), MOVED.to_lowercase()] {
         let (store, session, root) = collaboration();
-        for (prompt, status) in [(CHANNEL_WORK, DELIVERY), (BOT_WORK, MESSAGE)] {
-            shared_channels::promote_taken(&store, &session, prompt).unwrap();
-            run(&store, &session, prompt, "held", "", None);
-            let updates = clean_end(&store, &session, &private, "secret", None);
+        for (id, prompt, status) in [("d", CHANNEL_WORK, DELIVERY), ("m", BOT_WORK, MESSAGE)] {
+            let request = shared_channels::promote_entry(&store, &session, prompt, Some(id)).unwrap();
+            run(&store, &session, prompt, Some(Launch::Request(request)), "held", "", None);
+            let updates = clean_end(&store, &session, &private, shared_channels::launch_for(&store, &session, &private, false, true), "secret", None);
             assert_eq!(text_of(&store, status), "failed", "{private}");
             assert_eq!(text_of(&store, REPLIES), "");
             assert!(updates.iter().all(|text| !text.contains("secret")));
@@ -620,18 +633,18 @@ fn reply_stops_at_a_copied_notice_with_a_private_question() {
 #[test]
 fn channel_stop_follows_resumes_only_until_a_private_prompt() {
     let (store, session, root) = collaboration();
-    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-    run(&store, &session, CHANNEL_WORK, "held", "", None);
-    let matches = || shared_channels::matches_delivery(&store, &session, "d", "Work requested in #launch:", "ship it").unwrap();
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "held", "", None);
+    let matches = || shared_channels::matches_delivery(&store, &session, "d").unwrap();
     for prompt in [RESUME, MOVED] {
-        store.message(&session, "user", prompt).unwrap();
+        start(&store, &session, prompt, shared_channels::launch_for(&store, &session, prompt, false, true));
         assert!(matches(), "{prompt}");
     }
     store.message(&session, "user", &format!("{MOVED} My question?")).unwrap();
     assert!(!matches());
     store.message(&session, "user", RESUME).unwrap();
     assert!(!matches());
-    clean_end(&store, &session, PRIVATE, "secret", None);
+    clean_end(&store, &session, PRIVATE, None, "secret", None);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -641,13 +654,14 @@ fn a_held_request_is_answered_by_its_backup_run_or_its_resume_at_the_reset() {
     let target = MOVED.replace("Work", "“Home” because %_");
     for prompt in [CHANNEL_WORK, RESUME, MOVED, &named, &target] {
         let (store, session, root) = collaboration();
-        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-        run(&store, &session, CHANNEL_WORK, "held", "", None);
+        let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+        run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "held", "", None);
         // A goal control has no prompt of its own: the hold stands.
         assert_eq!(shared_channels::ended_request(&store, &session, 0, true), (None, Vec::new()));
         // The first continuation hits a limit too.
-        run(&store, &session, prompt, "held", "", None);
-        clean_end(&store, &session, prompt, "shipped", None);
+        let continuing = || if prompt == CHANNEL_WORK { backup(&store, &session) } else { shared_channels::launch_for(&store, &session, prompt, false, true) };
+        run(&store, &session, prompt, continuing(), "held", "", None);
+        clean_end(&store, &session, prompt, continuing(), "shipped", None);
         assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()), "{prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -661,24 +675,24 @@ fn a_held_request_is_answered_by_its_backup_run_or_its_resume_at_the_reset() {
 #[test]
 fn another_request_during_a_hold_gets_its_own_reply_and_fails_the_held_one() {
     let (store, session, root) = collaboration();
-    shared_channels::promote_taken(&store, &session, BOT_WORK).unwrap();
-    run(&store, &session, BOT_WORK, "held", "", None);
-    shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-    let updates = clean_end(&store, &session, CHANNEL_WORK, "shipped", None);
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    run(&store, &session, BOT_WORK, Some(Launch::Request(request)), "held", "", None);
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    let updates = clean_end(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "shipped", None);
     assert!(updates.len() == 1 && updates[0].contains("I couldn't finish"), "{updates:?}");
     assert_eq!((text_of(&store, MESSAGE), text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("failed".into(), "completed".into(), "shipped".into()));
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn with_nothing_recorded_after_a_restart_only_the_requests_own_words_are_credited() {
+fn untracked_requests_are_never_credited_after_a_restart() {
     let (store, session, root) = collaboration();
     // In progress in the database, unknown to this process.
     store.db.execute_batch("UPDATE bot_shared_channel_deliveries SET status='in_progress'; UPDATE bot_messages SET status='in_progress'").unwrap();
-    assert!(clean_end(&store, &session, PRIVATE, "private words", None).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "private words", None).is_empty());
     assert_eq!((text_of(&store, MESSAGE), text_of(&store, REPLIES)), ("in_progress".into(), String::new()));
-    clean_end(&store, &session, CHANNEL_WORK, "shipped", None);
-    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("completed".into(), "shipped".into()));
+    clean_end(&store, &session, CHANNEL_WORK, None, "shipped", None);
+    assert_eq!((text_of(&store, DELIVERY), text_of(&store, REPLIES)), ("in_progress".into(), String::new()));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -697,11 +711,11 @@ fn a_stopped_run_reaches_only_its_requests_settlement() {
 fn attribution_promotes_only_the_launched_sender_in_either_order() {
     let long = "status?\n\nFor the payroll project";
     let short = "status?";
-    for (scout, analyst, launched, entry) in [
-        (long, short, "m", Some("m")),
-        (long, short, "n", Some("n")),
-        (short, long, "n", None),
-        (short, short, "n", None),
+    for (scout, analyst, launched) in [
+        (long, short, "m"),
+        (long, short, "n"),
+        (short, long, "n"),
+        (short, short, "n"),
     ] {
         let (sender, body, waiting) = if launched == "m" { ("Scout", scout, "n") } else { ("Analyst", analyst, "m") };
         let prompt = format!("Message from {sender}:\n\n{body}");
@@ -711,9 +725,8 @@ fn attribution_promotes_only_the_launched_sender_in_either_order() {
         store.db.execute("UPDATE bot_messages SET text=?1 WHERE id='m'", [scout]).unwrap();
         store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',?1,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?2,'queued',1,2,2 FROM bot_messages WHERE id='m'", [other.id.as_str(), analyst]).unwrap();
         let expected = shared_channels::Running::Message(launched.into());
-        assert_eq!(shared_channels::promote_entry(&store, &session, &prompt, entry), Some(expected.clone()));
-        let turn = store.start_turn_message(&session, &prompt).unwrap();
-        shared_channels::promote_current(&store, &session);
+        assert_eq!(shared_channels::promote_entry(&store, &session, &prompt, Some(launched)), Some(expected.clone()));
+        let turn = start(&store, &session, &prompt, Some(Launch::Request(expected.clone())));
         let status = |id: &str| store.db.query_row("SELECT status FROM bot_messages WHERE id=?1", [id], |r| r.get::<_,String>(0)).unwrap();
         assert_eq!(status(waiting), "queued");
         assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(expected.clone()), vec![]));
@@ -728,8 +741,8 @@ fn attribution_promotes_only_the_launched_sender_in_either_order() {
 fn attribution_ends_at_the_first_private_steer() {
     for public in ["public", ""] {
         let (store, session, root) = collaboration();
-        shared_channels::promote_taken(&store, &session, CHANNEL_WORK).unwrap();
-        let turn = store.start_turn_message(&session, CHANNEL_WORK).unwrap();
+        let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+        let turn = start(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)));
         if !public.is_empty() { store.message(&session, "assistant", public).unwrap(); }
         store.message(&session, "user", PRIVATE).unwrap();
         store.message(&session, "assistant", "private answer").unwrap();
@@ -748,23 +761,22 @@ fn attribution_uses_the_queue_id_for_identical_requests_and_promotes_once() {
     store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
     let launched = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("n")).unwrap();
     assert_eq!(launched, shared_channels::Running::Message("n".into()));
-    assert_eq!(shared_channels::promote_taken(&store, &session, BOT_WORK), None);
-    let turn = store.start_turn_message(&session, BOT_WORK).unwrap();
-    shared_channels::promote_current(&store, &session);
+    assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, None), None);
+    let turn = start(&store, &session, BOT_WORK, Some(Launch::Request(launched.clone())));
     assert_eq!(text_of(&store, MESSAGE), "queued");
     assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (Some(launched), vec![]));
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
-fn attribution_recognizes_context_but_prefers_the_complete_body() {
+fn attribution_uses_the_id_when_another_body_looks_like_context() {
     let (store, session, root) = collaboration();
-    assert_eq!(shared_channels::promote_taken(&store, &session, &format!("{BOT_WORK}\n\nFor the payroll project")), None);
+    assert_eq!(shared_channels::promote_entry(&store, &session, &format!("{BOT_WORK}\n\nFor the payroll project"), None), None);
     let prompt = format!("{BOT_WORK}\n\nFile: report");
     store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'desktop','desktop',?1,'queued',1,2,2 FROM bot_messages WHERE id='m'", ["do it\n\nFile: report"]).unwrap();
-    let request = shared_channels::promote_taken(&store, &session, &prompt).unwrap();
+    let request = shared_channels::promote_entry(&store, &session, &prompt, Some("n")).unwrap();
     assert_eq!(request, shared_channels::Running::Message("n".into()));
-    let turn = store.start_turn_message(&session, &prompt).unwrap();
+    let turn = start(&store, &session, &prompt, Some(Launch::Request(request.clone())));
     store.message(&session, "user", RESUME).unwrap();
     store.message(&session, "assistant", "first").unwrap();
     store.message(&session, "user", MOVED).unwrap();
@@ -778,11 +790,11 @@ fn attribution_recognizes_context_but_prefers_the_complete_body() {
 
 #[tokio::test(start_paused = true)]
 async fn late_steers_keep_private_answers_out_of_both_destinations() {
-    for (prompt, destination) in [(CHANNEL_WORK, REPLIES), (BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
+    for (id, prompt, destination) in [("d", CHANNEL_WORK, REPLIES), ("m", BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
         for steer in [PRIVATE, RESUME, MOVED, "unsaved", "refused"] {
             let (store, session, root) = collaboration();
-            shared_channels::promote_taken(&store, &session, prompt).unwrap();
-            let turn = store.start_turn_message(&session, prompt).unwrap();
+            let request = shared_channels::promote_entry(&store, &session, prompt, Some(id)).unwrap();
+            let turn = start(&store, &session, prompt, Some(Launch::Request(request)));
             store.message(&session, "assistant", "public").unwrap();
             let id = crate::storage::id();
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -830,8 +842,8 @@ fn queued_requests_survive_sender_and_channel_renames() {
     store.db.execute_batch("UPDATE bots SET name='Renamed' WHERE name='Scout'; UPDATE bot_shared_channels SET name='renamed'").unwrap();
     for (id, prompt, destination) in [("d", CHANNEL_WORK, REPLIES), ("m", BOT_WORK, "SELECT result FROM bot_messages WHERE id='m'")] {
         let entry = message_queue::take(&store, id).unwrap();
-        shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-        let updates = clean_end(&store, &session, prompt, "done", None);
+        let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+        let updates = clean_end(&store, &session, prompt, Some(Launch::Request(request)), "done", None);
         assert_eq!(updates.len(), usize::from(id == "m"));
         assert_eq!(text_of(&store, destination), "done");
     }
@@ -846,8 +858,8 @@ fn legacy_queue_renamed_sender_receives_one_reply() {
     store.db.execute("UPDATE bots SET name='Renamed' WHERE name='Scout'", []).unwrap();
     super::super::startup_prepare(&store).unwrap();
     let entry = message_queue::take(&store, "m").unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    let turn = store.start_turn_message(&session, &entry.text).unwrap();
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    let turn = start(&store, &session, &entry.text, Some(Launch::Request(request)));
     let (request, others) = shared_channels::ended_request(&store, &session, turn, true);
     assert!(others.is_empty());
     let request = request.unwrap();
@@ -865,8 +877,8 @@ fn legacy_queue_renamed_channel_receives_one_reply() {
     store.db.execute("UPDATE bot_shared_channels SET name='renamed'", []).unwrap();
     super::super::startup_prepare(&store).unwrap();
     let entry = message_queue::take(&store, "d").unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    assert!(clean_end(&store, &session, &entry.text, "done", None).is_empty());
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    assert!(clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None).is_empty());
     assert_eq!(text_of(&store, REPLIES), "done");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -928,8 +940,8 @@ fn saved_request(
         "SELECT status FROM bot_shared_channel_messages WHERE id='post'",
     );
     let entry = message_queue::take(&store, id).unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
-    let updates = clean_end(&store, &session, &entry.text, "answer", None);
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
+    let updates = clean_end(&store, &session, &entry.text, request.map(Launch::Request), "answer", None);
     let _ = std::fs::remove_dir_all(root);
     assert!(updates.is_empty());
     assert_eq!(
@@ -986,8 +998,8 @@ fn rewritten_request(id: &str, prompt: &str, status: &str) {
     message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
     message_queue::update(&store, id, PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
     let entry = message_queue::take(&store, id).unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
-    let updates = clean_end(&store, &session, &entry.text, "private answer", None);
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id));
+    let updates = clean_end(&store, &session, &entry.text, request.map(Launch::Request), "private answer", None);
     let _ = std::fs::remove_dir_all(root);
     assert!(updates.is_empty());
     assert_eq!(text_of(&store, REPLIES), "");
@@ -1029,8 +1041,6 @@ fn rewritten_assignment_cannot_claim_another_waiting_request_by_text() {
     let entry = message_queue::take(&store, "d").unwrap();
     assert_eq!(shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)), None);
     let turn = store.start_turn_message(&session, &entry.text).unwrap();
-    // Settling the previous run checks the current prompt again without its queue id.
-    shared_channels::promote_current(&store, &session);
     let ended = shared_channels::ended_request(&store, &session, turn, true);
     let _ = std::fs::remove_dir_all(root);
     assert_eq!(ended, (None, vec![]));
@@ -1048,8 +1058,8 @@ fn legacy_queue_edit(prompt: &str, status: &str) {
     let before = text_of(&store, status);
     let entry = message_queue::take(&store, id).unwrap();
     assert_eq!(entry.text, edited);
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(id));
-    let updates = clean_end(&store, &session, &entry.text, "private answer", None);
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(id));
+    let updates = clean_end(&store, &session, &entry.text, request.map(Launch::Request), "private answer", None);
     let _ = std::fs::remove_dir_all(root);
     assert!(updates.is_empty());
     assert_eq!(text_of(&store, REPLIES), "");
@@ -1079,8 +1089,8 @@ fn legacy_queue_identical_requests_pair_in_order() {
     message_queue::update(&store, "m", PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
     assert_eq!(text_of(&store, MESSAGE), "failed");
     let entry = message_queue::take(&store, "n").unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    assert_eq!(clean_end(&store, &session, &entry.text, "done", None).len(), 1);
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    assert_eq!(clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None).len(), 1);
     assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='n'"), "done");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1099,8 +1109,8 @@ fn legacy_queue_restored_assignment_survives_two_startups_and_replies() {
     assert!(message_queue::is_queue_held(&session));
     message_queue::set_queue_held(&session, false);
     let entry = message_queue::take(&store, "d").unwrap();
-    shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
-    clean_end(&store, &session, &entry.text, "done", None);
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(&entry.id)).unwrap();
+    clean_end(&store, &session, &entry.text, Some(Launch::Request(request)), "done", None);
     assert_eq!(text_of(&store, REPLIES), "done");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1153,8 +1163,8 @@ fn queue_ownership_legacy_missing_twin_and_orphan_stay_private() {
             let entry = message_queue::take(&store, "old").unwrap();
             assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, Some(&entry.id)), None);
         }
-        assert_eq!(shared_channels::promote_taken(&store, &session, BOT_WORK), None);
-        assert!(clean_end(&store, &session, BOT_WORK, PRIVATE, None).is_empty());
+        assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, None), None);
+        assert!(clean_end(&store, &session, BOT_WORK, None, PRIVATE, None).is_empty());
         assert_eq!(text_of(&store, MESSAGE), "failed");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1168,15 +1178,16 @@ fn queue_ownership_remove_and_exact_undo() {
             let mut entry = message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
             message_queue::remove(&store, id).unwrap();
             let private = format!("{prompt}\n\nDocument context: secret");
-            assert_eq!(shared_channels::promote_taken(&store, &session, &private), None);
+            assert_eq!(shared_channels::promote_entry(&store, &session, &private, None), None);
             assert_eq!(text_of(&store, status), "failed");
             if id == "d" { assert_eq!(text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed"); }
             if changed { entry.text = private; }
             message_queue::restore(&store, &entry).unwrap();
             assert_eq!(text_of(&store, status), if changed { "failed" } else { "queued" });
             let taken = message_queue::take(&store, id).unwrap();
-            assert_eq!(shared_channels::promote_entry(&store, &session, &taken.text, Some(id)).is_some(), !changed);
-            let updates = clean_end(&store, &session, &taken.text, "answer", None);
+            let request = shared_channels::promote_entry(&store, &session, &taken.text, Some(id));
+            assert_eq!(request.is_some(), !changed);
+            let updates = clean_end(&store, &session, &taken.text, request.map(Launch::Request), "answer", None);
             assert_eq!(updates.len(), usize::from(!changed && id == "m"));
             assert_eq!(text_of(&store, REPLIES), if !changed && id == "d" { "answer" } else { "" });
             let _ = std::fs::remove_dir_all(root);
@@ -1188,14 +1199,173 @@ fn queue_ownership_remove_and_exact_undo() {
 fn queue_ownership_steer_keeps_original_claim_and_private_edit() {
     let (store, session, root) = collaboration();
     let entry = message_queue::add_as(&store, Some("m"), &session, BOT_WORK, &json!([])).unwrap();
-    shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    let request = shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
     message_queue::update(&store, "m", PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
     assert!(!message_queue::take_steered(&store, &entry.id, Some(&entry.text)).unwrap());
-    assert_eq!(clean_end(&store, &session, BOT_WORK, "public", None).len(), 1);
+    assert_eq!(clean_end(&store, &session, BOT_WORK, Some(Launch::Request(request)), "public", None).len(), 1);
     let edited = message_queue::take(&store, &entry.id).unwrap();
     assert_eq!(edited.text, PRIVATE);
     assert_eq!(shared_channels::promote_entry(&store, &session, PRIVATE, Some("m")), None);
-    assert!(clean_end(&store, &session, PRIVATE, "secret", None).is_empty());
+    assert!(clean_end(&store, &session, PRIVATE, None, "secret", None).is_empty());
     assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='m'"), "public");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn identity_reversed_legacy_twins_cannot_swap_channels_or_threads() {
+    for direct in [false, true] {
+        let (store, session, root) = collaboration();
+        let prompt = if direct {
+            store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,'other',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
+            BOT_WORK
+        } else {
+            let writer = text_of(&store, "SELECT bot_id FROM bot_shared_channel_deliveries");
+            let other = shared_channels::create(&store, "launch", &[writer]).unwrap();
+            store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('other',?1,'user','ship it','queued',2)", [&other.id]).unwrap();
+            store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) SELECT 'e',?1,'other',bot_id,session_id,'queued',2,2 FROM bot_shared_channel_deliveries WHERE id='d'", [&other.id]).unwrap();
+            CHANNEL_WORK
+        };
+        for id in ["first", "second"] {
+            message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+        }
+        let reversed = ["second".into(), "first".into()];
+        message_queue::reorder(&store, &session, &reversed).unwrap();
+        for _ in 0..2 { super::super::startup_prepare(&store).unwrap(); }
+        assert_eq!(message_queue::list(&store, Some(&session)).unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>(), reversed);
+        assert_eq!(text_of(&store, if direct { "SELECT group_concat(status) FROM bot_messages" } else { "SELECT group_concat(status) FROM bot_shared_channel_messages" }), "failed,failed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn identity_private_repeat_with_an_image_cannot_continue_a_hold() {
+    for prompt in [CHANNEL_WORK, BOT_WORK, RESUME, MOVED] {
+        let (store, session, root) = collaboration();
+        let original = if prompt == BOT_WORK { BOT_WORK } else { CHANNEL_WORK };
+        let claimed = shared_channels::promote_entry(&store, &session, original, Some(if original == BOT_WORK { "m" } else { "d" })).unwrap();
+        run(&store, &session, original, Some(Launch::Request(claimed.clone())), "held", "", None);
+        let turn = start(&store, &session, prompt, shared_channels::launch_for(&store, &session, prompt, true, true));
+        store.db.execute("INSERT INTO message_attachments(message_id,session_id,id,kind,name,mime,bytes,file,source) VALUES(?1,?2,'private','image','private','image/png',1,'private.png','file')", rusqlite::params![turn,session]).unwrap();
+        assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (None, vec![claimed]));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn identity_private_repeat_without_images_cannot_continue_a_hold() {
+    let (store, session, root) = collaboration();
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    run(&store, &session, CHANNEL_WORK, Some(Launch::Request(request)), "held", "", None);
+    clean_end(&store, &session, CHANNEL_WORK, None, PRIVATE, None);
+    assert_eq!([text_of(&store, DELIVERY), text_of(&store, REPLIES)], ["failed", ""]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn identity_no_entry_never_claims_a_waiting_or_untracked_running_request() {
+    let (store, session, root) = collaboration();
+    assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, None), None);
+    store.db.execute("UPDATE bot_messages SET status='in_progress'", []).unwrap();
+    assert!(clean_end(&store, &session, BOT_WORK, None, PRIVATE, None).is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn identity_steer_settles_the_exact_entry_atomically() {
+    let (store, session, root) = collaboration();
+    for (id, text) in [("d", CHANNEL_WORK), ("m", BOT_WORK)] {
+        message_queue::add_as(&store, Some(id), &session, text, &json!([])).unwrap();
+    }
+    assert!(!message_queue::take_steered(&store, "d", Some("stale")).unwrap());
+    assert_eq!(text_of(&store, DELIVERY), "queued");
+    store.db.execute_batch("CREATE TRIGGER refuse_failure BEFORE UPDATE ON bot_shared_channel_messages BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
+    assert!(message_queue::take_steered(&store, "d", Some(CHANNEL_WORK)).is_err());
+    assert_eq!(message_queue::list(&store, Some(&session)).unwrap().len(), 2);
+    assert_eq!(text_of(&store, DELIVERY), "queued");
+    store.db.execute_batch("DROP TRIGGER refuse_failure").unwrap();
+    assert!(message_queue::take_steered(&store, "d", Some(CHANNEL_WORK)).unwrap());
+    assert_eq!(text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed");
+    assert_eq!(text_of(&store, MESSAGE), "queued");
+    assert!(message_queue::take_steered(&store, "m", None).unwrap());
+    assert_eq!(text_of(&store, MESSAGE), "failed");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_retries_follow_the_saved_turn_only() {
+    for retry in ["backup", "reset", "connection", "resume"] {
+        let (store, session, root) = collaboration();
+        let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+        let held = shared_channels::launching(Some(Launch::Request(request.clone())), async {
+            crate::blocking_snapshot(|| {
+                let launch = shared_channels::launch_for(&store, &session, CHANNEL_WORK, false, false);
+                start(&store, &session, CHANNEL_WORK, launch)
+            })
+        }).await;
+        assert_eq!(shared_channels::ended_request(&store, &session, held, false).0, Some(request.clone()));
+        let prompt = match retry { "reset" => RESUME, "connection" => MOVED, _ => CHANNEL_WORK };
+        let launch = match retry {
+            "backup" => {
+                store.db.execute("DELETE FROM messages WHERE id=?1", [held]).unwrap();
+                shared_channels::launching(Some(Launch::Backup(held)), async {
+                    shared_channels::launch_for(&store, &session, prompt, false, false)
+                }).await
+            }
+            "resume" => None,
+            _ => shared_channels::launch_for(&store, &session, prompt, false, retry == "connection"),
+        };
+        let turn = if retry == "resume" { held } else { start(&store, &session, prompt, launch) };
+        assert_eq!(shared_channels::ended_request(&store, &session, turn, false).0, Some(request.clone()), "{retry}");
+        // An ordinary send has no retry marker, even a copied connection notice.
+        let copied = if retry == "connection" { MOVED } else { CHANNEL_WORK };
+        let private = start(&store, &session, copied, shared_channels::launch_for(&store, &session, copied, false, false));
+        assert_eq!(shared_channels::ended_request(&store, &session, private, true), (None, vec![request]), "{retry}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn identity_an_unrelated_launch_cannot_claim_a_promotion_in_flight() {
+    let (store, session, root) = collaboration();
+    let pending = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    let private = store.start_turn_message(&session, CHANNEL_WORK).unwrap();
+    assert_eq!(shared_channels::ended_request(&store, &session, private, true), (None, vec![]));
+    shared_channels::launch_failed(&store, &session, &pending);
+    assert_eq!(text_of(&store, DELIVERY), "queued");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn identity_backup_cannot_attach_an_unrelated_private_image() {
+    let (store, session, root) = collaboration();
+    let request = shared_channels::promote_entry(&store, &session, CHANNEL_WORK, Some("d")).unwrap();
+    let held = start(&store, &session, CHANNEL_WORK, Some(Launch::Request(request.clone())));
+    shared_channels::ended_request(&store, &session, held, false);
+    // Local image ids are remembered by session before admission. A racing private
+    // launch can have left one there, but bot assignments are always text-only.
+    let launch = shared_channels::launching(Some(Launch::Backup(held)), async {
+        shared_channels::launch_for(&store, &session, CHANNEL_WORK, true, false)
+    }).await;
+    let turn = start(&store, &session, CHANNEL_WORK, launch);
+    assert_eq!(shared_channels::ended_request(&store, &session, turn, true), (None, vec![request]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn identity_window_take_and_legacy_image_edits() {
+    for (id, images) in [("d", false), ("d", true), ("old", true)] {
+        let (store, session, root) = collaboration();
+        let attachments = if id == "old" { json!([{"kind":"image","id":"private"}]) } else { json!([]) };
+        message_queue::add_as(&store, Some(id), &session, CHANNEL_WORK, &attachments).unwrap();
+        let deliver = || shared_channels::launch_for(&store, &session, CHANNEL_WORK, images, true);
+        assert!(crate::live_checkpoint::delivering(Some(id.into()), async { deliver() }).await.is_none(), "never taken");
+        super::super::startup_prepare(&store).unwrap();
+        if id == "old" { assert_eq!(text_of(&store, DELIVERY), "failed"); }
+        message_queue::take(&store, id).unwrap();
+        let launch = crate::live_checkpoint::delivering(Some(id.into()), async { deliver() }).await;
+        clean_end(&store, &session, CHANNEL_WORK, launch, "answer", None);
+        assert_eq!(text_of(&store, REPLIES), if images { "" } else { "answer" });
+        assert_eq!(text_of(&store, DELIVERY), if images { "failed" } else { "completed" });
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

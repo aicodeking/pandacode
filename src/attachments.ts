@@ -494,7 +494,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     find: (taskId: string, attachmentId: string) => list(taskId).find(a => a.id === attachmentId),
     clear: (taskId: string): void => { set(taskId, [], 'sync'); },
     /** Move a pending draft's attachments and keep its ID valid for imports already in flight. */
-    retarget(fromTaskId: string, toTaskId: string): void {
+    retarget(fromTaskId: string, toTaskId: string, alreadyStored = false): void {
       if (fromTaskId === toTaskId) return;
       // Point each active source directly at its current owner so it can be pruned independently.
       for (const [source, owner] of aliases) {
@@ -503,7 +503,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         else aliases.set(source, toTaskId);
       }
       if (pending.has(fromTaskId)) aliases.set(fromTaskId, toTaskId);
-      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)], 'sync');
+      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)], alreadyStored ? 'hydrate' : 'sync');
       items.delete(fromTaskId);
     },
     remove(taskId: string, attachmentId: string): void { set(taskId, list(taskId).filter(a => a.id !== attachmentId)); host.rerender(taskId); },

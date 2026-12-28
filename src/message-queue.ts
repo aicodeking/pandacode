@@ -25,6 +25,8 @@ export const HOLD_LABEL: Record<HoldReason, string> = {
   reset: 'The usage limit has reset',
 };
 
+export type QueueEdit = { id: string; text: string };
+
 export interface QueueView {
   entries: QueuedMessage[];
   hold: HoldReason | null;
@@ -32,7 +34,7 @@ export interface QueueView {
   steerable: boolean;
   /** Send now can start a turn here (bot conversations drain natively, so they cannot). */
   sendable: boolean;
-  editingId: string | ReadonlyMap<string, string> | null;
+  editing?: QueueEdit;
   busy: boolean;
   /** Entries whose steer is in flight; they leave the queue once it is taken. */
   steering: ReadonlySet<string>;
@@ -53,10 +55,8 @@ function queueEditor(entry: QueuedMessage): HTMLTextAreaElement | null {
 }
 
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
-  const editing = typeof view.editingId === 'string' ? view.editingId : view.editingId?.get(entry.sessionId);
-  if (entry.id === editing) {
+  if (entry.id === view.editing?.id) {
     const editor = queueEditor(entry);
-    const draft = editor?.value ?? entry.text;
     if (editor && editor === document.activeElement) {
       const { selectionStart, selectionEnd, selectionDirection } = editor;
       queueMicrotask(() => {
@@ -66,7 +66,7 @@ function row(entry: QueuedMessage, index: number, view: QueueView): string {
         next?.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
       });
     }
-    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" data-queue-session="${escape(entry.sessionId)}" aria-label="Edit queued message" rows="2">\n${escape(draft)}</textarea>
+    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" data-queue-session="${escape(entry.sessionId)}" aria-label="Edit queued message" rows="2">\n${escape(view.editing.text)}</textarea>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
   }
   const preview = escape(entry.text.slice(0, 60));

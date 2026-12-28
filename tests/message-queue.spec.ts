@@ -490,3 +490,20 @@ test('after a refusal, an unattended entry offers no Send now and says how to se
   await expect(row.locator('.queue-badge')).toHaveAccessibleDescription(/To send it now as yours, copy it into the composer\.$/);
   await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
 });
+
+test('a queue edit survives leaving the thread, including an empty edit', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Original');
+  await prompt(page).press('Enter');
+  await panel(page).getByRole('button', { name: 'Edit queued message 1' }).click();
+  const editor = panel(page).locator('.queue-edit');
+  for (const text of ['\nUnsaved <draft>', '', 'Final edit']) {
+    await editor.fill(text);
+    await page.locator('.task-item[data-id="session-2"]').click();
+    await expect(editor).toHaveCount(0);
+    await page.locator('.task-item[data-id="session-1"]').click();
+    await expect(editor).toHaveValue(text);
+  }
+  await editor.press('ControlOrMeta+Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText('Final edit');
+});

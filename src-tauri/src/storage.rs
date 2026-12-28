@@ -221,6 +221,23 @@ pub struct LastFailedTurn {
     pub login_command: Option<String>,
 }
 
+/// SQLite's open filename, including its choice of symlink or target for the WAL.
+/// Connection::path drops non-UTF-8 Unix filenames along with in-memory databases.
+pub(crate) fn database_path(db: &Connection) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: the main filename belongs to this open connection. Copy the
+        // NUL-terminated bytes before returning, while the connection is borrowed.
+        let name = unsafe { rusqlite::ffi::sqlite3_db_filename(db.handle(), c"main".as_ptr()) };
+        if name.is_null() { return None; }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    db.path().filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
 pub struct Store {
     pub db: Connection,
     pub path: PathBuf,
@@ -598,6 +615,7 @@ impl Store {
         if let Err(error) = crate::live_checkpoint::recover(&store) {
             eprintln!("PandaCode: could not give back unfinished replies and messages: {error}");
         }
+        store.publish_saved_drafts()?;
         store.db.set_db_config(keep_wal, false).map_err(|e| e.to_string())?;
         Ok(store)
     }
@@ -1092,8 +1110,35 @@ impl Store {
         Ok(session)
     }
 
+    // The sidebar can load before the background sweep. Publish tasks with pending
+    // work now, leaving drafts with only saved context or team defaults alone.
+    // restored_queue belongs to queued_messages, which in turn belongs to the task.
+    fn publish_saved_drafts(&self) -> Result<()> {
+        if self.trackers_usable && self.db.prepare("SELECT 1 FROM sessions WHERE draft=1").and_then(|mut q| q.exists([])).map_err(|e| e.to_string())? {
+            self.db.execute("UPDATE sessions SET draft=0 WHERE draft=1 AND (
+                EXISTS(SELECT 1 FROM queued_messages WHERE session_id=sessions.id)
+                OR EXISTS(SELECT 1 FROM queue_deliveries WHERE session_id=sessions.id)
+                OR EXISTS(SELECT 1 FROM live_replies WHERE session_id=sessions.id)
+                OR EXISTS(SELECT 1 FROM task_schedules WHERE session_id=sessions.id OR watch_session_id=sessions.id)
+            )", []).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn discard_empty_drafts_before(&self, cutoff: i64) -> Result<usize> {
-        self.db.execute("DELETE FROM sessions WHERE draft=1 AND created_at<?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=sessions.id) AND id NOT IN (SELECT session_id FROM architect_workers) AND id NOT IN (SELECT parent_session_id FROM architect_workers)", [cutoff]).map_err(|e| e.to_string())
+        // Recheck every cascade in the DELETE itself, including work added since
+        // open and optional tables such as team notes and bot deliveries.
+        let work: String = self.db.query_row(
+            r#"SELECT group_concat(printf('EXISTS(SELECT 1 FROM main."%w" WHERE "%w" IN (sessions.id,CAST(sessions.id AS BLOB)))',t.name,f."from"),' OR ')
+               FROM sqlite_schema t JOIN pragma_foreign_key_list(t.name) f
+               WHERE t.type='table' AND f."table"='sessions' AND f.on_delete='CASCADE'"#,
+            [], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        self.db.execute(&format!("DELETE FROM sessions WHERE draft=1 AND created_at<?1
+            AND pandacode_valid_utf8(id,0)
+            AND (remote_device IS NULL OR pandacode_valid_utf8(remote_device,0))
+            AND (worktree_path IS NULL OR pandacode_valid_utf8(worktree_path,0))
+            AND NOT ({work})"), [cutoff]).map_err(|e| e.to_string())
     }
 
     /// All published Full-access tasks that run on this computer, including workers hidden

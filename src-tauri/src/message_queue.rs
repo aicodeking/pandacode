@@ -622,16 +622,16 @@ pub(crate) async fn send_withdrawn(state: &AppState, withdrawn: Option<String>, 
 /// is no error and counts nothing, as [`remove`]. The delete is one statement, so a racing
 /// [`take`] and this never both count.
 pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
-    remove_delivered_checked(store, id, None).map(drop)
+    remove_delivered_checked(store, id, None, false).map(drop)
 }
 
 pub(crate) fn take_steered(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
-    let taken = remove_delivered_checked(store, id, text)?;
+    let taken = remove_delivered_checked(store, id, text, true)?;
     STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
     Ok(taken)
 }
 
-fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
+fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>, steered: bool) -> Result<bool> {
     let (session, taken) = store.in_transaction_immediate(|| {
         if let Some(text) = text {
             let changed = store.db.query_row(
@@ -652,6 +652,9 @@ fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>) -> Resu
             .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
             .and_then(|mut delete| delete_returning(&mut delete, id, |row| row.get(0)))
             .map_err(|e| e.to_string())?;
+        if let Some(session) = session.as_deref().filter(|_| steered) {
+            crate::bots::shared_channels::fail_edited_entry(store, session, id)?;
+        }
         Ok((session, true))
     })?;
     if let Some(session) = session {
@@ -914,7 +917,9 @@ fn save_steer(store: &Store, session_id: &str, text: &str) -> Result<bool> {
     let taken = store.in_transaction_immediate(|| {
         store.message(session_id, "user", text)?;
         let Some(id) = &entry else { return Ok(false) };
-        store.db.execute("DELETE FROM queued_messages WHERE id=?1 AND session_id=?2", [id.as_str(), session_id]).map(|gone| gone > 0).map_err(|e| e.to_string())
+        let gone = store.db.execute("DELETE FROM queued_messages WHERE id=?1 AND session_id=?2", [id.as_str(), session_id]).map_err(|e| e.to_string())?;
+        if gone > 0 { crate::bots::shared_channels::fail_edited_entry(store, session_id, id)?; }
+        Ok(gone > 0)
     })?;
     if taken {
         record_deliveries(session_id, 1);
@@ -934,6 +939,15 @@ pub(crate) fn steer_unattended(store: &Store, session_id: &str, queue_entry_id: 
         }
         None => attended != Some(true),
     })
+}
+
+async fn claim_steer<T>(state: &AppState, route: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    // Serialize with begin_install. Only the claim lives through the RPC.
+    let _claim = {
+        let _agents = crate::run_requests::lock_agents(&state.agents).map_err(|e| e.to_string())?;
+        crate::app_updates::mirror_send().ok_or(crate::APP_INSTALL_ERROR)?
+    };
+    route.await
 }
 
 /// [`steer_task`] for any sender. Unattended text (an agent's `pandacode_steer_task`,
@@ -962,13 +976,13 @@ pub(crate) async fn steer_task_from(
     let mut routed = false;
     let sent = async {
         // The other computer saves the message. Keep the mark until the page takes the entry.
-        if let Some(reply) = crate::remote::route(
+        if let Some(reply) = claim_steer(&state, crate::remote::route(
             &app,
             &state,
             &session_id,
             "task.steer",
             serde_json::json!({"text": text}),
-        )
+        ))
         .await?
         {
             routed = true;
@@ -1365,6 +1379,44 @@ mod kill_tests {
         assert!(send("edited", json!([{"kind":"path","path":"a"}])).unwrap_err().contains("changed"));
         assert_eq!(texts(&store, &task), ["edited"]);
         assert_eq!(send("edited", json!([])).unwrap().unwrap().text, "edited");
+    }
+
+    #[tokio::test]
+    async fn identity_local_steer_fails_the_queued_request_with_its_post() {
+        let (_data, store, task) = Data::new();
+        let project = store.session(&task).unwrap().project_id;
+        store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES('b','Writer',?1,'claude','default','ask',1,1)", [project]).unwrap();
+        let channel = crate::bots::shared_channels::create(&store, "launch", &["b".into()]).unwrap();
+        store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('post',?1,'user','ship it','queued',1)", [&channel.id]).unwrap();
+        let entry = add(&store, &task, "Work requested in #launch:\n\nship it", &json!([])).unwrap();
+        store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES(?1,?2,'post','b',?3,'queued',1,1)", [&entry.id, &channel.id, &task]).unwrap();
+        crate::live_checkpoint::delivering(Some(entry.id), async {
+            assert!(save_steer(&store, &task, &entry.text).unwrap());
+        }).await;
+        assert!(texts(&store, &task).is_empty());
+        assert_eq!(store.db.query_row("SELECT status FROM bot_shared_channel_messages WHERE id='post'", [], |r| r.get::<_,String>(0)).unwrap(), "failed");
+    }
+
+    #[tokio::test]
+    async fn identity_routed_steer_claims_before_sending() {
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let _lock = crate::app_updates::test_install_lock();
+        let install = crate::app_updates::test_begin_install(&state).unwrap();
+        assert_eq!(claim_steer(&state, async { Ok(()) }).await.unwrap_err(), crate::APP_INSTALL_ERROR);
+        drop(install);
+        let (send, reply) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(
+            claim_steer(&state, async { reply.await.map_err(|e| e.to_string()) }),
+            async {
+                assert!(crate::app_updates::test_begin_install(&state).is_err());
+                send.send(()).unwrap();
+            }
+        );
+        result.unwrap();
+        assert!(crate::app_updates::test_begin_install(&state).is_ok());
+        let source = include_str!("message_queue.rs");
+        let steer = &source[source.find("pub(crate) async fn steer_task_from(").unwrap()..];
+        assert!(steer[..steer.find("crate::remote::route(").unwrap()].contains("claim_steer("));
     }
 
     #[tokio::test]

@@ -43,7 +43,7 @@ import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
-import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
+import { queuePanel, waitingStatus, type QueueEdit, type HoldReason, type QueuedMessage } from './message-queue';
 import { createQueueOps } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
@@ -257,7 +257,7 @@ const state = {
   query: '', inspector: false, inspectorTab: threadDefault(inspectorTabs) as PanelView,
   projectFilter: localStorage.getItem('pandacode.projectFilter') ?? '', collapsedFolders: readCollapsed(localStorage, 'pandacode.collapsedFolders'), expandedFolders: new Set<string>(),
   /** Follow-ups typed while an agent works, per task, in delivery order; mirrored from native storage. */
-  queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: '', queueBusy: new Set<string>(),
+  queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: new Map<string, QueueEdit>(), queueBusy: new Set<string>(),
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
@@ -5814,7 +5814,7 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editing: state.queueEditing.get(s.id), busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -8360,7 +8360,7 @@ const btwPanel = createLazyBtwPanel({
   releaseStream: unobserveStreamThought,
   aboveHtml: side => {
     const running = isRunning(side.id);
-    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
+    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editing: state.queueEditing.get(side.id), busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
   },
   toolsHtml: shown => {
     // Before the side thread exists, the choices apply to the one /btw creates (btwDraftTask).
@@ -10286,8 +10286,9 @@ function clearDraftAttachments(id: string): void {
   pendingDrafts.parkedDraftFiles.delete(id);
   btwPanel.forgetUnlinkedDraft(id);
 }
-function moveDraftAttachments(fromId: string, toId: string): void {
-  attachments.retarget(fromId, toId);
+function moveDraftAttachments(fromId: string, toId: string, binding = false): void {
+  if (binding) state.drafts.bindPlaceholder(fromId, toId);
+  attachments.retarget(fromId, toId, binding);
   const projectFiles = fromId === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(fromId);
   if (projectFiles?.length) pendingDrafts.parkedDraftFiles.set(toId, projectFiles);
   pendingDrafts.parkedDraftFiles.delete(fromId);
@@ -10311,6 +10312,7 @@ function releasePlaceholder(id: string): string {
 function bindPendingDraft(pending: PendingDraft, created: Session, again = false): boolean {
   const discarded = deletedSessions.has(pending.id), index = state.sessions.findIndex(task => task.id === pending.id);
   const sideDraft = btwDrafts.get(pending.id);
+  if (!discarded) moveDraftAttachments(pending.id, created.id, true);
   const typed = releasePlaceholder(pending.id);
   if (discarded && !again) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
@@ -10321,11 +10323,10 @@ function bindPendingDraft(pending: PendingDraft, created: Session, again = false
     draftWaitingSends.set(created.id, waiting);
   }
   if (sideDraft) btwDrafts.set(created.id, { ...sideDraft, id: BTW_DRAFT + created.id });
-  moveDraftAttachments(pending.id, created.id);
   btwPanel.moveUnlinkedDraft(pending.id, created.id);
   voiceDictation.migrateThread(pending.id, created.id);
   state.sessions = index >= 0 ? [...state.sessions.slice(0, index), created, ...state.sessions.slice(index)] : [created, ...state.sessions];
-  if (typed) state.drafts.set(created.id, typed);
+  if (!discarded && typed && typed !== state.drafts.get(created.id)) state.drafts.set(created.id, typed);
   // The shown prompt now belongs to the created draft, so the redraw that opens it keeps its text, focus and caret.
   const prompt = promptField();
   if (prompt?.dataset.sessionId === pending.id) {
@@ -12580,6 +12581,10 @@ document.addEventListener('submit', event => {
 });
 document.addEventListener('input', event => {
   const input = event.target as HTMLInputElement;
+  if (input.dataset.queueSession) {
+    const edit = state.queueEditing.get(input.dataset.queueSession);
+    if (edit && edit.id === input.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId) edit.text = input.value;
+  }
   if (input.id === 'command-query') renderCommands(input.value);
   if (input.id === 'prompt') {
     // App commands dispatch a plain Event after replacing text and can fit it in the same task.

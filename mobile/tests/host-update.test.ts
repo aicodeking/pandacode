@@ -82,8 +82,8 @@ test('the confirm spells out what a restart does on the computer and to this pho
   assert.match(body, /restarts on Mac Studio/);
   assert.match(body, /install the update/);
   assert.match(body, /disconnects/);
-  assert.match(body, /agents running there stop/);
-  assert.match(body, /resumed/);
+  assert.match(body, /won’t install the update while agents are running/);
+  assert.match(body, /Older versions may stop running agents/);
 });
 
 test('the host API registers the three methods and decodes defensively through normalizeStatus', () => {

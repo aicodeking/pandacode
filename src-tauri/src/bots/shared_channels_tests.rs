@@ -216,7 +216,7 @@ fn stop_leaves_a_rewritten_assignment_queued() {
     message_queue::add_as(&store, Some("d"), "task", &format!("{header}\n\nship it"), &attachments).unwrap();
     message_queue::update(&store, "d", "private", &attachments, crate::turn_origin::Origin::Attended).unwrap();
     let queue = message_queue::list(&store, Some("task")).unwrap();
-    if let Some(item) = queued_assignment(&store, &queue, "d", header, "ship it").unwrap() {
+    if let Some(item) = queued_assignment(&queue, "d", "ship it") {
         message_queue::remove_delivered(&store, &item.id).unwrap();
     }
     assert_eq!(message_queue::take(&store, "d").unwrap().text, "private");

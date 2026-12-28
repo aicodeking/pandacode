@@ -88,8 +88,7 @@ fn never_locks(error: &TryLockError) -> bool {
 
 /// None for an in-memory database, which no other process can open.
 fn folder(db: &Connection) -> Option<PathBuf> {
-    let path = db.path().filter(|path| !path.is_empty())?;
-    Some(Path::new(path).with_added_extension("live"))
+    Some(crate::storage::database_path(db)?.with_added_extension("live"))
 }
 
 /// None on a file system that cannot lock.
@@ -305,6 +304,20 @@ pub(crate) fn carry<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     move || DELIVERING.sync_scope(entry, work)
 }
 
+/// Only the native take of this entry can authorize a window launch to answer
+/// a bot request. An edited prompt or extra attachment makes the answer private.
+pub(crate) fn taken_prompt(store: &Store, sid: &str, id: &str, prompt: &str, images: bool) -> bool {
+    let Some(Some(owner)) = store.live_owner.get() else { return false };
+    let taken = store.db.query_row(
+        "SELECT text,attachments FROM queue_deliveries WHERE id=?1 AND session_id=?2 AND owner=?3",
+        [id, sid, &owner.id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)),
+    );
+    let Ok((text, attachments)) = taken else { return false };
+    if !images && attachments == "[]" && text.trim() == prompt { return true; }
+    let _ = crate::bots::shared_channels::fail_edited_entry(store, sid, id);
+    false
+}
+
 /// Forgets the delivery the current send completes. Call it in the transaction that saves its
 /// prompt. The page names the entry, so an id of another thread or process completes nothing.
 pub(crate) fn prompt_saved(store: &Store, sid: &str) -> Result<()> {
@@ -478,6 +491,69 @@ mod tests {
     }
     impl Drop for Data {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn restart_keeps_work_on_new_tasks_visible_before_the_sweep() {
+        let (data, store, sid) = Data::new();
+        let project = store.mark_draft(&sid).unwrap().project_id;
+        let draft = || {
+            let task = store.create_session(&project, "claude", "sonnet", "full").unwrap();
+            store.mark_draft(&task.id).unwrap().id
+        };
+        let (waiting, target, watch, empty) = (draft(), draft(), draft(), draft());
+        let first = message_queue::add(&store, &sid, "first", &json!([])).unwrap();
+        message_queue::take(&store, &first.id).unwrap();
+        message_queue::add(&store, &waiting, "waiting", &json!([])).unwrap();
+        store.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,created_by,created_at,updated_at)
+            VALUES('step',?1,'t','p','after',?2,'user',1,1)", (&target, &watch)).unwrap();
+        drop(store);
+        let store = data.open();
+        let listed = store.sessions().unwrap();
+        assert_eq!(store.discard_empty_drafts_before(i64::MAX).unwrap(), 1);
+        assert!(store.session(&empty).is_err());
+        for id in [&sid, &waiting, &target, &watch] {
+            assert!(listed.iter().any(|task| task.id == *id && !task.draft));
+        }
+        assert_eq!(queued(&store, &sid), ["first"]);
+        assert_eq!(queued(&store, &waiting), ["waiting"]);
+        assert_eq!(count(&store, "restored_queue"), 1);
+        assert_eq!(count(&store, "task_schedules"), 1);
+    }
+
+    #[test]
+    fn sweep_keeps_work_added_after_open_including_an_active_delivery() {
+        let (_data, store, sid) = Data::new();
+        let project = store.mark_draft(&sid).unwrap().project_id;
+        let other = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+        store.mark_draft(&other).unwrap();
+        let entry = message_queue::add(&store, &sid, "sending", &json!([])).unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        message_queue::add(&store, &other, "waiting", &json!([])).unwrap();
+        assert_eq!(store.discard_empty_drafts_before(i64::MAX).unwrap(), 0);
+        assert_eq!(count(&store, "queue_deliveries"), 1);
+        assert_eq!(queued(&store, &other), ["waiting"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_link_target_shares_the_delivery_lock() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let (data, store, sid) = Data::new();
+        drop(store);
+        let real = data.0.join(std::ffi::OsStr::from_bytes(b"real-\xff"));
+        fs::rename(data.db(), &real).unwrap();
+        symlink(&real, data.db()).unwrap();
+        let store = data.open();
+        let entry = message_queue::add(&store, &sid, "sending", &json!([])).unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        let other = Store::open(&real).unwrap();
+        assert_eq!(count(&other, "queue_deliveries"), 1);
+        assert!(stranded(&other.db, &sid).unwrap().is_empty());
+        drop(store);
+        assert_eq!(stranded(&other.db, &sid).unwrap(), [entry.id]);
+        recover(&other).unwrap();
+        assert_eq!(queued(&other, &sid), ["sending"]);
     }
 
     #[test]
@@ -1198,7 +1274,7 @@ mod tests {
     #[test]
     fn given_back_bot_work_waits_again_and_that_of_a_copy_fails() {
         use crate::bots::shared_channels::{self, Running};
-        for (copy, rename, edited) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
+        for (linked, copy, rename, edited) in [(false, false, false, false), (true, false, false, false), (true, true, false, false), (true, false, true, false), (true, false, true, true)] {
             let (data, store, sid) = Data::new();
             let project = store.session(&sid).unwrap().project_id;
             let from = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
@@ -1215,7 +1291,7 @@ mod tests {
             let work = [("Work requested in #launch:\n\ndraft it", Running::Delivery("new".into())), ("Message from a:\n\nhelp", Running::Message("direct".into()))];
             for (text, request) in &work {
                 let id = match request { Running::Delivery(id) | Running::Message(id) => id.as_str() };
-                let entry = message_queue::add_as(&store, rename.then_some(id), &sid, text, &json!([])).unwrap();
+                let entry = message_queue::add_as(&store, linked.then_some(id), &sid, text, &json!([])).unwrap();
                 if edited {
                     // Older builds edited only the queue row and left the request queued.
                     store
@@ -1228,7 +1304,7 @@ mod tests {
                 }
                 message_queue::take(&store, &entry.id).unwrap();
                 // Simulate an older build that promoted even a rewritten entry.
-                assert_eq!(shared_channels::promote_taken(&store, &sid, text).as_ref(), Some(request));
+                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(id)).as_ref(), Some(request));
             }
             if rename {
                 store.db.execute_batch("UPDATE bots SET name='renamed' WHERE id='a'; UPDATE bot_shared_channels SET name='renamed'").unwrap();
@@ -1241,16 +1317,16 @@ mod tests {
             let store = data.open();
             crate::bots::recover_at_startup(&store).unwrap();
             let status = |table: &str, id: &str| store.db.query_row(&format!("SELECT status FROM {table} WHERE id=?1"), [id], |row| row.get::<_, String>(0)).unwrap();
-            let expected = if copy || edited { "failed" } else { "queued" };
+            let expected = if !linked || copy || edited { "failed" } else { "queued" };
             assert_eq!([status("bot_shared_channel_deliveries", "new"), status("bot_messages", "direct"), status("bot_shared_channel_messages", "post")], [expected; 3], "copy: {copy}");
             assert_eq!(status("bot_shared_channel_deliveries", "old"), "failed");
             assert!(message_queue::is_queue_held(&sid));
-            // Resumed, each takes its request along again.
+            // Only a matching, unedited entry from this database takes its request along again.
             message_queue::set_queue_held(&sid, false);
             for ((text, request), entry) in work.iter().zip(message_queue::list(&store, Some(&sid)).unwrap()) {
                 let text = if edited { "private" } else { *text };
                 assert_eq!(message_queue::take(&store, &entry.id).unwrap().text, text);
-                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(&entry.id)).as_ref(), (!copy && !edited).then_some(request));
+                assert_eq!(shared_channels::promote_entry(&store, &sid, text, Some(&entry.id)).as_ref(), (linked && !copy && !edited).then_some(request));
             }
         }
     }

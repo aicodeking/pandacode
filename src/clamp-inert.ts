@@ -140,11 +140,11 @@ function codeClipByReply(pre: Element): CodeClip {
   let blockRect: DOMRect | undefined;
   for (let parent = composedParent(pre); parent; parent = composedParent(parent)) {
     if (!(parent instanceof Element) || !parent.matches(CLAMPED_REPLY_BODY)) continue;
-    const bottom = parent.getBoundingClientRect().bottom;
+    const { top, bottom } = parent.getBoundingClientRect();
     preRect ??= pre.getBoundingClientRect();
     blockRect ??= block === pre ? preRect : block.getBoundingClientRect();
-    if (blockRect.top >= bottom - 1) return 'block';
-    if (preRect.top >= bottom - 1) clip = 'pre';
+    if (blockRect.bottom <= top || blockRect.top >= bottom - 1) return 'block';
+    if (preRect.bottom <= top || preRect.top >= bottom - 1) clip = 'pre';
     else if (preRect.bottom > bottom + 1 && clip === 'none') clip = 'partial';
   }
   return clip;

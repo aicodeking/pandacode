@@ -139,7 +139,7 @@ export class PersistedDrafts extends Map<string, string> {
   private editOrder = 0;
   private readonly latestEdit = new Map<string, number>();
   /** A slash command can itself submit, and several submissions can overlap. */
-  private readonly submitting = new Map<string, { count: number }>();
+  private readonly submitting = new Map<string, { id: string; count: number }>();
   /** Changed drafts waiting for the write timer. */
   private readonly pending = new Set<string>();
   /** The running write window, if any. */
@@ -178,14 +178,35 @@ export class PersistedDrafts extends Map<string, string> {
    * rejected send's restore. A delete or Settings clear invalidates outstanding releases. */
   beginSubmission(id: string): () => void {
     if (this.newTaskKey(id) === undefined) return () => {};
-    const entry = this.submitting.get(id) ?? { count: 0 };
+    const entry = this.submitting.get(id) ?? { id, count: 0 };
     entry.count++;
     this.submitting.set(id, entry);
     return () => {
+      const { id } = entry;
       if (this.submitting.get(id) !== entry || --entry.count) return;
       this.submitting.delete(id);
       if (!super.get(id) && !this.attached.get(id)?.length && !this.carried.has(id)) this.delete(id);
     };
+  }
+
+  /** Same New task, permanent id. Keep its project key and place among pending edits.
+   * releasePlaceholder deletes the old id immediately afterwards. */
+  bindPlaceholder(from: string, to: string): void {
+    const text = super.get(from);
+    if (text !== undefined) super.set(to, text);
+    const move = <T>(map: Map<string, T>) => {
+      const value = map.get(from);
+      if (value !== undefined) { map.set(to, value); map.delete(from); }
+    };
+    move(this.savedAt); move(this.attached); move(this.carried); move(this.stored);
+    move(this.claimed); move(this.latestEdit); move(this.submitting);
+    const submission = this.submitting.get(to);
+    if (submission) submission.id = to;
+    if (this.pending.has(from)) {
+      const order = [...this.pending];
+      this.pending.clear();
+      for (const id of order) this.pending.add(id === from ? to : id);
+    }
   }
 
   override set(id: string, text: string, edited = true): this {

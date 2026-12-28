@@ -137,7 +137,7 @@ for (const failure of ['request', 'event before reply', 'event after reply', 're
       queueWork = new Promise((_, reject) => { rejectQueue = reject; });
       return queueWork;
     };
-    const state = { sessionId: 'side', sessions: [session], messages: [], queues: new Map() };
+    const state = { sessionId: 'side', sessions: [session], messages: [], queueEditing: new Map(), queues: new Map() };
     const panel = new BtwPanel({
       committedDrafts: ledger, mainId: () => 'main', generation: () => 0, side: () => ({ session }),
       fullPrompt: () => full, running: () => true, sendBlocked: () => false,

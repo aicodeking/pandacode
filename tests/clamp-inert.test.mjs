@@ -6,6 +6,7 @@ test('inner scrolls in a reply and its custom view share one clamp measurement u
   const frames = [];
   let clamped = true, top = 150, reads = 0;
   class Root extends EventTarget {
+    querySelector() { return null; }
     querySelectorAll(selector) { return selector.includes('button') ? this.controls : []; }
     addEventListener(type, listener, options) {
       if (type === 'scroll') assert.ok(options.capture && options.passive);
@@ -68,6 +69,19 @@ test('inner scrolls in a reply and its custom view share one clamp measurement u
   frame();
   assert.ok(!button.hasAttribute('inert'));
   assert.equal(pre.getAttribute('tabindex'), '0');
+  // A nested clamp inside the shadow still contains the code as the outer reply scrolls.
+  const inner = new Element();
+  inner.matches = selector => clamped && selector.includes('data-overflow');
+  inner.getBoundingClientRect = () => ({ top: -100, bottom: 80 });
+  inner.parentNode = shadow;
+  pre.parentNode = inner;
+  for (const y of [-20, -10, 0]) {
+    top = y;
+    body.dispatchEvent(new Event('scroll'));
+    frame();
+    assert.equal(pre.hasAttribute('inert'), y === -20);
+    assert.equal(pre.getAttribute('tabindex'), y === -20 ? null : '0');
+  }
   clamped = false;
   syncCodeScrollIn(body, true); frame();
   assert.ok(!button.hasAttribute('inert'));

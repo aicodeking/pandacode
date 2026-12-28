@@ -14,7 +14,7 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
   const changes = [], errors = [], sent = [];
   const newHold = result === 'new hold' ? 'limited' : result === 'hold again' ? 'stopped' : undefined;
   const task = { id: 't' }, fresh = { id: 'new', sessionId: 't', text: 'next', attachments: [] };
-  const state = { sessionId: 't', sessions: [task], queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
+  const state = { sessionId: 't', sessions: [task], queueEditing: new Map(), queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const create = mount(async (name, args) => {
     if (name === 'set_queue_hold') {
       changes.push(args);
@@ -107,7 +107,7 @@ const changed = 'This queued message was changed. Check it and steer it again.';
 
 function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered } = {}) {
   const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
-  const state = { sessionId: 't', sessions: [task], queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
+  const state = { sessionId: 't', sessions: [task], queueEditing: new Map(), queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
   let shown;
   const sendFirst = new Map();
@@ -198,7 +198,7 @@ test('Send now stops and sends when a run cannot steer unchanged text', async ()
 
 for (const resume of [true, false]) test(`Cancel edit with a ${resume ? 'resumed' : 'held'} queue`, async () => {
   const q = queuedTask({ running: false });
-  q.state.queueEditing = 'q';
+  q.state.queueEditing.set('t', { id: 'q', text: '' });
   q.state.queueHolds.set('t', 'stopped');
   if (resume) await q.click('queue-resume');
   assert.ok(!q.calls.includes('queue_take'));

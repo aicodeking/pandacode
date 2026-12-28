@@ -899,9 +899,111 @@ fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_co
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn relinking_a_workflow_keeps_the_copys_pass() {
-    use crate::schedules::{advance, get, trigger};
+fn vacuum_preserves_non_utf8_folder_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = Temp::new();
+    let (store, _) = store(&temp);
+    let dir = temp.0.join(std::ffi::OsStr::from_bytes(b"copies-\xff"));
+    fs::create_dir(&dir).unwrap();
+    let copy = dir.join(PARTIAL);
+    vacuum_into(&temp.db(), &copy).unwrap();
+    assert_eq!(rows(&copy), rows(&temp.db()));
+    drop(store);
+}
+
+#[test]
+fn moving_a_one_off_quiets_links_from_both_databases() {
+    for linked_in_copy in [true, false] {
+        let temp = Temp::new();
+        let (store, [old, new]) = store(&temp);
+        let db = temp.db();
+        let destination;
+        let link = "UPDATE task_schedules SET chain_from_id='first' WHERE id='second'";
+        {
+            let live = store.lock().unwrap();
+            record_deletions(&live).unwrap();
+            destination = live.create_session(&live.session(&old).unwrap().project_id, "codex", "default", "ask").unwrap().id;
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,chain_from_id,created_by,created_at,updated_at,next_run_at,trigger_ok) VALUES
+                ('first',?1,'t','old','once',NULL,NULL,'user',1,1,100,0),
+                ('second',?2,'t','p','after',?1,NULL,'user',1,1,101,1),
+                ('third',?3,'t','p','after',?2,'second','user',1,1,102,1),
+                ('alone',?2,'t','p','once',NULL,NULL,'user',1,1,103,NULL)",
+                (&old, &new, live.create_session(&live.session(&old).unwrap().project_id, "codex", "default", "ask").unwrap().id)).unwrap();
+            if linked_in_copy { live.db.execute(link, []).unwrap(); }
+        }
+        let copy = make_at(&store, &db, NOW);
+        {
+            let live = store.lock().unwrap();
+            live.db.execute("UPDATE task_schedules SET session_id=?1,prompt='new',next_run_at=200 WHERE id='first'", [&destination]).unwrap();
+            live.db.execute("UPDATE task_schedules SET watch_session_id=?1,chain_from_id=NULL WHERE id='second'", [&destination]).unwrap();
+            if !linked_in_copy { live.db.execute(link, []).unwrap(); }
+        }
+        delete(&store, "sessions", &old);
+        settle(&store, &db);
+        let saved = open_copy(&copy).unwrap();
+        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='first' AND prompt='new' AND enabled=0 AND next_run_at IS NULL AND trigger_ok IS NULL").unwrap().exists([]).unwrap());
+        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='third' AND enabled=0 AND next_run_at IS NULL AND trigger_ok IS NULL").unwrap().exists([]).unwrap());
+        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='alone' AND enabled=1 AND next_run_at=103").unwrap().exists([]).unwrap());
+        assert!(refresh_requested(&store.lock().unwrap()).unwrap());
+    }
+}
+
+#[test]
+fn moving_a_predecessor_quiets_an_untouched_successor_and_workflow_sibling() {
+    let temp = Temp::new();
+    let (store, [old, middle]) = store(&temp);
+    let db = temp.db();
+    let new = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        let project = live.session(&old).unwrap().project_id;
+        let create = || live.create_session(&project, "codex", "default", "ask").unwrap().id;
+        live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,chain_from_id,workflow_id,created_by,created_at,updated_at,last_run_at) VALUES
+            ('first',?2,'t','p','after',?1,NULL,NULL,'user',1,1,10),
+            ('second',?3,'t','p','after',?2,'first','group','user',1,1,NULL),
+            ('sibling',?3,'t','p','once',NULL,NULL,'group','user',1,1,NULL)", (&old, &middle, create())).unwrap();
+        create()
+    };
+    let copy = make_at(&store, &db, NOW);
+    {
+        let live = store.lock().unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1,watch_session_id=?2 WHERE id='first'", (&new, &middle)).unwrap();
+        live.db.execute("UPDATE task_schedules SET watch_session_id=?1 WHERE id='second'", [&new]).unwrap();
+    }
+    delete(&store, "sessions", &old);
+    settle(&store, &db);
+    let saved = Store::open(&copy).unwrap();
+    assert_eq!(crate::schedules::trigger(&saved, &middle, true, NOW).unwrap(), 0);
+    assert!(!crate::schedules::get(&saved, "sibling").unwrap().enabled);
+    assert!(!crate::schedules::get(&saved, "first").unwrap().enabled);
+    assert!(refresh_requested(&store.lock().unwrap()).unwrap());
+}
+
+#[test]
+fn deleting_a_published_task_also_removes_its_unpublished_queue_from_the_copy() {
+    let temp = Temp::new();
+    let (store, [a, _]) = store(&temp);
+    let db = temp.db();
+    let draft = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        let draft = live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap();
+        live.mark_draft(&draft.id).unwrap();
+        crate::message_queue::add(&live, &draft.id, "queued", &serde_json::json!([])).unwrap();
+        draft.id
+    };
+    let copy = make_at(&store, &db, NOW);
+    store.lock().unwrap().message(&draft, "user", "published").unwrap();
+    delete(&store, "sessions", &draft);
+    settle(&store, &db);
+    assert!(!has(&copy, "sessions", &draft));
+}
+
+#[test]
+fn relinking_a_workflow_keeps_live_moved_rows_and_switches_off_both_ends() {
+    use crate::schedules::{get, trigger};
     for pending in [false, true] {
         let temp = Temp::new();
         let (store, [old, middle]) = store(&temp);
@@ -929,21 +1031,18 @@ fn relinking_a_workflow_keeps_the_copys_pass() {
         }
         delete(&store, "sessions", &old);
         settle(&store, &db);
-        if pending {
-            assert!(open_copy(&copy).unwrap().prepare("SELECT 1 FROM task_schedules WHERE id='second' AND next_run_at=40 AND trigger_ok=1 AND consecutive_failures=1").unwrap().exists([]).unwrap());
-        }
+        assert!(!open_copy(&copy).unwrap().prepare("SELECT 1 FROM task_schedules WHERE enabled OR next_run_at IS NOT NULL OR trigger_ok IS NOT NULL").unwrap().exists([]).unwrap());
+        assert!(refresh_requested(&store.lock().unwrap()).unwrap());
         settle_copy(&copy, NOW).unwrap();
         let restored = Store::open(&copy).unwrap();
-        assert_eq!(trigger(&restored, &middle, true, NOW).unwrap(), usize::from(pending));
+        assert_eq!(trigger(&restored, &middle, true, NOW).unwrap(), 0);
         let second = get(&restored, "second").unwrap();
         assert_eq!(second.session_id, last);
-        assert_eq!(second.run_count, 1);
-        if pending {
-            let next = advance(&restored, &second, NOW, false).unwrap();
-            assert!(next.enabled && next.run_count == 2);
-            assert!(!advance(&restored, &next, NOW + 1, true).unwrap().enabled);
-        } else {
-            assert_eq!(get(&restored, "first").unwrap().watch_session_id, Some(new));
+        assert_eq!(second.run_count, if pending { 2 } else { 1 });
+        let first = get(&restored, "first").unwrap();
+        assert_eq!(first.last_run_at, Some(30));
+        if !pending {
+            assert_eq!(first.watch_session_id, Some(new));
         }
     }
 }
@@ -2021,7 +2120,7 @@ fn every_table_with_a_thread_goes_with_its_thread() {
     // Ids and a status only, gone with their team, subagent or message row.
     assert_eq!(loose, ["architect_team_meta", "running_subagents", "running_tools"]);
     // Nor may a reference stop a deletable row from leaving a copy.
-    for (table, _) in DELETABLE {
+    for table in DELETABLE {
         let blocked: i64 = store.db.query_row(
             "SELECT COUNT(*) FROM sqlite_schema t JOIN pragma_foreign_key_list(t.name) f WHERE t.type='table' AND f.\"table\"=?1 AND f.on_delete NOT IN ('CASCADE','SET NULL')",
             [table], |row| row.get(0)).unwrap();

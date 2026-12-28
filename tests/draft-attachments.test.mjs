@@ -645,3 +645,49 @@ for (const action of ['clearText', 'finish', 'erase']) {
     assert.equal(saved().get('new:p'), 'older');
   });
 }
+
+test('binding a New task keeps the image edit order across a late import', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { stripTypeScriptTypes } = await import('node:module');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const source = main.slice(main.indexOf('function moveDraftAttachments('), main.indexOf('function abandonPendingDraft('));
+  const bind = new Function('state', 'attachments', 'draftWaitingSends', 'deletedSessions', stripTypeScriptTypes(source) + `
+    const promptField = () => null, btwDrafts = new Map(), threadPages = new Map(), teams = new Map();
+    const pendingDrafts = { parkedDraftFiles: new Map() }, btwPanel = { moveUnlinkedDraft() {} }, voiceDictation = { migrateThread() {} };
+    return bindPendingDraft({ id: 'pending' }, { id: 'second' });
+  `);
+  for (const kind of ['image', 'both', 'text', 'importing', 'command', 'send', 'older']) {
+    const { drafts, attachments, tick, saved } = await projectDrafts();
+    const state = { drafts, sessions: [{ id: 'pending' }], browserAttachments: new Map(), moodboardAttachments: new Map() };
+    drafts.newTaskKey = id => id === 'first' || state.sessions.some(task => task.id === id) ? 'new:p' : undefined;
+    const slow = Promise.withResolvers(), next = Promise.withResolvers();
+    if (kind === 'older') drafts.set('pending', 'old');
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+    const text = ['text', 'both', 'command', 'send'].includes(kind) ? 'newer' : '';
+    if (text) drafts.set('pending', text);
+    const finish = ['command', 'send'].includes(kind) && drafts.beginSubmission('pending');
+    if (finish) drafts.clearText('pending');
+    if (kind === 'command') drafts.carry('pending', text);
+    const adding = ['image', 'both', 'importing'].includes(kind)
+      ? attachments.addImage('pending', { origin: 'paste', dataUrl: next.promise }) : undefined;
+    next.resolve(image('new'));
+    if (kind !== 'importing') await adding;
+    const waiting = new Map([['pending', { sessionId: 'pending' }]]);
+    assert.ok(bind(state, attachments, waiting, new Set()));
+    assert.equal(waiting.get('second').sessionId, 'second');
+    await adding;
+    slow.resolve(image('late'));
+    await done;
+    if (kind === 'send') drafts.set('second', text, false);
+    tick();
+    const restart = saved();
+    assert.deepEqual(restart.attachments('new:p').map(a => a.id), kind === 'older' ? ['late'] : adding ? ['new'] : [], kind);
+    assert.equal(restart.get('new:p'), text, kind);
+    if (kind === 'command') drafts.carry('second');
+    if (finish) finish();
+    for (const map of [drafts, drafts.latestEdit, drafts.submitting, drafts.claimed, drafts.attached, drafts.carried, drafts.pending]) {
+      assert.ok(!map.has('pending'), kind);
+    }
+    assert.ok(!drafts.submitting.has('second'), kind);
+  }
+});

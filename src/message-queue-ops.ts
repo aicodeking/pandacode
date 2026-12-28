@@ -1,7 +1,7 @@
 import { call, webMode } from './bridge';
 import { readLinks, writeLink, type BtwLink } from './btw';
 import { errorText } from './error-text';
-import { onQueueReorder, type HoldReason, type QueuedMessage } from './message-queue';
+import { onQueueReorder, type QueueEdit, type HoldReason, type QueuedMessage } from './message-queue';
 import { remoteStart } from './remote-target';
 import { limitActive } from './usage-limit';
 import type { PromptAttachment } from './attachments';
@@ -27,7 +27,7 @@ export interface QueueState {
   queues: Map<string, QueuedMessage[]>;
   queueHolds: Map<string, HoldReason>;
   queueBusy: Set<string>;
-  queueEditing: string | Map<string, string>;
+  queueEditing: Map<string, QueueEdit>;
   drafts: { reclaim(id: string): void };
 }
 
@@ -95,8 +95,8 @@ export function createQueueOps(d: QueueDeps) {
     queueUpdatesDuringBoot?.add(id);
     if (entries.length) state.queues.set(id, entries);
     else state.queues.delete(id);
-    const editing = editingId(id);
-    if (editing && !entries.some(item => item.id === editing)) endEdit(id);
+    const editing = state.queueEditing.get(id);
+    if (editing && !entries.some(item => item.id === editing.id)) state.queueEditing.delete(id);
     reconcileRestartQueue(id, entries);
     d.btw().event(id, 'queue');
     // The mutation's result can omit an agent follow-up that the invalidated read was about to show.
@@ -197,7 +197,7 @@ export function createQueueOps(d: QueueDeps) {
       if (pending || prev !== reason) void call('set_queue_hold', { sessionId, held: true, reason }).catch(() => undefined);
     } else {
       restartQueueEntries.delete(sessionId);
-      if (deletedSessions.has(sessionId)) state.queueHolds.delete(sessionId);
+      if (deletedSessions.has(sessionId)) { state.queueHolds.delete(sessionId); state.queueEditing.delete(sessionId); }
       if (wasHeld) d.run(releaseQueue(sessionId, prev, settled));
     }
   }
@@ -343,22 +343,15 @@ export function createQueueOps(d: QueueDeps) {
       d.notifyError(reason);
     } finally { steeringQueued.delete(id); refreshComposer(s); }
   }
-  // Main and By the way can each have an editor open.
-  function editingId(sessionId: string): string | undefined {
-    return typeof state.queueEditing === 'string' ? state.queueEditing : state.queueEditing?.get(sessionId);
-  }
-  function endEdit(sessionId: string): void {
-    if (typeof state.queueEditing === 'string') state.queueEditing = '';
-    else state.queueEditing.delete(sessionId);
-  }
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
-    const entry = s && queueOf(s.id).find(item => item.id === editingId(s.id)); if (!s || !entry) return;
-    const editor = document.querySelector<HTMLTextAreaElement>(`.queue-edit[data-queue-session="${CSS.escape(s.id)}"]`);
-    if (editor?.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId !== entry.id) return;
-    const text = editor.value.trim();
+    if (!s) return;
+    const edit = state.queueEditing.get(s.id);
+    const entry = queueOf(s.id).find(item => item.id === edit?.id);
+    if (!edit || !entry) return;
+    const text = edit.text.trim();
     await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments, attended: true }),
       updated => queueOf(s.id).map(item => item.id === entry.id ? updated : item));
-    if (editingId(s.id) === entry.id) endEdit(s.id);
+    if (state.queueEditing.get(s.id) === edit) state.queueEditing.delete(s.id);
     refreshComposer(s);
   }
   /** Redraws the composer that shows `s`: the main one, or the By the way panel's. */
@@ -379,13 +372,12 @@ export function createQueueOps(d: QueueDeps) {
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
     if (action === 'queue-edit') {
       const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
-      if (typeof state.queueEditing === 'string') state.queueEditing = new Map();
-      state.queueEditing.set(s.id, id);
+      state.queueEditing.set(s.id, { id, text: entry.text });
       refreshComposer(s);
       if (s.id === state.sessionId) document.querySelector<HTMLTextAreaElement>('#composer .queue-edit')?.focus();
       return;
     }
-    if (action === 'queue-cancel') { endEdit(s.id); refreshComposer(s); return dispatchQueue(s.id); }
+    if (action === 'queue-cancel') { state.queueEditing.delete(s.id); refreshComposer(s); return dispatchQueue(s.id); }
     if (action === 'queue-save') return saveQueueEdit(s);
     if (action === 'queue-remove') {
       await mutateQueue(s.id, () => call('queue_remove', { id }), () => queueOf(s.id).filter(item => item.id !== id));
@@ -429,7 +421,7 @@ export function createQueueOps(d: QueueDeps) {
     if (id === state.sessionId && d.threadLoading()) return;
     const release = releasing.get(id);
     if (release && next?.id !== first?.id) { release.asked = true; return; }
-    if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === editingId(id) || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
+    if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing.get(id)?.id || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
     if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) d.renderComposer(); return; }
     state.queueBusy.add(id);
     try {
