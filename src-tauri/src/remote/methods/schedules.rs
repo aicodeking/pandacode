@@ -244,6 +244,7 @@ struct Names {
     workflow: bool,
     chain: bool,
     agent: bool,
+    fallbacks: bool,
 }
 
 fn names(params: &Value) -> Names {
@@ -252,6 +253,7 @@ fn names(params: &Value) -> Names {
         workflow: input.get("workflowId").is_some(),
         chain: input.get("chainFromId").is_some(),
         agent: input.get("agentProvider").is_some() || input.get("agentModel").is_some(),
+        fallbacks: input.get("agentFallbacks").is_some(),
     }
 }
 
@@ -267,6 +269,9 @@ fn keep_chain(mut input: ScheduleInput, named: &Names, before: &desktop::TaskSch
     if !named.agent {
         input.agent_provider = before.agent_provider.clone();
         input.agent_model = before.agent_model.clone();
+    }
+    if !named.fallbacks {
+        input.agent_fallbacks = before.agent_fallbacks.clone();
     }
     input
 }
@@ -438,13 +443,20 @@ mod tests {
             next_run_at: None, last_run_at: None, enabled: true, created_by: "user".into(), created_by_session: None, run_count: 0, max_runs: None,
             workflow_id: Some("wf-1".into()), chain_from_id: Some("s0".into()), created_at: 0, updated_at: 0, created_by_title: None, trigger_ok: None,
             agent_provider: Some("codex".into()), agent_model: Some("gpt-5.2-codex".into()),
+            agent_fallbacks: vec![desktop::AgentChoice { provider: "claude".into(), model: "opus".into() }],
         };
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "watchSessionId": "t2"}});
         let kept = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
         assert_eq!((kept.workflow_id.as_deref(), kept.chain_from_id.as_deref()), (Some("wf-1"), Some("s0")));
         assert_eq!(kept.prompt, "y");
-        // The same for the schedule's agent: an update that does not name one keeps it.
+        // The same for the schedule's agent and fallbacks: an update that does not name one keeps them.
         assert_eq!((kept.agent_provider.as_deref(), kept.agent_model.as_deref()), (Some("codex"), Some("gpt-5.2-codex")));
+        assert_eq!(kept.agent_fallbacks, before.agent_fallbacks);
+        // Naming the fallback list replaces it without touching the leader.
+        let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "agentFallbacks": []}});
+        let cleared = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
+        assert!(cleared.agent_fallbacks.is_empty());
+        assert_eq!(cleared.agent_provider.as_deref(), Some("codex"));
         // Named fields win, including an explicit null that clears one.
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "workflowId": "wf-2", "chainFromId": null}});
         let named = keep_chain(input_param(&params).unwrap(), &names(&params), &before);

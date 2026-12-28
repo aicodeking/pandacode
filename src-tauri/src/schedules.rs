@@ -35,6 +35,8 @@ const RUNS_PER_SESSION: i64 = 200;
 const AFTER_GAP: i64 = 30_000;
 const FAILURE_LIMIT: i64 = 3;
 const TICK_SECONDS: u64 = 15;
+/// Most fallback agents one schedule may list after its leader.
+const FALLBACK_LIMIT: usize = 5;
 /// Longest wait while a schedule is armed. On macOS `power::on_wake` wakes the loop after sleep, so
 /// the 5-minute cap only absorbs wall-clock and DST shifts. Elsewhere nothing reports a wake and
 /// timers pause during suspend, so the cap stays at the old tick to bound how late a run that came
@@ -59,7 +61,7 @@ CREATE TABLE IF NOT EXISTS task_schedules(id TEXT PRIMARY KEY,
   created_by_session TEXT REFERENCES sessions(id) ON DELETE SET NULL,
   run_count INTEGER NOT NULL DEFAULT 0, max_runs INTEGER, consecutive_failures INTEGER NOT NULL DEFAULT 0,
   trigger_ok INTEGER, workflow_id TEXT, chain_from_id TEXT, saved_remotely INTEGER NOT NULL DEFAULT 0,
-  agent_provider TEXT, agent_model TEXT,
+  agent_provider TEXT, agent_model TEXT, agent_fallbacks TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS task_schedules_due ON task_schedules(enabled,next_run_at);
 CREATE INDEX IF NOT EXISTS task_schedules_session ON task_schedules(session_id);
@@ -76,9 +78,14 @@ CREATE INDEX IF NOT EXISTS task_schedule_runs_session ON task_schedule_runs(sess
 CREATE INDEX IF NOT EXISTS task_schedule_runs_schedule ON task_schedule_runs(schedule_id,at DESC);
 CREATE TABLE IF NOT EXISTS scheduler_settings(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT NOT NULL CHECK(json_valid(content)));";
 
-/// The columns a schedule's agent pin (#496) needs. Both nullable: no pin keeps the
-/// thread's current agent.
-const AGENT_COLUMNS: [(&str, &str); 2] = [("agent_provider", "TEXT"), ("agent_model", "TEXT")];
+/// The columns a schedule's agent pin and its ordered fallbacks (#496) need. The pin is
+/// nullable: no pin keeps the thread's current agent. Fallbacks are a JSON array of
+/// `{provider, model}` tried in order when the leader is paused or out of quota.
+const AGENT_COLUMNS: [(&str, &str); 3] = [
+    ("agent_provider", "TEXT"),
+    ("agent_model", "TEXT"),
+    ("agent_fallbacks", "TEXT NOT NULL DEFAULT '[]'"),
+];
 
 /// Adds the agent-pin columns a database created before them lacks. They are additive, like
 /// the version 38 objects and the PandaOS install-lock columns: `user_version` stays at 37 so
@@ -108,6 +115,14 @@ pub(crate) fn ensure_agent_columns(db: &mut Connection) -> std::result::Result<(
         }
     }
     upgrade.commit().map_err(|e| e.to_string())
+}
+
+/// One harness and model a schedule can wake its thread with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentChoice {
+    pub provider: String,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -150,6 +165,8 @@ pub struct TaskSchedule {
     /// thread's current agent (#496).
     pub agent_provider: Option<String>,
     pub agent_model: Option<String>,
+    /// Ordered fallbacks tried when the pinned agent is paused or out of quota.
+    pub agent_fallbacks: Vec<AgentChoice>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -185,6 +202,8 @@ pub struct ScheduleInput {
     /// A harness id from the known list, with the model to run it on. Both or neither.
     pub agent_provider: Option<String>,
     pub agent_model: Option<String>,
+    /// Ordered fallback agents (harness and model each) used when the leader is unavailable.
+    pub agent_fallbacks: Vec<AgentChoice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -242,7 +261,7 @@ pub(crate) fn remote_team_gate(store: &Store, schedule: &TaskSchedule, remote_fu
     Ok(leads_team.then_some(REMOTE_TEAM_SKIP))
 }
 
-const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id,t.agent_provider,t.agent_model";
+const COLUMNS: &str = "t.id,t.session_id,s.title,s.project_id,p.name,t.title,t.prompt,t.kind,t.interval_minutes,t.time_of_day,t.days,t.watch_session_id,w.title,t.only_on_success,t.next_run_at,t.last_run_at,t.enabled,t.created_by,t.created_by_session,t.run_count,t.max_runs,t.created_at,t.updated_at,c.title,t.trigger_ok,t.workflow_id,t.chain_from_id,t.agent_provider,t.agent_model,t.agent_fallbacks";
 const FROM: &str = "FROM task_schedules t JOIN sessions s ON s.id=t.session_id JOIN projects p ON p.id=s.project_id LEFT JOIN sessions w ON w.id=t.watch_session_id LEFT JOIN sessions c ON c.id=t.created_by_session";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
@@ -276,6 +295,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
         chain_from_id: r.get(26)?,
         agent_provider: r.get(27)?,
         agent_model: r.get(28)?,
+        agent_fallbacks: serde_json::from_str(&r.get::<_, String>(29)?).unwrap_or_default(),
     })
 }
 
@@ -359,7 +379,7 @@ fn validate(store: &Store, input: &ScheduleInput, existing: Option<&str>, now: i
     if input.max_runs.is_some_and(|runs| !(1..=1000).contains(&runs)) {
         return Err("Max runs must be 1 to 1000, or empty to run until removed.".into());
     }
-    let (agent_provider, agent_model) = agent_pair(input)?;
+    let (agent_provider, agent_model, agent_fallbacks) = agent_pin(input)?;
     let mut plan = ScheduleInput { session_id: target.id.clone(), title, prompt, kind: input.kind.clone(), max_runs: input.max_runs, ..Default::default() };
     let next_run_at = match input.kind.as_str() {
         "once" => {
@@ -426,24 +446,50 @@ fn validate(store: &Store, input: &ScheduleInput, existing: Option<&str>, now: i
     };
     plan.agent_provider = agent_provider;
     plan.agent_model = agent_model;
+    plan.agent_fallbacks = agent_fallbacks;
     Ok(Plan { input: plan, next_run_at })
 }
 
-/// The schedule's pinned harness and model, or neither. A schedule that names one harness but
-/// not the model to run it on cannot work, so it is refused with the reason.
-fn agent_pair(input: &ScheduleInput) -> Result<(Option<String>, Option<String>)> {
+/// The schedule's pinned harness and model with its ordered fallbacks. A schedule that names
+/// one harness but not the model cannot work, and fallbacks need a leader before them.
+fn agent_pin(input: &ScheduleInput) -> Result<(Option<String>, Option<String>, Vec<AgentChoice>)> {
     let provider = input.agent_provider.as_deref().map(str::trim).filter(|id| !id.is_empty());
     let model = input.agent_model.as_deref().map(str::trim).filter(|id| !id.is_empty());
     match (provider, model) {
-        (None, None) => Ok((None, None)),
+        (None, None) => {
+            if !input.agent_fallbacks.is_empty() {
+                return Err("Pick a leader agent before adding fallbacks.".into());
+            }
+            Ok((None, None, Vec::new()))
+        }
         (Some(provider), Some(model)) => {
-            if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
-                return Err("Unknown agent. Pick one from the list, or leave it on the thread's current agent.".into());
+            let check = |provider: &str, model: &str| -> Result<()> {
+                if !crate::providers::PROVIDERS.iter().any(|(id, _)| *id == provider) {
+                    return Err("Unknown agent. Pick one from the list, or leave it on the thread's current agent.".into());
+                }
+                if model.chars().count() > 200 {
+                    return Err("The agent's model name is too long.".into());
+                }
+                Ok(())
+            };
+            check(provider, model)?;
+            if input.agent_fallbacks.len() > FALLBACK_LIMIT {
+                return Err(format!("List at most {FALLBACK_LIMIT} fallback agents."));
             }
-            if model.chars().count() > 200 {
-                return Err("The agent's model name is too long.".into());
+            let mut fallbacks: Vec<AgentChoice> = Vec::new();
+            for choice in &input.agent_fallbacks {
+                let (fallback_provider, fallback_model) = (choice.provider.trim(), choice.model.trim());
+                if fallback_provider.is_empty() || fallback_model.is_empty() {
+                    return Err("Pick both an agent and its model for every fallback.".into());
+                }
+                check(fallback_provider, fallback_model)?;
+                let next = AgentChoice { provider: fallback_provider.to_owned(), model: fallback_model.to_owned() };
+                if (next.provider == provider && next.model == model) || fallbacks.contains(&next) {
+                    return Err("List each fallback agent and model once, different from the leader agent.".into());
+                }
+                fallbacks.push(next);
             }
-            Ok((Some(provider.to_owned()), Some(model.to_owned())))
+            Ok((Some(provider.to_owned()), Some(model.to_owned()), fallbacks))
         }
         _ => Err("Pick both an agent and its model, or neither.".into()),
     }
@@ -474,9 +520,9 @@ pub(crate) fn create(store: &Store, input: &ScheduleInput, created_by: &str, cre
     store
         .db
         .execute(
-            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id,agent_provider,agent_model)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17,?18,?19)",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id, input.agent_provider, input.agent_model],
+            "INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,time_of_day,days,watch_session_id,only_on_success,next_run_at,enabled,created_by,created_by_session,max_runs,created_at,updated_at,workflow_id,chain_from_id,agent_provider,agent_model,agent_fallbacks)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?14,?15,?15,?16,?17,?18,?19,?20)",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, created_by, created_by_session, input.max_runs, now, input.workflow_id, input.chain_from_id, input.agent_provider, input.agent_model, json!(input.agent_fallbacks).to_string()],
         )
         .map_err(|e| e.to_string())?;
     get(store, &id)
@@ -505,8 +551,8 @@ fn update_schedule(store: &Store, id: &str, input: &ScheduleInput, remote: Optio
         || (input.kind == "once" && before.next_run_at != next_run_at);
     transaction
         .execute(
-            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END,agent_provider=?17,agent_model=?18 WHERE id=?1",
-            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed, input.agent_provider, input.agent_model],
+            "UPDATE task_schedules SET session_id=?2,title=?3,prompt=?4,kind=?5,interval_minutes=?6,time_of_day=?7,days=?8,watch_session_id=?9,only_on_success=?10,next_run_at=?11,max_runs=?12,updated_at=MAX(updated_at+1,?13),workflow_id=?14,chain_from_id=?15,trigger_ok=CASE WHEN ?16 THEN NULL ELSE trigger_ok END,agent_provider=?17,agent_model=?18,agent_fallbacks=?19 WHERE id=?1",
+            params![id, input.session_id, input.title, input.prompt, input.kind, input.interval_minutes, input.time_of_day, json!(input.days).to_string(), input.watch_session_id, input.only_on_success, next_run_at, input.max_runs, now, input.workflow_id, input.chain_from_id, timing_changed, input.agent_provider, input.agent_model, json!(input.agent_fallbacks).to_string()],
         )
         .map_err(|e| e.to_string())?;
     let schedule = get(store, id)?;

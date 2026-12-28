@@ -70,6 +70,47 @@ test('a schedule can pin the agent and model that wake its thread', async ({ pag
   await expect(saved).toContainText('Weekdays at');
 });
 
+test('a schedule keeps ordered fallback agents with its leader agent', async ({ page }) => {
+  await open(page);
+  await panel(page).getByRole('button', { name: 'New schedule', exact: true }).click();
+  await editor(page).getByRole('textbox', { name: 'Message', exact: true }).fill('Fall back when the quota runs out.');
+  const leader = editor(page).getByRole('combobox', { name: 'Leader agent', exact: true });
+  const model = editor(page).getByRole('combobox', { name: 'Agent model', exact: true });
+  await expect(editor(page).locator('.schedules-fallbacks-field')).toBeHidden();
+  await leader.selectOption('claude');
+  await model.selectOption('opus');
+  await expect(editor(page).locator('.schedules-fallbacks-field')).toBeVisible();
+  await editor(page).getByRole('button', { name: 'Add fallback', exact: true }).click();
+  await editor(page).getByRole('combobox', { name: 'Fallback 1 agent', exact: true }).selectOption('claude');
+  await editor(page).getByRole('combobox', { name: 'Fallback 1 model', exact: true }).selectOption('opus');
+  await editor(page).getByRole('button', { name: 'Save schedule', exact: true }).click();
+  await expect(editor(page).getByRole('alert')).toHaveText('List each fallback agent and model once, different from the leader agent.');
+  await editor(page).getByRole('combobox', { name: 'Fallback 1 agent', exact: true }).selectOption('codex');
+  await editor(page).getByRole('combobox', { name: 'Fallback 1 model', exact: true }).selectOption('gpt-6-astra');
+  await editor(page).getByRole('button', { name: 'Add fallback', exact: true }).click();
+  await editor(page).getByRole('combobox', { name: 'Fallback 2 agent', exact: true }).selectOption('kimi');
+  await editor(page).getByRole('combobox', { name: 'Fallback 2 model', exact: true }).selectOption('kimi-code/k3');
+  // Move the second fallback ahead of the first: order is what the scheduler tries.
+  await editor(page).getByRole('button', { name: 'Move fallback 2 up', exact: true }).click();
+  await expect(editor(page).locator('.schedules-preview')).toContainText('(fallbacks: Kimi Code → Codex)');
+  await editor(page).getByRole('button', { name: 'Save schedule', exact: true }).click();
+  await expect(editor(page)).toBeHidden();
+  const saved = row(page, 'Fall back when the quota runs out.');
+  await expect(saved.locator('.schedule-agent')).toContainText('Claude Code');
+  await expect(saved.locator('.schedule-agent')).toContainText('+2');
+  await expect(saved.locator('.schedule-agent')).toHaveAttribute('title', /fallbacks: Kimi Code → Codex/);
+  await saved.getByRole('button', { name: /More for/ }).click();
+  await page.getByRole('menuitem', { name: 'Edit…', exact: true }).click();
+  await expect(editor(page).getByRole('combobox', { name: 'Fallback 1 agent', exact: true })).toHaveValue('kimi');
+  await expect(editor(page).getByRole('combobox', { name: 'Fallback 1 model', exact: true })).toHaveValue('kimi-code/k3');
+  await expect(editor(page).getByRole('combobox', { name: 'Fallback 2 agent', exact: true })).toHaveValue('codex');
+  await expect(editor(page).getByRole('combobox', { name: 'Fallback 2 model', exact: true })).toHaveValue('gpt-6-astra');
+  await editor(page).getByRole('button', { name: 'Remove fallback 1', exact: true }).click();
+  await editor(page).getByRole('button', { name: 'Save schedule', exact: true }).click();
+  await expect(editor(page)).toBeHidden();
+  await expect(saved.locator('.schedule-agent')).toContainText('+1');
+});
+
 test('schedules editor shows the interval hint, refuses two minutes and an empty message, and Escape closes it', async ({ page }) => {
   await open(page);
   await panel(page).getByRole('button', { name: 'New schedule', exact: true }).click();
