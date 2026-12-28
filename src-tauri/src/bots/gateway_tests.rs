@@ -496,6 +496,28 @@ fn a_private_reply_is_never_published_as_the_next_channel_requests_answer() {
 }
 
 #[test]
+fn agent_removal_fails_the_bound_queued_request() {
+    let (store, session, root) = collaboration();
+    for (id, prompt, status) in [("d", CHANNEL_WORK, DELIVERY), ("m", BOT_WORK, MESSAGE)] {
+        message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+        message_queue::remove_by_agent(&store, id).unwrap();
+        assert_eq!(text_of(&store, status), "failed");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn multiline_bot_name_receives_the_direct_reply() {
+    let (store, session, root) = collaboration();
+    let name = "Scout\nTwo";
+    store.db.execute("UPDATE bots SET name=?1 WHERE name='Scout'", [name]).unwrap();
+    let prompt = shared_channels::direct_prompt(name, "do it");
+    let request = shared_channels::promote_entry(&store, &session, &prompt, Some("m")).unwrap();
+    assert_eq!(clean_end(&store, &session, &prompt, Some(Launch::Request(request)), "done", None), ["Update from Writer:\n\ndone"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_private_reply_is_never_sent_as_the_next_bot_messages_update() {
     let (store, session, root) = collaboration();
     assert!(clean_end(&store, &session, PRIVATE, None, "private words", Some(("m", BOT_WORK))).is_empty());

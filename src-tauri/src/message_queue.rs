@@ -187,15 +187,22 @@ impl Drop for SteerGuard {
     }
 }
 
+// Both steer checks need an attachment-free entry. Normalize legacy empty JSON values.
+fn steer_entry(store: &Store, id: &str) -> Result<Option<(String, bool)>> {
+    store.db.query_row(
+        "SELECT text, COALESCE(json(attachments),'[]') NOT IN ('[]','null') FROM queued_messages WHERE id=?1",
+        [id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|e| e.to_string())
+}
+
 /// Lists an entry in `restored_queue` before an agent gets it as a steer. [`save_steer`] deletes the
 /// entry and the mark with it; a kill in between leaves both, so the message comes back held and
 /// is not sent again. False when it was listed already, or cannot be (a newer schema gets no table).
 fn mark_steered(store: &Store, id: &str, text: &str) -> Result<bool> {
     // The page may still have the text from before a phone edit. SteerGuard blocks
     // further edits from this check until the agent accepts or refuses the steer.
-    let current = store.db.query_row("SELECT text FROM queued_messages WHERE id=?1", [id], |row| row.get::<_, String>(0))
-        .optional().map_err(|e| e.to_string())?;
-    if current.ok_or("This queued message was already sent or removed.")?.trim() != text {
+    let (current, attached) = steer_entry(store, id)?.ok_or("This queued message was already sent or removed.")?;
+    if current.trim() != text || attached {
         return Err("This queued message was changed. Check it and steer it again.".into());
     }
     if !store.trackers_usable {
@@ -484,9 +491,7 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
 
 pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
     store.in_transaction_immediate(|| {
-        if being_steered(id) {
-            return Err("This message is being steered. Wait for the agent to respond before removing it.".into());
-        }
+        check_removal(id)?;
         let removed = store.db.prepare_cached(&format!("DELETE FROM queued_messages WHERE id=?1 RETURNING {COLUMNS}"))
             .and_then(|mut delete| delete_returning(&mut delete, id, row)).map_err(|e| e.to_string())?;
         if let Some(entry) = removed {
@@ -665,23 +670,31 @@ pub(crate) async fn send_withdrawn(state: &AppState, withdrawn: Option<String>, 
 /// is no error and counts nothing, as [`remove`]. The delete is one statement, so a racing
 /// [`take`] and this never both count.
 pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
-    remove_delivered_checked(store, id, None, false).map(drop)
+    remove_delivered_checked(store, id, None).map(drop)
+}
+
+fn check_removal(id: &str) -> Result<()> {
+    if being_steered(id) {
+        return Err("This message is being steered. Wait for the agent to respond before removing it.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_by_agent(store: &Store, id: &str) -> Result<()> {
+    check_removal(id)?;
+    remove_delivered(store, id)
 }
 
 pub(crate) fn take_steered(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
-    let taken = remove_delivered_checked(store, id, text, true)?;
+    let taken = remove_delivered_checked(store, id, text)?;
     STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
     Ok(taken)
 }
 
-fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>, steered: bool) -> Result<bool> {
+fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
     let (session, taken) = store.in_transaction_immediate(|| {
         if let Some(text) = text {
-            let changed = store.db.query_row(
-                "SELECT text<>?2 OR attachments<>'[]' FROM queued_messages WHERE id=?1",
-                [id, text], |row| row.get::<_, bool>(0),
-            ).optional().map_err(|e| e.to_string())?;
-            if changed == Some(true) {
+            if steer_entry(store, id)?.is_some_and(|(current, attached)| current != text || attached) {
                 // The edit was never delivered. Drop only this steer's crash mark,
                 // preserving a hold the entry already had before the steer.
                 if steering(id) {
@@ -695,7 +708,7 @@ fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>, steered
             .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
             .and_then(|mut delete| delete_returning(&mut delete, id, |row| row.get(0)))
             .map_err(|e| e.to_string())?;
-        if let Some(session) = session.as_deref().filter(|_| steered) {
+        if let Some(session) = session.as_deref() {
             crate::bots::shared_channels::fail_edited_entry(store, session, id)?;
         }
         Ok((session, true))
@@ -1513,6 +1526,15 @@ mod kill_tests {
             assert_eq!(texts(&store, &task), [" edited "]);
             assert!(!is_returned(&store, &entry.id) && !steering(&entry.id));
         }
+        let image = json!([{"kind":"image","id":"pic"}]);
+        update(&store, &entry.id, " edited ", &image, Origin::Attended).unwrap();
+        {
+            let _guard = SteerGuard::start(entry.id.clone()).unwrap();
+            assert!(mark_steered(&store, &entry.id, "edited").unwrap_err().contains("changed"));
+            assert_eq!(get(&store, &entry.id).unwrap().attachments, image);
+            assert!(!is_returned(&store, &entry.id) && !steering(&entry.id));
+        }
+        update(&store, &entry.id, " edited ", &json!([]), Origin::Attended).unwrap();
         let _guard = SteerGuard::start(entry.id.clone()).unwrap();
         assert!(mark_steered(&store, &entry.id, "edited").unwrap());
         crate::live_checkpoint::delivering(Some(entry.id), async {

@@ -1046,7 +1046,10 @@ fn memory_summary(content: &str) -> String {
 /// Older activity rows carry no memory id. Match the exact summary while the text is still here.
 pub(crate) fn clear_memory_excerpt(db: &rusqlite::Connection, id: impl rusqlite::ToSql, bot: Option<&str>) -> rusqlite::Result<()> {
     let memory = db.prepare_cached("SELECT bot_id,content FROM bot_memories WHERE id=?1 AND (?2 IS NULL OR bot_id=?2)")?
-        .query_row(params![id, bot], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()?;
+        .query_row(params![id, bot], |row| {
+            let content = String::from_utf8_lossy(row.get_ref(1)?.as_bytes()?).into_owned();
+            Ok((row.get::<_, String>(0)?, content))
+        }).optional()?;
     if let Some((owner, content)) = memory {
         db.prepare_cached("UPDATE bot_activity SET summary='Remembered something' WHERE bot_id=?1 AND kind='memory' AND summary=?2")?
             .execute(params![owner, memory_summary(&content)])?;

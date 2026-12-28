@@ -56,6 +56,16 @@ fn rejects_invalid_bot_settings() {
 }
 
 #[test]
+fn forget_removes_a_memory_with_invalid_utf8() {
+    let f = fixture();
+    let bot = bot(&f);
+    let memory = remember(&f.store, &bot.id, "damaged", "user").unwrap();
+    f.store.db.execute("UPDATE bot_memories SET content=CAST(X'FF' AS TEXT) WHERE id=?1", [&memory.id]).unwrap();
+    forget(&f.store, &bot.id, &memory.id).unwrap();
+    assert!(memories(&f.store, &bot.id).unwrap().is_empty());
+}
+
+#[test]
 fn memories_dedupe_and_bump_the_brief_version() {
     let f = fixture();
     let bot = bot(&f);

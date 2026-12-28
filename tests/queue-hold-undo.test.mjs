@@ -443,3 +443,22 @@ for (const scenario of ['unsaved', 'early unsaved', 'early saved', 'removed', 'e
     assert.equal(q.state.queueHolds.get('t'), held ? 'failed' : undefined);
   });
 }
+
+test('only the desktop requeues its failed steer when web tabs also receive the event', async () => {
+  const copies = [];
+  const native = { queue_add: args => { copies.push(args); return { ...args, id: 'copy' }; } };
+  const desktop = queuedTask({ native, failure: null });
+  await desktop.ops.steer(desktop.state.sessions[0], 'typed');
+  for (const page of [desktop, queuedTask({ native, web: true }), queuedTask({ native, web: true })]) {
+    page.ops.steerEvent({ sessionId: 't', text: 'typed', data: { id: 'live', status: 'failed' } });
+  }
+  assert.deepEqual(copies, [{ sessionId: 't', text: 'typed', attachments: [], attended: true }]);
+});
+
+for (const action of ['queue-send-now', 'queue-steer']) test(`${action} reports the refusal once when the queue cannot be reread`, async () => {
+  const q = queuedTask({ failure: 'Cannot steer', readFails: true });
+  await q.click(action);
+  assert.deepEqual(q.calls, ['steer_task', 'queue_list']);
+  assert.deepEqual(q.errors, ['Cannot steer']);
+  assert.equal(q.ops.queueOf('t')[0].text, 'original');
+});

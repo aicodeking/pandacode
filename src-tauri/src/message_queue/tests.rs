@@ -313,7 +313,12 @@ fn steered_and_other_takes_count_as_deliveries() {
     let (store, task) = store();
     let first = add(&store, &task, "first", &json!([])).unwrap();
     let second = add(&store, &task, "second", &json!([])).unwrap();
-    remove_delivered(&store, &first.id).unwrap();
+    {
+        let _guard = SteerGuard::start(first.id.clone()).unwrap();
+        assert!(remove_by_agent(&store, &first.id).unwrap_err().contains("being steered"));
+        assert_eq!(deliveries(&task), 0);
+    }
+    remove_by_agent(&store, &first.id).unwrap();
     assert_eq!(deliveries(&task), 1);
     assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [second.id.as_str()]);
     remove_delivered(&store, &first.id).expect("already gone is fine, as remove");
@@ -328,7 +333,7 @@ fn steered_and_other_takes_count_as_deliveries() {
     let channels = include_str!("../bots/shared_channels.rs");
     assert!(channels.contains("message_queue::remove_delivered(&store,&queued.id)") && !channels.contains("message_queue::remove(&store"));
     let tools = include_str!("../agent_tools.rs");
-    assert!(tools.contains("crate::message_queue::remove_delivered(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
+    assert!(tools.contains("crate::message_queue::remove_by_agent(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
 }
 
 #[test]

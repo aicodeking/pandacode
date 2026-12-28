@@ -135,7 +135,7 @@ export class PersistedDrafts extends Map<string, string> {
   /** Bytes of each draft as stored; absent when it is not in storage. */
   private readonly stored = new Map<string, number>();
   /** A New task's id → the project key it is stored under (the latest one typed in owns the key). */
-  private readonly claimed = new Map<string, string>();
+  private readonly claimed = new Map<string, string | null>();
   private editOrder = 0;
   private readonly latestEdit = new Map<string, number>();
   /** A slash command can itself submit, and several submissions can overlap. */
@@ -222,7 +222,11 @@ export class PersistedDrafts extends Map<string, string> {
     super.set(id, text);
     this.savedAt.set(id, this.now());
     if (edited) this.latestEdit.set(id, ++this.editOrder);
-    if (!edited && this.superseded(id, this.submissionOrder(id))) return this;
+    if (!edited && this.superseded(id, this.submissionOrder(id))) {
+      // No project key to own. Remember the restore so claim writes it if native confirms publication.
+      this.claimed.set(id, null);
+      return this;
+    }
     if (!this.carried.has(id) && !keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
       this.pending.delete(id);
       this.claim(id, false);
@@ -393,7 +397,7 @@ export class PersistedDrafts extends Map<string, string> {
     const key = this.newTaskKey(id);
     if (key === undefined) return false;
     const previous = this.claimed.get(id);
-    if (previous !== undefined && previous !== key) return false; // explicit project move
+    if (previous != null && previous !== key) return false; // explicit project move
     let latest: string | undefined;
     for (const other of this.pending) {
       if (this.newTaskKey(other) !== key) continue;

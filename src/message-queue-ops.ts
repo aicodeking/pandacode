@@ -273,14 +273,14 @@ export function createQueueOps(d: QueueDeps) {
     const shown = drawn ? drawn.id : !known && data.status !== 'failed' && event.text && event.sessionId === state.sessionId ? d.nextTransientId() : undefined;
     if (shown !== undefined && !drawn) state.messages = [...state.messages, { id: shown, sessionId: event.sessionId, role: 'user', content: event.text, createdAt: Date.now() }];
     steers.set(data.id, { sessionId: event.sessionId, text: event.text, ...known, ...(shown !== undefined ? { messageId: shown } : {}), mode: data.mode ?? known?.mode ?? 'live', status: data.status, ...(drawn ? { own: true } : {}) });
-    // Native code already queued an unattended steer again (`requeued`). Any other failed steer is queued here so nothing
-    // typed is lost; one this window did not send (a reload, another thread on screen) has no known origin: unattended.
+    // Native code handles unattended failures, including all web and remote steers. Only the desktop
+    // retries the rest, unattended if it no longer knows the sender (for example after a reload).
     if (data.status === 'failed') {
       const settled = event.data as { requeued?: boolean; lost?: boolean };
       // Native could not queue it again (the queue was full): it is gone, and the webview must not queue it attended.
       if (settled.lost) d.notifyError(STEER_LOST);
       else if (settled.requeued) d.notifyError('The agent could not take that message, so it was queued.');
-      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);
+      else if (!webMode) void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);
     }
     if (event.sessionId === state.sessionId && (known?.messageId !== undefined || shown !== undefined)) d.renderTranscript(true);
     d.btw().event(event.sessionId, 'steer');
@@ -371,7 +371,7 @@ export function createQueueOps(d: QueueDeps) {
       const token = queueReadTokens.get(s.id);
       const fresh = await readQueue(s.id).catch(() => undefined);
       const saved = fresh?.find(item => item.id === id);
-      if (!/^This queued message was changed\b/.test(reason) && (!fresh || saved?.text === entry.text)) {
+      if (!/^This queued message was changed\b/.test(reason) && saved?.text === entry.text) {
         fallingBack = sendNow;
         throw error;
       }

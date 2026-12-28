@@ -533,23 +533,10 @@ fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(Stri
     }
     let sql = format!("UPDATE OR ABORT task_schedules SET {} WHERE id=?1", assignments.join(","));
     match copy.execute(&sql, rusqlite::params_from_iter(values)) {
-        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => return Ok(false),
-        Ok(0) => return Ok(false),
-        Err(error) => return Err(error),
-        Ok(_) => {}
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => Ok(false),
+        Ok(changed) => Ok(changed > 0),
+        Err(error) => Err(error),
     }
-    // As in schedules::would_loop, follow enabled after schedules from the target.
-    // Check each move against the snapshot including earlier moves, dropping the one that closes a loop.
-    let removed = copy.execute(
-        "DELETE FROM task_schedules WHERE id=?1 AND enabled=1 AND kind='after' AND watch_session_id IN (
-            WITH RECURSIVE reach(id) AS (
-                SELECT session_id FROM task_schedules WHERE id=?1
-                UNION SELECT t.session_id FROM task_schedules t JOIN reach r ON t.watch_session_id=r.id
-                WHERE t.enabled=1 AND t.kind='after' AND t.id IS NOT ?1
-            ) SELECT id FROM reach
-        )", [id],
-    )?;
-    Ok(removed == 0)
 }
 
 // Capture both sets of links before any move or cascade can erase a connection.
@@ -602,11 +589,10 @@ fn relink_schedules(store: &Mutex<Store>, copy: &Connection, threads: &[Value]) 
         }
     }
     copy.execute_batch("PRAGMA journal_mode=OFF; PRAGMA ignore_check_constraints=ON").map_err(text)?;
+    // The copy's target thread may still have broader permissions. Keep every move
+    // and its connected steps off. Turning an after schedule back on checks for loops.
     copy.execute_batch("CREATE TEMP TABLE quiet AS WITH RECURSIVE connected(id) AS (
-        SELECT id FROM moved WHERE id IN (
-            SELECT id FROM links WHERE prev IS NOT NULL UNION SELECT prev FROM links
-            UNION SELECT a.id FROM links a JOIN links b ON a.workflow=b.workflow WHERE a.id<>b.id
-        )
+        SELECT id FROM moved
         UNION SELECT prev FROM links JOIN connected c ON links.id=c.id WHERE prev IS NOT NULL
         UNION SELECT links.id FROM links JOIN connected c ON prev=c.id
         UNION SELECT b.id FROM links a JOIN connected c ON a.id=c.id JOIN links b ON a.workflow=b.workflow

@@ -786,8 +786,12 @@ fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
             (0..row.as_ref().column_count()).map(|i| row.get(i)).collect::<rusqlite::Result<Vec<Value>>>()
         }).unwrap()
     };
+    let enabled = saved.prepare("SELECT * FROM task_schedules").unwrap().column_index("enabled").unwrap();
     for id in ["moved", "watch"] {
-        assert_eq!(definition(&saved, id), definition(&store.lock().unwrap().db, id));
+        let mut expected = definition(&store.lock().unwrap().db, id);
+        assert_eq!(expected[enabled], Value::Integer(i64::from(id == "watch")));
+        expected[enabled] = Value::Integer(0);
+        assert_eq!(definition(&saved, id), expected);
     }
     assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='unaffected' AND prompt='snapshot'").unwrap().exists([]).unwrap());
     assert!(!fs::read(&copy).unwrap().windows(20).any(|bytes| bytes == b"obsolete instruction"));
@@ -795,7 +799,56 @@ fn deleting_a_thread_keeps_schedules_moved_or_watching_another_thread() {
     assert!(!has(&copy, "task_schedules", "deleted"));
     assert!(!has(&copy, "sessions", &a));
     assert!(!fs::read(copy).unwrap().windows(15).any(|bytes| bytes == b"only in the WAL"));
+    assert!(refresh_requested(&store.lock().unwrap()).unwrap());
+    assert_eq!(waiting(&db), 1);
+}
+
+#[test]
+fn moved_schedules_stay_off_when_the_copy_has_older_thread_permissions() {
+    let temp = Temp::new();
+    let (store, [a, b]) = store(&temp);
+    let db = temp.db();
+    let other = {
+        let live = store.lock().unwrap();
+        record_deletions(&live).unwrap();
+        live.db.execute("UPDATE sessions SET mode='full' WHERE id=?1", [&b]).unwrap();
+        live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,interval_minutes,created_by,created_at,updated_at,next_run_at) VALUES
+            ('phone',?1,'t','old','once',NULL,'user',1,1,?3),
+            ('repeat',?1,'t','old','interval',30,'user',1,1,?3),
+            ('unchanged',?2,'t','keep','once',NULL,'user',1,1,?3)", (&a, &b, NOW + DAY_MS)).unwrap();
+        live.create_session(&live.session(&a).unwrap().project_id, "codex", "default", "ask").unwrap().id
+    };
+    make_at(&store, &db, NOW);
+    {
+        let live = store.lock().unwrap();
+        live.db.execute("UPDATE sessions SET mode='ask' WHERE id=?1", [&b]).unwrap();
+        live.db.execute("UPDATE task_schedules SET session_id=?1,prompt='new '||id,saved_remotely=1 WHERE session_id=?2", (&b, &a)).unwrap();
+    }
+    delete(&store, "sessions", &a);
+    settle(&store, &db);
+    let older = newest_good(&db).unwrap().unwrap();
+    let refresh = refresh_requested(&store.lock().unwrap()).unwrap();
+    let pending = waiting(&db);
+    let fresh = make_at(&store, &db, NOW + 1);
     assert_eq!(waiting(&db), 0);
+    delete(&store, "sessions", &other);
+    settle(&store, &db);
+    assert_eq!(waiting(&db), 0);
+    assert!(!has(&older.path, "sessions", &other));
+    assert_eq!(open_copy(&fresh).unwrap().query_row("SELECT count(*) FROM task_schedules JOIN sessions ON sessions.id=session_id
+        WHERE mode='ask' AND enabled=1 AND next_run_at=?1", [NOW + DAY_MS], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    drop(store);
+    restore(&db, &older).unwrap();
+    let saved = Store::open(&db).unwrap();
+    assert_eq!(saved.session(&b).unwrap().mode, "full");
+    assert!(!has(&db, "sessions", &a));
+    for (id, rule) in [("phone", "kind='once'"), ("repeat", "kind='interval' AND interval_minutes=30")] {
+        assert!(saved.db.prepare(&format!("SELECT 1 FROM task_schedules WHERE id=?1 AND session_id=?2 AND prompt='new '||id
+            AND saved_remotely=1 AND enabled=0 AND next_run_at IS NULL AND trigger_ok IS NULL AND {rule}")).unwrap().exists((id, &b)).unwrap(), "{id}");
+    }
+    assert!(saved.db.prepare("SELECT 1 FROM task_schedules WHERE id='unchanged' AND enabled=1 AND next_run_at=?1").unwrap().exists([NOW + DAY_MS]).unwrap());
+    assert!(refresh);
+    assert_eq!(pending, 1);
 }
 
 // The snapshot keeps A -> B even though the live database turns it off before moving B -> C.
@@ -832,12 +885,22 @@ fn restored_after_moves(two_moves: bool, back_to_a: bool) -> (i64, bool) {
     let refresh = refresh_requested(&store.lock().unwrap()).unwrap();
     drop(store);
     restore(&db, &newest_good(&db).unwrap().unwrap()).unwrap();
-    let saved = Connection::open(db).unwrap();
+    let restored = Store::open(&db).unwrap();
+    let saved = &restored.db;
     assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='original' AND enabled=1 AND kind='after' AND watch_session_id=?1 AND session_id=?2")
         .unwrap().exists((&a, &b)).unwrap());
-    if !two_moves && !back_to_a {
-        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='first' AND enabled=1 AND kind='after' AND watch_session_id=?1 AND session_id=?2 AND prompt='new'")
-            .unwrap().exists((&b, &d)).unwrap());
+    assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='first' AND enabled=0 AND kind='after' AND watch_session_id=?1 AND session_id=?2 AND prompt='new'")
+        .unwrap().exists((&b, if back_to_a { &a } else { &d })).unwrap());
+    if two_moves {
+        assert!(saved.prepare("SELECT 1 FROM task_schedules WHERE id='second' AND enabled=0 AND kind='after' AND watch_session_id=?1 AND session_id=?2")
+            .unwrap().exists((&d, &a)).unwrap());
+        crate::schedules::set_enabled(&restored, "second", true, NOW).unwrap();
+    }
+    let enable = crate::schedules::set_enabled(&restored, "first", true, NOW);
+    if back_to_a || two_moves {
+        assert!(enable.unwrap_err().contains("would loop"));
+    } else {
+        enable.unwrap();
     }
     let moved = saved.query_row("SELECT count(*) FROM task_schedules WHERE id!='original'", [], |row| row.get(0)).unwrap();
     (moved, refresh)
@@ -846,14 +909,14 @@ fn restored_after_moves(two_moves: bool, back_to_a: bool) -> (i64, bool) {
 #[test]
 fn moved_after_cannot_close_a_loop_with_an_old_schedule() {
     let (moved, refresh) = restored_after_moves(false, true);
-    assert_eq!(moved, 0, "A -> B -> A");
+    assert_eq!(moved, 1, "A -> B -> A");
     assert!(refresh);
 }
 
 #[test]
 fn moved_after_schedules_cannot_close_a_loop_together() {
     let (moved, refresh) = restored_after_moves(true, false);
-    assert_eq!(moved, 1, "only one of B -> D and D -> A can join A -> B");
+    assert_eq!(moved, 2, "both moves survive but only one can join A -> B");
     assert!(refresh);
 }
 
@@ -861,12 +924,13 @@ fn moved_after_schedules_cannot_close_a_loop_together() {
 fn moved_after_without_a_loop_is_kept() {
     let (moved, refresh) = restored_after_moves(false, false);
     assert_eq!(moved, 1);
-    assert!(!refresh);
+    assert!(refresh);
 }
 
 #[test]
 fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_copy() {
     for (before, edit) in [
+        ("ALTER TABLE task_schedules DROP COLUMN chain_from_id", "prompt='new'"),
         ("ALTER TABLE task_schedules DROP COLUMN agent_model", "agent_model='new model'"),
         ("", "workflow_id='new workflow'"),
         ("", "chain_from_id='new step',kind='after',watch_session_id=(SELECT session_id FROM task_schedules WHERE id='new step')"),

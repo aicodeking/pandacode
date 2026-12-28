@@ -1324,3 +1324,28 @@ test('a command release drops an older pending edit when the current owner typed
   assert.equal(newTasks(new PersistedDrafts(store, () => NOW)).get('n2'), 'last');
   assert.equal(drafts.get('n1'), 'also pending');
 });
+
+test('a refused first send later confirmed published keeps its text beside the newer New task', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+  const projectKey = drafts.newTaskKey;
+  const published = id => id === 'n1' ? undefined : projectKey(id);
+  drafts.set('n1', 'first');
+  drafts.flush();
+  const finish = drafts.beginSubmission('n1');
+  drafts.newTaskKey = published;
+  drafts.clearText('n1');
+  drafts.set('n2', 'second');
+  drafts.newTaskKey = projectKey;
+  drafts.reclaim('n1');
+  drafts.set('n1', 'first', false);
+  finish();
+  drafts.reclaimAll();
+  drafts.flush();
+  assert.equal(new PersistedDrafts(store, () => NOW).get('new:p'), 'second');
+  drafts.newTaskKey = published;
+  drafts.reclaim('n1');
+  const restart = new PersistedDrafts(store, () => NOW);
+  assert.equal(restart.get('n1'), 'first');
+  assert.equal(restart.get('new:p'), 'second');
+});

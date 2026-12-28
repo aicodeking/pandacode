@@ -133,12 +133,12 @@ fn a_failed_unattended_steer_is_queued_again_unattended() {
     assert_eq!(list(&store, Some(&task)).unwrap().len(), 1);
     assert!(include_str!("../lib.rs").contains("message_queue::settle_steer(&db, &mut e)"));
     assert!(include_str!("../lib.rs").contains("if e.kind == \"steer\" && steer_needs_store(&e) {"));
-    // The webview queues again every failed steer native code did not, so nothing typed is lost: attended only for
+    // Only the desktop queues again every failed steer native code did not, so nothing typed is lost: attended only for
     // its own (`known?.own || drawn`), otherwise with no origin, which native reads as unattended.
     let ops = include_str!("../../../src/message-queue-ops.ts");
     let event = &ops[ops.find("function steerEvent(").unwrap()..];
     let event = &event[..event.find("\n  }\n").unwrap()];
-    assert!(event.contains("if (data.status === 'failed') {") && event.contains(".requeued) d.notifyError(") && event.contains("else void requeueSteer(") && event.contains("known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
+    assert!(event.contains("if (data.status === 'failed') {") && event.contains(".requeued) d.notifyError(") && event.contains("else if (!webMode) void requeueSteer(") && event.contains("known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
 }
 
 #[test]
