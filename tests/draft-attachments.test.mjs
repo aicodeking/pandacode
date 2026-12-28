@@ -691,3 +691,36 @@ test('binding a New task keeps the image edit order across a late import', async
     assert.ok(!drafts.submitting.has('second'), kind);
   }
 });
+
+for (const scenario of ['image only', 'later typing', 'newer first edit', 'caption']) {
+  test(`refused first send restores the latest New task image (${scenario})`, async () => {
+    const { drafts, attachments, saved } = await projectDrafts();
+    const key = drafts.newTaskKey;
+    drafts.set('first', 'older');
+    const slow = Promise.withResolvers();
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+    const caption = scenario === 'caption' ? 'caption' : '';
+    if (caption) drafts.set('second', caption);
+    await attachments.addImage('second', { origin: 'paste', dataUrl: Promise.resolve(image('recent')) });
+    const items = [...attachments.list('second')];
+    const finish = drafts.beginSubmission('second');
+    drafts.newTaskKey = id => id === 'second' ? undefined : key(id);
+    attachments.consume('second', items);
+    drafts.clearText('second');
+    const firstWins = scenario === 'newer first edit';
+    if (firstWins) drafts.set('first', 'edited');
+    slow.resolve(image('late'));
+    await done;
+    drafts.newTaskKey = key;
+    drafts.reclaim('second');
+    drafts.set('second', caption, false);
+    attachments.restore('second', items);
+    finish();
+    if (scenario === 'later typing') drafts.set('second', 'next');
+    drafts.flush();
+    const restart = saved();
+    assert.equal(restart.get('new:p'), firstWins ? 'edited' : scenario === 'later typing' ? 'next' : caption);
+    assert.deepEqual(restart.attachments('new:p').map(item => item.id), [firstWins ? 'late' : 'recent']);
+    assert.equal(restart.has('second'), false);
+  });
+}

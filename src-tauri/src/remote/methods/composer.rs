@@ -1376,6 +1376,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn pending_steer_refuses_phone_removal_without_undo() {
+        let (store, task, base) = queue_store();
+        let entry = message_queue::add(&store, &task, "pending", &json!([])).unwrap();
+        let _guard = message_queue::pending_steer(&store, &entry);
+        let mut holding = QueueHolding::default();
+        let now = std::time::Instant::now();
+        let result = remove_queued(&store, &mut holding, &task, &entry.id, now, true);
+        let _ = std::fs::remove_dir_all(base);
+        assert!(result.unwrap_err().contains("being steered"));
+        assert!(holding.find(&task, &entry.id, now).is_none());
+        assert!(marked(&store, &entry.id));
+    }
+
     /// Round 22: a `queue.remove` retried after its reply was lost answers success while this
     /// host holds the entry, so the phone still gets its Undo; anything else stays refused.
     #[test]

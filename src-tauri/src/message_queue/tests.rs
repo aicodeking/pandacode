@@ -784,5 +784,8 @@ async fn accepted_steer_survives_cleanup_failure() {
     assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
     assert!(is_returned(&store, &entry.id));
     assert_eq!(get(&store, &entry.id).unwrap(), entry);
+    store.db.execute_batch("DROP TRIGGER refused").unwrap();
+    remove(&store, &entry.id).unwrap();
+    assert!(list(&store, Some(&task)).unwrap().is_empty());
     set_queue_hold_state(&task, false, None);
 }

@@ -209,16 +209,20 @@ export class PersistedDrafts extends Map<string, string> {
     }
   }
 
+  private submissionOrder(id: string): number | undefined {
+    return this.submitting.has(id) ? this.latestEdit.get(id) : undefined;
+  }
+
   override set(id: string, text: string, edited = true): this {
     if (!this.loaded) return super.set(id, text);
     if (super.get(id) === text) {
-      if (!this.pending.has(id)) this.reclaim(id);
+      if (!this.pending.has(id) && !this.superseded(id, this.submissionOrder(id))) this.claim(id);
       return this;
     }
     super.set(id, text);
     this.savedAt.set(id, this.now());
     if (edited) this.latestEdit.set(id, ++this.editOrder);
-    if (!edited && this.superseded(id, this.submitting.has(id) ? this.latestEdit.get(id) : undefined)) return this;
+    if (!edited && this.superseded(id, this.submissionOrder(id))) return this;
     if (!this.carried.has(id) && !keepsDraft(text, this.attached.get(id)?.length ?? 0)) {
       this.pending.delete(id);
       this.claim(id, false);
@@ -256,7 +260,7 @@ export class PersistedDrafts extends Map<string, string> {
     // A New task that has not read its project's kept draft yet takes it over with the attachments.
     if (!super.has(id)) this.adopt(id);
     // A late import syncs its chips without taking a newer New task's project key.
-    const superseded = (!edited || editOrder !== undefined) && this.superseded(id, editOrder);
+    const superseded = (!edited || editOrder !== undefined) && this.superseded(id, editOrder ?? this.submissionOrder(id));
     if (edited && !superseded) this.latestEdit.set(id, Math.max(this.latestEdit.get(id) ?? 0, editOrder ?? ++this.editOrder));
     if (!superseded) this.claim(id);
     if (items.length) this.attached.set(id, [...items]); else this.attached.delete(id);

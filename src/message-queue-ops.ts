@@ -10,7 +10,7 @@ import type { Message, Session } from './types';
 type SteerMode = 'live' | 'next-turn';
 type SteerStatus = 'pending' | 'delivered' | 'failed';
 /** `own`: this window sent it (`steer`), so a failed one is queued again as attended. */
-interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean }
+interface Steer { sessionId: string; text: string; mode: SteerMode; status: SteerStatus; messageId?: number; original?: string; submissionId?: number; own?: boolean; retainedId?: Promise<string | undefined> }
 type SteerEvent = { sessionId: string; text: string; data?: unknown };
 export type SendFirst = { id: string; stopping?: boolean; hold?: HoldReason; holdVersion?: number };
 /** A made-up turn's origin (no queue id): a click's (`attended`) or an automatic follow-up's (takes the run's). */
@@ -242,11 +242,11 @@ export function createQueueOps(d: QueueDeps) {
   }
   /** Sends text into the running turn and shows it at once as a pending user message. `queueEntryId` names the queued
    *  entry it steers, so native code refuses an unattended one into a run with computer tools. */
-  async function steer(s: Session, text: string, original = text, submissionId?: number, queueEntryId?: string): Promise<boolean> {
+  async function steer(s: Session, text: string, original = text, submissionId?: number, queueEntryId?: string, retainedId?: Promise<string | undefined>): Promise<boolean> {
     const message = d.sentPrompt(s, text, Date.now());
     if (s.id === state.sessionId) { state.messages = [...state.messages, message]; d.renderTranscript(true); }
     d.btw().sent(s.id, message);
-    const pending: Steer = { sessionId: s.id, text, original, submissionId, mode: 'live', status: 'pending', messageId: message.id, own: true };
+    const pending: Steer = { sessionId: s.id, text, original, submissionId, retainedId, mode: 'live', status: 'pending', messageId: message.id, own: true };
     pendingSteers = [...pendingSteers, pending];
     try {
       const result = await call<{ id?: string; mode?: SteerMode; unsaved?: boolean } | null>('steer_task', { sessionId: s.id, text, queueEntryId, attended: true });
@@ -280,7 +280,7 @@ export function createQueueOps(d: QueueDeps) {
       // Native could not queue it again (the queue was full): it is gone, and the webview must not queue it attended.
       if (settled.lost) d.notifyError(STEER_LOST);
       else if (settled.requeued) d.notifyError('The agent could not take that message, so it was queued.');
-      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn));
+      else void requeueSteer(event.sessionId, event.text || known?.text || '', (event.data as { reason?: string } | undefined)?.reason || 'The agent could not take it during this turn.', known?.original, known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);
     }
     if (event.sessionId === state.sessionId && (known?.messageId !== undefined || shown !== undefined)) d.renderTranscript(true);
     d.btw().event(event.sessionId, 'steer');
@@ -290,12 +290,15 @@ export function createQueueOps(d: QueueDeps) {
     for (const [id, item] of steers) if (item.sessionId === sessionId) steers.delete(id);
   }
   /** A steer the agent could not take goes back to the queue, so nothing typed is lost. */
-  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number, attended = false): Promise<void> {
+  async function requeueSteer(sessionId: string, text: string, reason: string, original = text, submissionId?: number, attended = false, retainedId?: Promise<string | undefined>): Promise<void> {
     if (!text) return;
+    // Failure can precede even the steer reply. Only failed cleanup leaves a reusable original.
+    const id = retainedId && await retainedId;
+    const retained = id ? queueOf(sessionId).find(item => item.id === id && item.text === text) : undefined;
     // Without `attended` native gives the entry no origin, which reads as unattended (fails closed).
     const unattended = () => mutateQueue(sessionId, () => call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] }),
       entry => [...queueOf(sessionId).filter(item => item.id !== entry.id), entry]);
-    const entry = await (attended ? addQueueEntry(sessionId, text) : unattended()).catch(() => null);
+    const entry = retained ?? await (attended ? addQueueEntry(sessionId, text) : unattended()).catch(() => null);
     const s = state.sessions.find(item => item.id === sessionId);
     if (entry) notSteered.set(entry.id, reason);
     if (entry) d.notifyError('The agent could not take that message, so it was queued.');
@@ -335,14 +338,18 @@ export function createQueueOps(d: QueueDeps) {
     if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
     // Refused once already: it waits for the run to end rather than failing on every click.
     if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
+    let retained: string | undefined;
+    let finishCleanup!: (retained?: string) => void;
+    const retainedId = new Promise<string | undefined>(resolve => { finishCleanup = resolve; });
     function cleanupFailed(): void {
+      retained = id;
       setQueueHold(s.id, 'failed');
       d.notifyError('The agent accepted this message, but it could not be removed from the queue. Remove it before resuming to avoid sending it again.');
     }
     let fallingBack = false, accepted = false;
     steeringQueued.add(id); refreshComposer(s);
     try {
-      const saved = await steer(s, entry.text, entry.text, undefined, id);
+      const saved = await steer(s, entry.text, entry.text, undefined, id, retainedId);
       accepted = true;
       if (!saved) return cleanupFailed();
       const token = queueReadTokens.get(s.id);
@@ -371,6 +378,7 @@ export function createQueueOps(d: QueueDeps) {
       if (fresh) applyQueueUpdate(s.id, token, () => fresh);
       d.notifyError(reason);
     } finally {
+      finishCleanup(retained);
       steeringQueued.delete(id); refreshComposer(s);
       // Run end may have skipped this entry during the reread. Send now owns its own fallback.
       if (!fallingBack && !d.isRunning(s.id) && queueOf(s.id).some(item => item.id === id)) d.run(dispatchQueue(s.id));

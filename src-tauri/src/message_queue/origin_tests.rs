@@ -138,7 +138,7 @@ fn a_failed_unattended_steer_is_queued_again_unattended() {
     let ops = include_str!("../../../src/message-queue-ops.ts");
     let event = &ops[ops.find("function steerEvent(").unwrap()..];
     let event = &event[..event.find("\n  }\n").unwrap()];
-    assert!(event.contains("if (data.status === 'failed') {") && event.contains(".requeued) d.notifyError(") && event.contains("else void requeueSteer(") && event.contains("known?.submissionId, Boolean(known?.own || drawn));") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
+    assert!(event.contains("if (data.status === 'failed') {") && event.contains(".requeued) d.notifyError(") && event.contains("else void requeueSteer(") && event.contains("known?.submissionId, Boolean(known?.own || drawn), known?.retainedId);") && event.contains("if (settled.lost) d.notifyError(STEER_LOST);"), "{event}");
 }
 
 #[test]
@@ -149,8 +149,8 @@ fn the_webviews_automatic_follow_ups_say_so_and_its_own_failed_steer_does_not() 
     // Attended (`addQueueEntry`) only when this window sent the steer; otherwise `queue_add` without `attended`
     // (unattended, fails closed). Never a follow-up. `attended` defaults to false.
     let requeue = &requeue[..requeue.find("\n  }\n").unwrap()];
-    assert!(requeue.contains("submissionId?: number, attended = false)") && requeue.contains("call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] })")
-      && requeue.contains("(attended ? addQueueEntry(sessionId, text) : unattended())") && !requeue.contains("followUp") && !requeue.contains("attended: true"), "{requeue}");
+    assert!(requeue.contains("submissionId?: number, attended = false, retainedId?: Promise<string | undefined>)") && requeue.contains("call<QueuedMessage>('queue_add', { sessionId, text, attachments: [] })")
+      && requeue.contains("retained ?? await (attended ? addQueueEntry(sessionId, text) : unattended())") && !requeue.contains("followUp") && !requeue.contains("attended: true"), "{requeue}");
     let add = &ops[ops.find("function addQueueEntry(").unwrap()..];
     assert!(add[..add.find("\n  }\n").unwrap()].contains("'queue_add', { sessionId: id, text, attachments, attended: true }"));
     let limit = &main[main.find("async function continueAfterLimit(").unwrap()..];
@@ -161,7 +161,7 @@ fn the_webviews_automatic_follow_ups_say_so_and_its_own_failed_steer_does_not() 
     assert!(include_str!("../../../src/turn-checks.ts").contains("'queue_add', { sessionId, text: repairPrompt(report), attachments: [], followUp: true }"));
     // A queued entry's steer names it, so native code knows its origin.
     let steer = &ops[ops.find("async function steerQueued(").unwrap()..];
-    assert!(steer[..steer.find("\n  }\n").unwrap()].contains("await steer(s, entry.text, entry.text, undefined, id);"));
+    assert!(steer[..steer.find("\n  }\n").unwrap()].contains("await steer(s, entry.text, entry.text, undefined, id, retainedId);"));
     assert!(ops.contains("'steer_task', { sessionId: s.id, text, queueEntryId, attended: true }"));
     // A bot's steer is unattended.
     assert!(include_str!("../bots/gateway.rs").split_whitespace().collect::<String>().contains("session_id,text,crate::turn_origin::Origin::Unattended).await.is_ok()"));

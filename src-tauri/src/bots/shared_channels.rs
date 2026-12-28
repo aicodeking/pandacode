@@ -280,12 +280,13 @@ pub(crate) fn settle_posts(store: &Store, message_ids: &[String]) -> Result<()> 
 pub(crate) fn reconcile_in_progress(store: &Store) -> Result<()> {
     let direct = store.in_transaction_immediate(|| {
         store.db.execute("UPDATE bot_messages SET status='failed',result='Interrupted when PandaCode closed.',updated_at=?1 WHERE status='in_progress'", [crate::storage::now()]).map_err(|e| e.to_string())?;
-        // An older queue entry with the same words could be a private message.
+        // Older builds changed updated_at without detaching the request. Even a
+        // matching prompt can contain private edits after a brief or history.
         let rollback = RollbackGuard::new(&store.db);
         let mut errors = Vec::new();
         let mut statement = store.db.prepare(
             "SELECT m.id,m.text,q.text FROM bot_messages m LEFT JOIN queued_messages q
-             ON q.id=m.id AND q.session_id=m.target_session_id WHERE m.status='queued'"
+             ON q.id=m.id AND q.session_id=m.target_session_id AND q.updated_at=q.created_at WHERE m.status='queued'"
         ).map_err(|e| e.to_string())?;
         let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))).map_err(|e| e.to_string())?;
         for (id, body, prompt) in collect_recovery_rows(rows, &rollback, &mut errors)? {
@@ -353,7 +354,7 @@ fn reconcile_queued_deliveries(store: &Store) -> Result<Vec<String>> {
             }
             Err(error) => return Err(error),
         };
-        if queued_assignment(&queue, &id, &text).is_none() {
+        if queued_assignment(&queue, &id, &text).is_none_or(|entry| entry.updated_at != entry.created_at) {
             store.db.prepare_cached("UPDATE bot_shared_channel_deliveries SET status='failed',updated_at=?2 WHERE id=?1").and_then(|mut statement| statement.execute(params![id,crate::storage::now()])).map_err(|e| e.to_string())?;
         }
     }

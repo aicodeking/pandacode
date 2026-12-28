@@ -463,11 +463,19 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
             return Err("This message is being steered. Wait for the agent to respond before editing it.".into());
         }
         let previous = get(store, id)?;
+        // Bot recovery uses equal timestamps to recognize an untouched request, even
+        // across versions. An identical save still carries the editor's origin.
+        let changed = previous.text != text || previous.attachments != *attachments;
+        let updated_at = if changed {
+            crate::storage::now().max(previous.created_at.saturating_add(1))
+        } else {
+            previous.updated_at
+        };
         store.db
             .prepare_cached("UPDATE queued_messages SET text=?2,attachments=?3,updated_at=?4,unattended=(unattended OR ?5) WHERE id=?1")
-            .and_then(|mut update| update.execute(params![id, text, encoded, crate::storage::now(), origin.is_unattended()]))
+            .and_then(|mut update| update.execute(params![id, text, encoded, updated_at, origin.is_unattended()]))
             .map_err(|e| e.to_string())?;
-        if previous.text != text || previous.attachments != *attachments {
+        if changed {
             crate::bots::shared_channels::fail_edited_entry(store, &previous.session_id, id)?;
         }
         get(store, id)
@@ -476,6 +484,9 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
 
 pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
     store.in_transaction_immediate(|| {
+        if being_steered(id) {
+            return Err("This message is being steered. Wait for the agent to respond before removing it.".into());
+        }
         let removed = store.db.prepare_cached(&format!("DELETE FROM queued_messages WHERE id=?1 RETURNING {COLUMNS}"))
             .and_then(|mut delete| delete_returning(&mut delete, id, row)).map_err(|e| e.to_string())?;
         if let Some(entry) = removed {
@@ -743,7 +754,7 @@ pub(crate) fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMes
         store.db.prepare_cached(
             "INSERT INTO queued_messages(id,session_id,position,text,attachments,created_at,updated_at,unattended) VALUES(?1,?2,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages WHERE session_id=?2),?3,?4,?5,?6,?7)",
         )
-        .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now(), entry.unattended]))
+        .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, entry.updated_at, entry.unattended]))
         .map_err(|e| e.to_string())?;
         publish_queued_task(store, &entry.session_id)?;
         crate::live_checkpoint::restore_delivery(store, entry, &encoded)?;
@@ -1195,6 +1206,13 @@ mod tests;
 mod origin_tests;
 
 #[cfg(test)]
+pub(crate) fn pending_steer(store: &Store, entry: &QueuedMessage) -> impl Drop {
+    let guard = SteerGuard::start(entry.id.clone()).unwrap();
+    assert!(mark_steered(store, &entry.id, &entry.text).unwrap());
+    guard
+}
+
+#[cfg(test)]
 mod returned_hold_tests {
     use super::*;
     use serde_json::json;
@@ -1521,6 +1539,21 @@ mod kill_tests {
         assert!(edit().is_err());
         drop(guard);
         assert!(edit().is_ok());
+    }
+
+    #[test]
+    fn pending_steer_refuses_removal_and_survives_a_kill() {
+        let (data, store, task) = Data::new();
+        let entry = add(&store, &task, "pending", &json!([])).unwrap();
+        let guard = pending_steer(&store, &entry);
+        assert!(remove(&store, &entry.id).unwrap_err().contains("being steered"));
+        drop(guard);
+        drop(store);
+        let store = data.open();
+        assert_eq!(texts(&store, &task), ["pending"]);
+        assert!(is_queue_held(&task));
+        assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+        set_queue_held(&task, false);
     }
 
     /// The harness took the steer; the kill comes before `save_steer`.

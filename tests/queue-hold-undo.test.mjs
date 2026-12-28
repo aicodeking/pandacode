@@ -412,3 +412,34 @@ test('Send now never stops a run for a message another client already delivered'
   assert.deepEqual(q.errors, [gone]);
   assert.equal(q.state.queues.get('t')?.length ?? 0, 0);
 });
+
+for (const scenario of ['unsaved', 'early unsaved', 'early saved', 'removed', 'edited', 'take error']) {
+  test(`failed next-turn steer keeps one queued copy (${scenario})`, async () => {
+    const reply = Promise.withResolvers();
+    const q = queuedTask({ native: {
+      steer_task: () => reply.promise,
+      queue_take_steered: () => { if (scenario === 'take error') throw 'offline'; return true; },
+      queue_add: args => ({ ...args, id: 'copy' }),
+    } });
+    const fail = () => q.ops.steerEvent({ sessionId: 't', text: 'original',
+      data: { id: 'live', mode: 'next-turn', status: 'failed', reason: 'turn ended' } });
+    const click = q.click('queue-steer');
+    const early = scenario.startsWith('early');
+    if (early) fail();
+    const held = scenario !== 'early saved';
+    reply.resolve({ id: 'live', mode: 'next-turn', unsaved: held && scenario !== 'take error' });
+    await click;
+    if (scenario === 'removed') q.ops.setQueue('t', []);
+    if (scenario === 'edited') q.ops.setQueue('t', [{ ...q.ops.queueOf('t')[0], text: 'edit' }]);
+    if (!early) fail();
+    await new Promise(resolve => setImmediate(resolve));
+    const reuse = held && scenario !== 'removed' && scenario !== 'edited';
+    const id = reuse ? 'q' : 'copy';
+    const expected = scenario === 'edited' ? [['q', 'edit']] : [];
+    assert.deepEqual(q.ops.queueOf('t').map(item => [item.id, item.text]), [...expected, [id, 'original']]);
+    assert.equal(q.calls.filter(name => name === 'queue_add').length, reuse ? 0 : 1);
+    assert.equal(q.ops.notSteered.get(id), 'turn ended');
+    assert.equal(q.errors.at(-1), 'The agent could not take that message, so it was queued.');
+    assert.equal(q.state.queueHolds.get('t'), held ? 'failed' : undefined);
+  });
+}

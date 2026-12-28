@@ -894,6 +894,83 @@ fn saved_request(
 const WITH_HISTORY: &str =
     "Work requested in #launch:\n\nship it\n\nRecent messages in #launch (context, oldest first):\n- You: ready";
 
+fn reopened_request(id: &str, action: &str) {
+    let (store, session, root) = collaboration();
+    let prompt = if id == "d" { WITH_HISTORY } else { "Message from Scout:\n\ndo it\n\nBot brief:\nBe concise." };
+    let mut expected = prompt.to_string();
+    let mut attachments = json!([]);
+    let entry = message_queue::add_as(&store, Some(id), &session, prompt, &attachments).unwrap();
+    let edited = action.starts_with("legacy");
+    if edited {
+        if action == "legacy attachments" { attachments = json!(["file"]); }
+        else { expected.push_str(&format!("\n{PRIVATE}")); }
+        // 0.3.199 did not know about the reply destination.
+        store.db.execute("UPDATE queued_messages SET text=?2,attachments=?3,updated_at=?4,unattended=(unattended OR ?5) WHERE id=?1",
+            rusqlite::params![id, expected, attachments.to_string(), entry.created_at + 1, false]).unwrap();
+    } else {
+        // Ensure even a fast identical save would advance the clock.
+        store.db.execute("UPDATE queued_messages SET created_at=1,updated_at=1 WHERE id=?1", [id]).unwrap();
+        match action {
+            "save" => { message_queue::update(&store, id, prompt, &attachments, crate::turn_origin::Origin::Attended).unwrap(); }
+            "restore" => { message_queue::restore(&store, &message_queue::take(&store, id).unwrap()).unwrap(); }
+            "undo" => {
+                let entry = message_queue::list(&store, Some(&session)).unwrap().remove(0);
+                message_queue::remove(&store, id).unwrap();
+                message_queue::restore(&store, &entry).unwrap();
+            }
+            "untouched" => {}
+            _ => unreachable!(),
+        }
+    }
+    let db = root.join("queue.sqlite3");
+    store.db.execute("VACUUM INTO ?1", [db.to_str().unwrap()]).unwrap();
+    drop(store);
+    let store = Store::open(&db).unwrap();
+    shared_channels::reconcile_in_progress(&store).unwrap();
+    if action == "legacy undo" {
+        let entry = message_queue::list(&store, Some(&session)).unwrap().remove(0);
+        message_queue::remove(&store, id).unwrap();
+        message_queue::restore(&store, &entry).unwrap();
+    }
+    let entry = message_queue::take(&store, id).unwrap();
+    assert_eq!((&entry.text, &entry.attachments), (&expected, &attachments));
+    let request = shared_channels::promote_entry(&store, &session, &entry.text, Some(id));
+    let updates = clean_end(&store, &session, &entry.text, request.map(Launch::Request), "answer", None);
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(updates.len(), usize::from(!edited && id == "m"), "{id} {action}");
+    let destination = if id == "d" { REPLIES } else { "SELECT coalesce(result,'') FROM bot_messages WHERE id='m'" };
+    assert_eq!(text_of(&store, destination), if edited { "" } else { "answer" }, "{id} {action}");
+    if edited {
+        assert_eq!(text_of(&store, if id == "d" { DELIVERY } else { MESSAGE }), "failed");
+        if id == "d" {
+            assert_eq!(text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed");
+        }
+    }
+}
+
+#[test]
+fn legacy_channel_edit_stays_private() { reopened_request("d", "legacy edit"); }
+
+#[test]
+fn legacy_direct_edit_stays_private() { reopened_request("m", "legacy edit"); }
+
+#[test]
+fn legacy_queue_undo_and_attachment_edits_stay_private() {
+    for id in ["d", "m"] {
+        reopened_request(id, "legacy undo");
+        reopened_request(id, "legacy attachments");
+    }
+}
+
+#[test]
+fn unchanged_queue_reopens_with_reply_destination() {
+    for id in ["d", "m"] {
+        for action in ["untouched", "save", "restore", "undo"] {
+            reopened_request(id, action);
+        }
+    }
+}
+
 #[test]
 fn queue_save_after_history_is_private() {
     let edited = format!("{WITH_HISTORY}\n{PRIVATE}");
