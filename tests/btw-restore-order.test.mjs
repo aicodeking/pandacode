@@ -157,12 +157,13 @@ for (const failure of ['request', 'event before reply', 'event after reply', 're
       remoteRefusal: () => failure === 'remote refusal',
       restoreComposer: (s, text, _items, _paths, id) => { full.value = ledger.restore(s.id, text, full.value, id).text; },
     });
-    const composerState = { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map() };
+    const composerState = { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map(), drafts: { beginSubmission: () => () => {} } };
     const steer = mainFunction('steerDraft', {
       state: composerState,
       hasQueueAttachments: mainFunction('hasQueueAttachments', { state: composerState }),
       sidebarBots: [], teams: new Map(), isRunning: () => true,
-      voiceDictation: { beginSubmit: () => () => {} }, clearComposerNote() {}, renderComposer() {},
+      beginComposerSubmit: mainFunction('beginComposerSubmit', { state: composerState, voiceDictation: { beginSubmit: () => () => {} } }),
+      clearComposerNote() {}, renderComposer() {},
       clearComposerDraft: () => { const id = ledger.note('side', full.value); full.value = ''; return id; },
       steerOrQueue: ops.steerOrQueue,
     });
@@ -209,7 +210,7 @@ test('panel steer carries the original slash draft and submission id to its host
 test('main-composer /btw failures restore in submission order before newer typing', async () => {
   const ledger = createDraftRestoreLedger(), pending = [], work = [];
   const field = { value: '' }, session = { id: 'main' };
-  const drafts = Object.assign(new Map(), { clearText(id) { this.delete(id); } });
+  const drafts = Object.assign(new Map(), { beginSubmission: () => () => {}, clearText(id) { this.delete(id); } });
   const submit = mainFunction('btwFromComposer', {
     document: { querySelector: () => field }, session: () => session, parseBtw, btwRefusal: () => '',
     attachments: { list: () => [] }, state: { attachments: [], browserAttachments: new Map(), moodboardAttachments: new Map(), drafts },

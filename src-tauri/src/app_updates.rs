@@ -12,7 +12,7 @@
 //! A page that never starts cannot check at all: `page_fallback` then checks once from Rust.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
 
@@ -69,6 +69,22 @@ static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
 /// Set from quitting on and never cleared: a late update status or failed install, which lift
 /// `ENGINES_HELD`, must not let a helper start that would outlive the app.
 static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Messages on their way to the computer that runs their thread. They own no agent here.
+static MIRROR_SENDS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct MirrorSend(());
+
+/// Call with the agents lock held, which `begin_install` holds too. `None` while an install runs.
+pub(crate) fn mirror_send() -> Option<MirrorSend> {
+    if installing() { return None; }
+    MIRROR_SENDS.fetch_add(1, Ordering::SeqCst);
+    Some(MirrorSend(()))
+}
+
+impl Drop for MirrorSend {
+    fn drop(&mut self) { MIRROR_SENDS.fetch_sub(1, Ordering::SeqCst); }
+}
 
 static INSTALL_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -272,6 +288,9 @@ impl InstallClaim {
         };
         if !agents.is_empty() || launching().map_err(Failed)? {
             return Err(Busy("Agents are still running. Try the update again when they finish."));
+        }
+        if MIRROR_SENDS.load(Ordering::SeqCst) > 0 {
+            return Err(Busy("A message is still being sent to another computer. Try the update again in a moment."));
         }
         // A console owns an agent lease until it enters the live registry.
         if crate::terminal::any_live_harness().map_err(Failed)? {

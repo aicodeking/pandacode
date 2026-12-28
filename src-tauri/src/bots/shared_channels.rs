@@ -998,6 +998,49 @@ pub(crate) fn fail_edited_entry(store: &Store, session: &str, entry: &str) -> Re
     Ok(())
 }
 
+// The window supplies Undo's contents. Keep proof of the exact removed entry on
+// this connection only, in the same transaction as its removal (including Connect).
+pub(crate) fn remove_entry(store: &Store, entry: &message_queue::QueuedMessage) -> Result<()> {
+    let Some((request, status, _)) = entry_request(store, &entry.session_id, &entry.id)? else { return Ok(()) };
+    if status != "queued" { return Ok(()); }
+    fail_edited_request(store, &request)?;
+    let digest = crate::turn_origin::entry_digest(&entry.text, &entry.attachments);
+    store.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS removed_requests(id TEXT PRIMARY KEY,session TEXT,digest BLOB)")
+        .map_err(|e| e.to_string())?;
+    store.db.execute("INSERT OR REPLACE INTO temp.removed_requests VALUES(?1,?2,?3)", params![entry.id,entry.session_id,&digest[..]])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn undo_remove(store: &Store, entry: &message_queue::QueuedMessage) -> Result<()> {
+    let Some((request, status, _)) = entry_request(store, &entry.session_id, &entry.id)? else { return Ok(()) };
+    if status != "failed" || !store.db.table_exists(Some("temp"), "removed_requests").map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let digest = crate::turn_origin::entry_digest(&entry.text, &entry.attachments);
+    let exact = store.db.query_row("DELETE FROM temp.removed_requests WHERE id=?1 RETURNING session=?2 AND digest=?3",
+        params![entry.id,entry.session_id,&digest[..]], |row| row.get::<_,bool>(0)).optional().map_err(|e| e.to_string())?;
+    if exact != Some(true) { return Ok(()); }
+    let now = crate::storage::now();
+    match request {
+        Running::Message(id) => {
+            store.db.execute("UPDATE bot_messages SET status='queued',updated_at=?2 WHERE id=?1 AND status='failed'", params![id,now]).map_err(|e| e.to_string())?;
+        }
+        Running::Delivery(id) => {
+            // A retry, archive or membership change can supersede the removal before Undo.
+            let post = store.db.query_row(
+                "UPDATE bot_shared_channel_deliveries AS d SET status='queued',updated_at=?2 WHERE id=?1 AND status='failed'
+                 AND EXISTS(SELECT 1 FROM bot_shared_channels c JOIN bot_shared_channel_members b ON b.channel_id=c.id
+                            WHERE c.id=d.channel_id AND c.archived=0 AND b.bot_id=d.bot_id)
+                 AND NOT EXISTS(SELECT 1 FROM bot_shared_channel_deliveries newer WHERE newer.message_id=d.message_id AND newer.created_at>d.created_at)
+                 RETURNING message_id", params![id,now], |row| row.get::<_,String>(0),
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some(post) = post { update_message_status(store, &post)?; }
+        }
+    }
+    Ok(())
+}
+
 fn fail_edited_request(store: &Store, request: &Running) -> Result<()> {
     match request {
         Running::Message(id) => {
@@ -1037,7 +1080,8 @@ fn queued_assignment<'a>(store: &Store, queue: &'a [message_queue::QueuedMessage
     Ok(None)
 }
 
-/// Only entries without their own request may fall back to another id by text.
+/// A queued id is authoritative after migration. Only old checkpoints may need
+/// to find an already running request by text when giving an entry back.
 fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>, status: &str, order: &str) -> Option<Running> {
     if let Some(entry) = entry {
         if let Some((request, current, body)) = entry_request(store, session_id, entry).ok()? {
@@ -1056,12 +1100,18 @@ fn find_request(store: &Store, session_id: &str, text: &str, entry: Option<&str>
             }
             return None;
         }
+        if status == "queued" {
+            if text.starts_with("Message from ") || text.starts_with("Work requested in #") {
+                running().lock().ok()?.entry(session_id.to_owned()).or_default().private_edit = true;
+            }
+            return None;
+        }
     }
     request_by_text(store, session_id, text, status, order).ok()?
 }
 
 /// Before 0.3.200 the queue assigned its own id. Bind the original prompt before
-/// edits can change it. Each updated row excludes that request from the next lookup.
+/// edits can change it. Reserve exact headers before considering renames.
 /// Returns whether any restored entry needs its in-memory hold refreshed.
 pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
     let db = &store.db;
@@ -1077,10 +1127,10 @@ pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
     )?;
     let entries = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if entries.is_empty() { return Ok(false); }
+
     let restored: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='restored_queue')", [], |row| row.get(0))?;
     // restored_queue references queued_messages without ON UPDATE CASCADE.
-    if restored { db.execute_batch("PRAGMA defer_foreign_keys=ON")?; }
+    if restored && !entries.is_empty() { db.execute_batch("PRAGMA defer_foreign_keys=ON")?; }
     let mut refresh = false;
     let mut link = |old: &str, id: &str| -> rusqlite::Result<()> {
         db.execute("UPDATE queued_messages SET id=?2 WHERE id=?1", [old, id])?;
@@ -1090,13 +1140,32 @@ pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
         }
         Ok(())
     };
+    // An old queue may be missing a removed twin. Pair complete groups in
+    // order only. Overlapping groups (a body that looks like context) and
+    // incomplete ones must not donate a request to the rename pass either.
+    let mut groups = HashMap::<Vec<String>, Vec<String>>::new();
+    let mut reserved = HashSet::new();
+    let mut overlap = HashSet::new();
     let mut unmatched = Vec::new();
     for (old, session, text) in entries {
-        if let Some(Running::Message(id) | Running::Delivery(id)) =
-            request_by_text(store, &session, &text, "queued", "created_at,id")? {
-            link(&old, &id)?;
-        } else {
+        let direct = text.starts_with("Message from ");
+        let mut candidates = request_rows(store, &session, direct, "queued", "created_at,id")?;
+        candidates.retain(|(_, header, body)| prompt_matches(&text, header, body));
+        let different_bodies = candidates.windows(2).any(|pair| pair[0].2 != pair[1].2);
+        let ids: Vec<_> = candidates.into_iter().map(|(id, _, _)| id).collect();
+        if different_bodies { overlap.extend(ids.iter().cloned()); }
+        if ids.is_empty() {
             unmatched.push((old, session, text));
+            continue;
+        }
+        groups.entry(ids).or_default().push(old);
+    }
+    for id in groups.keys().flatten() {
+        if !reserved.insert(id.clone()) { overlap.insert(id.clone()); }
+    }
+    for (ids, old) in groups {
+        if ids.len() == old.len() && !ids.iter().any(|id| overlap.contains(id)) {
+            for (old, id) in old.iter().zip(ids) { link(old, &id)?; }
         }
     }
     // A rename loses the header evidence. Require uniqueness in both directions,
@@ -1106,7 +1175,7 @@ pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
         let direct = text.starts_with("Message from ");
         let mut candidates = request_rows(store, session, direct, "queued", "created_at,id")?;
         candidates.retain(|(_, _, body)| entry_matches(text, direct, body));
-        let sole = (candidates.len() == 1).then_some(old);
+        let sole = (candidates.len() == 1 && !reserved.contains(&candidates[0].0)).then_some(old);
         for (id, _, _) in candidates {
             claims.entry(id).and_modify(|claim| *claim = None).or_insert(sole);
         }
@@ -1114,6 +1183,19 @@ pub(super) fn link_legacy_queue(store: &Store) -> rusqlite::Result<bool> {
     for (id, old) in claims {
         if let Some(old) = old { link(old, &id)?; }
     }
+    // Now only linked rows and deliveries owned by another live host can
+    // still be queued. Never leave a removed or ambiguous request claimable
+    // by a later private message, even after another restart.
+    let now = crate::storage::now();
+    db.execute("UPDATE bot_messages AS m SET status='failed',updated_at=?1 WHERE status='queued'
+        AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE id=m.id AND session_id=m.target_session_id)
+        AND NOT EXISTS(SELECT 1 FROM queue_deliveries WHERE id=m.id AND session_id=m.target_session_id)", [now])?;
+    let mut failed = db.prepare("UPDATE bot_shared_channel_deliveries AS d SET status='failed',updated_at=?1 WHERE status='queued'
+        AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE id=d.id AND session_id=d.session_id)
+        AND NOT EXISTS(SELECT 1 FROM queue_deliveries WHERE id=d.id AND session_id=d.session_id)
+        RETURNING message_id")?;
+    let posts = failed.query_map([now], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for post in posts { settle_post(store, &post)?; }
     Ok(refresh)
 }
 

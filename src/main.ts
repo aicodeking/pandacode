@@ -7697,6 +7697,12 @@ async function botMessageFromComposer(s: Session, bot: import('./bots').Bot, tex
     || (imageIds.length || moodboardItems.length ? 'Please review the attached material.' : '');
   await call('bot_message', { botId: bot.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id), forceQueue });
 }
+function beginComposerSubmit(id: string): (() => void) | undefined {
+  const finish = voiceDictation.beginSubmit(id);
+  if (!finish) return;
+  const release = state.drafts.beginSubmission(id);
+  return () => { release(); finish(); };
+}
 /** Queues the composer's message to send when the agent finishes. */
 function enqueueFromComposer(): Promise<void> { return submitRunningDraft('queue'); }
 /** Enter while a run is active: queue the draft for the next turn, except a command that only acts on this
@@ -7720,7 +7726,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
       const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { attended: true, sessionId: s.id, text }).catch(() => null);
       if (!unchanged()) return;
       if (resolved?.action && RUN_SAFE_SLASH.has(resolved.action)) {
-        const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+        const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
         const submissionId = clearComposerDraft(s); resizePrompt();
         try { await performSlashAction(resolved.action, resolved.arguments, s); }
         catch (error) { restoreComposerDraft(s, held.draft, submissionId); throw error; }
@@ -7745,7 +7751,7 @@ async function enqueueDraft(s: Session, text: string, promptItems: ReturnType<ty
     const browserItems = [...(state.browserAttachments.get(s.id) ?? [])];
     const moodboardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
     if (!text && !paths.length && !browserItems.length && !moodboardItems.length && !promptItems.length) return;
-    const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+    const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
     const submissionId = clearComposerDraft(s); attachments.consume(s.id, promptItems); state.attachments = [];
     state.browserAttachments.delete(s.id);
     const sentBoards = new Set(moodboardItems.map(item => item.id));
@@ -7767,7 +7773,7 @@ async function enqueueDraft(s: Session, text: string, promptItems: ReturnType<ty
   if (!text && !items.length) return;
   clearComposerNote(s);
   // Clear at once so the next message can be typed while this one is saved.
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const submissionId = clearComposerDraft(s); attachments.consume(s.id, promptItems); state.attachments = [];
   renderComposer(); promptField()?.focus();
   try {
@@ -7841,7 +7847,7 @@ async function steerDraft(s: Session, text: string, promptItems: ReturnType<type
   }
   if (!text) { document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); return; }
   if (!isRunning(s.id)) return enqueueDraft(s, text, promptItems);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const draft = document.querySelector<HTMLTextAreaElement>('#prompt')?.value ?? text;
   clearComposerNote(s); const submissionId = clearComposerDraft(s); renderComposer();
   try { await steerOrQueue(s, text, draft, submissionId); } finally { finishSubmit(); }
@@ -8214,7 +8220,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
         if (state.sessionId !== s.id) throw new Error('Return to the task to run this command.');
         const prompt = promptField();
         if (prompt?.value !== draft) throw new Error('Your message changed while commands were loading. Send it again.');
-        const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+        const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
         prompt.value = ''; caretPark.schedule(); state.drafts.clearText(s.id); resizePrompt();
         try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening, intent); }
         catch (error) {
@@ -8225,7 +8231,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       }
     }
   } catch (error) { configuringSessions.delete(s.id); throw error; }
-  const finishSubmit = voiceDictation.beginSubmit(s.id);
+  const finishSubmit = beginComposerSubmit(s.id);
   if (!finishSubmit) { configuringSessions.delete(s.id); return; }
   forgetKeystrokes();
   const sentAt = Date.now();
@@ -8441,13 +8447,14 @@ function btwFromComposer(promptItems?: ReturnType<typeof attachments.list>): boo
   }
   const draft = prompt.value;
   voiceDictation.draftCleared(s.id);
+  const finish = text ? state.drafts.beginSubmission(s.id) : undefined;
   prompt.value = ''; state.drafts.clearText(s.id); resizePrompt(); openBtw();
   if (!text) { btwPanel.focus(); return true; }
   const submissionId = committedDrafts.note(s.id, draft);
   run(voiceDictation.submit(async () => {
     try { if (!await sendBtw(text, undefined, s.id)) restoreComposerDraft(s, draft, submissionId); }
     catch (error) { restoreComposerDraft(s, draft, submissionId); throw error; }
-  }));
+  }).finally(finish));
   return true;
 }
 /** A new side thread in the main thread's project, harness, model and checkout. */
@@ -11611,7 +11618,7 @@ async function sendCloud(s: Session, target: CloudTarget, draft: string, text: s
   const refusal = harnessRefusal(s.provider, provider(s.provider)?.name ?? s.provider);
   if (refusal) throw new Error(refusal);
   if ((state.browserAttachments.get(s.id) ?? []).length || (state.moodboardAttachments.get(s.id) ?? []).length || attachments.imageIds(promptItems).length) throw new Error(`Images and browser captures can’t be sent to a cloud machine yet. Remove them, or run on this computer.`);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const request = beginOpen(opening);
   // A cloud start opens a new task and nothing re-renders while it waits, so the emptied field shrinks now.
   clearComposerDraft(s); resizePrompt();
@@ -11678,7 +11685,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   // Images and screenshots are copied to the other computer natively (remote/images.rs).
   const imageIds = [...browserItems.filter(a => a.kind === 'screenshot').map(a => a.id), ...attachments.imageIds(promptItems)];
   if (imageIds.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   clearComposerDraft(s);
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();

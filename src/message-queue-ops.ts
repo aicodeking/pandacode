@@ -27,7 +27,7 @@ export interface QueueState {
   queues: Map<string, QueuedMessage[]>;
   queueHolds: Map<string, HoldReason>;
   queueBusy: Set<string>;
-  queueEditing: string;
+  queueEditing: string | Map<string, string>;
   drafts: { reclaim(id: string): void };
 }
 
@@ -95,6 +95,8 @@ export function createQueueOps(d: QueueDeps) {
     queueUpdatesDuringBoot?.add(id);
     if (entries.length) state.queues.set(id, entries);
     else state.queues.delete(id);
+    const editing = editingId(id);
+    if (editing && !entries.some(item => item.id === editing)) endEdit(id);
     reconcileRestartQueue(id, entries);
     d.btw().event(id, 'queue');
     // The mutation's result can omit an agent follow-up that the invalidated read was about to show.
@@ -320,7 +322,11 @@ export function createQueueOps(d: QueueDeps) {
     steeringQueued.add(id); refreshComposer(s);
     try {
       await steer(s, entry.text, entry.text, undefined, id);
-      await mutateQueue(s.id, () => call('queue_take_steered', { id }), () => queueOf(s.id).filter(item => item.id !== id));
+      const token = queueReadTokens.get(s.id);
+      const taken = await call('queue_take_steered', { id, text: entry.text });
+      // Another tab saved an edit after delivery. Never fall back to Stop and Send if the reread fails.
+      if (taken === false) await refreshChangedQueue(s.id).catch(d.report);
+      else applyQueueUpdate(s.id, token, () => queueOf(s.id).filter(item => item.id !== id));
     } catch (error) {
       // The agent-facing refusal is for agents; the person at this Mac reads why, and the entry stays queued.
       const reason = errorText(error);
@@ -337,12 +343,22 @@ export function createQueueOps(d: QueueDeps) {
       d.notifyError(reason);
     } finally { steeringQueued.delete(id); refreshComposer(s); }
   }
+  // Main and By the way can each have an editor open.
+  function editingId(sessionId: string): string | undefined {
+    return typeof state.queueEditing === 'string' ? state.queueEditing : state.queueEditing?.get(sessionId);
+  }
+  function endEdit(sessionId: string): void {
+    if (typeof state.queueEditing === 'string') state.queueEditing = '';
+    else state.queueEditing.delete(sessionId);
+  }
   async function saveQueueEdit(s: Session | undefined): Promise<void> {
-    const entry = s && queueOf(s.id).find(item => item.id === state.queueEditing); if (!s || !entry) return;
-    const text = document.querySelector<HTMLTextAreaElement>('.queue-edit')?.value.trim() ?? '';
+    const entry = s && queueOf(s.id).find(item => item.id === editingId(s.id)); if (!s || !entry) return;
+    const editor = document.querySelector<HTMLTextAreaElement>(`.queue-edit[data-queue-session="${CSS.escape(s.id)}"]`);
+    if (editor?.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId !== entry.id) return;
+    const text = editor.value.trim();
     await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments, attended: true }),
       updated => queueOf(s.id).map(item => item.id === entry.id ? updated : item));
-    if (state.queueEditing === entry.id) state.queueEditing = '';
+    if (editingId(s.id) === entry.id) endEdit(s.id);
     refreshComposer(s);
   }
   /** Redraws the composer that shows `s`: the main one, or the By the way panel's. */
@@ -361,8 +377,15 @@ export function createQueueOps(d: QueueDeps) {
     const id = element.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId ?? '';
     if (action === 'queue-steer') return steerQueued(s, id).catch(error => { if (d.remoteRefusal(s, error)) return; if (!d.isRunning(s.id)) d.run(dispatchQueue(s.id)); throw error; });
     if (action === 'queue-send-now') return sendQueuedNow(s, id);
-    if (action === 'queue-edit') { state.queueEditing = id; refreshComposer(s); document.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus(); return; }
-    if (action === 'queue-cancel') { state.queueEditing = ''; refreshComposer(s); return dispatchQueue(s.id); }
+    if (action === 'queue-edit') {
+      const entry = queueOf(s.id).find(item => item.id === id); if (!entry) return;
+      if (typeof state.queueEditing === 'string') state.queueEditing = new Map();
+      state.queueEditing.set(s.id, id);
+      refreshComposer(s);
+      if (s.id === state.sessionId) document.querySelector<HTMLTextAreaElement>('#composer .queue-edit')?.focus();
+      return;
+    }
+    if (action === 'queue-cancel') { endEdit(s.id); refreshComposer(s); return dispatchQueue(s.id); }
     if (action === 'queue-save') return saveQueueEdit(s);
     if (action === 'queue-remove') {
       await mutateQueue(s.id, () => call('queue_remove', { id }), () => queueOf(s.id).filter(item => item.id !== id));
@@ -406,7 +429,7 @@ export function createQueueOps(d: QueueDeps) {
     if (id === state.sessionId && d.threadLoading()) return;
     const release = releasing.get(id);
     if (release && next?.id !== first?.id) { release.asked = true; return; }
-    if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
+    if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === editingId(id) || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
     if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) d.renderComposer(); return; }
     state.queueBusy.add(id);
     try {

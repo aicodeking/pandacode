@@ -27,6 +27,7 @@ test.beforeEach(async ({ page, appearance }) => {
     const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
+      if (command === 'queue_take_steered' && window.__pauseTake) await new Promise(resolve => { window.__finishTake = resolve; });
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
       if (command === 'get_task' && args.sessionId === window.__holdDetails) {
         window.__holdDetails = undefined;
@@ -270,6 +271,69 @@ test('Send now falls back to stopping the run when it cannot steer, and keeps th
   await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Three', 'One']);
   await expect(rows(page).locator('.queue-text')).toHaveText(['Two']);
+});
+
+test('a side queue edit survives redraws independently of the main queue edit', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('/btw side question');
+  await prompt(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Stop side thread', exact: true })).toBeVisible();
+  const sideId = (await calls(page, 'send_message')).at(-1).args.sessionId;
+  const add = (text: string, sessionId = sideId) => page.evaluate(args => (window as any).__queueInvoke('queue_add', args), { sessionId, text, attachments: [] });
+  const side = page.locator('.btw-above'), main = page.locator('#composer');
+  const editor = side.locator('.queue-edit'), other = main.locator('.queue-edit');
+  await add('Main', 'session-1');
+  await add('Side');
+  await main.locator('[data-action="queue-edit"]').click();
+  await other.fill('Main draft');
+  await side.locator('[data-action="queue-edit"]').click();
+  await expect(editor).toBeFocused();
+  await editor.fill('Side draft');
+  await editor.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(2, 6, 'backward'));
+  await add('Second');
+  await expect(side.locator('.queue-row')).toHaveCount(2);
+  expect(await editor.inputValue()).toBe('Side draft');
+  await expect(editor).toBeFocused();
+  expect(await editor.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd, e.selectionDirection])).toEqual([2, 6, 'backward']);
+  await editor.fill('');
+  await other.focus();
+  await add('Third');
+  await expect(side.locator('.queue-row')).toHaveCount(3);
+  await expect(editor).toHaveValue('');
+  await expect(other).toBeFocused();
+  await add('Another main', 'session-1');
+  await expect(main.locator('.queue-row')).toHaveCount(2);
+  await expect(other).toHaveValue('Main draft');
+  await side.locator('[data-action="queue-cancel"]').click();
+  await expect(editor).toHaveCount(0);
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Side');
+  await editor.fill('  Saved  ');
+  await editor.press('ControlOrMeta+Enter');
+  await expect(side.locator('.queue-text')).toHaveText(['Saved', 'Second', 'Third']);
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Saved');
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Second');
+  await main.locator('[data-action="queue-save"]').click();
+  await expect(main.locator('.queue-text')).toHaveText(['Main draft', 'Another main']);
+});
+
+test('an edit saved between steer and removal stays queued without a change event', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Original');
+  await prompt(page).press('Enter');
+  await page.evaluate(() => { (window as any).__pauseTake = true; });
+  await rows(page).locator('[data-action="queue-steer"]').click();
+  await page.waitForFunction(() => !!(window as any).__finishTake);
+  await page.evaluate(() => {
+    const key = 'pandacode.preview.queue', entries = JSON.parse(localStorage.getItem(key)!);
+    entries[0].text = 'Edited elsewhere';
+    localStorage.setItem(key, JSON.stringify(entries));
+    (window as any).__finishTake();
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Edited elsewhere']);
+  expect((await calls(page, 'steer_task')).map(c => c.args.text)).toEqual(['Original']);
 });
 
 test('Steer sends a queued entry into a steerable running turn', async ({ page }) => {

@@ -462,8 +462,14 @@ pub(crate) fn update(store: &Store, id: &str, text: &str, attachments: &serde_js
 }
 
 pub(crate) fn remove(store: &Store, id: &str) -> Result<()> {
-    store.db.prepare_cached("DELETE FROM queued_messages WHERE id=?1").and_then(|mut delete| delete.execute([id])).map_err(|e| e.to_string())?;
-    Ok(())
+    store.in_transaction_immediate(|| {
+        let removed = store.db.prepare_cached(&format!("DELETE FROM queued_messages WHERE id=?1 RETURNING {COLUMNS}"))
+            .and_then(|mut delete| delete_returning(&mut delete, id, row)).map_err(|e| e.to_string())?;
+        if let Some(entry) = removed {
+            crate::bots::shared_channels::remove_entry(store, &entry)?;
+        }
+        Ok(())
+    })
 }
 
 /// Reorders a task's queue to `ids`, which must name exactly its current entries.
@@ -616,17 +622,42 @@ pub(crate) async fn send_withdrawn(state: &AppState, withdrawn: Option<String>, 
 /// is no error and counts nothing, as [`remove`]. The delete is one statement, so a racing
 /// [`take`] and this never both count.
 pub(crate) fn remove_delivered(store: &Store, id: &str) -> Result<()> {
-    let session: Option<String> = store.in_transaction_immediate(|| {
-        store
+    remove_delivered_checked(store, id, None).map(drop)
+}
+
+pub(crate) fn take_steered(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
+    let taken = remove_delivered_checked(store, id, text)?;
+    STEERING.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    Ok(taken)
+}
+
+fn remove_delivered_checked(store: &Store, id: &str, text: Option<&str>) -> Result<bool> {
+    let (session, taken) = store.in_transaction_immediate(|| {
+        if let Some(text) = text {
+            let changed = store.db.query_row(
+                "SELECT text<>?2 OR attachments<>'[]' FROM queued_messages WHERE id=?1",
+                [id, text], |row| row.get::<_, bool>(0),
+            ).optional().map_err(|e| e.to_string())?;
+            if changed == Some(true) {
+                // The edit was never delivered. Drop only this steer's crash mark,
+                // preserving a hold the entry already had before the steer.
+                if steering(id) {
+                    store.db.execute("DELETE FROM restored_queue WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+                }
+                return Ok((None, false));
+            }
+        }
+        let session: Option<String> = store
             .db
             .prepare_cached("DELETE FROM queued_messages WHERE id=?1 RETURNING session_id")
             .and_then(|mut delete| delete_returning(&mut delete, id, |row| row.get(0)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((session, true))
     })?;
     if let Some(session) = session {
         record_deliveries(&session, 1);
     }
-    Ok(())
+    Ok(taken)
 }
 
 fn delete_returning<T>(
@@ -679,7 +710,8 @@ pub(crate) fn reinsert(store: &Store, entry: &QueuedMessage) -> Result<QueuedMes
         )
         .and_then(|mut insert| insert.execute(params![entry.id, entry.session_id, entry.text, encoded, entry.created_at, crate::storage::now(), entry.unattended]))
         .map_err(|e| e.to_string())?;
-        crate::live_checkpoint::restore_delivery(store, entry, &encoded)
+        crate::live_checkpoint::restore_delivery(store, entry, &encoded)?;
+        crate::bots::shared_channels::undo_remove(store, entry)
     })?;
     get(store, &entry.id)
 }
@@ -808,24 +840,19 @@ pub async fn queue_remove(app: tauri::AppHandle, state: State<'_, AppState>, id:
     Ok(())
 }
 
-/// The desktop composer's steer of a queued entry: once the running turn took it, the entry
-/// leaves the queue as a delivery ([`remove_delivered`]); otherwise like `queue_remove`.
+// A routed steer releases its edit guard before the page confirms delivery.
 #[tauri::command]
-pub async fn queue_take_steered(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<()> {
-    let session_id = {
+pub async fn queue_take_steered(app: tauri::AppHandle, state: State<'_, AppState>, id: String, text: Option<String>) -> Result<bool> {
+    let (session_id, taken) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let session_id = get(&store, &id).ok().map(|e| e.session_id);
-        remove_delivered(&store, &id)?;
-        STEERING
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        session_id
+        let taken = take_steered(&store, &id, text.as_deref())?;
+        (session_id, taken)
     };
     if let Some(session_id) = session_id {
         let _ = app.emit("queue-changed", serde_json::json!({ "sessionId": session_id }));
     }
-    Ok(())
+    Ok(taken)
 }
 
 #[tauri::command]

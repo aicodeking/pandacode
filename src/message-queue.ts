@@ -32,7 +32,7 @@ export interface QueueView {
   steerable: boolean;
   /** Send now can start a turn here (bot conversations drain natively, so they cannot). */
   sendable: boolean;
-  editingId: string | null;
+  editingId: string | ReadonlyMap<string, string> | null;
   busy: boolean;
   /** Entries whose steer is in flight; they leave the queue once it is taken. */
   steering: ReadonlySet<string>;
@@ -48,12 +48,25 @@ function attachmentLabel(entry: QueuedMessage): string {
   return count ? `<span class="queue-attachments" title="${count} ${count === 1 ? 'attachment' : 'attachments'}">${icon('attach')}${count}</span>` : '';
 }
 
+function queueEditor(entry: QueuedMessage): HTMLTextAreaElement | null {
+  return document.querySelector(`[data-queue-id="${CSS.escape(entry.id)}"] .queue-edit[data-queue-session="${CSS.escape(entry.sessionId)}"]`);
+}
+
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
-  if (entry.id === view.editingId) {
-    // Resume redraws the composer twice. Carry over only this row's unsaved edit.
-    const editor = document.querySelector<HTMLTextAreaElement>('#composer .queue-edit');
-    const draft = editor?.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId === entry.id ? editor.value : entry.text;
-    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">\n${escape(draft)}</textarea>
+  const editing = typeof view.editingId === 'string' ? view.editingId : view.editingId?.get(entry.sessionId);
+  if (entry.id === editing) {
+    const editor = queueEditor(entry);
+    const draft = editor?.value ?? entry.text;
+    if (editor && editor === document.activeElement) {
+      const { selectionStart, selectionEnd, selectionDirection } = editor;
+      queueMicrotask(() => {
+        if (editor.isConnected || document.activeElement !== document.body) return;
+        const next = queueEditor(entry);
+        next?.focus({ preventScroll: true });
+        next?.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+      });
+    }
+    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" data-queue-session="${escape(entry.sessionId)}" aria-label="Edit queued message" rows="2">\n${escape(draft)}</textarea>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
   }
   const preview = escape(entry.text.slice(0, 60));

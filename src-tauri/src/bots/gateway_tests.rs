@@ -1132,3 +1132,70 @@ fn legacy_queue_link_is_atomic_and_skips_newer_schemas() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn queue_ownership_legacy_missing_twin_and_orphan_stay_private() {
+    for restored in [Some(false), Some(true), None] {
+        let (store, session, root) = collaboration();
+        if let Some(held) = restored {
+            store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) SELECT 'n',source_bot_id,target_bot_id,source_session_id,target_session_id,'web','other',text,'queued',1,2,2 FROM bot_messages WHERE id='m'", []).unwrap();
+            message_queue::add_as(&store, Some("old"), &session, BOT_WORK, &json!([])).unwrap();
+            if held {
+                message_queue::mark_returned(&store, "old").unwrap();
+                crate::storage::backup::hold_restored(&store);
+            }
+        }
+        for _ in 0..2 { super::super::startup_prepare(&store).unwrap(); }
+        if let Some(held) = restored {
+            assert_eq!(text_of(&store, "SELECT id FROM queued_messages"), "old");
+            assert_eq!(message_queue::is_queue_held(&session), held);
+            message_queue::set_queue_held(&session, false);
+            let entry = message_queue::take(&store, "old").unwrap();
+            assert_eq!(shared_channels::promote_entry(&store, &session, BOT_WORK, Some(&entry.id)), None);
+        }
+        assert_eq!(shared_channels::promote_taken(&store, &session, BOT_WORK), None);
+        assert!(clean_end(&store, &session, BOT_WORK, PRIVATE, None).is_empty());
+        assert_eq!(text_of(&store, MESSAGE), "failed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn queue_ownership_remove_and_exact_undo() {
+    for (id, prompt, status) in [("d", WITH_HISTORY, DELIVERY), ("m", BOT_WORK, MESSAGE)] {
+        for changed in [false, true] {
+            let (store, session, root) = collaboration();
+            let mut entry = message_queue::add_as(&store, Some(id), &session, prompt, &json!([])).unwrap();
+            message_queue::remove(&store, id).unwrap();
+            let private = format!("{prompt}\n\nDocument context: secret");
+            assert_eq!(shared_channels::promote_taken(&store, &session, &private), None);
+            assert_eq!(text_of(&store, status), "failed");
+            if id == "d" { assert_eq!(text_of(&store, "SELECT status FROM bot_shared_channel_messages WHERE id='post'"), "failed"); }
+            if changed { entry.text = private; }
+            message_queue::restore(&store, &entry).unwrap();
+            assert_eq!(text_of(&store, status), if changed { "failed" } else { "queued" });
+            let taken = message_queue::take(&store, id).unwrap();
+            assert_eq!(shared_channels::promote_entry(&store, &session, &taken.text, Some(id)).is_some(), !changed);
+            let updates = clean_end(&store, &session, &taken.text, "answer", None);
+            assert_eq!(updates.len(), usize::from(!changed && id == "m"));
+            assert_eq!(text_of(&store, REPLIES), if !changed && id == "d" { "answer" } else { "" });
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+#[test]
+fn queue_ownership_steer_keeps_original_claim_and_private_edit() {
+    let (store, session, root) = collaboration();
+    let entry = message_queue::add_as(&store, Some("m"), &session, BOT_WORK, &json!([])).unwrap();
+    shared_channels::promote_entry(&store, &session, BOT_WORK, Some("m")).unwrap();
+    message_queue::update(&store, "m", PRIVATE, &json!([]), crate::turn_origin::Origin::Attended).unwrap();
+    assert!(!message_queue::take_steered(&store, &entry.id, Some(&entry.text)).unwrap());
+    assert_eq!(clean_end(&store, &session, BOT_WORK, "public", None).len(), 1);
+    let edited = message_queue::take(&store, &entry.id).unwrap();
+    assert_eq!(edited.text, PRIVATE);
+    assert_eq!(shared_channels::promote_entry(&store, &session, PRIVATE, Some("m")), None);
+    assert!(clean_end(&store, &session, PRIVATE, "secret", None).is_empty());
+    assert_eq!(text_of(&store, "SELECT result FROM bot_messages WHERE id='m'"), "public");
+    let _ = std::fs::remove_dir_all(root);
+}

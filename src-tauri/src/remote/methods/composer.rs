@@ -1409,6 +1409,26 @@ mod tests {
     }
 
     #[test]
+    fn queue_ownership_phone_undo_reinstates_the_request() {
+        let (store, task, base) = queue_store();
+        let project = store.session(&task).unwrap().project_id;
+        for id in ["a", "b"] {
+            store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES(?1,?1,?2,'claude','default','ask',1,1)", [id, &project]).unwrap();
+        }
+        let prompt = "Message from a:\n\nhello";
+        store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES('phone','a','b',?1,?1,'desktop','desktop','hello','queued',1,1,1)", [&task]).unwrap();
+        message_queue::add_as(&store, Some("phone"), &task, prompt, &json!([])).unwrap();
+        let mut holding = QueueHolding::default();
+        let now = std::time::Instant::now();
+        remove_queued(&store, &mut holding, &task, "phone", now, false).unwrap();
+        let status = || store.db.query_row("SELECT status FROM bot_messages WHERE id='phone'", [], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(status(), "failed");
+        restore_held(&store, &mut holding, &task, "phone", now).unwrap();
+        assert_eq!(status(), "queued");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn queue_restore_puts_the_exact_entry_back_in_place() {
         let (store, task, base) = queue_store();
         let a = message_queue::add(&store, &task, "first", &json!([])).unwrap();

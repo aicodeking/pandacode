@@ -304,7 +304,7 @@ fn steered_and_other_takes_count_as_deliveries() {
     let queue_ops = include_str!("../../../src/message-queue-ops.ts");
     let steer = &queue_ops[queue_ops.find("async function steerQueued(").unwrap()..];
     let steer = &steer[..steer.find("\n  }\n").unwrap()];
-    assert!(steer.contains("call('queue_take_steered', { id })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
+    assert!(steer.contains("call('queue_take_steered', { id, text: entry.text })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
     assert!(include_str!("../lib.rs").contains("message_queue::queue_take_steered,"));
     let channels = include_str!("../bots/shared_channels.rs");
     assert!(channels.contains("message_queue::remove_delivered(&store,&queued.id)") && !channels.contains("message_queue::remove(&store"));
@@ -692,4 +692,37 @@ async fn a_steered_entry_leaves_the_queue_with_its_message() {
     assert_eq!((prompts(), list(&store, Some(&task)).unwrap().len(), deliveries(&task)), (2, 0, 1));
     remove_delivered(&store, &entry.id).unwrap();
     assert_eq!(deliveries(&task), 1, "the page's own call then counts nothing");
+}
+
+#[test]
+fn queue_ownership_steer_keeps_later_edits() {
+    let (store, task) = store();
+    for (text, attachments) in [("edited", json!([])), ("original", json!([{"kind":"document"}]))] {
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        update(&store, &entry.id, text, &attachments, Origin::Attended).unwrap();
+        let count = deliveries(&task);
+        assert!(!take_steered(&store, &entry.id, Some("original")).unwrap());
+        assert_eq!(get(&store, &entry.id).unwrap().text, text);
+        assert_eq!(deliveries(&task), count);
+        assert!(take_steered(&store, &entry.id, None).unwrap());
+        assert_eq!(deliveries(&task), count + 1);
+    }
+}
+
+#[test]
+fn queue_ownership_edited_steer_drops_only_its_own_recovery_mark() {
+    let (store, task) = store();
+    for restored in [false, true] {
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        if restored { mark_returned(&store, &entry.id).unwrap(); }
+        assert_eq!(mark_steered(&store, &entry.id, "original").unwrap(), !restored);
+        update(&store, &entry.id, "edited", &json!([]), Origin::Attended).unwrap();
+        assert!(!take_steered(&store, &entry.id, Some("original")).unwrap());
+        assert!(!steering(&entry.id));
+        assert_eq!(is_returned(&store, &entry.id), restored);
+    }
+    let entry = add(&store, &task, "sent", &json!([])).unwrap();
+    assert!(take_steered(&store, &entry.id, Some("sent")).unwrap());
+    assert!(take_steered(&store, &entry.id, Some("sent")).unwrap());
+    assert_eq!(deliveries(&task), 1);
 }

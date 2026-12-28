@@ -900,6 +900,55 @@ fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_co
 }
 
 #[test]
+fn relinking_a_workflow_keeps_the_copys_pass() {
+    use crate::schedules::{advance, get, trigger};
+    for pending in [false, true] {
+        let temp = Temp::new();
+        let (store, [old, middle]) = store(&temp);
+        let db = temp.db();
+        let (new, last) = {
+            let live = store.lock().unwrap();
+            record_deletions(&live).unwrap();
+            let project = live.session(&old).unwrap().project_id;
+            let create = || live.create_session(&project, "codex", "default", "ask").unwrap().id;
+            let (new, last) = (create(), create());
+            live.db.execute("INSERT INTO task_schedules(id,session_id,title,prompt,kind,watch_session_id,chain_from_id,created_by,created_at,updated_at,last_run_at,run_count,max_runs) VALUES
+                ('first',?2,'t','p','after',?1,NULL,'user',1,1,10,1,4),
+                ('second',?3,'t','p','after',?2,'first','user',1,1,20,1,3)", (&old, &middle, &last)).unwrap();
+            if pending {
+                live.db.execute("UPDATE task_schedules SET kind='interval',interval_minutes=5,watch_session_id=NULL,last_run_at=30,run_count=2 WHERE id='first'", []).unwrap();
+                live.db.execute("UPDATE task_schedules SET session_id=?1,next_run_at=40,trigger_ok=1,consecutive_failures=1 WHERE id='second'", [&old]).unwrap();
+            }
+            (new, last)
+        };
+        let copy = make_at(&store, &db, NOW);
+        {
+            let live = store.lock().unwrap();
+            live.db.execute("UPDATE task_schedules SET watch_session_id=?1,last_run_at=30,run_count=2 WHERE id='first' AND kind='after'", [&new]).unwrap();
+            live.db.execute("UPDATE task_schedules SET session_id=?1,last_run_at=50,run_count=2,next_run_at=NULL,trigger_ok=NULL,consecutive_failures=0 WHERE id='second'", [&last]).unwrap();
+        }
+        delete(&store, "sessions", &old);
+        settle(&store, &db);
+        if pending {
+            assert!(open_copy(&copy).unwrap().prepare("SELECT 1 FROM task_schedules WHERE id='second' AND next_run_at=40 AND trigger_ok=1 AND consecutive_failures=1").unwrap().exists([]).unwrap());
+        }
+        settle_copy(&copy, NOW).unwrap();
+        let restored = Store::open(&copy).unwrap();
+        assert_eq!(trigger(&restored, &middle, true, NOW).unwrap(), usize::from(pending));
+        let second = get(&restored, "second").unwrap();
+        assert_eq!(second.session_id, last);
+        assert_eq!(second.run_count, 1);
+        if pending {
+            let next = advance(&restored, &second, NOW, false).unwrap();
+            assert!(next.enabled && next.run_count == 2);
+            assert!(!advance(&restored, &next, NOW + 1, true).unwrap().enabled);
+        } else {
+            assert_eq!(get(&restored, "first").unwrap().watch_session_id, Some(new));
+        }
+    }
+}
+
+#[test]
 fn a_moved_step_loses_its_predecessor_in_the_same_rewrite() {
     let temp = Temp::new();
     let (store, [a, b]) = store(&temp);
@@ -1826,6 +1875,44 @@ fn a_restore_interrupted_after_moving_a_link_target_resumes_through_the_link() {
     assert_eq!(fs::read_link(&db).unwrap(), real);
     assert!(has(&real, "sessions", &ids[0]) && !staged(&db).exists());
     assert_eq!(damaged_times(&temp.0).len(), 1);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_link_restore_can_resume_after_each_target_and_link_move() {
+    let temp = Temp::new();
+    let db = temp.db();
+    let real = temp.0.join("real.sqlite3");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &db).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&real, &db).is_err() {
+        return;
+    }
+    let active = if cfg!(windows) { &db } else { &real };
+    let (store, _) = store_at(&temp, active);
+    let wal = fs::read(beside(active, "-wal")).unwrap();
+    let copy = make_at(&store, &db, NOW);
+    drop(store);
+    for stop in 1..=7 {
+        for path in [&db, &real] {
+            fs::write(beside(path, "-wal"), if path == &db { &wal[..] } else { b"stale" }).unwrap();
+            fs::write(beside(path, "-shm"), b"old shm").unwrap();
+            fs::write(beside(path, "-journal"), b"old journal").unwrap();
+        }
+        fs::copy(&copy, staged(&db)).unwrap();
+        KILL_AFTER_MOVES.set(stop);
+        assert!(finish_restore(&db).unwrap_err().contains("killed"));
+        assert!(staged(&db).exists() && !real.exists());
+        finish_restore(&db).unwrap();
+        assert!(db.is_symlink() && real.exists() && !staged(&db).exists());
+        for path in [&db, &real] {
+            for suffix in &FILE_SUFFIXES[1..] {
+                assert!(!beside(path, suffix).exists(), "{path:?}{suffix} after move {stop}");
+            }
+        }
+        assert_eq!(names(&temp.0).iter().filter(|name| name.contains(".damaged-")).count(), stop * 7);
+    }
 }
 
 #[cfg(unix)]

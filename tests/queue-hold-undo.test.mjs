@@ -105,7 +105,7 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
 const changedSend = 'This queued message was changed. Check it and try again.';
 const changed = 'This queued message was changed. Check it and steer it again.';
 
-function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false } = {}) {
+function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered } = {}) {
   const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
   const state = { sessionId: 't', sessions: [task], queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
@@ -115,8 +115,12 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
     calls.push(name);
     if (name === 'steer_task') {
       steered.push(args.text);
-      if (steered.length === 1) throw failure;
+      if (failure && steered.length === 1) throw failure;
       return { id: 'live' };
+    }
+    if (name === 'queue_take_steered') {
+      assert.deepEqual(args, { id: entry.id, text: steered.at(-1) });
+      return takeSteered;
     }
     if (name === 'queue_list') {
       if (readFails) throw 'offline';
@@ -155,6 +159,15 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
     },
   };
 }
+
+for (const takeSteered of [false, true, null, undefined]) test(`a successful steer with take result ${takeSteered} respects the saved queue`, async () => {
+  const q = queuedTask({ failure: null, saved: 'phone edit', takeSteered });
+  await q.click('queue-steer');
+  assert.equal(q.shown(), takeSteered === false ? 'phone edit' : undefined);
+  assert.deepEqual(q.steered, ['original']);
+  assert.deepEqual(q.errors, []);
+  assert.deepEqual(q.calls, ['steer_task', 'queue_take_steered', ...(takeSteered === false ? ['queue_list'] : [])]);
+});
 
 for (const action of ['queue-send-now', 'queue-steer']) test(`${action} shows the phone edit and waits for another click`, async () => {
   const q = queuedTask({ saved: 'phone edit', failure: action === 'queue-steer' ? 'Entry changed' : changed });

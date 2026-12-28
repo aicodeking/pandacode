@@ -279,7 +279,8 @@ fn open_copy(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
-/// The files SQLite uses: behind a link the WAL is beside the real file, not beside the link.
+/// Follow SQLite's own filename for both WAL sizing and cloning. Unix resolves a file
+/// link and Windows can keep its name. A WAL at the other name may be stale.
 fn live_path(store: &Store) -> PathBuf {
     store.db.path().filter(|path| !path.is_empty()).map_or_else(|| store.path.clone(), PathBuf::from)
 }
@@ -498,6 +499,12 @@ fn live_schedule(store: &Mutex<Store>, id: &Value) -> Result<Option<Vec<(String,
 }
 
 fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(String, Value)]) -> rusqlite::Result<bool> {
+    // trigger compares adjacent last_run_at values, even for a clock-started pass
+    // or a chain with no workflow_id. Keep the copy's history at both ends of every
+    // edge. A different predecessor or cadence needs a fresh snapshot instead.
+    let chained = columns.iter().any(|name| name == "chain_from_id") && copy.prepare(
+        "SELECT 1 FROM task_schedules WHERE chain_from_id=?1 OR (id=?1 AND chain_from_id IS NOT NULL)"
+    )?.exists([id])?;
     let mut assignments = Vec::new();
     let mut values = vec![id];
     for (name, value) in row {
@@ -512,6 +519,18 @@ fn copy_schedule(copy: &Connection, columns: &[String], id: &Value, row: &[(Stri
                 continue;
             }
             return Ok(false);
+        }
+        let timing = chained && matches!(name.as_str(), "kind" | "interval_minutes" | "time_of_day" | "days");
+        if (name == "chain_from_id" || timing)
+            && !copy.prepare(&format!("SELECT 1 FROM task_schedules WHERE id=?1 AND {name} IS ?2"))?.exists((id, value))?
+        {
+            return Ok(false);
+        }
+        if chained && (matches!(name.as_str(), "last_run_at" | "next_run_at" | "trigger_ok" | "run_count" | "max_runs" | "consecutive_failures")
+            || (name == "enabled" && *value == Value::Integer(1)))
+        {
+            // Never re-enable a step disabled in either database.
+            continue;
         }
         if *value != Value::Null {
             // A workflow is a group of schedules, not a foreign key.
@@ -960,7 +979,7 @@ fn finish_locked(db: &Path) -> Result<()> {
     }
     let finish = || -> io::Result<()> {
         let at: chrono::DateTime<chrono::Utc> = keep_time()?.into();
-        // Keep the decision beside the link, but move SQLite's files at their real names.
+        // Keep the decision beside the link, but replace the database at its real name.
         // Resolve again on a retry, even when the database itself has already moved.
         let target = if db.is_symlink() {
             crate::live_checkpoint::real_path(db).ok_or_else(|| io::Error::other("cannot resolve the database path"))?
@@ -972,16 +991,23 @@ fn finish_locked(db: &Path) -> Result<()> {
             Err(error) if !missing(&error) => return Err(error),
             _ => {}
         }
-        let db = target.as_path();
-        let aside = beside(db, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
-        for suffix in FILE_SUFFIXES {
-            match fs::rename(beside(db, suffix), unused(beside(&aside, suffix))) {
-                Err(error) if missing(&error) => continue,
-                moved => moved?,
+        // SQLite can name sidecars after the target (Unix) or the link (Windows).
+        // Move the database first, never the link. A retry skips every name already moved.
+        for (path, suffixes) in [(target.as_path(), &FILE_SUFFIXES[..]), (db, &FILE_SUFFIXES[1..])] {
+            let aside = beside(path, &format!(".damaged-{}", at.format("%Y%m%d-%H%M%S")));
+            for suffix in suffixes {
+                match fs::rename(beside(path, suffix), unused(beside(&aside, suffix))) {
+                    Err(error) if missing(&error) => continue,
+                    moved => moved?,
+                }
+                #[cfg(test)]
+                tests::killed_after_a_move()?;
             }
-            #[cfg(test)]
-            tests::killed_after_a_move()?;
+            if target == db {
+                break;
+            }
         }
+        let db = target.as_path();
         match fs::rename(&ready, db) {
             // A link can lead to another volume. Keep the decision until the new file
             // has been installed there by a rename and flushed.

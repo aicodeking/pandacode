@@ -2556,9 +2556,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'queue_remove': case 'queue_take_steered': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
+      if (command === 'queue_take_steered' && entry && entry.text !== args.text) { result = false; break; }
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       if (entry) emit('queue-changed', { sessionId: entry.sessionId });
-      result = null; break;
+      result = command === 'queue_take_steered' ? true : null; break;
     }
     case 'queue_reorder': {
       const queue = previewQueue(), own = queue.filter(e => e.sessionId === args.sessionId);

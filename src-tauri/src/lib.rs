@@ -7093,8 +7093,43 @@ async fn send_message_from(
     send_prompt(app, state, session_id, text, image_ids, origin).await
 }
 
+#[cfg(test)]
+mod mirror_install_tests {
+    use super::*;
+
+    #[test]
+    fn install_refuses_a_mirror_send_until_released() {
+        let (state, project) = concurrent_task_tests::test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&sid]).unwrap();
+            sid
+        };
+        let send = || {
+            let (tx, _rx) = unbounded_channel();
+            prepare_send_in(&state, &sid, "follow up", false, tx, Default::default())
+        };
+        let lock = app_updates::test_install_lock();
+        let install = app_updates::test_begin_install(&state).unwrap();
+        assert_eq!(send().err().as_deref(), Some(APP_INSTALL_ERROR));
+        assert!(state.store.lock().unwrap().message_page(&sid, None).unwrap().messages.is_empty());
+        drop(install);
+        let first = send().unwrap();
+        assert!(matches!(first, PreparedSend::Mirror(_)));
+        let second = send().unwrap();
+        drop(first);
+        assert!(lock_agents(&state.agents).unwrap().is_empty(), "the host owns the run");
+        assert!(app_updates::test_begin_install(&state).is_err());
+        drop(second);
+        drop(app_updates::test_begin_install(&state).unwrap());
+        drop(lock);
+    }
+}
+
 enum PreparedSend {
-    Mirror,
+    /// The host owns the run; the claim keeps an install away until it has the message.
+    Mirror(app_updates::MirrorSend),
     Team(String),
     /// Slash discovery or attachment validation must run outside the store lock.
     Discover(String),
@@ -7135,7 +7170,7 @@ fn prepare_send_from(
         (session, paths, target)
     };
     match target {
-        SendTarget::Mirror => return Ok(PreparedSend::Mirror),
+        SendTarget::Mirror => return app_updates::mirror_send().map(PreparedSend::Mirror).ok_or_else(|| APP_INSTALL_ERROR.into()),
         SendTarget::Team => return Ok(PreparedSend::Team(session.project_id)),
         SendTarget::Local => {}
     }
@@ -7196,7 +7231,7 @@ pub(crate) async fn send_prompt(
         PreparedSend::Team(project_id) => {
             architect::architect_start_from(app, state, session_id, text, image_ids, Some(project_id), origin).await
         }
-        PreparedSend::Mirror => {
+        PreparedSend::Mirror(_claim) => {
             // Screenshots and images are files on this computer: they are copied to the host first.
             remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await?;
             // Sent: the host saved the prompt, so no local turn removes the delivery record.

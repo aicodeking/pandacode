@@ -14,7 +14,7 @@ use crate::{
     storage::{backup, now, Store},
     Result,
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     fs::{self, File, TryLockError},
     future::Future,
@@ -427,8 +427,12 @@ fn give_back_messages(store: &Store, owners: &[String]) -> Result<()> {
 }
 
 fn give_back_message(store: &Store, id: &str, sid: &str, owner: &str) -> Result<()> {
+    // Another host can finish the delivery or take the same id between the scan and BEGIN IMMEDIATE.
+    let Some((prompt, mut attachments)) = store.db.query_row(
+        "SELECT text,attachments FROM queue_deliveries WHERE id=?1 AND session_id=?2 AND owner=?3",
+        [id, sid, owner], |row| Ok((lossy(row, 0)?, lossy(row, 1)?)),
+    ).optional().map_err(text)? else { return Ok(()) };
     store.db.execute_batch(backup::RESTORED_QUEUE).map_err(text)?;
-    let (prompt, mut attachments) = store.db.query_row("SELECT text,attachments FROM queue_deliveries WHERE id=?1", [id], |row| Ok((lossy(row, 0)?, lossy(row, 1)?))).map_err(text)?;
     // The queue refuses attachments that are not JSON. The words still come back.
     if !serde_json::from_str::<serde_json::Value>(&attachments).is_ok_and(|value| value.is_array()) {
         eprintln!("PandaCode: the attachments of queued message {id} are damaged; it comes back without them");
@@ -439,7 +443,7 @@ fn give_back_message(store: &Store, id: &str, sid: &str, owner: &str) -> Result<
          SELECT id,session_id,(SELECT COALESCE(MIN(position),1)-1 FROM queued_messages q WHERE q.session_id=d.session_id),?2,?3,created_at,updated_at,unattended
          FROM queue_deliveries d WHERE id=?1 ON CONFLICT(id) DO NOTHING", [id, &prompt, &attachments]).map_err(text)?;
     store.db.execute("INSERT OR IGNORE INTO restored_queue VALUES(?1)", [id]).map_err(text)?;
-    store.db.execute("DELETE FROM queue_deliveries WHERE id=?1", [id]).map_err(text)?;
+    store.db.execute("DELETE FROM queue_deliveries WHERE id=?1 AND session_id=?2 AND owner=?3", [id, sid, owner]).map_err(text)?;
     // Last: it passes over its own errors, and one of a full disk ends the transaction, after which
     // a delete here would stand alone and lose the message.
     // The bot work of a restored copy may have been done since: startup marks it failed.
@@ -474,6 +478,20 @@ mod tests {
     }
     impl Drop for Data {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn queue_ownership_recheck_after_recovery_scan() {
+        let (_data, store, sid) = Data::new();
+        let entry = message_queue::add(&store, &sid, "sending", &json!([])).unwrap();
+        message_queue::take(&store, &entry.id).unwrap();
+        let owner: String = store.db.query_row("SELECT owner FROM queue_deliveries", [], |row| row.get(0)).unwrap();
+        store.db.execute("UPDATE queue_deliveries SET owner='replacement'", []).unwrap();
+        store.in_transaction_immediate(|| give_back_message(&store, &entry.id, &sid, &owner)).unwrap();
+        assert_eq!(count(&store, "queue_deliveries"), 1);
+        assert!(queued(&store, &sid).is_empty());
+        store.db.execute("DELETE FROM queue_deliveries", []).unwrap();
+        store.in_transaction_immediate(|| give_back_message(&store, &entry.id, &sid, &owner)).unwrap();
     }
 
     fn rows(store: &Store, sid: &str, role: &str) -> Vec<String> {
