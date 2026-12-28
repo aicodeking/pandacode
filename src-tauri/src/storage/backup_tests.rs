@@ -901,14 +901,14 @@ fn a_moved_schedule_that_needs_a_missing_column_or_reference_requests_a_fresh_co
 
 #[cfg(target_os = "linux")]
 #[test]
-fn vacuum_preserves_non_utf8_folder_bytes() {
+fn copying_pages_preserves_non_utf8_folder_bytes() {
     use std::os::unix::ffi::OsStrExt;
     let temp = Temp::new();
     let (store, _) = store(&temp);
     let dir = temp.0.join(std::ffi::OsStr::from_bytes(b"copies-\xff"));
     fs::create_dir(&dir).unwrap();
     let copy = dir.join(PARTIAL);
-    vacuum_into(&temp.db(), &copy).unwrap();
+    copy_pages(&temp.db(), &copy).unwrap();
     assert_eq!(rows(&copy), rows(&temp.db()));
     drop(store);
 }
@@ -1139,6 +1139,42 @@ fn a_schedule_moved_to_a_new_thread_requests_a_fresh_copy() {
     let fresh = make_at(&reopened, &db, NOW + 1);
     assert!(has(&fresh, "task_schedules", "moved"));
     assert_eq!(waiting(&db), 0);
+}
+
+#[test]
+fn regression_forgotten_memory_leaves_activity_in_live_and_both_copies() {
+    use crate::bots::{activity, forget, remember};
+    let temp = Temp::new();
+    let (live, _) = store(&temp);
+    let db = temp.db();
+    let marker = "forget-me-🐼";
+    // The 120th character is whitespace, trimmed when the summary is logged.
+    let excerpt = format!("{marker}{}", "x".repeat(119 - marker.chars().count()));
+    let summary = format!("Remembered: {excerpt}");
+    let memory = {
+        let store = live.lock().unwrap();
+        record_deletions(&store).unwrap();
+        let project = store.projects().unwrap()[0].id.clone();
+        for bot in ["a", "b"] {
+            store.db.execute("INSERT INTO bots(id,name,project_id,provider,model,mode,created_at,updated_at) VALUES(?1,?1,?2,'codex','default','ask',1,1)", [bot, &project]).unwrap();
+            remember(&store, bot, &format!("{excerpt} tail"), "user").unwrap();
+            assert_eq!(activity(&store, bot, None, 1).unwrap()[0].summary, summary);
+        }
+        crate::bots::memories(&store, "a").unwrap().remove(0)
+    };
+    let old = make_at(&live, &db, NOW);
+    forget(&live.lock().unwrap(), "a", &memory.id).unwrap();
+    settle(&live, &db);
+    let fresh = make_at(&live, &db, NOW + DAY_MS);
+    let entries = activity(&live.lock().unwrap(), "a", None, 10).unwrap();
+    assert!(entries.iter().all(|row| !row.summary.contains(marker)));
+    for path in [&db, &old, &fresh] {
+        assert!(!has(path, "bot_memories", &memory.id));
+        let copy = open_copy(path).unwrap();
+        let first = |bot| copy.query_row("SELECT summary FROM bot_activity WHERE bot_id=?1 ORDER BY id LIMIT 1", [bot], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(first("a"), "Remembered something");
+        assert_eq!(first("b"), summary);
+    }
 }
 
 #[test]
@@ -1379,7 +1415,7 @@ fn the_clone_runs_inside_a_write_transaction_database_first() {
 }
 
 #[test]
-fn an_overdue_copy_is_cloned_while_agents_run_but_never_vacuumed() {
+fn an_overdue_copy_while_agents_run_requires_cloning() {
     let temp = Temp::new();
     let (store, _) = store(&temp);
     let db = temp.db();
@@ -1389,7 +1425,7 @@ fn an_overdue_copy_is_cloned_while_agents_run_but_never_vacuumed() {
 
     let host = |clone| Host { now: &|| NOW, free: &|_| Ok(PLENTY), clone };
     assert_eq!(make(&store, &db, &host(&unsupported), false).unwrap(), Outcome::Busy);
-    assert_eq!(names(&folder(&db)), ["lock"], "VACUUM INTO waits for idle");
+    assert_eq!(names(&folder(&db)), ["lock"], "copying pages waits for idle");
     assert!(matches!(make(&store, &db, &host(&copy_file), false).unwrap(), Outcome::Made(_)));
     assert!(matches!(make(&store, &db, &host(&unsupported), true).unwrap(), Outcome::Made(_)));
 }
@@ -1790,6 +1826,34 @@ fn a_copy_whose_table_lost_a_row_is_refused_and_the_older_one_stays() {
     let error = make(&store, &db, &Host { now: &|| NOW + DAY_MS, clone: &stale, ..ROOMY }, true).unwrap_err();
     assert!(error.contains("wrong # of entries in index"), "{error}");
     assert_eq!(copies(&db).unwrap(), [Backup { path: good.clone(), at: NOW }]);
+}
+
+#[test]
+fn regression_without_cloning_a_lost_queue_row_cannot_replace_either_good_copy() {
+    let temp = Temp::new();
+    let (live, ids) = store(&temp);
+    let db = temp.db();
+    let offset = (page_of(&live.lock().unwrap(), "queued_messages") - 1) * 4096;
+    let empty = &fs::read(&db).unwrap()[offset as usize..][..4096];
+    live.lock().unwrap().db.execute("INSERT INTO queued_messages(id,session_id,position,text,created_at,updated_at) VALUES('q',?1,0,'next',0,0)", [&ids[0]]).unwrap();
+    let daily = |day| make(&live, &db, &Host { now: &|| NOW + day * DAY_MS, clone: &unsupported, ..ROOMY }, true);
+    let good = [0_i64, 1].map(|day| {
+        let Outcome::Made(path) = daily(day).unwrap() else { panic!("no backup") };
+        assert!(has(&path, "queued_messages", "q"));
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    live.lock().unwrap().db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    write_at(&db, offset, empty);
+    assert!(check(&open_copy(&db).unwrap()).unwrap_err().to_string().contains("wrong # of entries in index"));
+    for day in [2, 3] {
+        let error = daily(day).unwrap_err();
+        assert!(error.contains("wrong # of entries in index"), "{error}");
+        assert_eq!(copies(&db).unwrap().len(), 2);
+        for (path, bytes) in &good {
+            assert!(fs::read(path).unwrap() == *bytes);
+        }
+    }
 }
 
 /// Changes thread `id` in the index of thread ids only: looking the thread up finds nothing.

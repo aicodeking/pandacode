@@ -94,6 +94,11 @@ export function createQueueOps(d: QueueDeps) {
   function setQueue(id: string, entries: QueuedMessage[], fromRead = false): void {
     if (!fromRead) queueReadTokens.set(id, (queueReadTokens.get(id) ?? 0) + 1);
     queueUpdatesDuringBoot?.add(id);
+    if (notSteered.size) {
+      for (const item of queueOf(id)) {
+        if (notSteered.has(item.id) && !entries.some(next => next.id === item.id)) notSteered.delete(item.id);
+      }
+    }
     if (entries.length) state.queues.set(id, entries);
     else state.queues.delete(id);
     const editing = state.queueEditing.get(id);
@@ -328,20 +333,28 @@ export function createQueueOps(d: QueueDeps) {
     if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
     // Refused once already: it waits for the run to end rather than failing on every click.
     if (notSteered.get(id) === NOT_FROM_YOU) { d.notifyError(NOT_FROM_YOU); return; }
-    let fallingBack = false;
+    let fallingBack = false, accepted = false;
     steeringQueued.add(id); refreshComposer(s);
     try {
       await steer(s, entry.text, entry.text, undefined, id);
+      accepted = true;
       const token = queueReadTokens.get(s.id);
       const taken = await call('queue_take_steered', { id, text: entry.text });
       // Another tab saved an edit after delivery. Never fall back to Stop and Send if the reread fails.
       if (taken === false) await refreshChangedQueue(s.id).catch(d.report);
       else applyQueueUpdate(s.id, token, () => queueOf(s.id).filter(item => item.id !== id));
     } catch (error) {
+      if (accepted) {
+        // Cleanup failed after delivery. Neither Send now nor run end should send it again.
+        setQueueHold(s.id, 'failed');
+        d.notifyError('The agent accepted this message, but it could not be removed from the queue. Remove it before resuming to avoid sending it again.');
+        return;
+      }
       // The agent-facing refusal is for agents; the person at this Mac reads why, and the entry stays queued.
       const reason = errorText(error);
       if (/^Not delivered:/.test(reason)) {
-        notSteered.set(id, NOT_FROM_YOU); d.notifyError(NOT_FROM_YOU); return;
+        if (queueOf(s.id).some(item => item.id === id)) notSteered.set(id, NOT_FROM_YOU);
+        d.notifyError(NOT_FROM_YOU); return;
       }
       // Send now must not stop the run and take text edited elsewhere. Respect native's refusal
       // even if the refresh fails or the edit has already been undone.
@@ -365,10 +378,10 @@ export function createQueueOps(d: QueueDeps) {
     const edit = state.queueEditing.get(s.id);
     const entry = queueOf(s.id).find(item => item.id === edit?.id);
     if (!edit || !entry) return;
-    const text = edit.text.trim();
+    const original = edit.text, text = original.trim();
     await mutateQueue(s.id, () => call<QueuedMessage>('queue_update', { id: entry.id, text, attachments: entry.attachments, attended: true }),
       updated => queueOf(s.id).map(item => item.id === entry.id ? updated : item));
-    if (state.queueEditing.get(s.id) === edit) state.queueEditing.delete(s.id);
+    if (state.queueEditing.get(s.id) === edit && edit.text === original) state.queueEditing.delete(s.id);
     refreshComposer(s);
   }
   /** Redraws the composer that shows `s`: the main one, or the By the way panel's. */
@@ -452,11 +465,12 @@ export function createQueueOps(d: QueueDeps) {
         const version = d.queueHoldVersion?.(id);
         const holds = await call<Record<string, HoldReason>>('queue_holds').catch(() => ({ [id]: 'stopped' as const }));
         applyHoldSnapshot(id, version, holds);
+      } else {
+        applyQueueUpdate(id, token, () => queueOf(id).filter(item => item.id !== entry.id));
+        if (id === state.sessionId) d.resetPrewarm();
+        await deliverQueued(task, entry);
         return;
       }
-      applyQueueUpdate(id, token, () => queueOf(id).filter(item => item.id !== entry.id));
-      if (id === state.sessionId) d.resetPrewarm();
-      await deliverQueued(task, entry);
     } catch (error) {
       if (first && /^This queued message was changed\b/.test(errorText(error))) {
         const token = queueReadTokens.get(id);
@@ -470,7 +484,10 @@ export function createQueueOps(d: QueueDeps) {
       // Another client (the host window, another tab) took the entry first: show the queue as it is now, no failure.
       if (await queueEntryClaimed(id, next.id, error)) return;
       setQueueHold(id, 'failed'); if (!d.remoteRefusal(task, error)) d.notifyError(errorText(error));
+      return;
     } finally { state.queueBusy.delete(id); if (id === state.sessionId) d.renderComposer(); d.renderNavigation(); }
+    // Resume may have tried to dispatch while the null take was still busy reading holds.
+    if (!state.queueHolds.has(id) && !deletedSessions.has(id)) await dispatchQueue(id);
   }
   /** Whether a failed `queue_take` lost the entry to another client; refreshes the queue when it did. */
   async function queueEntryClaimed(id: string, entryId: string, error: unknown): Promise<boolean> {

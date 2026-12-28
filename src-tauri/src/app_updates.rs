@@ -282,6 +282,11 @@ impl InstallClaim {
         if state.shutdown.load(Ordering::SeqCst) != 0 {
             return Err(Failed(crate::SHUTDOWN_ERROR.into()));
         }
+        // Keep the agents lock from this check through hold(), just as
+        // agent_updates::reserve_install does through its own claim.
+        if crate::agent_updates::ensure_not_installing().is_err() {
+            return Err(Busy(crate::agent_updates::INSTALL_ERROR));
+        }
         let launching = || {
             let store = state.store.lock().map_err(|e| e.to_string())?;
             crate::architect::has_launch_reservation(&store)
@@ -755,6 +760,32 @@ mod tests {
         assert!(test_begin_install(&state).is_err());
         drop(live);
         let _install = test_begin_install(&state).unwrap();
+    }
+
+    #[test]
+    fn agent_update_defers_app_install_without_consuming_the_download() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let mut download = Some("verified");
+        let mut take = || download.take().ok_or_else(|| "already taken".to_string());
+        let agent = crate::agent_updates::reserve_install(&state).unwrap();
+        assert!(matches!(claim_resource(&state, "2", &mut take), Err(AdmissionError::Busy(_))));
+        assert!(!installing());
+        drop(agent);
+        let (_app, bytes) = claim_resource(&state, "2", take).unwrap();
+        assert_eq!(bytes, "verified");
+    }
+
+    #[test]
+    fn app_install_defers_agent_update_without_taking_the_slot() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let app = test_begin_install(&state).unwrap();
+        assert_eq!(crate::agent_updates::reserve_install(&state).err().as_deref(),
+            Some("PandaCode is installing an update. Try again after it restarts."));
+        crate::agent_updates::ensure_not_installing().unwrap();
+        drop(app);
+        let _agent = crate::agent_updates::reserve_install(&state).unwrap();
     }
 
     #[test]

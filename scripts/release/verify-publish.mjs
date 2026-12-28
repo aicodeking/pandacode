@@ -66,6 +66,13 @@ async function verifyManifest(directory, names, { releaseVersion, notes, reposit
   catch (error) { throw new Error(`${MANIFEST} is not valid JSON: ${error.message}`); }
   if (manifest?.version !== releaseVersion) throw new Error(`${MANIFEST} names version ${manifest?.version}, not ${releaseVersion}.`);
   if (manifest.notes !== notes.trim()) throw new Error(`${MANIFEST} notes differ from the release notes.`);
+  const date = manifest.pub_date;
+  const timestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i;
+  // Round-trip just the calendar day so offsets cannot hide a rolled-over date.
+  if (typeof date !== 'string' || !timestamp.test(date) || !Number.isFinite(Date.parse(date)) ||
+      !new Date(date.slice(0, 10)).toISOString().startsWith(date.slice(0, 10))) {
+    throw new Error(`${MANIFEST} requires a valid pub_date in RFC 3339 format.`);
+  }
   for (const target of Object.keys(manifest.platforms ?? {})) {
     if (!Object.hasOwn(targets, target)) throw new Error(`${MANIFEST} contains unsupported platform ${target}.`);
   }

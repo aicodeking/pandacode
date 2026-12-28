@@ -298,14 +298,21 @@ fn clone_under_lock(store: &Mutex<Store>, partial: &Path, host: &Host) -> Result
     }
 }
 
-fn vacuum_into(db: &Path, partial: &Path) -> Result<()> {
+/// Copy pages before rebuilding anything: an index may be the only evidence of a lost row.
+/// One step keeps a concurrent writer from restarting the backup between steps.
+fn copy_pages(db: &Path, partial: &Path) -> Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
     let reader = open_copy(db).map_err(text)?;
-    schema_v38::register_recovery_utf8(&reader).map_err(text)?;
-    reader.execute("VACUUM INTO CAST(?1 AS TEXT)", [partial.as_os_str().as_encoded_bytes()]).map(drop).map_err(text)
+    let mut copy = Connection::open(partial).map_err(text)?;
+    let backup = Backup::new(&reader, &mut copy).map_err(text)?;
+    match backup.step(-1).map_err(text)? {
+        StepResult::Done => Ok(()),
+        other => Err(format!("incomplete SQLite backup: {other:?}")),
+    }
 }
 
 /// Makes one checked copy and drops all but the newest `KEEP`. While agents run (`!idle`) only a
-/// clone will do: it holds the store for milliseconds, where `VACUUM INTO` reads for minutes.
+/// clone will do: it holds the store for milliseconds, where copying pages reads for minutes.
 fn make(store: &Mutex<Store>, db: &Path, host: &Host, idle: bool) -> Result<Outcome> {
     let dir = folder(db);
     let Some(_lock) = lock_folder(&dir)? else { return Ok(Outcome::Busy) };
@@ -338,7 +345,7 @@ fn fill(store: &Mutex<Store>, db: &Path, partial: &Path, host: &Host, idle: bool
         if free < RESERVE + 2 * size(db) {
             return Ok(Outcome::LowSpace);
         }
-        vacuum_into(db, partial)?;
+        copy_pages(db, partial)?;
     }
     {
         // One plain file: merges the WAL and drops it.
@@ -664,6 +671,9 @@ fn rewrite(store: &Mutex<Store>, copy: &Path, partial: &Path, deleted: &[Deleted
             }
             let mut delete = db.prepare(&format!("DELETE FROM main.{table} WHERE id=?1")).map_err(text)?;
             for id in ids {
+                if *table == "bot_memories" {
+                    crate::bots::clear_memory_excerpt(&db, id, None).map_err(text)?;
+                }
                 delete.execute([id]).map_err(text)?;
             }
         }

@@ -69,6 +69,20 @@ test('a complete signed release for all six platforms passes', async (t) => {
   assert.deepEqual(warnings, []);
 });
 
+test('latest.json accepts the generated pub_date format', async (t) => {
+  const { verify, editManifest } = await release(t);
+  await editManifest(manifest => { manifest.pub_date = new Date().toISOString(); });
+  await verify();
+});
+
+for (const date of ['yesterday', undefined, '2026-02-30T00:00:00Z', '2026-12-28']) {
+  test(`latest.json rejects pub_date ${date ?? '(missing)'}`, async (t) => {
+    const { verify, editManifest } = await release(t);
+    await editManifest(manifest => { manifest.pub_date = date; });
+    await assert.rejects(verify, /latest\.json.*pub_date.*RFC 3339/);
+  });
+}
+
 test('a missing platform installer fails', async (t) => {
   const { directory, verify } = await release(t);
   await unlink(join(directory, targets['windows-aarch64'].asset));

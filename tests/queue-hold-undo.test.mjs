@@ -105,11 +105,11 @@ for (const result of ['undo during take', 'released', 'kept', 'failed', 'send no
 const changedSend = 'This queued message was changed. Check it and try again.';
 const changed = 'This queued message was changed. Check it and steer it again.';
 
-function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered, beforeRead } = {}) {
+function queuedTask({ running = true, saved = 'original', failure = changed, readFails = false, takeSteered, beforeRead, undo, update } = {}) {
   const task = { id: 't' }, entry = { id: 'q', sessionId: 't', text: 'original', attachments: [] };
   const state = { sessionId: 't', sessions: [task], queueEditing: new Map(), queues: new Map(), queueHolds: new Map(), queueBusy: new Set(), messages: [], drafts: { reclaim() {} } };
   const calls = [], errors = [], jobs = [], steered = [], sent = [];
-  let shown;
+  let shown, holdVersion = 0;
   const sendFirst = new Map();
   const create = mount(async (name, args) => {
     calls.push(name);
@@ -127,16 +127,24 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
       if (readFails) throw 'offline';
       return [{ ...entry, text: saved }];
     }
+    if (name === 'queue_update') {
+      await update.promise;
+      saved = args.text;
+      return { ...entry, text: saved };
+    }
     if (name === 'queue_take') {
+      if (undo && !undo.taken) { undo.taken = true; return null; }
       if (beforeRead) assert.equal(args.automatic, true);
       if (args.expected && args.expected.text !== saved) throw changedSend;
       return { ...entry, text: saved };
     }
     if (name === 'send_message') sent.push(args.text);
+    if (name === 'queue_holds' && undo) { undo.reading.resolve(); return undo.snapshot.promise; }
     if (name === 'queue_holds') return {};
   }, false, () => {}, () => false, String, () => undefined);
   const ops = create({
     state, deletedSessions: new Set(), teams: new Map(), sendFirst, finishingStreams: new Map(),
+    queueHoldVersion: () => holdVersion, noteQueueHold: () => { ++holdVersion; },
     runEndings: new Map(), pendingPromptActivity: new Map(), run: job => jobs.push(job), actionTask: () => task,
     btw: () => ({ event() {}, sent() {}, unsent() {} }), btwMainOf() {}, attachments: { contextFor: () => '', imageIds: () => [] },
     ensureBotProjects: async () => {}, isBotProject: () => false, threadLoading: () => false, isRunning: () => running,
@@ -147,7 +155,13 @@ function queuedTask({ running = true, saved = 'original', failure = changed, rea
   ops.finishBootQueues();
   ops.setQueue('t', [entry]);
   return {
-    state, calls, errors, steered, sent, shown: () => shown,
+    ops, state, calls, errors, steered, sent,
+    async resumeEvent() {
+      ++holdVersion;
+      state.queueHolds.delete('t');
+      await ops.refreshChangedQueue('t');
+    },
+    async settle() { for (const job of jobs) await job; }, shown: () => shown,
     async click(action) {
       await ops.queueAction(action, { closest: () => ({ dataset: { queueId: 'q' } }) });
       for (const job of jobs) await job;
@@ -249,4 +263,64 @@ test('automatic delivery takes the current saved text', async () => {
   await q.endRun();
   assert.deepEqual(q.sent, ['phone edit']);
   assert.deepEqual(q.errors, []);
+});
+
+for (const eventFirst of [true, false]) test(`Resume after a null take sends once with ${eventFirst ? 'event' : 'snapshot'} first`, async () => {
+  const undo = { reading: Promise.withResolvers(), snapshot: Promise.withResolvers() };
+  const q = queuedTask({ undo });
+  const ending = q.endRun();
+  await undo.reading.promise;
+  if (eventFirst) await q.resumeEvent();
+  undo.snapshot.resolve({ t: 'stopped' });
+  await ending;
+  if (!eventFirst) {
+    assert.deepEqual(q.calls, ['queue_take', 'queue_holds']);
+    await q.resumeEvent();
+  }
+  await q.settle();
+  assert.deepEqual(q.sent, ['original']);
+  assert.equal(q.calls.filter(name => name === 'queue_take').length, 2);
+});
+
+test('Send now holds an accepted steer when queue cleanup fails', async () => {
+  const cleanup = Promise.withResolvers();
+  const q = queuedTask({ failure: null, takeSteered: cleanup.promise });
+  const click = q.click('queue-send-now');
+  cleanup.reject(new Error('locked'));
+  await click;
+  await q.endRun();
+  assert.deepEqual(q.steered, ['original']);
+  assert.deepEqual(q.sent, []);
+  assert.ok(!q.calls.includes('stop_session'));
+  assert.equal(q.state.queueHolds.get('t'), 'failed');
+  assert.equal(q.errors.length, 1);
+  assert.equal(q.shown(), 'original');
+  await q.click('queue-remove');
+  assert.equal(q.shown(), undefined);
+});
+
+test('typing during queue save keeps the newer edit open and blocks dispatch', async () => {
+  const update = Promise.withResolvers();
+  const q = queuedTask({ update });
+  const edit = { id: 'q', text: 'saved' };
+  q.state.queueEditing.set('t', edit);
+  const saving = q.click('queue-save');
+  edit.text = 'newer';
+  update.resolve();
+  await saving;
+  await q.endRun();
+  assert.equal(q.shown(), 'saved');
+  assert.equal(q.state.queueEditing.get('t')?.text, 'newer');
+  assert.deepEqual(q.sent, []);
+  await q.click('queue-save');
+  assert.ok(!q.state.queueEditing.has('t'));
+});
+
+test('queue refresh forgets only departed Not steered reasons', async () => {
+  const q = queuedTask();
+  q.ops.setQueue('t', [...q.ops.queueOf('t'), { id: 'gone' }]);
+  q.ops.notSteered.set('q', 'retained');
+  q.ops.notSteered.set('gone', 'removed');
+  await q.ops.refreshChangedQueue('t');
+  assert.deepEqual([...q.ops.notSteered], [['q', 'retained']]);
 });

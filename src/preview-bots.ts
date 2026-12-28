@@ -255,7 +255,15 @@ export async function invokeBots<T>(command: string, args: Record<string, any>, 
       if (!existing) { entry.memories.push(memory); entry.bot.memoryVersion++; log(entry, 'memory', `Remembered: ${content.slice(0, 120)}`); }
       result = memory; changed(); break;
     }
-    case 'bot_forget': { const entry = store(args.botId); const before = entry.memories.length; entry.memories = entry.memories.filter(memory => memory.id !== args.memoryId); if (before === entry.memories.length) throw new Error('That memory was already removed.'); log(entry, 'memory', 'Forgot a memory'); changed(); break; }
+    case 'bot_forget': {
+      const entry = store(args.botId);
+      const memory = entry.memories.find(item => item.id === args.memoryId);
+      if (!memory) throw new Error('That memory was already removed.');
+      const summary = `Remembered: ${memory.content.slice(0, 120)}`;
+      for (const row of entry.activity) if (row.kind === 'memory' && row.summary === summary) row.summary = 'Remembered something';
+      entry.memories = entry.memories.filter(item => item !== memory);
+      log(entry, 'memory', 'Forgot a memory'); changed(); break;
+    }
     case 'bot_activity': { const entry = store(args.botId); result = entry.activity.filter(item => args.before == null || item.id < args.before).slice(0, 100); break; }
     case 'bot_message': {
       const entry = store(args.botId); const text = String(args.text ?? '').trim();

@@ -66,6 +66,9 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
     }
+    if crate::app_updates::installing() {
+        return Err("PandaCode is installing an update. Try again after it restarts.".into());
+    }
     if crate::jev::is_busy() {
         return Err("Finish Jev browser tests and setup before updating an agent.".into());
     }

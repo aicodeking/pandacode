@@ -2387,9 +2387,11 @@ function discardDraft(id: string): void {
 function leaveDraft(nextId: string): void {
   if (nextId !== state.sessionId) voiceDictation.detach();
   const draft = session();
-  if (!draft?.draft || unreadableFields(draft).length || draft.id === nextId) return;
+  if (!draft || draft.id === nextId) return;
+  // An unsent prompt on a published thread owns its project files too.
   if (state.attachments.length) pendingDrafts.parkedDraftFiles.set(draft.id, state.attachments);
   else pendingDrafts.parkedDraftFiles.delete(draft.id);
+  if (!draft.draft || unreadableFields(draft).length) return;
   // ⌘N's placeholder counts as busy for what acts on a task, but an untouched one is left like any draft (bindPendingDraft).
   if (isRunning(draft.id) || state.messages.length || (taskBusyConfiguring(draft.id) && !isPendingDraft(draft.id)) || explicitHarnessSaves.has(draft.id) || draft.worktreePath) return;
   if (!draftKept(draft.id)) discardDraft(draft.id);
@@ -8073,7 +8075,16 @@ function takeDraftFallbacks(waiting: DraftSendWait, intent: SendIntent): SendInt
   return { ...intent, draft: promptField()?.value ?? '' };
 }
 function isSlashDraft(text: string): boolean { return /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text); }
-const composerItems = (id: string): unknown[] => [...state.attachments, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
+function composerItems(id: string): unknown[] {
+  const files = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id) ?? [];
+  return [...files, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
+}
+/** Sent files leave the thread they were sent from, also when another one is open by now. */
+function consumeProjectFiles(id: string, sent: string[]): void {
+  if (id === state.sessionId) { state.attachments = state.attachments.filter(path => !sent.includes(path)); return; }
+  const left = (pendingDrafts.parkedDraftFiles.get(id) ?? []).filter(path => !sent.includes(path));
+  if (left.length) pendingDrafts.parkedDraftFiles.set(id, left); else pendingDrafts.parkedDraftFiles.delete(id);
+}
 function sendIntent(id: string, captureImports = false): SendIntent {
   const draft = promptField()?.value ?? '';
   return { sessionId: id, draft, opening: overlayOpenRequest, items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
@@ -8278,12 +8289,13 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     // The bridge awaits its cached transport import. Let it invoke before the synchronous transcript and composer work.
     await Promise.resolve();
     submissionId ??= clearComposerDraft(s, draft);
+    consumeProjectFiles(s.id, filePaths);
     if (isCurrent()) {
       cancelSmoothJump(); cancelFollow(); stickToBottom = true; resumeFollow = true; readerScrolledSinceOpen = false;
       state.messages = [...state.messages, sent];
       // The sidebar redraws after the first frame (navigationAfterPaint), so the send paints the thread first. The new
       // bubble is drawn at full opacity and the thread jumps to it: no fade, no eased scroll before the reply.
-      state.attachments = state.attachments.filter(path => !filePaths.includes(path)); renderHeader(); renderTranscript(); renderComposer();
+      renderHeader(); renderTranscript(); renderComposer();
       stickTranscript();
     } else renderNavigation();
     await sending;
@@ -9742,6 +9754,7 @@ async function changeTaskProject(projectId: string, request?: number): Promise<v
     if (chatTask(selected)) await forgetChat(selected.projectId);
     retagDesignOwners();
     if (selected.id !== state.sessionId) {
+      pendingDrafts.parkedDraftFiles.delete(selected.id);
       refreshBoardEmbeds(undefined, previousProjectId);
       if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
       renderNavigation();
@@ -11636,7 +11649,7 @@ async function sendCloud(s: Session, target: CloudTarget, draft: string, text: s
     });
     accepted = true;
     attachments.consume(s.id, promptItems);
-    state.attachments = state.attachments.filter(path => !filePaths.includes(path));
+    consumeProjectFiles(s.id, filePaths);
     remoteChoice = LOCAL;
     await reloadSessions();
     if (!await openOrHold(request, () => { state.query = ''; return selectSession(started.id, true, undefined, 'pick'); })) renderNavigation();
@@ -11749,7 +11762,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     attachments.consume(s.id, promptItems);
     const sentIds = new Set(browserItems.map(item => item.id)), remaining = (state.browserAttachments.get(s.id) ?? []).filter(item => !sentIds.has(item.id));
     if (remaining.length) state.browserAttachments.set(s.id, remaining); else state.browserAttachments.delete(s.id);
-    state.attachments = state.attachments.filter(path => !filePaths.includes(path));
+    consumeProjectFiles(s.id, filePaths);
     await reloadSessions();
     if (!await openOrHold(request, () => { state.query = ''; return selectSession(sessionId, true, undefined, 'pick'); })) renderNavigation();
     // A busy or dirty checkout on the host gave way to a worktree: say so once, under the prompt.

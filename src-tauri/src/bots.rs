@@ -1028,7 +1028,7 @@ pub(crate) fn remember(store: &Store, bot_id: &str, content: &str, source: &str)
     store.in_transaction(|| {
         store.db.prepare_cached("INSERT INTO bot_memories(id,bot_id,content,source,created_at) VALUES(?1,?2,?3,?4,?5)").and_then(|mut statement| statement.execute(params![id, bot_id, content, source, now])).map_err(|e| e.to_string())?;
         bump_memory_version(store, bot_id)?;
-        log(store, bot_id, "memory", &format!("Remembered: {}", content.chars().take(120).collect::<String>()), json!({"source": source}))
+        log(store, bot_id, "memory", &memory_summary(&content), json!({"source": source}))
     })?;
     Ok(Memory { id, content, source: source.into(), created_at: now })
 }
@@ -1038,8 +1038,25 @@ fn bump_memory_version(store: &Store, bot_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn memory_summary(content: &str) -> String {
+    // log_entry also trims whitespace at the end of the 120-character excerpt.
+    clean(&format!("Remembered: {}", content.chars().take(120).collect::<String>()), 300)
+}
+
+/// Older activity rows carry no memory id. Match the exact summary while the text is still here.
+pub(crate) fn clear_memory_excerpt(db: &rusqlite::Connection, id: impl rusqlite::ToSql, bot: Option<&str>) -> rusqlite::Result<()> {
+    let memory = db.prepare_cached("SELECT bot_id,content FROM bot_memories WHERE id=?1 AND (?2 IS NULL OR bot_id=?2)")?
+        .query_row(params![id, bot], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).optional()?;
+    if let Some((owner, content)) = memory {
+        db.prepare_cached("UPDATE bot_activity SET summary='Remembered something' WHERE bot_id=?1 AND kind='memory' AND summary=?2")?
+            .execute(params![owner, memory_summary(&content)])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn forget(store: &Store, bot_id: &str, memory_id: &str) -> Result<()> {
     store.in_transaction(|| {
+        clear_memory_excerpt(&store.db, memory_id, Some(bot_id)).map_err(|e| e.to_string())?;
         let removed = store.db.prepare_cached("DELETE FROM bot_memories WHERE id=?1 AND bot_id=?2").and_then(|mut statement| statement.execute(params![memory_id, bot_id])).map_err(|e| e.to_string())?;
         if removed == 0 {
             return Err("That memory was already removed.".into());
