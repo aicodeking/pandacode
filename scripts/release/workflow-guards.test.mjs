@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { releaseCreateProblems, skipCiProblems, workflowProblems } from './workflow-guards.mjs';
 
 const WORKFLOWS = fileURLToPath(new URL('../../.github/workflows/', import.meta.url));
+
+// GitHub runs a step without `shell:` as `bash -e`. Node's stdin pipe is a socket, which bash takes for a
+// remote login: it then reads ~/.bashrc, and the macOS runner's prints an error. Without stdin it does not.
+// The noisy .bashrc here fails these tests on every machine if that comes back.
+const home = mkdtempSync(join(tmpdir(), 'workflow-guards-'));
+writeFileSync(join(home, '.bashrc'), 'echo "bashrc was read" >&2\n');
+test.after(() => rmSync(home, { recursive: true, force: true }));
+const runStep = (script, env) => spawnSync('bash', ['-e', '-c', script], {
+  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: home, ...env },
+});
 
 test('repository workflows keep non-desktop releases off latest and never push [skip ci] to main', () => {
   assert.deepEqual(workflowProblems(WORKFLOWS), []);
@@ -81,10 +93,7 @@ test('the release gate needs green CI, a green smoke and a complete dry run of t
   const gate = overrides => {
     const answers = { CI: [run('success')], SMOKE: [run('success', 2)], DRY: [run('success', 3)], JOBS: jobs('success'), ...overrides };
     const env = Object.fromEntries(Object.entries(answers).map(([key, value]) => [key, typeof value === 'string' ? value : JSON.stringify(value)]));
-    // GitHub runs a step without `shell:` as `bash -e`.
-    const result = spawnSync('bash', ['-e', '-c', gh + script], {
-      encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_REPOSITORY: 'o/r', GITHUB_SHA: 'abc', GITHUB_RUN_ID: '99', ...env },
-    });
+    const result = runStep(gh + script, { GITHUB_REPOSITORY: 'o/r', GITHUB_SHA: 'abc', GITHUB_RUN_ID: '99', ...env });
     return { ...result, errors: result.stdout.split('\n').filter(line => line.startsWith('::error::')) };
   };
 
@@ -135,9 +144,7 @@ test('desktop releases only create a missing tag on a branch run', { skip: proce
     printf '%s' "$REFS"
   }
   gh() { echo "gh $*" >&2; }\n`;
-  const run = (type, refs) => spawnSync('bash', ['-e', '-c', mocks + publish], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, VERSION: '1', GITHUB_SHA: 'built', GITHUB_REF_TYPE: type, REFS: refs },
-  });
+  const run = (type, refs) => runStep(mocks + publish, { VERSION: '1', GITHUB_SHA: 'built', GITHUB_REF_TYPE: type, REFS: refs });
   const tag = 'refs/tags/v1';
   for (const [type, refs] of [['branch', ''], ['tag', `built\t${tag}`], ['tag', `object\t${tag}\nbuilt\t${tag}^{}`]]) {
     const created = run(type, refs);
@@ -167,9 +174,7 @@ test('mobile releases create and replace assets only at the built commit', { ski
   gh() {
     if [[ "$2" == view ]]; then [[ "$EXISTS" == yes ]]; else echo "$*"; fi
   }\n`;
-  const run = (refs, exists) => spawnSync('bash', ['-e', '-c', mocks + publish], {
-    encoding: 'utf8', env: { PATH: process.env.PATH, VERSION: '1', GITHUB_SHA: 'built', REFS: refs, EXISTS: exists },
-  });
+  const run = (refs, exists) => runStep(mocks + publish, { VERSION: '1', GITHUB_SHA: 'built', REFS: refs, EXISTS: exists });
   const tag = 'refs/tags/ios-v1';
   assert.match(run('', 'no').stdout, /^release create ios-v1 .* --target built /);
   for (const refs of [`built\t${tag}`, `object\t${tag}\nbuilt\t${tag}^{}`]) {
