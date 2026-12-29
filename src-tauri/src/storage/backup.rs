@@ -795,6 +795,16 @@ pub(crate) fn is_lost(error: &str) -> bool {
     error == LOST
 }
 
+/// Daily backups of a new database would eventually replace even repairable copies.
+pub(crate) fn refuse_nonempty_copies(db: &Path) -> Result<()> {
+    for copy in copies(db).map_err(unread)? {
+        if fs::metadata(copy.path).map_err(unread)?.len() > 0 {
+            return Err("The database is missing or empty. None of its backup copies is usable. Nothing was changed. To start with an empty database, move the kingcode.sqlite3.backups folder out of PandaCode's data folder".into());
+        }
+    }
+    Ok(())
+}
+
 /// Whether opening failed with SQLITE_CORRUPT or SQLITE_NOTADB, or found the database lost.
 /// `Store::open` reports text, and these are the bundled SQLite's own words for the two codes (a
 /// test compares them).

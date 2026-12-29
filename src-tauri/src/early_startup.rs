@@ -119,8 +119,11 @@ fn recover_store_with(file: &std::path::Path, error: String, ask: impl FnOnce(&s
     }
     eprintln!("PandaCode: the database is damaged: {error}");
     let Some(copy) = backup::newest_good(file)? else {
-        // Nothing to lose and nothing to offer: a lost database starts new, as before copies.
-        return if backup::is_lost(&error) { Store::open(file).map(Some) } else { Err(error) };
+        if !backup::is_lost(&error) {
+            return Err(error);
+        }
+        backup::refuse_nonempty_copies(file)?;
+        return Store::open(file).map(Some);
     };
     match ask(&copy.date()) {
         Some(true) => {
@@ -287,10 +290,20 @@ mod recover_tests {
             assert_eq!(store.projects().unwrap().len(), 1);
             drop(store);
 
-            // Without a usable copy it is a first launch, as before.
             lose();
             let copy = backup::copies(&file).unwrap().remove(0).path;
             std::fs::write(&copy, [0xAA; 8192]).unwrap();
+            for _ in 0..2 {
+                let error = open_store(&file).err().unwrap();
+                let refused = recover_store_with(&file, error, |_| panic!("asked")).err().expect("not opened as new");
+                assert!(refused.contains("kingcode.sqlite3.backups"), "{refused}");
+                assert!(!refused.contains(&dir.to_string_lossy()[..]));
+                assert!(!backup::is_damage(&refused));
+                assert_eq!(left(), empty.then_some(0));
+                assert_eq!(std::fs::read(&copy).unwrap(), [0xAA; 8192]);
+            }
+
+            std::fs::write(&copy, b"").unwrap();
             let error = open_store(&file).err().unwrap();
             assert!(recover_store_with(&file, error, |_| panic!("asked")).unwrap().unwrap().projects().unwrap().is_empty());
             std::fs::remove_file(copy).unwrap();
