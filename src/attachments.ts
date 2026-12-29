@@ -14,6 +14,7 @@ export type PromptAttachment = PromptImage | PromptDocument | PromptFolder;
 type AttachmentKind = PromptAttachment['kind'];
 type AttachmentImport = {
   taskId: string;
+  editOrder?: number;
   settled: Promise<boolean>;
   failed: boolean;
   /** A send captured this import (Enter while it ran), so a failure also holds that send. */
@@ -49,7 +50,9 @@ export type AttachmentsHost = {
   pasteText(taskId: string, text: string): boolean;
   rerender(taskId: string): void;
   /** The task's attachment list changed; persist it with the draft. */
-  changed?(taskId: string): void;
+  changed?(taskId: string, edited: boolean, editOrder?: number): void;
+  /** Reserve the edit's order before any asynchronous reads, without changing the draft. */
+  beginImport?(): number;
   menu(anchor: HTMLElement, items: MenuItem[], onSelect: (id: string) => Promise<void>): Promise<void>;
   projectFiles(): void;
   sketch(taskId: string, existing?: PromptImage): void;
@@ -118,7 +121,10 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     return taskId;
   }
   const list = (taskId: string): PromptAttachment[] => items.get(taskId) ?? [];
-  const set = (taskId: string, next: PromptAttachment[], persist = true): void => { if (next.length) items.set(taskId, next); else items.delete(taskId); if (persist) host.changed?.(taskId); };
+  const set = (taskId: string, next: PromptAttachment[], source: 'edit' | 'sync' | 'hydrate' = 'edit', editOrder?: number): void => {
+    if (next.length) items.set(taskId, next); else items.delete(taskId);
+    if (source !== 'hydrate') host.changed?.(taskId, source === 'edit', editOrder);
+  };
   function pendingFor(taskId: string): AttachmentImport[] {
     const owner = resolveId(taskId);
     return [...pending].flatMap(([source, work]) => resolveId(source) === owner ? [...work] : []);
@@ -162,7 +168,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
   async function track<T>(taskId: string, work: (entry: AttachmentImport) => Promise<T>): Promise<T> {
     taskId = resolveId(taskId);
     let finish!: (ok: boolean) => void;
-    const entry: AttachmentImport = { taskId, settled: new Promise(resolve => { finish = resolve; }), failed: false, slots: [], changes: [] };
+    const entry: AttachmentImport = { taskId, editOrder: host.beginImport?.(), settled: new Promise(resolve => { finish = resolve; }), failed: false, slots: [], changes: [] };
     const entries = pending.get(taskId) ?? new Set<AttachmentImport>();
     pending.set(taskId, entries);
     entries.add(entry);
@@ -225,7 +231,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         await Promise.all(earlier);
         continue;
       }
-      set(taskId, [...current, attachment]);
+      set(taskId, [...current, attachment], 'edit', work.editOrder);
       if (work.slots.length) work.slots[0] = [];
       work.changes.push({ item: attachment });
       host.rerender(taskId);
@@ -253,7 +259,7 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     if (source.replace) {
       const current = list(taskId), index = current.findIndex(a => a.id === source.replace);
       if (index >= 0) {
-        set(taskId, current.map((a, i) => i === index ? image : a));
+        set(taskId, current.map((a, i) => i === index ? image : a), 'edit', work.editOrder);
         work.changes.push({ item: image, replaced: current[index] });
         host.rerender(taskId);
         return image;
@@ -486,9 +492,9 @@ export function mountPromptAttachments(host: AttachmentsHost) {
     capturePending,
     hasPending: (taskId: string): boolean => pendingFor(taskId).length > 0,
     find: (taskId: string, attachmentId: string) => list(taskId).find(a => a.id === attachmentId),
-    clear: (taskId: string): void => { set(taskId, []); },
+    clear: (taskId: string): void => { set(taskId, [], 'sync'); },
     /** Move a pending draft's attachments and keep its ID valid for imports already in flight. */
-    retarget(fromTaskId: string, toTaskId: string): void {
+    retarget(fromTaskId: string, toTaskId: string, alreadyStored = false): void {
       if (fromTaskId === toTaskId) return;
       // Point each active source directly at its current owner so it can be pruned independently.
       for (const [source, owner] of aliases) {
@@ -497,21 +503,21 @@ export function mountPromptAttachments(host: AttachmentsHost) {
         else aliases.set(source, toTaskId);
       }
       if (pending.has(fromTaskId)) aliases.set(fromTaskId, toTaskId);
-      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)]);
+      set(toTaskId, [...list(fromTaskId), ...list(toTaskId)], alreadyStored ? 'hydrate' : 'sync');
       items.delete(fromTaskId);
     },
     remove(taskId: string, attachmentId: string): void { set(taskId, list(taskId).filter(a => a.id !== attachmentId)); host.rerender(taskId); },
     /** Drop the attachments that went out with a message; `restore` returns them if the send fails. */
-    consume(taskId: string, sent: PromptAttachment[]): void { const ids = new Set(sent.map(a => a.id)); set(taskId, list(taskId).filter(a => !ids.has(a.id))); },
-    restore(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length) { set(taskId, [...attachments, ...list(taskId)]); host.rerender(taskId); } },
+    consume(taskId: string, sent: PromptAttachment[]): void { const ids = new Set(sent.map(a => a.id)); set(taskId, list(taskId).filter(a => !ids.has(a.id)), 'sync'); },
+    restore(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length) { set(taskId, [...attachments, ...list(taskId)], 'sync'); host.rerender(taskId); } },
     /** Installs a launch-restored draft's attachments without writing them back: they came from storage. */
-    hydrate(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length && !list(taskId).length) set(taskId, attachments, false); },
+    hydrate(taskId: string, attachments: PromptAttachment[]): void { if (attachments.length && !list(taskId).length) set(taskId, attachments, 'hydrate'); },
     /** Marks attachments whose file is gone (a pruned capture), so their chips say so and they are not sent. */
     markMissing(taskId: string, ids: Iterable<string>): void {
       const gone = new Set(ids);
       if (!gone.size) return;
       const current = list(taskId), next = current.map(item => gone.has(item.id) ? { ...item, missing: true } : item);
-      if (next.some((item, index) => item !== current[index])) { set(taskId, next, false); host.rerender(taskId); }
+      if (next.some((item, index) => item !== current[index])) { set(taskId, next, 'hydrate'); host.rerender(taskId); }
     },
     contextFor,
     imageIds: (attachments: PromptAttachment[]) => attachments.filter((a): a is PromptImage => a.kind === 'image' && !a.missing).map(a => a.id),

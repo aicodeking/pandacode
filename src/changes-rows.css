@@ -1,0 +1,90 @@
+/* The Changes panel's light diff rows (changes-rows.ts), drawn like the diff engine's unified rows. */
+.cr {
+  --cr-gutter: calc((var(--cr-digits) + 3) * 1ch + 2px);
+  --cr-keep: 80%;
+  overflow: auto hidden;
+  overscroll-behavior-x: none;
+  direction: ltr;
+  outline: none;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: var(--mono-size);
+  line-height: 1;
+  tab-size: 2;
+}
+html[data-theme="light"] .cr { --cr-keep: 88%; }
+.cr-list { width: max-content; min-width: max(100%, calc(var(--cr-gutter) + (var(--cr-columns) + 3) * 1ch), var(--cr-held, 0px)); }
+.cr-block {
+  display: flex;
+  flex-direction: column;
+  --cr-height: calc(var(--cr-lines) * var(--diff-line-height) + var(--cr-hunks) * var(--mono-size) * 5 / 3);
+  height: var(--cr-height);
+}
+.cr-row { display: flex; flex: 1 0 var(--diff-line-height); align-items: stretch; min-height: 0; white-space: pre; }
+.cr-row[data-kind="hunk"] { flex: 0 0 calc(var(--mono-size) * 5 / 3); }
+.cr-no, .cr-code { display: block; align-content: center; }
+.cr-no {
+  flex: 0 0 var(--cr-gutter);
+  padding-inline: 2ch calc(1ch + 2px);
+  text-align: right;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Drawn by .cr-gutter instead. */
+.cr-no, .cr-row[data-kind="hunk"] .cr-code { color: transparent; forced-color-adjust: none; }
+/* One sticky layer per block, over its rows: each line lays out as its row does, so the two stay level. Nothing in a row
+   is positioned, or WebKit would give it a layer too for overlapping this one. */
+.cr-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: var(--cr-gutter);
+  height: var(--cr-height);
+  margin-bottom: calc(-1 * var(--cr-height));
+  color: var(--muted);
+  background-color: var(--panel-surface, var(--bg));
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Opaque, so code scrolled under it never shows. Its layers are those behind the rows, in their order: the panel, the
+   file's card, then the diff's inner card with the gutter's own 5%. */
+.cr-gutter::before, .cr-gutter::after { content: ""; position: absolute; inset: 0; z-index: -1; background-color: var(--ds-card); }
+.cr-gutter::after { background-color: color-mix(in srgb, var(--text) 5%, var(--cr-card, var(--ds-card-inset))); }
+.cr-gutter > span { flex: 1 0 var(--diff-line-height); min-height: 0; align-content: center; padding-inline: 2ch calc(1ch + 2px); text-align: right; }
+.cr-gutter > [data-kind="hunk"] { flex: 0 0 calc(var(--mono-size) * 5 / 3); padding-inline: 0; text-align: left; text-indent: calc(var(--cr-gutter) + 1ch); }
+.cr-code { flex: 1 0 auto; padding-inline: 2ch 1ch; unicode-bidi: isolate; }
+:is(.cr-row, .cr-gutter > span)[data-kind="add"] { background-color: color-mix(in lab, transparent var(--cr-keep), var(--diff-add-bg)); }
+:is(.cr-row, .cr-gutter > span)[data-kind="del"] { background-color: color-mix(in lab, transparent var(--cr-keep), var(--diff-del-bg)); }
+.cr-gutter > [data-kind="add"], .cr-row[data-kind="add"] .cr-code::before { color: color-mix(in srgb, var(--ds-success) 80%, var(--text)); }
+.cr-gutter > [data-kind="del"], .cr-row[data-kind="del"] .cr-code::before { color: color-mix(in srgb, var(--ds-danger) 80%, var(--text)); }
+.cr-row:is([data-kind="add"], [data-kind="del"]) .cr-code::before { display: inline-block; width: 2ch; margin-inline-start: -2ch; user-select: none; -webkit-user-select: none; }
+.cr-row[data-kind="add"] .cr-code::before { content: "+"; }
+.cr-row[data-kind="del"] .cr-code::before { content: "-"; }
+.cr-row[data-eof] .cr-code { padding-inline-start: 1ch; color: color-mix(in srgb, var(--text) 60%, transparent); user-select: none; -webkit-user-select: none; }
+.cr-row[data-eof] .cr-code::before { width: 1ch; margin-inline-start: -1ch; }
+/* Hunk headers are one slim muted line that stays put while long lines scroll. */
+:is(.cr-row, .cr-gutter > span)[data-kind="hunk"] { background-color: color-mix(in srgb, var(--text) 5%, transparent); }
+.cr-row[data-kind="hunk"] { user-select: none; -webkit-user-select: none; }
+.cr-row[data-kind="hunk"] .cr-code { flex: 0 0 auto; padding-inline: 1ch; }
+.cr-row[data-kind="hunk"] .cr-code > span, .cr-gutter > [data-kind="hunk"] > span { font-family: var(--sans); font-size: var(--type-caption); line-height: 1; }
+.cr::-webkit-scrollbar { height: 10px; background: transparent; }
+.cr::-webkit-scrollbar-thumb { background: color-mix(in srgb, currentColor 35%, transparent); border-radius: var(--radius-chip); border: 2px solid transparent; background-clip: content-box; }
+.cr::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, currentColor 55%, transparent); background-clip: content-box; }
+/* Without the fills only the sign tells a changed line apart, so it is drawn in the gutter, which stays put sideways. The
+   row keeps its own unseen, for screen readers. */
+@media (forced-colors: active), (prefers-contrast: more) {
+  .cr-row:is([data-kind="add"], [data-kind="del"]) .cr-code::before { color: transparent; forced-color-adjust: none; }
+  .cr-gutter > :is([data-kind="add"], [data-kind="del"])::after { display: inline-block; width: calc(1ch + 2px); margin-inline-end: calc(-1ch - 2px); }
+  .cr-gutter > [data-kind="add"]::after { content: "+"; }
+  .cr-gutter > [data-kind="del"]::after { content: "-"; }
+}
+/* Words that differ from the line's other side; forced colors would paint them as selected text. */
+@media not (forced-colors: active) {
+  .cr-code::highlight(pandacode-diff-word-add) { background-color: color-mix(in srgb, var(--success) 24%, transparent); }
+  .cr-code::highlight(pandacode-diff-word-del) { background-color: color-mix(in srgb, var(--danger) 24%, transparent); }
+}

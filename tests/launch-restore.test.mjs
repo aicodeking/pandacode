@@ -1224,3 +1224,128 @@ test('stored attachments count toward DRAFTS_BYTE_BUDGET', () => {
   assert.deepEqual(JSON.parse(store.getItem(DRAFT_PREFIX + 'image-only')).a, [image('last', { thumbnail: onlyThumb })]);
   assert.equal(decodeDraft(store.getItem(DRAFT_PREFIX + 'image-only')).text, '');
 });
+
+test('a cleared text keeps the thread’s own attachments stored, and nothing without them', () => {
+  const store = memory(), drafts = new PersistedDrafts(store);
+  drafts.set('a', '/plan map'); drafts.setAttachments('a', [image('i1')]); drafts.clearText('a');
+  assert.deepEqual([new PersistedDrafts(store).get('a'), new PersistedDrafts(store).attachments('a').length], ['', 1]);
+  drafts.setAttachments('a', []);
+  assert.equal(store.getItem('pandacode.draft:a'), null);
+  drafts.set('b', '/export'); drafts.clearText('b');
+  assert.equal(store.getItem('pandacode.draft:b'), null);
+});
+
+test('carried command text is stored ahead of newer text, stays out of memory, and goes when its wait ends', () => {
+  const store = memory(), drafts = new PersistedDrafts(store), saved = () => new PersistedDrafts(store).get('a');
+  drafts.carry('a', '/plan map');
+  assert.deepEqual([drafts.get('a'), saved()], ['', '/plan map']);
+  drafts.set('a', 'later'); assert.equal(saved(), '/plan map\nlater');
+  drafts.set('a', ''); assert.equal(saved(), '/plan map');
+  drafts.set('a', 'x'); drafts.clearText('a'); assert.equal(saved(), '/plan map');
+  drafts.carry('a'); assert.equal(store.getItem('pandacode.draft:a'), null);
+  drafts.carry('a', 'gone'); drafts.delete('a'); drafts.carry('a');
+  assert.equal(store.getItem('pandacode.draft:a'), null);
+  assert.equal(drafts.has('a'), false);
+});
+
+for (const pending of [false, true]) {
+  test(`a rejected New task command with an image preserves the ${pending ? 'pending' : 'stored'} newer draft`, () => {
+    const store = memory(), timer = manualTimer();
+    const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+    const restart = () => newTasks(new PersistedDrafts(store, () => NOW));
+    const sent = [image('i1')];
+    drafts.set('n1', '/plan old');
+    drafts.setAttachments('n1', sent);
+    drafts.clearText('n1');
+    drafts.carry('n1', '/plan old');
+    drafts.setAttachments('n1', [], false);
+    drafts.set('n2', 'newer');
+    if (!pending) timer.tick();
+    drafts.carry('n1');
+    drafts.reclaim('n1');
+    drafts.set('n1', '/plan old', false);
+    drafts.setAttachments('n1', sent, false);
+    drafts.reclaimAll();
+    drafts.flush();
+    assert.equal(drafts.get('n1'), '/plan old');
+    assert.deepEqual(drafts.attachments('n1'), sent);
+    const saved = restart();
+    assert.equal(saved.get('n2'), 'newer');
+    assert.deepEqual(saved.attachments('n2'), []);
+
+    drafts.setAttachments('n1', [...sent, image('i2')]);
+    drafts.flush();
+    const edited = restart();
+    assert.equal(edited.get('n1'), '/plan old');
+    assert.deepEqual(edited.attachments('n1'), [...sent, image('i2')]);
+  });
+
+  test(`a delayed New task command leaves the ${pending ? 'pending' : 'stored'} newer draft in charge`, () => {
+    const store = memory(), timer = manualTimer();
+    const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+    const restart = () => newTasks(new PersistedDrafts(store, () => NOW)).get('n2');
+    drafts.set('n1', '/plan map');
+    drafts.clearText('n1');
+    drafts.carry('n1', '/plan map');
+    assert.equal(restart(), '/plan map');
+    const release = () => drafts.carry('n1');
+    drafts.set('n2', 'newer');
+    if (!pending) timer.tick();
+    release();
+    assert.equal(restart(), 'newer');
+    drafts.set('n1', 'map', false); // instruction returned while another task was open
+    drafts.flush();
+    assert.equal(restart(), 'newer');
+    assert.equal(drafts.get('n1'), 'map');
+    drafts.reclaimAll();
+    drafts.set('n1', 'map');
+    drafts.carry('n1', '/plan again');
+    drafts.clearText('n1');
+    drafts.carry('n1');
+    drafts.set('n1', '/plan again', false);
+    drafts.flush();
+    assert.equal(restart(), 'newer');
+    drafts.set('n1', 'typed again');
+    drafts.flush();
+    assert.equal(restart(), 'typed again');
+  });
+}
+
+test('a command release drops an older pending edit when the current owner typed last again', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+  drafts.carry('n1', '/plan map');
+  drafts.set('n2', 'second');
+  timer.tick();
+  drafts.set('n1', 'also pending');
+  drafts.set('n2', 'last');
+  drafts.carry('n1');
+  drafts.flush();
+  assert.equal(newTasks(new PersistedDrafts(store, () => NOW)).get('n2'), 'last');
+  assert.equal(drafts.get('n1'), 'also pending');
+});
+
+test('a refused first send later confirmed published keeps its text beside the newer New task', () => {
+  const store = memory(), timer = manualTimer();
+  const drafts = newTasks(new PersistedDrafts(store, () => NOW, timer));
+  const projectKey = drafts.newTaskKey;
+  const published = id => id === 'n1' ? undefined : projectKey(id);
+  drafts.set('n1', 'first');
+  drafts.flush();
+  const finish = drafts.beginSubmission('n1');
+  drafts.newTaskKey = published;
+  drafts.clearText('n1');
+  drafts.set('n2', 'second');
+  drafts.newTaskKey = projectKey;
+  drafts.reclaim('n1');
+  drafts.set('n1', 'first', false);
+  finish();
+  drafts.reclaimAll();
+  drafts.flush();
+  assert.equal(new PersistedDrafts(store, () => NOW).get('new:p'), 'second');
+  drafts.newTaskKey = published;
+  drafts.reclaim('n1');
+  const restart = new PersistedDrafts(store, () => NOW);
+  assert.equal(restart.get('n1'), 'first');
+  assert.equal(restart.get('new:p'), 'second');
+});

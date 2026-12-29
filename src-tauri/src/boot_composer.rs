@@ -1,5 +1,6 @@
 //! The main window's AppKit launch editor and its compare-and-swap handoff to WebKit.
 
+use crate::app_updates::page_fallback::Unsent;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -83,13 +84,31 @@ impl LaunchDraft {
     }
 
     pub(crate) fn unsent(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> bool {
-        let key = match *self.0.lock().unwrap() {
-            DraftOwner::None => return false,
-            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => return unsent,
-            DraftOwner::Editor(key) | DraftOwner::Detached(key, _, None) => key,
+        self.unsent_text(kept_text).any()
+    }
+
+    /// Only the AppKit editor's text can be read. The page's field takes the keyboard with the
+    /// handoff or the expiry, and reports no more than whether it holds text.
+    pub(crate) fn unsent_text(&self, kept_text: impl FnOnce(usize) -> Option<String>) -> Unsent {
+        let (key, detached) = match *self.0.lock().unwrap() {
+            DraftOwner::None => return Unsent::Unreadable(false),
+            DraftOwner::Page(_, _, _, unsent) | DraftOwner::Detached(_, _, Some((_, unsent))) => {
+                return Unsent::Unreadable(unsent);
+            }
+            DraftOwner::Editor(key) => (key, false),
+            DraftOwner::Detached(key, _, None) => (key, true),
         };
         // Do not hold the ownership lock while calling AppKit.
-        kept_text(key).is_some_and(|text| !text.trim().is_empty())
+        // Only an empty editor we can read and lock can skip the update warning.
+        let Some(text) = kept_text(key) else { return Unsent::Unreadable(false) };
+        let blank = text.trim().is_empty();
+        if detached {
+            Unsent::Unreadable(!blank)
+        } else if blank {
+            Unsent::Nothing
+        } else {
+            Unsent::Text(text)
+        }
     }
 
     pub(crate) fn release(&self, key: usize) {
@@ -241,6 +260,8 @@ struct Selection {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Edit {
+    #[cfg(target_os = "macos")]
+    update_locked: bool,
     revision: u64,
     selection: Selection,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -336,8 +357,9 @@ fn can_commit(
     staged_token: &str,
     staged_revision: u64,
     composing: bool,
+    update_locked: bool,
 ) -> bool {
-    token == staged_token && revision == staged_revision && !composing
+    token == staged_token && revision == staged_revision && !composing && !update_locked
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -347,20 +369,21 @@ enum Expiry<T> {
     Detach(T),
 }
 
-fn expiry_action<T>(active: Option<T>, is_composing: impl FnOnce(&T) -> bool) -> Expiry<T> {
+fn expiry_action<T>(active: Option<T>, update_locked: bool, is_composing: impl FnOnce(&T) -> bool) -> Expiry<T> {
     match active {
-        Some(active) if is_composing(&active) => Expiry::Retry,
+        Some(active) if update_locked || is_composing(&active) => Expiry::Retry,
         Some(active) => Expiry::Detach(active),
         None => Expiry::Inactive,
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, read};
+pub(crate) use macos::{attach, commit, destroy, install_and_show, keep_below, kept_text, lock_for_update, read};
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use crate::app_updates::page_fallback::EditorLock;
     use objc2::{
         define_class, msg_send,
         encode::{Encoding, RefEncode},
@@ -403,12 +426,13 @@ mod macos {
 
             #[unsafe(method(performKeyEquivalent:))]
             fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-                self.handle_command(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+                (!self.ivars().get().update_locked && self.handle_command(event)) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
             }
 
             #[unsafe(method(keyDown:))]
             fn key_down(&self, event: &NSEvent) {
-                if self.handle_command(event) {
+                // Escape normally makes a queued message editable again.
+                if self.ivars().get().update_locked || self.handle_command(event) {
                     return;
                 }
                 let modifiers = event.modifierFlags().intersection(
@@ -1177,7 +1201,8 @@ mod macos {
             Some(Boot::Active(active)) if active.token == token => Some(active),
             _ => None,
         };
-        let active = match expiry_action(active, |active| active.overlay.editor().hasMarkedText()) {
+        let update_locked = active.as_ref().is_some_and(|active| active.overlay.editor().ivars().get().update_locked);
+        let active = match expiry_action(active, update_locked, |active| active.overlay.editor().hasMarkedText()) {
             Expiry::Inactive => return,
             Expiry::Retry => {
                 schedule_expiry(handle, key, token, COMPOSITION_RECHECK);
@@ -1218,8 +1243,11 @@ mod macos {
         if let Some(Boot::Detached(snapshot)) = get(key) {
             return Some(snapshot.text);
         }
+        Some(launch_overlay(key, window()?)?.editor().string().to_string())
+    }
+
+    fn launch_overlay(key: usize, window: Window) -> Option<Retained<Overlay>> {
         let _mtm = MainThreadMarker::new()?;
-        let window = window()?;
         let native = window.ns_window().ok()?;
         if native as usize != key {
             return None;
@@ -1227,8 +1255,57 @@ mod macos {
         // The overlay is in the content view both before and after attachment.
         // SAFETY: The main window is live for this main-thread exit request.
         let root = unsafe { native.cast::<NSWindow>().as_ref() }?.contentView()?;
-        let overlay = root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())?;
-        Some(overlay.editor().string().to_string())
+        root.subviews().iter().find_map(|view| view.downcast::<Overlay>().ok())
+    }
+
+    /// Main thread only. A handoff can remove the overlay while the job runs.
+    /// Look it up again on failure so we never take focus back from the page.
+    pub(crate) fn lock_for_update(app: AppHandle, warned: &Unsent) -> Option<EditorLock> {
+        let mut live = Some(None);
+        let now = LAUNCH_DRAFT.unsent_text(|key| {
+            if let Some(Boot::Detached(snapshot)) = get(key) {
+                return Some(snapshot.text);
+            }
+            live = None;
+            let overlay = launch_overlay(key, app.get_window("main")?)?;
+            let editor = overlay.editor();
+            if editor.hasMarkedText() {
+                return None;
+            }
+            let text = editor.string().to_string();
+            live = Some(Some((key, overlay)));
+            Some(text)
+        });
+        let live = live?;
+        EditorLock::acquire(now, warned, || {
+            let Some((key, overlay)) = live else { return EditorLock::default() };
+            let editor = overlay.editor();
+            let editable = editor.isEditable();
+            let selection = editor.selectedRange();
+            let focused = editor.window().and_then(|window| window.firstResponder())
+                .is_some_and(|view| std::ptr::eq(Retained::as_ptr(&view).cast::<Editor>(), editor));
+            let guard = EditorLock::new(move || {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let Some(overlay) = handle.get_window("main").and_then(|window| launch_overlay(key, window)) else { return };
+                    let editor = overlay.editor();
+                    if !editor.ivars().get().update_locked {
+                        return;
+                    }
+                    editor.update(|edit| edit.update_locked = false);
+                    editor.setEditable(editable);
+                    if focused {
+                        if let Some(window) = editor.window() {
+                            window.makeFirstResponder(Some(editor));
+                        }
+                    }
+                    editor.setSelectedRange(selection);
+                });
+            });
+            editor.update(|edit| edit.update_locked = true);
+            editor.setEditable(false);
+            guard
+        })
     }
 
     pub(crate) fn read(
@@ -1272,6 +1349,7 @@ mod macos {
                     token,
                     revision,
                     snapshot.composing,
+                    active.overlay.editor().ivars().get().update_locked,
                 ) {
                     return rejected(snapshot);
                 }
@@ -1281,7 +1359,7 @@ mod macos {
                 finish_removal(key, active);
             }
             Some(Boot::Detached(snapshot)) => {
-                if !can_commit(&snapshot.token, snapshot.revision, token, revision, false) {
+                if !can_commit(&snapshot.token, snapshot.revision, token, revision, false, false) {
                     return rejected(snapshot);
                 }
                 forget(key);
@@ -1315,6 +1393,36 @@ mod tests {
         assert!(!draft.unsent(|_| Some("old".into())));
         draft.page_gone();
         assert!(draft.unsent(|_| Some("old".into())));
+    }
+
+    #[test]
+    fn launch_ownership_selects_the_update_and_quit_warnings() {
+        use crate::app_updates::page_fallback::offer;
+        let draft = LaunchDraft::default();
+        let check = |kept: Option<&str>, expected: Unsent, quit: bool| {
+            let now = draft.unsent_text(|_| kept.map(str::to_owned));
+            assert_eq!(now, expected);
+            assert_eq!(now.any(), quit);
+            let question = offer("2", &now);
+            assert_eq!(question.contains("unsent text will be lost"), matches!(expected, Unsent::Text(_)));
+            assert_eq!(question.contains("type until PandaCode restarts"), matches!(expected, Unsent::Unreadable(_)));
+        };
+        check(Some("old"), Unsent::Unreadable(false), false);
+        draft.install(7);
+        check(Some("typed"), Unsent::Text("typed".into()), true);
+        check(Some(" \n"), Unsent::Nothing, false);
+        check(None, Unsent::Unreadable(false), false);
+        draft.detach(7, "current");
+        check(Some("typed"), Unsent::Unreadable(true), true);
+        check(Some(""), Unsent::Unreadable(false), false);
+        draft.report(7, "current", 1, true);
+        check(Some(""), Unsent::Unreadable(true), true);
+        draft.report(7, "current", 2, false);
+        check(Some("typed"), Unsent::Unreadable(false), false);
+        draft.commit(7, "current", 3, false);
+        check(Some("typed"), Unsent::Unreadable(false), false);
+        draft.report(7, "current", 4, true);
+        check(Some(""), Unsent::Unreadable(true), true);
     }
 
     #[test]
@@ -1419,6 +1527,7 @@ mod tests {
             edit.revision,
             "window",
             before,
+            false,
             false
         ));
         assert!(!can_commit(
@@ -1426,6 +1535,7 @@ mod tests {
             edit.revision,
             "other",
             edit.revision,
+            false,
             false
         ));
         assert!(!can_commit(
@@ -1433,28 +1543,40 @@ mod tests {
             edit.revision,
             "window",
             edit.revision,
-            true
+            true,
+            false
         ));
         assert!(can_commit(
             "window",
             edit.revision,
             "window",
             edit.revision,
+            false,
             false
         ));
     }
 
     #[test]
+    fn update_lock_delays_commit_and_expiry_until_unlock() {
+        let commit = |locked| can_commit("window", 1, "window", 1, false, locked);
+        let expire = |locked| expiry_action(Some("window"), locked, |_| false);
+        assert!(!commit(true));
+        assert_eq!(expire(true), Expiry::Retry);
+        assert!(commit(false));
+        assert_eq!(expire(false), Expiry::Detach("window"));
+    }
+
+    #[test]
     fn boot_expiry_retries_until_marked_text_settles() {
         let marked = std::cell::Cell::new(true);
-        let attempt = || expiry_action(Some(&marked), |marked| marked.get());
+        let attempt = || expiry_action(Some(&marked), false, |marked| marked.get());
         assert_eq!(attempt(), Expiry::Retry);
         assert_eq!(attempt(), Expiry::Retry);
 
         marked.set(false);
         assert_eq!(attempt(), Expiry::Detach(&marked));
         assert_eq!(
-            expiry_action(None::<bool>, |_| unreachable!()),
+            expiry_action(None::<bool>, false, |_| unreachable!()),
             Expiry::Inactive
         );
     }

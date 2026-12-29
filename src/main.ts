@@ -43,8 +43,8 @@ import { mountActionDock, mountAgents, snapDockDuring } from './action-dock';
 import { watchErrorDockOverlap } from './error-dock-overlap';
 import { createPendingChoiceOpen, openChoiceMenu } from './choice-menu';
 // document-viewer.ts loads lazily via file-tabs.ts and open_file.
-import { queuePanel, waitingStatus, type HoldReason, type QueuedMessage } from './message-queue';
-import { createQueueOps } from './message-queue-ops';
+import { queuePanel, waitingStatus, type QueueEdit, type HoldReason, type QueuedMessage } from './message-queue';
+import { createQueueOps, type SendFirst } from './message-queue-ops';
 import { createPendingDrafts, type PendingDraft } from './pending-draft';
 import { createBootSnapshot } from './boot-snapshot';
 import { createBootReplay, createBootWork, focusPromptOnBoot } from './boot-replay';
@@ -257,7 +257,8 @@ const state = {
   query: '', inspector: false, inspectorTab: threadDefault(inspectorTabs) as PanelView,
   projectFilter: localStorage.getItem('pandacode.projectFilter') ?? '', collapsedFolders: readCollapsed(localStorage, 'pandacode.collapsedFolders'), expandedFolders: new Set<string>(),
   /** Follow-ups typed while an agent works, per task, in delivery order; mirrored from native storage. */
-  queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: '', queueBusy: new Set<string>(),
+  queues: new Map<string, QueuedMessage[]>(), queueHolds: new Map<string, HoldReason>(), queueEditing: new Map<string, QueueEdit>(), queueBusy: new Set<string>(),
+  pendingQueueAdds: new Map<string, number>(),
   git: null as GitStatus | null, jj: null as JjStatus | null, files: [] as FileEntry[], openFolders: new Set<string>(), folderFiles: new Map<string, FileEntry[]>(), gitError: '', filesError: '', inspectorLoading: false,
   selectedFile: '', selectedContent: '', selectedKind: '' as '' | 'diff', selectedStaged: false, filePreviewLoading: false,
   browserUrl: '',
@@ -1510,9 +1511,10 @@ const attachments = mountPromptAttachments({
   },
   rerender: taskId => { if (taskId === state.sessionId) renderAttachmentBar(); },
   // Every change to a thread's prompt attachments is written with its draft, so a restart brings them back.
-  changed: taskId => {
+  beginImport: () => state.drafts.beginImport(),
+  changed: (taskId, edited, editOrder) => {
     if (deletedSessions.has(taskId)) return;
-    state.drafts.setAttachments(taskId, attachments.list(taskId));
+    state.drafts.setAttachments(taskId, attachments.list(taskId), edited, editOrder);
   },
   menu: (anchor, items, onSelect) => showChoices(anchor, { title: 'Attach', width: 340, actions: true, items: [...items, { id: 'recipes', label: 'Workflow recipes…', description: 'Queue saved steps', icon: 'play' }, { id: 'wake', label: 'Schedule a wake-up…', description: 'Wake this thread later', icon: 'clock' }], onSelect: id => {
     closeChoiceMenu();
@@ -1635,14 +1637,32 @@ async function signInHarness(sessionId: string, command: string): Promise<void> 
   await terminalPanel.runCommand(command, task.provider === 'muse' ? 'muse' : undefined);
   notify(`Signing in: ${command}`);
 }
-async function instruction(task: Session, text: string): Promise<void> {
-  if (task.id === state.sessionId) {
-    const prompt = promptField();
-    // A recording owns the locked draft: leave it untouched and say how to send.
-    if (!prompt || !voiceDictation.prepareSubmit()) return;
+/** The prompt field of `id` while that thread is on screen: a shared channel covers the thread that stays selected behind it. */
+function shownPrompt(id: string): HTMLTextAreaElement | null {
+  return id === state.sessionId && !state.sharedChannelId ? promptField() : null;
+}
+/** Sends a command's `text` in its thread. `asked` is the turn the command was given in (or opened its thread with);
+ *  `intent` is what its Enter submitted. */
+async function instruction(task: Session, text: string, asked = overlayOpenRequest, intent?: SendIntent): Promise<void> {
+  const prompt = shownPrompt(task.id);
+  if (prompt) {
+    // A recording owns the locked draft: leave it untouched and say how to send. The text joins the draft once dictation ends.
+    // Speech still being written down belongs to this draft too, so nothing goes out before it.
+    if (!voiceDictation.prepareSubmit() || voiceDictation.ownsThread(task.id)) {
+      const release = carryCommand(task.id, text);
+      const dictation = await loadVoiceDictation();
+      dictation.afterDictation(() => {
+        release();
+        if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
+      });
+      return;
+    }
+    // The command emptied the prompt. What is there now is newer, and a user who went elsewhere since then may not expect a send: the text waits as the draft.
+    // So does a text whose thread gained or lost attachments since: only those it was given with go along.
+    if (prompt.value || asked !== overlayOpenRequest || (intent && (attachments.hasPending(task.id) || !intentHolds({ ...intent, draft: '' })))) { restoreComposerDraft(task, text); return; }
     // If the user leaves before it goes out (Council still turning on), the text stays as this thread's draft.
-    prompt.value = text; state.drafts.set(task.id, text); await send();
-  // Another thread is open: the text waits as this one's draft, beside its attachments, until the user sends it.
+    prompt.value = text; state.drafts.set(task.id, text, false); await send(intent?.draft);
+  // Another thread or a shared channel is open: the text waits as this one's draft, beside its attachments, until the user sends it.
   } else if (!deletedSessions.has(task.id)) restoreComposerDraft(task, text);
 }
 async function exportTask(task: Session, name?: string): Promise<void> {
@@ -2328,8 +2348,21 @@ function unreadableFields(row: Session | Project | undefined): readonly string[]
 /** Tasks shown in lists: a New task draft appears only after its first prompt. */
 function listedSessions(): Session[] { return state.sessions.filter(task => !task.draft); }
 /** Threads whose `/plan` text left the composer and waits for plan mode to turn on: a New task among them is kept. */
-const planningTasks = new Set<string>();
+const planningTasks = new Map<string, Map<symbol, string>>();
+function carryCommand(id: string, text: string): () => void {
+  const pending = planningTasks.get(id) ?? new Map<symbol, string>();
+  const key = Symbol();
+  pending.set(key, text);
+  planningTasks.set(id, pending);
+  state.drafts.carry(id, [...pending.values()].join('\n'));
+  return () => {
+    pending.delete(key);
+    if (!pending.size) planningTasks.delete(id);
+    if (!deletedSessions.has(id)) state.drafts.carry(id, pending.size ? [...pending.values()].join('\n') : undefined);
+  };
+}
 function draftKept(id: string): boolean {
+  if (state.queues?.get(id)?.length || state.pendingQueueAdds?.has(id) || state.queueBusy?.has(id)) return true;
   const prompt = promptField();
   const typed = prompt?.dataset.sessionId === id ? prompt.value : state.drafts.get(id) ?? '';
   const projectFiles = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id);
@@ -2354,9 +2387,11 @@ function discardDraft(id: string): void {
 function leaveDraft(nextId: string): void {
   if (nextId !== state.sessionId) voiceDictation.detach();
   const draft = session();
-  if (!draft?.draft || unreadableFields(draft).length || draft.id === nextId) return;
+  if (!draft || draft.id === nextId) return;
+  // An unsent prompt on a published thread owns its project files too.
   if (state.attachments.length) pendingDrafts.parkedDraftFiles.set(draft.id, state.attachments);
   else pendingDrafts.parkedDraftFiles.delete(draft.id);
+  if (!draft.draft || unreadableFields(draft).length) return;
   // ⌘N's placeholder counts as busy for what acts on a task, but an untouched one is left like any draft (bindPendingDraft).
   if (isRunning(draft.id) || state.messages.length || (taskBusyConfiguring(draft.id) && !isPendingDraft(draft.id)) || explicitHarnessSaves.has(draft.id) || draft.worktreePath) return;
   if (!draftKept(draft.id)) discardDraft(draft.id);
@@ -5739,7 +5774,7 @@ function renderComposer(): void {
   const voiceStatusFocus = document.activeElement?.matches('.voice-pill');
   const oldPrompt = promptField(), bootCaret = bootPrompt.readCaret();
   const oldCompact = oldPrompt ? promptCompactState(oldPrompt) : undefined;
-  if (oldPrompt?.dataset.sessionId && !deletedSessions.has(oldPrompt.dataset.sessionId)) state.drafts.set(oldPrompt.dataset.sessionId, oldPrompt.value);
+  if (oldPrompt?.dataset.sessionId && !deletedSessions.has(oldPrompt.dataset.sessionId)) state.drafts.set(oldPrompt.dataset.sessionId, oldPrompt.value, false);
   // The redraw replaces Steer, its ✕ and pencil, Stop, and Council strip controls; remember which one had focus.
   const sameThread = oldPrompt?.dataset.sessionId === session()?.id;
   const barControl = document.activeElement?.closest<HTMLElement>(`#composer-area :is(.composer-steer-bar [data-action],[data-action="stop"]${sameThread ? ',.council-strip [data-action]' : ''})`)?.dataset.action;
@@ -5783,7 +5818,7 @@ function renderComposer(): void {
   // The approval panel's node outlives the redraw too, so its focus and open rows stay put.
   const approvalSlot = document.querySelector('#approval-bar'), approvalFocus = focusIn(approvalSlot);
   const questionFocus = focusIn(document.querySelector('#composer .composer-questions'));
-  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editingId: state.queueEditing || null, busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
+  const composerHtml = `<form id="composer" class="composer${running ? ' composer-running' : ''}">${isPendingDraft(s.id) ? '' : wakeStrip(s.id)}${queuePanel({ entries: state.queues.get(s.id) ?? [], hold: state.queueHolds.get(s.id) ?? null, running, steerable: !team && !offline, sendable: !botProjects.has(s.projectId) && !offline, editing: state.queueEditing.get(s.id), busy: state.queueBusy.has(s.id), steering: steeringQueued, notSteered, agentName: botForThread()?.name ?? provider(s.provider)?.name })}<div id="approval-bar"></div><div class="composer-questions"></div>${s.remoteDevice ? '' : council.strip(s.id)}${designModeAvailable(s) ? designMode.strip(s.id) : ''}<div id="attachments" class="attachments">${attachmentBar(s)}</div>${steer ? `<div class="composer-steer-bar"><button type="button" class="icon-button composer-steer-edit" data-action="steer-edit" title="Edit draft" aria-label="Edit draft">${icon('edit')}</button><button type="button" class="steer-button" data-action="steer" title="${steer.title}" aria-label="${steer.label}" aria-keyshortcuts="Meta+Enter Control+Enter">${STEER_ICON}<span class="sr-only">${steer.text}</span></button><button type="button" class="icon-button composer-steer-clear" data-action="steer-clear" title="Clear draft" aria-label="Clear draft">${icon('close')}</button></div>` : !team && finishingStreams.has(s.id) && !finishingStreams.get(s.id)!.error ? '<div class="composer-steer-bar" data-holding aria-hidden="true"></div>' : ''}${composerInputHtml(s.id, running ? (steer?.placeholder ?? 'Queue a follow-up…') : composerPlaceholder(), sendControl)}${composerToolbarHtml(toolbarHtml)}</form>`;
   markLayoutClamp();
   const form = oldPrompt?.form;
   if (form && oldPrompt?.dataset.sessionId === s.id) {
@@ -7497,7 +7532,9 @@ function updateContextReadout(task: Session): void {
   ring.querySelector('.context-ring-fill')!.setAttribute('stroke-dashoffset', offset);
   if (status.textContent !== (summary?.detail ?? '')) status.textContent = summary?.detail ?? '';
 }
-async function performSlashAction(action: string, argumentsText: string, task: Session, opening?: number): Promise<void> {
+async function performSlashAction(action: string, argumentsText: string, task: Session, opening?: number, intent?: SendIntent): Promise<void> {
+  // The turn Enter was pressed in: resolving the command may have taken a while.
+  let asked = opening ?? overlayOpenRequest;
   if (action.startsWith('console:')) { await openHarnessConsole(task, `/${action.slice(8)}${argumentsText ? ' ' + argumentsText : ''}`); return; }
   switch (action) {
     case 'console': await openHarnessConsole(task, argumentsText || undefined); break;
@@ -7508,11 +7545,12 @@ async function performSlashAction(action: string, argumentsText: string, task: S
     case 'usage': case 'hooks': case 'preferences': case 'imports': case 'conversations': case 'plugins': case 'jobs': openCommandPanel(task, action, argumentsText); break;
     case 'fork': {
       const fork = await takeTurn(async request => {
+        asked = request;
         const created = await call<Session>('fork_codex_task', { attended: true, sessionId: task.id }); upsertSession(created);
         if (!await openOrHold(request, () => selectSession(created.id, true, undefined, 'pick'))) renderNavigation();
         return created;
       }, opening);
-      if (argumentsText) await instruction(fork, argumentsText); break;
+      if (argumentsText) await instruction(fork, argumentsText, asked); break;
     }
     case 'archive': {
       if (task.id === state.sessionId) design.discardPendingWrites();
@@ -7543,14 +7581,14 @@ async function performSlashAction(action: string, argumentsText: string, task: S
       const current = action === 'plan' ? settings?.collaborationMode?.mode === 'plan' : Boolean(settings?.serviceTier);
       const enabled = argumentsText === 'off' ? false : argumentsText === 'on' || (action === 'plan' && Boolean(argumentsText)) ? true : !current;
       const planText = action === 'plan' && !['on', 'off'].includes(argumentsText) ? argumentsText : '';
-      if (planText) planningTasks.add(task.id);
+      const release = planText ? carryCommand(task.id, `/plan ${planText}`) : undefined;
       try { Object.assign(task, await call<Session>('set_task_preference', { sessionId: task.id, request: { action, enabled } })); }
-      finally { planningTasks.delete(task.id); }
+      finally { release?.(); }
       notify(`${action === 'plan' ? 'Plan mode' : 'Fast service tier'} ${enabled ? 'enabled' : 'disabled'}`);
-      if (planText) await instruction(task, planText);
+      if (planText) await instruction(task, planText, asked, intent);
       break;
     }
-    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText)); break;
+    case 'init': case 'recap': await instruction(task, slashInstruction(action, argumentsText), asked, intent); break;
     case 'new': await takeTurn(request => openOrHold(request, () => createTask(undefined, request)), opening); break;
     case 'model': await showModel($('#model-picker-trigger')); break;
     case 'permissions': await showMode($('#mode-picker-trigger')); break;
@@ -7589,7 +7627,7 @@ const runEndings = new Map<string, 'failed' | 'stopped' | 'limited'>();
 const pendingTeamEnds = new Map<string, { kind: 'done' | 'failed'; title: string }>();
 /** Entries picked with Send now: delivered before the rest, even past a hold. While the run they
  * stopped is ending, `stopping` keeps the hold from before, so the stop does not pause the others. */
-const sendFirst = new Map<string, { id: string; stopping?: boolean; hold?: HoldReason }>();
+const sendFirst = new Map<string, SendFirst>();
 // Queue state, steering and delivery (src/message-queue-ops.ts).
 const queueOps = createQueueOps({
   state, deletedSessions, teams, runEndings, sendFirst, finishingStreams, pendingPromptActivity, attachments,
@@ -7598,6 +7636,7 @@ const queueOps = createQueueOps({
   ensureBotProjects, run, report, notify: text => notify(text), notifyError, render, renderComposer, renderTranscript, renderNavigation,
   sentPrompt, dropMirrorPrompt, restoreComposer, remoteRefusal, actionTask, isRunning: id => isRunning(id), threadLoading, configuringSession,
   resetPrewarm, nextTransientId: () => transientId--, stream, deleteStream: setLiveStream, projectFileText, btwMainOf, btwContext,
+  queueHoldVersion: id => queueHoldVersion.get(id),
   noteQueueHold: id => { queueHoldVersion.set(id, ++queueClock); },
 });
 const { steeringQueued, notSteered, queueOf, setQueue, mutateQueue, addQueueEntry, refreshChangedQueue, setQueueHold, steers, steer, steerEvent, steerOrQueue, refreshComposer, queueAction, dispatchQueue, deliverQueued } = queueOps;
@@ -7662,6 +7701,12 @@ async function botMessageFromComposer(s: Session, bot: import('./bots').Bot, tex
     || (imageIds.length || moodboardItems.length ? 'Please review the attached material.' : '');
   await call('bot_message', { botId: bot.id, text: content, imageIds, moodboardIds: moodboardItems.map(item => item.id), forceQueue });
 }
+function beginComposerSubmit(id: string): (() => void) | undefined {
+  const finish = voiceDictation.beginSubmit(id);
+  if (!finish) return;
+  const release = state.drafts.beginSubmission(id);
+  return () => { release(); finish(); };
+}
 /** Queues the composer's message to send when the agent finishes. */
 function enqueueFromComposer(): Promise<void> { return submitRunningDraft('queue'); }
 /** Enter while a run is active: queue the draft for the next turn, except a command that only acts on this
@@ -7685,7 +7730,7 @@ async function submitRunningDraft(mode: 'command' | 'queue' | 'steer'): Promise<
       const resolved = await call<{ action: string | null; arguments: string }>('resolve_slash_command', { attended: true, sessionId: s.id, text }).catch(() => null);
       if (!unchanged()) return;
       if (resolved?.action && RUN_SAFE_SLASH.has(resolved.action)) {
-        const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+        const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
         const submissionId = clearComposerDraft(s); resizePrompt();
         try { await performSlashAction(resolved.action, resolved.arguments, s); }
         catch (error) { restoreComposerDraft(s, held.draft, submissionId); throw error; }
@@ -7710,7 +7755,7 @@ async function enqueueDraft(s: Session, text: string, promptItems: ReturnType<ty
     const browserItems = [...(state.browserAttachments.get(s.id) ?? [])];
     const moodboardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
     if (!text && !paths.length && !browserItems.length && !moodboardItems.length && !promptItems.length) return;
-    const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+    const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
     const submissionId = clearComposerDraft(s); attachments.consume(s.id, promptItems); state.attachments = [];
     state.browserAttachments.delete(s.id);
     const sentBoards = new Set(moodboardItems.map(item => item.id));
@@ -7732,7 +7777,7 @@ async function enqueueDraft(s: Session, text: string, promptItems: ReturnType<ty
   if (!text && !items.length) return;
   clearComposerNote(s);
   // Clear at once so the next message can be typed while this one is saved.
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const submissionId = clearComposerDraft(s); attachments.consume(s.id, promptItems); state.attachments = [];
   renderComposer(); promptField()?.focus();
   try {
@@ -7753,7 +7798,7 @@ function clearComposerDraft(s: Session, expected?: string): number {
   if (expected !== undefined && current !== expected) return committedDrafts.note(s.id, expected);
   const submissionId = committedDrafts.note(s.id, current);
   if (shown) { resetPrewarm(); prompt.value = ''; caretPark.schedule(); }
-  state.drafts.delete(s.id);
+  state.drafts.clearText(s.id);
   return submissionId;
 }
 /** Settings' Clear saved drafts: every stored draft goes; text in an open composer (the thread's,
@@ -7775,7 +7820,7 @@ function restoreComposerDraft(s: Session, text: string, submissionId?: number): 
   const shown = prompt?.dataset.sessionId === s.id;
   const current = shown ? prompt.value : state.drafts.get(s.id) ?? '';
   const restored = committedDrafts.restore(s.id, text, current, submissionId);
-  state.drafts.set(s.id, restored.text);
+  state.drafts.set(s.id, restored.text, false);
   if (shown) { applyRestoredDraft(prompt, current, restored.text, restored.at); resizePrompt(); }
 }
 /** Restores an unsent message and its attachments alongside any newer draft. */
@@ -7806,7 +7851,7 @@ async function steerDraft(s: Session, text: string, promptItems: ReturnType<type
   }
   if (!text) { document.querySelector<HTMLTextAreaElement>('#prompt')?.focus(); return; }
   if (!isRunning(s.id)) return enqueueDraft(s, text, promptItems);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const draft = document.querySelector<HTMLTextAreaElement>('#prompt')?.value ?? text;
   clearComposerNote(s); const submissionId = clearComposerDraft(s); renderComposer();
   try { await steerOrQueue(s, text, draft, submissionId); } finally { finishSubmit(); }
@@ -7934,12 +7979,15 @@ const isWake = (text: string) => WAKE_TEXT.test(text.trim());
 /** Runs a typed `/wake …` and clears the prompt; false when the text is something else. */
 async function wakeFromComposer(s: Session, text: string): Promise<boolean> {
   const match = WAKE_TEXT.exec(text.trim()); if (!match) return false;
-  const prompt = promptField();
+  const submitted = shownPrompt(s.id)?.value ?? text;
   const wakeups = await loadWakeups();
   void startWakeups(wakeups);
   await wakeups.wakeCommand(s.id, match[1] ?? '', document.querySelector<HTMLElement>('#composer') ?? $('#composer-area'));
-  if (prompt?.isConnected && prompt.value.trim() === text.trim()) { prompt.value = ''; resizePrompt(); }
-  state.drafts.delete(s.id);
+  const prompt = shownPrompt(s.id);
+  if (submitted.trim() === text.trim() && (prompt?.value ?? state.drafts.get(s.id)) === submitted) {
+    if (prompt) { prompt.value = ''; resizePrompt(); }
+    state.drafts.clearText(s.id);
+  }
   return true;
 }
 const mirrorLocalSlash = new Set(['console', 'goal', 'usage', 'hooks', 'preferences', 'imports', 'conversations', 'plugins', 'jobs', 'fork', 'archive', 'delete', 'export', 'worktree', 'cd', 'plan', 'fast', 'diff', 'integrations', 'pwd']);
@@ -7994,7 +8042,7 @@ const explicitHarnessSaves = new Map<string, Promise<void>>();
 /** What Enter submitted: the thread, its text and its attachments as they were when pressed. A send that waits (harness
  *  save, provisional correction, Council) goes only if all three are unchanged after the wait; an edit meanwhile cancels
  *  it and leaves the edited draft and attachments alone, and a later Enter submits the edit instead. */
-type SendIntent = { opening?: number; sessionId: string; draft: string; items: unknown[]; promptItems: ReturnType<typeof attachments.list>; imports?: ReturnType<typeof attachments.capturePending> };
+type SendIntent = { opening?: number; sessionId: string; draft: string; restoreAs?: string; items: unknown[]; promptItems: ReturnType<typeof attachments.list>; imports?: ReturnType<typeof attachments.capturePending> };
 /** Threads with a send waiting on a harness save; a second Enter replaces the intent it will check. */
 const harnessWaitingSends = new Map<string, SendIntent>();
 /** `fallbacks`: names from imports this Enter awaited, sent with it; `later`: names from imports started after it, which
@@ -8027,7 +8075,16 @@ function takeDraftFallbacks(waiting: DraftSendWait, intent: SendIntent): SendInt
   return { ...intent, draft: promptField()?.value ?? '' };
 }
 function isSlashDraft(text: string): boolean { return /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text); }
-const composerItems = (id: string): unknown[] => [...state.attachments, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
+function composerItems(id: string): unknown[] {
+  const files = id === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(id) ?? [];
+  return [...files, ...(state.browserAttachments.get(id) ?? []), ...(state.moodboardAttachments.get(id) ?? [])];
+}
+/** Sent files leave the thread they were sent from, also when another one is open by now. */
+function consumeProjectFiles(id: string, sent: string[]): void {
+  if (id === state.sessionId) { state.attachments = state.attachments.filter(path => !sent.includes(path)); return; }
+  const left = (pendingDrafts.parkedDraftFiles.get(id) ?? []).filter(path => !sent.includes(path));
+  if (left.length) pendingDrafts.parkedDraftFiles.set(id, left); else pendingDrafts.parkedDraftFiles.delete(id);
+}
 function sendIntent(id: string, captureImports = false): SendIntent {
   const draft = promptField()?.value ?? '';
   return { sessionId: id, draft, opening: overlayOpenRequest, items: composerItems(id), promptItems: attachments.list(id), imports: captureImports ? attachments.capturePending(id) : undefined };
@@ -8037,8 +8094,8 @@ function intentHolds(intent: SendIntent, allowExtraPromptItems = false): boolean
   const items = composerItems(intent.sessionId);
   if (items.length !== intent.items.length || !items.every((item, index) => item === intent.items[index])) return false;
   const promptItems = attachments.list(intent.sessionId);
-  return allowExtraPromptItems ? intent.promptItems.every(item => promptItems.includes(item))
-    : promptItems.length === intent.promptItems.length && promptItems.every((item, index) => item === intent.promptItems[index]);
+  // In any order: imports that settle together can be listed in another order than the send that awaited them noted.
+  return (allowExtraPromptItems || promptItems.length === intent.promptItems.length) && intent.promptItems.every(item => promptItems.includes(item));
 }
 function saveExplicitHarness(id: string, save: () => Promise<void>): Promise<void> {
   const pending = Promise.resolve().then(save);
@@ -8046,24 +8103,27 @@ function saveExplicitHarness(id: string, save: () => Promise<void>): Promise<voi
   void pending.finally(() => { if (explicitHarnessSaves.get(id) === pending) explicitHarnessSaves.delete(id); }).catch(() => undefined);
   return pending;
 }
-async function send(): Promise<void> {
+async function send(restoreAs?: string): Promise<void> {
   if (!voiceDictation.prepareSubmit()) return;
   endTypingBurst();
-  const sending = sendDraft();
+  const sending = sendDraft(restoreAs);
   state.drafts.flush();
-  await sending;
+  // A slash instruction owns its rejected send. Letting it throw back to the command
+  // would restore both the expanded instruction and the command that produced it.
+  if (restoreAs) await sending.catch(report);
+  else await sending;
 }
-async function sendDraft(): Promise<void> {
+async function sendDraft(restoreAs?: string): Promise<void> {
   finishPendingDraftOpen();
   const id = state.sessionId, placeholder = isPendingDraft(id);
   const creating = placeholder || threadLoading() || pendingDrafts.pendingDraftPaintActive(id) ? taskCreation : undefined;
   if (creating) pendingDrafts.flushPendingDraftPaint(id);
   const previous = draftWaitingSends.get(id);
   if (!placeholder && !creating && !previous && !attachments.hasPending(id)) {
-    await dispatchDraft();
+    await dispatchDraft(restoreAs ? { ...sendIntent(id), restoreAs } : undefined);
     return;
   }
-  const waiting: DraftSendWait = { sessionId: id, intent: sendIntent(id, true), ...inheritedFallbacks(previous) };
+  const waiting: DraftSendWait = { sessionId: id, intent: { ...sendIntent(id, true), restoreAs }, ...inheritedFallbacks(previous) };
   draftWaitingSends.set(id, waiting);
   // Opening the saved draft advances the generation once. Any other switch invalidates this Enter.
   const expectedGeneration = state.generation + Number(placeholder);
@@ -8160,7 +8220,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
   const commandGeneration = state.generation;
   try {
     if (screenshots.length + attachments.imageIds(promptItems).length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-    if (isSlashDraft(text)) {
+    if (!intent?.restoreAs && isSlashDraft(text)) {
       const resolved = await call<{ action: string | null; arguments: string; acceptsAttachments?: boolean }>('resolve_slash_command', { attended: true, sessionId: s.id, text });
       if (state.sessionId !== s.id || state.generation !== commandGeneration || promptField()?.value !== draft) throw new Error('Your task or message changed while commands were loading. Send it again.');
       if (!resolved.action && resolved.acceptsAttachments === false && (filePaths.length || browserItems.length || moodboardItems.length || promptItems.length)) throw new Error('This command does not accept attachments. Remove them before running it.');
@@ -8173,9 +8233,9 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
         if (state.sessionId !== s.id) throw new Error('Return to the task to run this command.');
         const prompt = promptField();
         if (prompt?.value !== draft) throw new Error('Your message changed while commands were loading. Send it again.');
-        const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
-        prompt.value = ''; caretPark.schedule(); state.drafts.delete(s.id); resizePrompt();
-        try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening); }
+        const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
+        prompt.value = ''; caretPark.schedule(); state.drafts.clearText(s.id); resizePrompt();
+        try { await performSlashAction(resolved.action, resolved.arguments, s, intent?.opening, intent); }
         catch (error) {
           restoreComposerDraft(s, draft);
           throw error;
@@ -8184,7 +8244,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       }
     }
   } catch (error) { configuringSessions.delete(s.id); throw error; }
-  const finishSubmit = voiceDictation.beginSubmit(s.id);
+  const finishSubmit = beginComposerSubmit(s.id);
   if (!finishSubmit) { configuringSessions.delete(s.id); return; }
   forgetKeystrokes();
   const sentAt = Date.now();
@@ -8229,12 +8289,13 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
     // The bridge awaits its cached transport import. Let it invoke before the synchronous transcript and composer work.
     await Promise.resolve();
     submissionId ??= clearComposerDraft(s, draft);
+    consumeProjectFiles(s.id, filePaths);
     if (isCurrent()) {
       cancelSmoothJump(); cancelFollow(); stickToBottom = true; resumeFollow = true; readerScrolledSinceOpen = false;
       state.messages = [...state.messages, sent];
       // The sidebar redraws after the first frame (navigationAfterPaint), so the send paints the thread first. The new
       // bubble is drawn at full opacity and the thread jumps to it: no fade, no eased scroll before the reply.
-      state.attachments = state.attachments.filter(path => !filePaths.includes(path)); renderHeader(); renderTranscript(); renderComposer();
+      renderHeader(); renderTranscript(); renderComposer();
       stickTranscript();
     } else renderNavigation();
     await sending;
@@ -8248,7 +8309,7 @@ async function dispatchDraft(captured?: SendIntent): Promise<void> {
       listed.draft = true; state.drafts.reclaim(s.id);
       void call<Session>('get_task', { sessionId: s.id }).then(saved => { listed.draft = saved.draft; state.drafts.reclaim(s.id); renderNavigation(); }).catch(() => undefined);
     }
-    if (submissionId !== undefined) restoreComposerDraft(s, draft, submissionId);
+    if (submissionId !== undefined) restoreComposerDraft(s, intent?.restoreAs ?? draft, submissionId);
     if (promptItemsConsumed) attachments.restore(s.id, promptItems);
     if (moodboardItemsConsumed && moodboardItems.length) {
       const sent = new Set(moodboardItems.map(item => item.id));
@@ -8313,7 +8374,7 @@ const btwPanel = createLazyBtwPanel({
   releaseStream: unobserveStreamThought,
   aboveHtml: side => {
     const running = isRunning(side.id);
-    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editingId: state.queueEditing || null, busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
+    return `<div class="btw-approvals">${taskApprovalsHtml(side.id)}</div>` + queuePanel({ entries: state.queues.get(side.id) ?? [], hold: state.queueHolds.get(side.id) ?? null, running, steerable: !teams.get(side.id), sendable: true, editing: state.queueEditing.get(side.id), busy: state.queueBusy.has(side.id), steering: steeringQueued, notSteered, agentName: provider(side.provider)?.name });
   },
   toolsHtml: shown => {
     // Before the side thread exists, the choices apply to the one /btw creates (btwDraftTask).
@@ -8400,13 +8461,14 @@ function btwFromComposer(promptItems?: ReturnType<typeof attachments.list>): boo
   }
   const draft = prompt.value;
   voiceDictation.draftCleared(s.id);
-  prompt.value = ''; state.drafts.delete(s.id); resizePrompt(); openBtw();
+  const finish = text ? state.drafts.beginSubmission(s.id) : undefined;
+  prompt.value = ''; state.drafts.clearText(s.id); resizePrompt(); openBtw();
   if (!text) { btwPanel.focus(); return true; }
   const submissionId = committedDrafts.note(s.id, draft);
   run(voiceDictation.submit(async () => {
     try { if (!await sendBtw(text, undefined, s.id)) restoreComposerDraft(s, draft, submissionId); }
     catch (error) { restoreComposerDraft(s, draft, submissionId); throw error; }
-  }));
+  }).finally(finish));
   return true;
 }
 /** A new side thread in the main thread's project, harness, model and checkout. */
@@ -8765,8 +8827,10 @@ function onAgent(event: AgentEvent): void {
     const first = sendFirst.get(sessionId);
     if (first?.stopping) sendFirst.set(sessionId, { id: first.id });
     if (!webMode && !(s && botProjects.has(s.projectId))) {
-      if (first?.stopping && ending === 'stopped') setQueueHold(sessionId, first.hold);
-      else if (ending) setQueueHold(sessionId, ending);
+      if (first?.stopping && ending === 'stopped') {
+        // A phone may have held or resumed this queue while we waited for Stop.
+        if (first.holdVersion === queueHoldVersion.get(sessionId)) setQueueHold(sessionId, first.hold);
+      } else if (ending) setQueueHold(sessionId, ending);
     }
     scheduleLimitResumes();
     if (s && botProjects.has(s.projectId)) {
@@ -9692,6 +9756,7 @@ async function changeTaskProject(projectId: string, request?: number): Promise<v
     if (chatTask(selected)) await forgetChat(selected.projectId);
     retagDesignOwners();
     if (selected.id !== state.sessionId) {
+      pendingDrafts.parkedDraftFiles.delete(selected.id);
       refreshBoardEmbeds(undefined, previousProjectId);
       if (updated.projectId !== previousProjectId) refreshBoardEmbeds(undefined, updated.projectId);
       renderNavigation();
@@ -9841,8 +9906,20 @@ async function configureComposerModel(
 
 /** `target`: the task whose composer holds `anchor` (the open thread's, or the By the way panel's side thread). */
 async function showModel(anchor: HTMLElement, target = session()): Promise<void> {
-  // Pressed while New task still waits for the harness list: the picker opens on the task it makes.
-  if (taskCreation && target?.id === state.sessionId && !anchor.closest('.btw-panel')) { await taskCreation; anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor; target = session(); }
+  // Pressed while New task still waits for the harness list: the picker opens on the task it makes. A pending draft
+  // waits below, where a switch to another thread cancels the click.
+  if (taskCreation && target?.id === state.sessionId && !isPendingDraft(state.sessionId) && !anchor.closest('.btw-panel')) {
+    const request = overlayOpenRequest, generation = state.generation;
+    const press = pressQueued?.press ?? pressInFlight?.press;
+    await taskCreation;
+    // A failed creation gives its turn back. Only the unchanged composer can use that click.
+    const created = press?.request === request && request === overlayOpenRequest && press.thread === state.sessionId;
+    const unchanged = generation === state.generation && target.id === state.sessionId
+      && (request === overlayOpenRequest || openTurns.at(-1)?.refused?.includes(request));
+    if (!created && !unchanged) return;
+    anchor = document.querySelector<HTMLElement>('#model-picker-trigger') ?? anchor;
+    target = session();
+  }
   if ((isPendingDraft(state.sessionId) || pendingDrafts.pendingDraftPaintActive(state.sessionId)) && !anchor.closest('.btw-panel')) {
     const generation = state.generation + Number(isPendingDraft(state.sessionId));
     if (!await awaitHydratedDraft(target?.id) || state.generation !== generation) return;
@@ -9998,7 +10075,7 @@ async function awaitHydratedDraft(expectedId = state.sessionId): Promise<boolean
  * another project's New task) is kept, only the latest, and runs once the first ends. Each press settles true when its
  * work opened what it was for, false when it was dropped for a later press or opened nothing, so a caller that acts on
  * the new thread afterwards (Deploy, a GitHub task) never acts on whatever thread happens to be open. */
-type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; thread?: string; held?: boolean; work: (press: CreationPress) => Promise<boolean> };
+type CreationPress = { key: string; action: 'new-task' | 'new-chat'; generation?: number; request: number; opened?: boolean; thread?: string; held?: boolean; work: (press: CreationPress) => Promise<boolean>; again?: (request: number) => Promise<boolean> };
 let pressInFlight: { press: CreationPress; settled: Promise<boolean> } | undefined;
 let pressQueued: { press: CreationPress; settled: Promise<boolean>; done: (opened: boolean) => void; failed: (error: unknown) => void } | undefined;
 function pressCreation(input: Omit<CreationPress, 'request'> & { request?: number }, reuse?: CreationPress): Promise<boolean> {
@@ -10023,7 +10100,8 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
     if (input.request !== undefined) refuseOpen(input.request);
     return Promise.resolve(false);
   }
-  const press: CreationPress = { ...input, request: input.request ?? beginOpen() };
+  // Keep a queued press's identity so callers awaiting it see the thread its work opens.
+  const press: CreationPress = Object.assign(input, { request: input.request ?? beginOpen() });
   if (reuse) renewTurn(reuse, press.request);
   if (pressInFlight) {
     if (pressQueued) { holdPress(pressQueued.press); pressQueued.done(false); }
@@ -10047,9 +10125,9 @@ function pressCreation(input: Omit<CreationPress, 'request'> & { request?: numbe
   return settled;
 }
 /** A press overtaken by a later action runs again if that action, and any after it, is refused. It is `held` then: it
- *  opens its draft, filled in, but sending it is left to the user. */
+ *  opens its draft, filled in, but sending it is left to the user. A New task runs `again` whole, so Enter waits for its session. */
 function holdPress(press: CreationPress): void {
-  holdOpen(press.request, () => pressCreation({ ...press, opened: undefined, thread: undefined, held: true }));
+  holdOpen(press.request, () => press.again?.(press.request) ?? pressCreation({ ...press, opened: undefined, thread: undefined, held: true }));
 }
 /** Moves a press to a newer turn and drops the one it held. */
 function renewTurn(press: CreationPress, request: number): void {
@@ -10075,7 +10153,7 @@ function showCreationBusy(): void {
 function newChat(): Promise<boolean> { return pressCreation({ key: 'chat', action: 'new-chat', work: press => createChat(undefined, press).then(() => true) }); }
 /** Settles true once a draft for `projectId` is open from this press (see pressCreation), false when it opened none. */
 function createTask(projectId = state.projectId, request?: number): Promise<boolean> {
-  const run = pressCreation({ key: `task:${projectId}`, action: 'new-task', request, work: press => startTask(projectId, press) });
+  const run = pressCreation({ key: `task:${projectId}`, action: 'new-task', request, work: press => startTask(projectId, press), again: turn => createTask(projectId, turn) });
   const tracked: Promise<unknown> = Promise.allSettled([taskCreation, run]).finally(() => { if (taskCreation === tracked) taskCreation = undefined; });
   taskCreation = tracked;
   return run;
@@ -10225,8 +10303,9 @@ function clearDraftAttachments(id: string): void {
   pendingDrafts.parkedDraftFiles.delete(id);
   btwPanel.forgetUnlinkedDraft(id);
 }
-function moveDraftAttachments(fromId: string, toId: string): void {
-  attachments.retarget(fromId, toId);
+function moveDraftAttachments(fromId: string, toId: string, binding = false): void {
+  if (binding) state.drafts.bindPlaceholder(fromId, toId);
+  attachments.retarget(fromId, toId, binding);
   const projectFiles = fromId === state.sessionId ? state.attachments : pendingDrafts.parkedDraftFiles.get(fromId);
   if (projectFiles?.length) pendingDrafts.parkedDraftFiles.set(toId, projectFiles);
   pendingDrafts.parkedDraftFiles.delete(fromId);
@@ -10250,6 +10329,7 @@ function releasePlaceholder(id: string): string {
 function bindPendingDraft(pending: PendingDraft, created: Session, again = false): boolean {
   const discarded = deletedSessions.has(pending.id), index = state.sessions.findIndex(task => task.id === pending.id);
   const sideDraft = btwDrafts.get(pending.id);
+  if (!discarded) moveDraftAttachments(pending.id, created.id, true);
   const typed = releasePlaceholder(pending.id);
   if (discarded && !again) { clearDraftAttachments(pending.id); discardDraft(created.id); return false; }
   pending.created = created.id;
@@ -10260,11 +10340,10 @@ function bindPendingDraft(pending: PendingDraft, created: Session, again = false
     draftWaitingSends.set(created.id, waiting);
   }
   if (sideDraft) btwDrafts.set(created.id, { ...sideDraft, id: BTW_DRAFT + created.id });
-  moveDraftAttachments(pending.id, created.id);
   btwPanel.moveUnlinkedDraft(pending.id, created.id);
   voiceDictation.migrateThread(pending.id, created.id);
   state.sessions = index >= 0 ? [...state.sessions.slice(0, index), created, ...state.sessions.slice(index)] : [created, ...state.sessions];
-  if (typed) state.drafts.set(created.id, typed);
+  if (!discarded && typed && typed !== state.drafts.get(created.id)) state.drafts.set(created.id, typed);
   // The shown prompt now belongs to the created draft, so the redraw that opens it keeps its text, focus and caret.
   const prompt = promptField();
   if (prompt?.dataset.sessionId === pending.id) {
@@ -10672,9 +10751,28 @@ async function showSidebarSort(anchor: HTMLElement): Promise<void> {
 function visibleSidebarRows(): HTMLElement[] {
   return [...$('#navigation').querySelectorAll<HTMLElement>('.task-item')].filter(row => !row.closest('[hidden]'));
 }
+/** Before New task draws its placeholder, the old prompt still owns the text. Move it only
+ * once that press opens its own empty composer, leaving edits and cancelled sends in place. */
+async function submitAfterCreation({ press, settled }: NonNullable<typeof pressInFlight>): Promise<void> {
+  const request = press.request, id = state.sessionId, draft = promptField()?.value;
+  const hasItems = (task: string) => composerItems(task).length || attachments.list(task).length || attachments.hasPending(task);
+  if (!draft?.trim() || hasItems(id)) return;
+  if (!await settled.catch(() => false) || request !== overlayOpenRequest || press.request !== request
+    || press.thread !== state.sessionId || state.drafts.get(id) !== draft || hasItems(id)) return;
+  const prompt = shownPrompt(press.thread);
+  if (!prompt || prompt.value || hasItems(press.thread)) return;
+  state.drafts.clearText(id);
+  prompt.value = draft; state.drafts.set(press.thread, draft); resizePrompt();
+  await send();
+}
 /** The prompt's Enter: runs local commands or queues a message while a turn runs (`steer`, ⌘/Ctrl Enter, steers it). */
 function submitPrompt(steer: boolean): void {
   wakeIdleShed();
+  const creating = pressQueued ?? pressInFlight;
+  if (taskCreation && creating?.press.key.startsWith('task:') && creating.press.request === overlayOpenRequest
+    && !creating.press.thread && !isPendingDraft(state.sessionId)) {
+    run(submitAfterCreation(creating)); return;
+  }
   if (composerRetryReason()) return;
   if (isRunning()) run(steer ? steerFromComposer() : queueOrRunLocalCommand());
   else if (finishingStreams.has(state.sessionId)) run(enqueueFromComposer()); else run(send());
@@ -10948,13 +11046,13 @@ async function showSettings(section?: import('./settings').SettingsSection, inte
 function launchPandaOsAgent(options: import('./pandaos-settings').PandaOsLaunch): Promise<void> {
   return takeTurn(request => openPandaOsAgent(options, request));
 }
-/** Sends a launch's prompt to its new chat, in the background when another thread is open. A failure leaves it as the chat's draft. */
+/** Sends a launch's prompt to its new chat, in the background when another thread or a shared channel is open. A failure leaves it as the chat's draft. */
 async function sendPandaOsPrompt(task: Session, text: string): Promise<void> {
-  if (task.id === state.sessionId) {
+  if (shownPrompt(task.id)) {
     await instruction(task, text);
     // Sent, or left before it went out (see `instruction`): then it goes out below.
-    if (task.id === state.sessionId || state.drafts.get(task.id) !== text) return;
-    state.drafts.delete(task.id);
+    if (shownPrompt(task.id) || state.drafts.get(task.id) !== text) return;
+    state.drafts.clearText(task.id);
   }
   if (deletedSessions.has(task.id)) return;
   // No `attended` flag, so native code runs this turn without host computer tools (tests/origin-scan.test.mjs).
@@ -11538,7 +11636,7 @@ async function sendCloud(s: Session, target: CloudTarget, draft: string, text: s
   const refusal = harnessRefusal(s.provider, provider(s.provider)?.name ?? s.provider);
   if (refusal) throw new Error(refusal);
   if ((state.browserAttachments.get(s.id) ?? []).length || (state.moodboardAttachments.get(s.id) ?? []).length || attachments.imageIds(promptItems).length) throw new Error(`Images and browser captures can’t be sent to a cloud machine yet. Remove them, or run on this computer.`);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   const request = beginOpen(opening);
   // A cloud start opens a new task and nothing re-renders while it waits, so the emptied field shrinks now.
   clearComposerDraft(s); resizePrompt();
@@ -11553,7 +11651,7 @@ async function sendCloud(s: Session, target: CloudTarget, draft: string, text: s
     });
     accepted = true;
     attachments.consume(s.id, promptItems);
-    state.attachments = state.attachments.filter(path => !filePaths.includes(path));
+    consumeProjectFiles(s.id, filePaths);
     remoteChoice = LOCAL;
     await reloadSessions();
     if (!await openOrHold(request, () => { state.query = ''; return selectSession(started.id, true, undefined, 'pick'); })) renderNavigation();
@@ -11605,7 +11703,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
   // Images and screenshots are copied to the other computer natively (remote/images.rs).
   const imageIds = [...browserItems.filter(a => a.kind === 'screenshot').map(a => a.id), ...attachments.imageIds(promptItems)];
   if (imageIds.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} images per message, including browser screenshots.`);
-  const finishSubmit = voiceDictation.beginSubmit(s.id); if (!finishSubmit) return;
+  const finishSubmit = beginComposerSubmit(s.id); if (!finishSubmit) return;
   clearComposerDraft(s);
   let accepted = false, request: number | undefined;
   configuringSessions.add(s.id); remoteChecks.add(s.id); renderComposer();
@@ -11666,7 +11764,7 @@ async function sendRemote(s: Session, target: RemoteTarget, draft: string, text:
     attachments.consume(s.id, promptItems);
     const sentIds = new Set(browserItems.map(item => item.id)), remaining = (state.browserAttachments.get(s.id) ?? []).filter(item => !sentIds.has(item.id));
     if (remaining.length) state.browserAttachments.set(s.id, remaining); else state.browserAttachments.delete(s.id);
-    state.attachments = state.attachments.filter(path => !filePaths.includes(path));
+    consumeProjectFiles(s.id, filePaths);
     await reloadSessions();
     if (!await openOrHold(request, () => { state.query = ''; return selectSession(sessionId, true, undefined, 'pick'); })) renderNavigation();
     // A busy or dirty checkout on the host gave way to a worktree: say so once, under the prompt.
@@ -12500,6 +12598,10 @@ document.addEventListener('submit', event => {
 });
 document.addEventListener('input', event => {
   const input = event.target as HTMLInputElement;
+  if (input.dataset.queueSession) {
+    const edit = state.queueEditing.get(input.dataset.queueSession);
+    if (edit && edit.id === input.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId) edit.text = input.value;
+  }
   if (input.id === 'command-query') renderCommands(input.value);
   if (input.id === 'prompt') {
     // App commands dispatch a plain Event after replacing text and can fit it in the same task.
@@ -12885,6 +12987,8 @@ function wireStartupFeatures(listening: Promise<unknown>[]): void {
     const entries = await call<QueuedMessage[]>('queue_list', { sessionId: id });
     if (queueListVersion.get(id) !== seq || deletedSessions.has(id)) return;
     setQueue(id, entries);
+    // Native publishes a New task when it saves the first queued message, even if delivery is held.
+    if (entries.length && taskOf(id)?.draft) run(reloadSessions());
     if (id === state.sessionId) renderComposer();
     if (staleHold || payload.held !== true) await dispatchQueue(id);
   })())));
@@ -13215,7 +13319,9 @@ function showMissingHarness(s: Session): void {
   showComposerNote(s, 'This agent is not installed. Open Settings to check your installed agents.');
 }
 // PandaCode's own updates: checked on GitHub Releases, installed when no agent is working.
-const updates = startAppUpdates({ busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
+let markFirstFrame = (): void => undefined;
+const firstFrame = new Promise<void>(resolve => { markFirstFrame = resolve; });
+const updates = startAppUpdates({ firstFrame, busy: () => state.sessions.some(task => isRunning(task.id)), notify, notifyError });
 mountUpdatePill($('#update-status') as HTMLButtonElement, updates);
 const agentUpdates = initializeAgentUpdates({
   modal, closeModal, report, providers: () => state.providers,
@@ -13259,6 +13365,7 @@ async function openStartupWorkspace(threadId: string | undefined, newTaskProject
   if (!selecting) render();
   focusPromptOnBoot();
   markStartupFrame();
+  requestAnimationFrame(() => window.setTimeout(markFirstFrame, 0)); // With boot_painted, which ends the native update offer's wait.
   listenAfterBoot();
   scheduleBootWorkAfterPaint();
   showCrashNotice();

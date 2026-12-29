@@ -40,9 +40,11 @@ const UNREADABLE_GOAL_SQL: &str = "SELECT title,id FROM sessions
 /// Set while an agent CLI is being replaced, so no task or console starts it mid-install.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) const INSTALL_ERROR: &str = "An agent update is being installed. Try again when it finishes.";
+
 pub(crate) fn ensure_not_installing() -> Result<()> {
     if INSTALLING.load(Ordering::SeqCst) {
-        return Err("An agent update is being installed. Try again when it finishes.".into());
+        return Err(INSTALL_ERROR.into());
     }
     Ok(())
 }
@@ -63,6 +65,9 @@ pub(crate) fn reserve_install(state: &crate::AppState) -> Result<InstallGuard> {
         .map_err(|_| "Agent state is unavailable.")?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err("PandaCode is shutting down.".into());
+    }
+    if crate::app_updates::installing() {
+        return Err("PandaCode is installing an update. Try again after it restarts.".into());
     }
     if crate::jev::is_busy() {
         return Err("Finish Jev browser tests and setup before updating an agent.".into());

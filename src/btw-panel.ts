@@ -476,10 +476,9 @@ export class BtwPanel {
     const held = (above.dataset.html !== aboveHtml && this.host.menuBusy(above)) || (toolbar.dataset.html !== toolsHtml && this.host.menuBusy(toolbar));
     if (held) { clearTimeout(this.retry); this.retry = window.setTimeout(() => this.refresh(), 150); }
     if (above.dataset.html !== aboveHtml && !this.host.menuBusy(above)) {
-      const editing = above.querySelector('.queue-edit');
       above.innerHTML = aboveHtml; above.dataset.html = aboveHtml;
       // Edit on a queued message moves focus into the editor this redraw adds.
-      if (!editing && this.editing) above.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus();
+      if (this.editing) above.querySelector<HTMLTextAreaElement>('.queue-edit')?.focus();
       this.editing = false;
     }
     if (toolbar.dataset.html !== toolsHtml && !this.host.menuBusy(toolbar)) {

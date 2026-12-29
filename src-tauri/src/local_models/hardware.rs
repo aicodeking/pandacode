@@ -6,6 +6,7 @@ const MIB: u64 = 1024 * 1024;
 
 pub(super) fn sample(cache_dir: &Path) -> SystemHardware {
     let (total, available, pressure) = memory();
+    let available = available.unwrap_or(0);
     let cpu = cpu_name();
     let apple = apple_silicon(&cpu);
     let (mut gpu_name, vram, vram_used) = gpu();
@@ -47,7 +48,21 @@ pub(super) fn sample(cache_dir: &Path) -> SystemHardware {
 }
 
 pub(super) fn available_ram_bytes() -> u64 {
-    memory().1
+    memory().1.unwrap_or(0)
+}
+
+impl super::LocalModelsState {
+    /// Total and available bytes, and whether macOS itself reports critical pressure (elsewhere the
+    /// level is only derived from the same two numbers). None when the system gave no answer.
+    pub(crate) fn memory_reading() -> Option<(u64, u64, bool)> {
+        let (total, available, pressure) = memory();
+        reading(total, available, cfg!(target_os = "macos") && pressure == MemoryPressure::Critical)
+    }
+}
+
+/// Nothing available is an answer, the shortest there is; a value the system did not give is not.
+fn reading(total: u64, available: Option<u64>, critical: bool) -> Option<(u64, u64, bool)> {
+    available.filter(|_| total > 0).map(|available| (total, available, critical))
 }
 
 pub(super) fn mlx_supported() -> bool {
@@ -409,7 +424,8 @@ fn cpu_name() -> String {
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)] // libc supplies the Mach host and task port APIs on macOS.
-fn memory() -> (u64, u64, MemoryPressure) {
+/// The available bytes are None when they could not be read.
+fn memory() -> (u64, Option<u64>, MemoryPressure) {
     let total = sysctl_number("hw.memsize").unwrap_or(0);
     extern "C" {
         fn mach_port_deallocate(
@@ -429,29 +445,30 @@ fn memory() -> (u64, u64, MemoryPressure) {
             &mut count,
         );
         mach_port_deallocate(libc::mach_task_self(), host);
-        if result == 0 {
-            let page = libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64;
+        // sysconf answers -1 when it fails.
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        if result == 0 && page > 0 {
+            let page = page as u64;
             let reclaimable = u64::from(stats.inactive_count);
             let free = u64::from(stats.free_count);
             let occupied = (u64::from(stats.active_count)
                 + u64::from(stats.wire_count)
                 + u64::from(stats.compressor_page_count))
             .saturating_mul(page);
-            (free + reclaimable + u64::from(stats.purgeable_count))
+            Some((free + reclaimable + u64::from(stats.purgeable_count))
                 .saturating_mul(page)
                 .min(total.saturating_sub(
                     occupied.saturating_sub(u64::from(stats.purgeable_count) * page),
-                ))
+                )))
         } else {
-            0
+            None
         }
-    }
-    .min(total);
+    };
     let pressure = match sysctl_number("kern.memorystatus_vm_pressure_level") {
         Some(1) => MemoryPressure::Normal,
         Some(2) => MemoryPressure::Warn,
         Some(4) => MemoryPressure::Critical,
-        _ => pressure_for(total, available),
+        _ => pressure_for(total, available.unwrap_or(0)),
     };
     (total, available, pressure)
 }
@@ -475,8 +492,14 @@ fn cpu_name() -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn memory() -> (u64, u64, MemoryPressure) {
-    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+fn memory() -> (u64, Option<u64>, MemoryPressure) {
+    let (total, available) = meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    (total, available, pressure_for(total, available.unwrap_or(0)))
+}
+
+/// Total and available bytes from /proc/meminfo; available is None when it has no such line.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo(info: &str) -> (u64, Option<u64>) {
     let read = |key| {
         info.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
@@ -494,13 +517,12 @@ fn memory() -> (u64, u64, MemoryPressure) {
     let total = read("MemTotal").unwrap_or(0);
     let available = read("MemAvailable")
         .or_else(|| read("MemFree"))
-        .unwrap_or(0)
-        .min(total);
-    (total, available, pressure_for(total, available))
+        .map(|available| available.min(total));
+    (total, available)
 }
 
 #[cfg(windows)]
-fn memory() -> (u64, u64, MemoryPressure) {
+fn memory() -> (u64, Option<u64>, MemoryPressure) {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -508,18 +530,18 @@ fn memory() -> (u64, u64, MemoryPressure) {
     };
     // SAFETY: initialized length and writable memory of the Windows ABI type.
     if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_err() {
-        return (0, 0, MemoryPressure::Normal);
+        return (0, None, MemoryPressure::Normal);
     }
     (
         memory.ullTotalPhys,
-        memory.ullAvailPhys,
+        Some(memory.ullAvailPhys),
         pressure_for(memory.ullTotalPhys, memory.ullAvailPhys),
     )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn memory() -> (u64, u64, MemoryPressure) {
-    (0, 0, MemoryPressure::Normal)
+fn memory() -> (u64, Option<u64>, MemoryPressure) {
+    (0, None, MemoryPressure::Normal)
 }
 
 fn pressure_for(total: u64, available: u64) -> MemoryPressure {
@@ -745,6 +767,25 @@ fn m5_and_desktop_gpu_bandwidth_produce_hardware_specific_estimates() {
     let cpu = evaluate_with_undetected_vram(model, &hardware, EndpointScope::Loopback, true);
     assert!(discrete.fits_in_gpu);
     assert!(discrete.estimated_tok_per_sec.unwrap() > cpu.estimated_tok_per_sec.unwrap());
+}
+
+#[test]
+fn memory_reading_is_plausible_on_this_machine() {
+    let (total, available, _) = super::LocalModelsState::memory_reading().expect("memory is readable here");
+    assert!(total > GIB / 4 && available <= total);
+}
+
+#[test]
+fn no_memory_left_is_a_reading_and_a_failed_call_is_not() {
+    assert_eq!(reading(8 * GIB, Some(0), true), Some((8 * GIB, 0, true)));
+    assert_eq!(reading(8 * GIB, Some(0), false), Some((8 * GIB, 0, false)));
+    assert_eq!(reading(8 * GIB, None, true), None);
+    assert_eq!(reading(0, Some(0), false), None);
+    // Linux: a line that says 0 is an answer; a missing or unreadable one is not.
+    assert_eq!(meminfo("MemTotal: 8 kB\nMemFree: 4 kB\nMemAvailable: 0 kB\n"), (8192, Some(0)));
+    assert_eq!(meminfo("MemTotal: 8 kB\nMemFree: 4 kB\n"), (8192, Some(4096)));
+    assert_eq!(meminfo("MemTotal: 8 kB\nMemAvailable: ?\n"), (8192, None));
+    assert_eq!(meminfo(""), (0, None));
 }
 
 #[test]

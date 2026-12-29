@@ -1677,16 +1677,26 @@ calls that need the network or change the machine; both need **Full access for r
 on, because installing swaps the program the user runs. The check and the restart share one gate, so
 two phones asking at once make one manifest request and share its answer.
 
-A restart drops every phone's connection: the host answers `{ restarting: true }` first, tells each
-subscribed viewer with a `host.restarting` event, and only then installs and restarts (Windows exits
+If the desktop window has been in view for two minutes without drawing its first usable frame, the app
+itself makes one check through the same gate, unless the update setting the window last saved is Off.
+It records the result in the same state and, when there is a newer version, asks in a native dialog on
+the computer before it installs the signed update.
+
+A computer running PandaCode 0.3.200 or later refuses to install an update while agents are
+running or a message is on its way to another computer. Try again when they finish. Older
+versions can stop running agents when they restart.
+
+A restart drops every phone's connection. The host announces the attempt with a
+`host.restarting` event and a `{ restarting: true }` reply. It checks for running agents after
+the download, so the phone can see a refusal in `host.updateStatus` even after that announcement.
+If the check passes, the host installs and restarts (Windows exits
 into its installer; macOS and Linux relaunch). The phone acts on that event: `client.ts` records the
 announced version per host in `restarting`, the hub's card shows the same calm "Restarting to
 update…" the phone that asked shows, and presence clears it once the computer is listed online
 again, when the card reads the version it restarted into. A client that does not know the event
 simply sees presence drop and re-subscribe when the computer is back — the host remembers
-subscriptions and hands the catch-up out on presence as it always does. Nothing is written to the chat's tasks by the restart
-itself; a running agent is stopped by the ordinary clean shutdown, and the update is applied the way
-the desktop's own updater applies it.
+subscriptions and hands the catch-up out on presence as it always does. The restart itself writes
+nothing to the chat's tasks.
 
 ### Design comment pages
 

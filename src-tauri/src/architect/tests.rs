@@ -4879,6 +4879,42 @@ fn a_failing_team_stops_a_lead_mid_turn() {
 }
 
 #[test]
+fn cli_install_defers_team_start_resume_and_wake() {
+    // The real install flag is process-wide. Keep it away from concurrent admissions.
+    const CHILD: &str = "PANDACODE_TEAM_INSTALL_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "architect::tests::cli_install_defers_team_start_resume_and_wake"])
+            .env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (state, sid) = state_fixture();
+    control_state(&state, &sid, "pause").unwrap();
+    let snapshot = || serde_json::to_value(team_of(&state, &sid)).unwrap();
+    let before = snapshot();
+    let install = crate::agent_updates::reserve_install(&state).unwrap();
+    let error = crate::agent_updates::INSTALL_ERROR;
+    assert!(crate::deferred_run_error(error));
+    assert_eq!(start_state(&state, &sid, "Replacement", None, None).err().as_deref(), Some(error));
+    assert_eq!(control_state(&state, &sid, "resume").err().as_deref(), Some(error));
+    assert_eq!(snapshot(), before);
+    // A team made runnable during installation must wait before reserving a review.
+    {
+        let store = state.store.lock().unwrap();
+        let mut team = load(&store, &sid).unwrap().unwrap();
+        team.status = "running".into();
+        team.dispatch_revision += 1;
+        save(&store, &mut team).unwrap();
+    }
+    let running = snapshot();
+    assert_eq!(next_action_state(&state, &mut |_| {}).err().as_deref(), Some(error));
+    assert_eq!(snapshot(), running);
+    drop(install);
+    assert!(next_action_state(&state, &mut |_| {}).unwrap().is_some());
+}
+
+#[test]
 fn an_oversized_objective_or_assignment_is_refused_before_it_touches_state() {
     let (state, sid) = state_fixture();
     let huge = "x".repeat(crate::MESSAGE_LIMIT + 1);

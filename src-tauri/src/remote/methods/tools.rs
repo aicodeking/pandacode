@@ -201,7 +201,9 @@ impl Run for RecipesRun {
 /// `recipes.run` itself: one message per step, sent or queued under the task's send lock.
 async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
     // The mode check comes first, so a refused device never reaches the dry run at all.
-    let mode = workspace_task(&ctx.state(), &this.session_id).await?.mode;
+    let task = workspace_task(&ctx.state(), &this.session_id).await?;
+    crate::local_models::require_desktop_review(&task.provider, Some(&task.mode))?;
+    let mode = task.mode;
     allow_task_mode(&mode, None, ctx.full_access)?;
     // Its messages would prompt a team lead, whose workers run in full access.
     super::allow_remote_team_for(&ctx.state(), &this.session_id, ctx.full_access).await?;
@@ -220,17 +222,28 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
     let busy = || crate::run_requests::lock_agents(&state.agents).map(|agents| agents.contains_key(&session_id)).map_err(|e| e.to_string());
     // Like the desktop's Run: one message per step, through the task's queue. A busy
     // task queues each; an idle one gets the first now and the rest after each run.
-    let (mut sent, mut queued) = (0, 0);
+    // Each step has its own entry id, so a retry after a restart, which forgot the `sendId`, finds
+    // the steps still queued. It queues what is left behind them and frees no hold.
+    let ids: Vec<String> = this.send_id.iter()
+        .flat_map(|send_id| (0..messages.len()).map(move |step| (send_id, step)))
+        .map(|(send_id, step)| crate::message_queue::entry_id(&format!("{}\nrecipes.run:{session_id}\n{send_id}\n{step}", ctx.from)))
+        .collect();
+    let earlier = crate::message_queue::earlier_steps(&*state.store.lock().map_err(|e| e.to_string())?, &ids)?;
+    let (mut sent, mut queued) = earlier.unwrap_or_default();
     let mut failure = None;
-    for text in messages {
+    for (step, text) in messages.into_iter().enumerate().skip(sent + queued) {
+        let id = ids.get(step).map(String::as_str);
         let step: Result<bool> = async {
-            if busy()? {
-                let entry = crate::message_queue::add(&*state.store.lock().map_err(|e| e.to_string())?, &session_id, &text, &json!([]))?;
-                if busy()? || crate::message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).is_err() {
+            let mut withdrawn = None;
+            if earlier.is_some() || busy()? {
+                let entry = crate::message_queue::add_as(&*state.store.lock().map_err(|e| e.to_string())?, id, &session_id, &text, &json!([]))?;
+                if earlier.is_some() || busy()? || crate::message_queue::withdraw(&*state.store.lock().map_err(|e| e.to_string())?, &entry.id).inspect_err(|error| eprintln!("PandaCode: a recipe's step stays in its queue: {error}")).is_err() {
                     return Ok(true);
                 }
+                withdrawn = Some(entry.id);
             }
-            crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended).await?;
+            let send = crate::send_prompt(ctx.app.clone(), ctx.state(), session_id.clone(), text, None, crate::turn_origin::Origin::Unattended);
+            crate::message_queue::send_withdrawn(&state, withdrawn, send).await?;
             Ok(false)
         }
         .await;
@@ -244,6 +257,11 @@ async fn run_recipe(ctx: Ctx<'_>, this: RecipesRun) -> Result<Value> {
         }
     }
     if sent + queued > 0 {
+        if earlier.is_none() {
+            crate::message_queue::person_sent(ctx.app, &session_id);
+        }
+        // Steps queued behind no run have no run end to wait for.
+        crate::headless::queue_changed(ctx.app, &session_id);
         let _ = ctx.app.emit("queue-changed", json!({"sessionId": session_id}));
         let _ = ctx.app.emit("sessions-changed", ());
     }

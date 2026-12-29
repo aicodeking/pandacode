@@ -88,9 +88,7 @@ async fn download(app: &tauri::AppHandle) -> Result<(tauri_plugin_updater::Updat
 /// reaches GitHub.
 async fn run_check<'a>(version: &str, check: impl FnOnce() -> Check<'a>) -> Result<Value> {
     // `None` means another caller ran the check while this one waited: share its recorded answer.
-    if let Some(outcome) = app_updates::checks().run(check()).await {
-        app_updates::update(|state| app_updates::apply_check(state, version, outcome));
-    }
+    app_updates::checks().run(version, check()).await;
     Ok(app_updates::status_json(version))
 }
 

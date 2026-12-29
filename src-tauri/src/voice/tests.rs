@@ -1,13 +1,21 @@
 use super::*;
 
-mod alsa_names;
 mod basics;
 mod close_window;
 mod profiles;
-mod real_audio;
 mod requests;
 mod sessions;
 mod transport_http;
+/// The capture crate's real-audio smoke, shared with its own fast build.
+#[path = "../../engines/capture/examples/real_audio.rs"]
+#[allow(dead_code)] // `main` runs only in the example.
+mod real_audio;
+
+#[test]
+#[ignore = "records from the real default input; the weekly full build runs it with --release"]
+fn real_audio_in_the_app_build() {
+    real_audio::run();
+}
 
 struct Temp(std::path::PathBuf);
 impl Temp {

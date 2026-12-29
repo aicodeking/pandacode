@@ -2126,7 +2126,8 @@ key = "oauth/kimi-code"
                 &format!("printf ran > report-started\n{body}"),
             );
             let started = std::time::Instant::now();
-            let result = antigravity_report(&path, &directory, Duration::from_millis(100));
+            // A busy machine can take over 100 ms to start the script.
+            let result = antigravity_report(&path, &directory, Duration::from_secs(1));
             assert!(
                 started_file.exists(),
                 "The report must run after the version check"

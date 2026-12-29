@@ -118,23 +118,6 @@ fn vad_segments_keep_only_speech() {
     assert_eq!(audio::duration(16_001), Duration::from_millis(1001));
 }
 
-#[test]
-fn pcm_resamples_to_16k() {
-    let mut pcm = super::super::capture::Pcm::new(48_000, 1).unwrap();
-    let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
-    pcm.push(&tone);
-    let out = pcm.mono_f32_16k().unwrap();
-    assert!((out.len() as i64 - 16_000).abs() <= 16, "{}", out.len());
-    assert!(out.iter().all(|s| (-1.0..=1.0).contains(s)));
-    let peak = out[2000..14_000].iter().fold(0f32, |m, s| m.max(s.abs()));
-    assert!((0.4..0.6).contains(&peak), "{peak}");
-    // The WAV round trip used by Retry keeps rate and samples.
-    let back = super::super::capture::Pcm::from_wav(&pcm.wav().unwrap()).unwrap();
-    assert_eq!(back.samples, pcm.samples);
-    assert_eq!(back.duration_ms(), 1000);
-    assert!(super::super::capture::Pcm::from_wav(b"RIFF").is_err());
-}
-
 // ---- worker protocol ----
 
 #[test]

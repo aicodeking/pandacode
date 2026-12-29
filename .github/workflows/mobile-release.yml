@@ -135,7 +135,7 @@ jobs:
           retention-days: 14
   publish:
     needs: ipa
-    if: github.ref_type == 'tag' || inputs.publish
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The only job that writes: the release, and a branch plus PR for appstore/source.json.
@@ -144,6 +144,8 @@ jobs:
       pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
+      # The release step runs outside the checkout, where gh cannot tell the repository.
+      GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.ipa.outputs.version }}
       BUILD: ${{ needs.ipa.outputs.build }}
     steps:
@@ -156,6 +158,13 @@ jobs:
           path: ${{ runner.temp }}/mobile
       - name: Publish the release
         run: |
+          # An annotated tag has a second, peeled row naming the commit.
+          refs=$(git ls-remote --tags origin "refs/tags/ios-v$VERSION" "refs/tags/ios-v$VERSION^{}")
+          target=$(awk '/\^\{\}$/ { peeled=$1 } { sha=$1 } END { print peeled ? peeled : sha }' <<< "$refs")
+          if [[ -n "$target" && "$target" != "$GITHUB_SHA" ]]; then
+            echo "::error::ios-v$VERSION points to $target, built $GITHUB_SHA. Use a new version."
+            exit 1
+          fi
           cd "$RUNNER_TEMP/mobile"
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Unsigned PandaCode mobile $VERSION (build $BUILD) IPA, built from source by
@@ -163,11 +172,15 @@ jobs:
           own Apple ID on install. See docs/app-store/sideloading.md.
           EOF
           if gh release view "ios-v$VERSION" >/dev/null 2>&1; then
+            if [[ "$target" != "$GITHUB_SHA" ]]; then
+              echo "::error::Cannot replace assets without a verified ios-v$VERSION tag at $GITHUB_SHA."
+              exit 1
+            fi
             gh release upload "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json --clobber
           else
             # Never latest: the desktop updater reads releases/latest/download/latest.json.
             gh release create "ios-v$VERSION" PandaCode.ipa PandaCode.ipa.sha256 appstore/source.json \
-              --latest=false --title "PandaCode mobile $VERSION (build $BUILD)" --notes-file "$RUNNER_TEMP/notes.md"
+              --target "$GITHUB_SHA" --latest=false --title "PandaCode mobile $VERSION (build $BUILD)" --notes-file "$RUNNER_TEMP/notes.md"
           fi
       - name: Open a PR for the updated source
         # A PR, not a push to main: main only moves through reviewed commits with CI.

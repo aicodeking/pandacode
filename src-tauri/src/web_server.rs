@@ -3649,7 +3649,7 @@ mod tests {
         assert!(body_of(architect, "pub async fn architect_start(").contains("if from_task == Some(true) { Origin::Unattended } else { origin }"));
         let firing = include_str!("schedules/firing.rs");
         assert!(firing.contains("crate::send_prompt(app.clone(), state.clone(), schedule.session_id.clone(), text, None, crate::turn_origin::Origin::Unattended)"));
-        assert!(include_str!("message_queue.rs").contains("insert(store, session_id, text, attachments, Origin::Unattended)"), "a queued schedule or bot message is unattended");
+        assert!(include_str!("message_queue.rs").contains("insert_as(store, id, session_id, text, attachments, Origin::Unattended)"), "a queued schedule or bot message is unattended");
         // No attended origin anywhere on the bot, schedule and orchestration paths.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![root.join("bots.rs"), root.join("schedules.rs"), root.join("remote/orchestrate.rs"), root.join("turn_launch.rs")];

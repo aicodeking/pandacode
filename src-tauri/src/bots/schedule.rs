@@ -320,12 +320,12 @@ fn restore_unstarted_heartbeat(
 enum RunOutcome {
     /// Started, durably queued, or failed for a real non-deferral error.
     Settled,
-    /// Refused before starting/queueing due to shutdown or console ownership; restore claim.
+    /// Refused before starting/queueing due to shutdown, an update or console ownership; restore claim.
     Deferred,
 }
 
 pub(super) fn is_deferred_error(error: &str) -> bool {
-    matches!(error, crate::SHUTDOWN_ERROR | crate::CONSOLE_RUNNING_ERROR)
+    crate::deferred_run_error(error)
 }
 
 pub(crate) const HEARTBEAT_PROMPT: &str = "Check-in: review your standing goals and what you remember. Use read-only steps only (reading files, pages or connected data); do not send messages, change data or spend money without asking. If something needs the user's attention or a decision, say so briefly and propose the next step.";
@@ -406,6 +406,9 @@ where
                 continue;
             }
             let _claim_cleanup = claim_cleanup.enter().await;
+            if crate::app_updates::installing() {
+                break 'pages;
+            }
             let claimed_next = {
                 let Ok(store) = store.lock() else { break 'pages };
                 if shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {
@@ -445,6 +448,9 @@ where
             break;
         }
         let _claim_cleanup = claim_cleanup.enter().await;
+        if crate::app_updates::installing() {
+            break;
+        }
         let claimed_next = {
             let Ok(store) = store.lock() else { break };
             if shutdown.load(std::sync::atomic::Ordering::SeqCst) != 0 {

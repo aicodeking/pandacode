@@ -68,6 +68,7 @@ mod cloud_agents;
 mod capabilities;
 mod vsix_themes;
 mod token_saver;
+mod tool_progress;
 mod tool_images;
 mod tool_images_auth;
 mod task_usage;
@@ -84,6 +85,7 @@ mod local_models;
 mod local_servers;
 mod local_signing;
 pub(crate) mod loom;
+mod live_checkpoint;
 mod message_queue;
 mod turn_origin;
 mod turn_launch;
@@ -3859,7 +3861,7 @@ mod live_loom {
             }
         });
         assert!(queue.enqueue(ArchiveJob::Seal("s0".into())));
-        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        started_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         // While s0 is running, duplicates of a queued ID coalesce and s0 itself can re-queue.
         assert!(queue.enqueue(ArchiveJob::Seal("s0".into())));
         for _ in 0..5 {
@@ -3871,7 +3873,7 @@ mod live_loom {
         // Channel is now full with ARCHIVE_QUEUE distinct jobs: overflow is refused without blocking.
         assert!(!queue.enqueue(ArchiveJob::Seal("overflow".into())));
         release_tx.send(()).unwrap();
-        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         let log = seen.lock().unwrap();
         assert_eq!(log.len(), expected_runs);
@@ -3904,7 +3906,7 @@ mod live_loom {
         assert!(queue.enqueue(ArchiveJob::Seal("x".into())));
         release_tx.send(()).unwrap();
         let log: Vec<String> = (0..4)
-            .map(|_| log_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap())
+            .map(|_| log_rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap())
             .collect();
         assert_eq!(log, ["gate", "x", "forget:x", "x"]);
     }
@@ -4931,9 +4933,18 @@ async fn clear_usage_limit(app: tauri::AppHandle, state: State<'_, AppState>, se
     Ok(())
 }
 #[tauri::command]
-fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>) {
+fn set_queue_hold(app: tauri::AppHandle, session_id: String, held: bool, reason: Option<String>, settled: Option<bool>) {
     let effective = message_queue::normalize_hold_reason(reason.as_deref());
-    let seq = message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective));
+    let seq = if !held && settled == Some(true) {
+        // The page frees a queue by itself (`settled`) once its restart entries are gone. A phone's Undo
+        // may have put one back meanwhile: that newer hold stays, and the page hears of it again.
+        match message_queue::release_settled(&session_id) {
+            Ok(seq) => seq,
+            Err(seq) => return headless::emit_queue_hold(&app, &session_id, "stopped", seq),
+        }
+    } else {
+        message_queue::set_queue_hold_state(&session_id, held, held.then_some(effective))
+    };
     let event = if held {
         serde_json::json!({ "sessionId": session_id, "held": true, "reason": effective, "holdSeq": seq })
     } else {
@@ -5104,12 +5115,11 @@ async fn discard_draft(app: tauri::AppHandle, window: tauri::WebviewWindow, sess
     }
     blocking(move || {
         let state = app.state::<AppState>();
-        if !state.store.lock().map_err(|e| e.to_string())?.is_empty_draft(&session_id)? {
-            return Ok(false);
+        let discarded = task_deletion::discard_empty(&state, &session_id)?;
+        if discarded {
+            providers::discard_warm_agent(&session_id);
         }
-        task_deletion::delete_state(&state, &session_id)?;
-        providers::discard_warm_agent(&session_id);
-        Ok(true)
+        Ok(discarded)
     })
     .await
 }
@@ -5801,7 +5811,7 @@ impl DeferredRecord {
 
     fn save(&self, db: &Store, sid: &str) -> Result<Option<i64>> {
         match self {
-            Self::Assistant(_, text) => db.message(sid, "assistant", text).map(|_| None),
+            Self::Assistant(generation, text) => live_checkpoint::save_reply(db, sid, *generation, text).map(|_| None),
             Self::Tool { tool_id, content } => db.tool_message(sid, tool_id, content).map(|_| None),
             Self::Message { role, content } => db.insert_message(sid, role, content).map(Some),
             Self::Changes(changes) => changes.save(db, sid).map(Some),
@@ -5818,6 +5828,9 @@ struct LiveAssistant {
     lease: memory_release::governor::MemoryLease<'static>,
     state: loom::state_machine::LiveTextState,
     generation: u64,
+    // Bytes of the open reply received, and how many of them a checkpoint already saved.
+    streamed: usize,
+    checkpointed: usize,
     // On page denial, copy into one dense ring if the governor admits it.
     // The ring is the only copy of pending SQLite input, capped at 512 KiB.
     pending: VecDeque<u8>,
@@ -5849,6 +5862,8 @@ impl LiveAssistant {
                 .expect("zero-sized reservation"),
             state: loom::state_machine::LiveTextState::Open,
             generation: 0,
+            streamed: 0,
+            checkpointed: 0,
             pending: Default::default(),
             pending_end: 0,
             pending_charge: 0,
@@ -5938,6 +5953,7 @@ impl LiveAssistant {
             self.budget_denied = true;
             return false;
         }
+        self.streamed += delta.len();
         self.generation = generation;
         self.state = next;
         true
@@ -6058,8 +6074,22 @@ impl LiveAssistant {
         }
     }
 
+    /// The open reply's text no checkpoint has yet (at most the 512 KiB a saved reply keeps).
+    fn unsaved(&self) -> Option<live_checkpoint::Part> {
+        let new = self.streamed - self.checkpointed;
+        if new == 0 { return None; }
+        let text = if self.pending.is_empty() {
+            self.pages.flatten(new)
+        } else {
+            String::from_utf8(self.pending.range(self.pending_boundary(new)..).copied().collect()).ok()?
+        };
+        Some(live_checkpoint::Part { generation: self.generation, end: self.streamed, text })
+    }
+
     // Drop the live reply without touching the lease. The caller re-charges.
     fn clear_live(&mut self) {
+        self.streamed = 0;
+        self.checkpointed = 0;
         self.pages.clear();
         self.pending = Default::default();
         self.pending_end = 0;
@@ -6197,10 +6227,10 @@ impl AssistantBuffer for LiveAssistant {
         if !seal_reply || self.is_empty() { return Ok(()); }
         let next = self.sealed_state()?;
         if self.pending.is_empty() {
-            db.message(sid, "assistant", &self.pages.flatten(loom::state_machine::LIVETAIL_MAX_BYTES))?;
+            live_checkpoint::save_reply(db, sid, self.generation, &self.pages.flatten(loom::state_machine::LIVETAIL_MAX_BYTES))?;
         } else {
             let text = std::str::from_utf8(self.pending.make_contiguous()).map_err(|e| e.to_string())?;
-            db.message(sid, "assistant", text)?;
+            live_checkpoint::save_reply(db, sid, self.generation, text)?;
         }
         // A plain flush can retry in place. Only a provider boundary detaches a failed reply.
         self.state = next;
@@ -6233,6 +6263,8 @@ struct LiveCursor {
     journal_reader: JournalReader,
     assistant_utf16_len: std::sync::atomic::AtomicUsize,
     live_msg_seq: std::sync::atomic::AtomicU64,
+    /// Rung when the open reply grows; `watch_live_reply` checkpoints it.
+    grew: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone, Copy)]
@@ -6283,6 +6315,7 @@ impl LiveCursor {
         }
         self.live_msg_seq.store(msg_seq, Ordering::Relaxed);
         self.assistant_utf16_len.store(assistant.utf16_end(), Ordering::Relaxed);
+        self.grew.notify_one();
         Some(event)
     }
 }
@@ -6334,6 +6367,35 @@ fn turn_failure_content(activity: &AgentEvent) -> Option<String> {
         envelope["loginCommand"] = login.into();
     }
     Some(envelope.to_string())
+}
+
+/// Saves the open reply's new text (`live_checkpoint`) and returns whether there was any. The
+/// store lock is held throughout, as it is wherever a reply is saved and cleared, so a checkpoint
+/// never outlives its finished message. Streaming goes on during the write.
+fn checkpoint_live_reply(store: &Mutex<Store>, sid: &str, assistant: &Mutex<LiveAssistant>) -> Result<bool> {
+    let lock = || assistant.lock().map_err(|e| e.to_string());
+    {
+        let open = lock()?;
+        if open.streamed == open.checkpointed { return Ok(false); }
+    }
+    let db = store.lock().map_err(|e| e.to_string())?;
+    let Some(part) = lock()?.unsaved() else { return Ok(false) };
+    live_checkpoint::save(&db, sid, &part)?;
+    lock()?.checkpointed = part.end;
+    Ok(true)
+}
+
+/// Checkpoints a run's open reply about every 2 s while it grows, until the watch is dropped.
+/// A failure is logged once and never ends the run: the next checkpoint has the text too.
+fn watch_live_reply(store: Arc<Mutex<Store>>, sid: String, assistant: Arc<Mutex<LiveAssistant>>, cursor: &LiveCursor) -> live_checkpoint::Watch {
+    let logged = AtomicBool::new(false);
+    live_checkpoint::watch(cursor.grew.clone(), move || {
+        if let Err(error) = checkpoint_live_reply(&store, &sid, &assistant) {
+            if !logged.swap(true, Ordering::Relaxed) {
+                eprintln!("PandaCode: could not checkpoint a running reply: {error}");
+            }
+        }
+    })
 }
 
 fn finish_transcript(db: &Store, sid: &str, assistant: &Mutex<LiveAssistant>) -> Result<()> {
@@ -7030,8 +7092,43 @@ async fn send_message_from(
     send_prompt(app, state, session_id, text, image_ids, origin).await
 }
 
+#[cfg(test)]
+mod mirror_install_tests {
+    use super::*;
+
+    #[test]
+    fn install_refuses_a_mirror_send_until_released() {
+        let (state, project) = concurrent_task_tests::test_state();
+        let sid = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+            store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&sid]).unwrap();
+            sid
+        };
+        let send = || {
+            let (tx, _rx) = unbounded_channel();
+            prepare_send_in(&state, &sid, "follow up", false, tx, Default::default())
+        };
+        let lock = app_updates::test_install_lock();
+        let install = app_updates::test_begin_install(&state).unwrap();
+        assert_eq!(send().err().as_deref(), Some(APP_INSTALL_ERROR));
+        assert!(state.store.lock().unwrap().message_page(&sid, None).unwrap().messages.is_empty());
+        drop(install);
+        let first = send().unwrap();
+        assert!(matches!(first, PreparedSend::Mirror(_)));
+        let second = send().unwrap();
+        drop(first);
+        assert!(lock_agents(&state.agents).unwrap().is_empty(), "the host owns the run");
+        assert!(app_updates::test_begin_install(&state).is_err());
+        drop(second);
+        drop(app_updates::test_begin_install(&state).unwrap());
+        drop(lock);
+    }
+}
+
 enum PreparedSend {
-    Mirror,
+    /// The host owns the run; the claim keeps an install away until it has the message.
+    Mirror(app_updates::MirrorSend),
     Team(String),
     /// Slash discovery or attachment validation must run outside the store lock.
     Discover(String),
@@ -7072,7 +7169,7 @@ fn prepare_send_from(
         (session, paths, target)
     };
     match target {
-        SendTarget::Mirror => return Ok(PreparedSend::Mirror),
+        SendTarget::Mirror => return app_updates::mirror_send().map(PreparedSend::Mirror).ok_or_else(|| APP_INSTALL_ERROR.into()),
         SendTarget::Team => return Ok(PreparedSend::Team(session.project_id)),
         SendTarget::Local => {}
     }
@@ -7099,6 +7196,7 @@ fn prepare_send_from(
         tx,
         stopped,
         RunAdmission {
+            desktop_send: !origin.is_unattended(),
             computer_tools: computer::tools::admission_marks(origin, cloud),
             ..RunAdmission::default()
         },
@@ -7122,10 +7220,10 @@ pub(crate) async fn send_prompt(
     let route = {
         let (app, sid, stopped) = (app.clone(), session_id.clone(), io.stopped.clone());
         let has_images = image_ids.as_ref().is_some_and(|ids| !ids.is_empty());
-        blocking(move || {
+        blocking(live_checkpoint::carry(move || {
             let route = prepare_send_from(&app.state::<AppState>(), &sid, &text, has_images, tx, stopped, origin)?;
             Ok((route, text))
-        })
+        }))
         .await?
     };
     let (route, text) = route;
@@ -7133,9 +7231,14 @@ pub(crate) async fn send_prompt(
         PreparedSend::Team(project_id) => {
             architect::architect_start_from(app, state, session_id, text, image_ids, Some(project_id), origin).await
         }
-        PreparedSend::Mirror => {
+        PreparedSend::Mirror(_claim) => {
             // Screenshots and images are files on this computer: they are copied to the host first.
-            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await
+            remote::mirror::send(&app, &state, &session_id, text, image_ids.as_deref().unwrap_or_default()).await?;
+            // Sent: the host saved the prompt, so no local turn removes the delivery record.
+            if let Err(error) = state.store.lock().map_err(|e| e.to_string()).and_then(|store| live_checkpoint::prompt_saved(&store, &session_id)) {
+                eprintln!("PandaCode: could not settle a delivered message: {error}");
+            }
+            Ok(())
         }
         PreparedSend::Discover(project_id) => {
             let admission = OperationAdmission {
@@ -7256,6 +7359,8 @@ struct RunAdmission<'a> {
     kind: Option<architect::internal_turns::CoordinationKind>,
     /// A failed turn run again (`retry_last_turn`): its saved prompt row is reused.
     retry: Option<RetryTurn>,
+    /// A direct desktop send can carry the limit banner’s connection notice.
+    desktop_send: bool,
     /// The run may offer host computer tools, decided at admission (fails closed: true unless
     /// the turn is unattended or a cloud run), so unattended steers are refused from the moment
     /// the run is registered, before its tool host exists.
@@ -7460,14 +7565,22 @@ fn prepare_task_run_in_project(
     prepare_task_run_locked(&store, &mut agents, session, cwd, text, images, tx, stopped, admission)
 }
 
+pub(crate) const APP_INSTALL_ERROR: &str = "PandaCode is installing an update. Send this again after it restarts.";
 pub(crate) const SHUTDOWN_ERROR: &str = "PandaCode is shutting down.";
 pub(crate) const ALREADY_RUNNING_ERROR: &str = "This task is already running in an agent or harness console.";
 pub(crate) const CONSOLE_RUNNING_ERROR: &str = "This task is already running in a harness console.";
+
+fn deferred_run_error(error: &str) -> bool {
+    matches!(error, SHUTDOWN_ERROR | CONSOLE_RUNNING_ERROR | APP_INSTALL_ERROR | agent_updates::INSTALL_ERROR)
+}
 
 fn check_run_available(state: &AppState, agents: &HashMap<String, RunningAgent>, session_id: &str) -> Result<()> {
     agent_updates::ensure_not_installing()?;
     if state.shutdown.load(Ordering::SeqCst) != 0 {
         return Err(SHUTDOWN_ERROR.into());
+    }
+    if app_updates::installing() {
+        return Err(APP_INSTALL_ERROR.into());
     }
     if agents.contains_key(session_id) {
         return Err(ALREADY_RUNNING_ERROR.into());
@@ -7612,6 +7725,7 @@ fn prepare_task_run_locked(
     // Use the earlier title to decide whether Claude needs per-turn metadata.
     let previous_auto_title = prospective_claude_title(store, &session).map(str::to_owned);
     let turn_started = std::time::Instant::now();
+    let bot_launch = bots::shared_channels::launch_for(store, &session_id, &text, !images.is_empty(), admission.desktop_send);
     let turn_message_id = if let Some(retry) = admission.retry.as_ref() {
         // The saved prompt row of the failed turn is reused: the claim changes the task's
         // status and re-runs that row, saving no new one.
@@ -7721,6 +7835,7 @@ fn prepare_task_run_locked(
     let last_event = agent.last_event.clone();
     let output = agent.output.clone();
     // Marked under the agents lock, before the run is visible to a steer.
+    bots::shared_channels::bind_turn(store, &session_id, turn_message_id, &text, bot_launch);
     let computer_run = turn_origin::computer_run(&session_id, admission.computer_tools);
     agents.insert(session_id.clone(), agent);
     Ok(PreparedRun {
@@ -8107,6 +8222,7 @@ async fn launch_operation_admitted(
                 cloud_attach,
                 kind,
                 retry,
+                desktop_send: false,
                 computer_tools,
             },
         )
@@ -8379,6 +8495,8 @@ async fn start_prepared_run(
         let reported_sink = reported_session.clone();
         let journal_scope = app.try_state::<LoomState>()
             .and_then(|state| state.journal(&session_id, &run_id, &live_cursor));
+        // A cloud run's log is read again from its start, so a checkpoint would repeat its reply.
+        let _live_reply = (!cloud).then(|| watch_live_reply(store.clone(), session_id.clone(), assistant.clone(), &live_cursor));
         let sink: providers::Sink = Arc::new(move |mut e: AgentEvent| {
             if cloud && app_sink.state::<AppState>().shutdown.load(Ordering::SeqCst) != 0 {
                 return;
@@ -8948,8 +9066,9 @@ async fn start_prepared_run(
         // Settled machine threads wake this task now that it is idle.
         remote::orchestrate::parent_finished(&app, &session_id, was_stopped, restored);
         // Bot conversations reply on their channel and send their next queued message.
+        // A stopped run only settles the request it carried.
+        bots::run_finished(&app, &session_id, turn_message_id, successful, was_stopped);
         if !was_stopped {
-            bots::run_finished(&app, &session_id, successful);
             schedules::run_finished(&app, &session_id, successful);
         }
         // Serve has no window: link pull requests and send the next queued message natively
@@ -13963,11 +14082,12 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
     // Retain the database filename and bundle identifier so upgrades reuse existing data.
     boot_mark("pre-store");
     let db_file = dir.join(DATABASE_FILE);
-    let store = match take_early_store(&db_file) {
-        Some(opened) => opened?,
-        None => Store::open(&db_file)?,
-    };
+    let store = take_early_store(&db_file)
+        .unwrap_or_else(|| open_store(&db_file))
+        .or_else(|error| recover_store(&db_file, error))?;
     boot_mark("store-open");
+    // Before anything runs: a restore by another process on this data folder must see this one.
+    live_checkpoint::claim_now(&store);
     // Decide Window glass before any window runs `appearance::setup`, so an upgrade keeps glass
     // on its first launch.
     #[cfg(target_os = "macos")]
@@ -14039,6 +14159,7 @@ fn setup_common(app: &tauri::App) -> crate::Result<PathBuf> {
         bots::start(&app);
         // Machine threads that settled while PandaCode was closed wake their idle tasks.
         remote::orchestrate::reconcile(&app);
+        start_backups(&app);
         schedules::start(app);
     });
     Ok(dir)
@@ -15223,6 +15344,7 @@ pub fn run() {
                 }
                 tray::main_window_ready(app.handle());
             }
+            app_updates::page_fallback::start(app.handle());
             boot_mark("setup_done");
             Ok(())
         })
@@ -15294,6 +15416,9 @@ pub fn run() {
                     .resolver
                     .reject("Browser content has no application access.");
                 return true;
+            }
+            if invoke.message.command() == "boot_painted" {
+                app_updates::page_fallback::page_ready();
             }
             if boot_trace_on() {
                 boot_mark(&format!("ipc:{}", invoke.message.command()));

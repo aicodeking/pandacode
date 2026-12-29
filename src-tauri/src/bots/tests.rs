@@ -56,6 +56,16 @@ fn rejects_invalid_bot_settings() {
 }
 
 #[test]
+fn forget_removes_a_memory_with_invalid_utf8() {
+    let f = fixture();
+    let bot = bot(&f);
+    let memory = remember(&f.store, &bot.id, "damaged", "user").unwrap();
+    f.store.db.execute("UPDATE bot_memories SET content=CAST(X'FF' AS TEXT) WHERE id=?1", [&memory.id]).unwrap();
+    forget(&f.store, &bot.id, &memory.id).unwrap();
+    assert!(memories(&f.store, &bot.id).unwrap().is_empty());
+}
+
+#[test]
 fn memories_dedupe_and_bump_the_brief_version() {
     let f = fixture();
     let bot = bot(&f);
@@ -247,8 +257,8 @@ fn failed_channel_posts_stay_failed_until_a_retry_and_queue_takes_promote_their_
     // Taking a queued assignment from the queue marks it in progress at once, so Stop sees it.
     f.store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('queued',?1,'user','draft it','queued',40)", [&channel.id]).unwrap();
     f.store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('waiting',?1,'queued',?2,?3,'queued',40,40)", params![channel.id,writer.id,writer_session]).unwrap();
-    assert_eq!(shared_channels::promote_taken(&f.store, &writer_session, "Work requested in #other:\n\ndraft it"), None);
-    assert_eq!(shared_channels::promote_taken(&f.store, &writer_session, "Work requested in #launch:\n\ndraft it\n\nBrief"), Some(Running::Delivery("waiting".into())));
+    assert_eq!(shared_channels::promote_entry(&f.store, &writer_session, "Work requested in #other:\n\ndraft it", Some("missing")), None);
+    assert_eq!(shared_channels::promote_entry(&f.store, &writer_session, "Work requested in #launch:\n\ndraft it\n\nBrief", Some("waiting")), Some(Running::Delivery("waiting".into())));
     let waiting = Running::Delivery("waiting".into());
     assert!(!shared_channels::delivery_stopped(&f.store, &waiting));
     f.store.db.execute("UPDATE bot_shared_channel_deliveries SET status='stopped' WHERE id='waiting'", []).unwrap();
@@ -266,7 +276,7 @@ fn promoted_posts_recover_after_a_restart_and_launches_credit_their_own_request(
     f.store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('post',?1,'user','draft it','queued',1)", [&channel.id]).unwrap();
     f.store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('d',?1,'post',?2,?3,'queued',1,1)", params![channel.id,writer.id,writer_session]).unwrap();
     // Promotion moves the post with its delivery, so a restart can settle it.
-    assert_eq!(shared_channels::promote_taken(&f.store, &writer_session, "Work requested in #launch:\n\ndraft it"), Some(Running::Delivery("d".into())));
+    assert_eq!(shared_channels::promote_entry(&f.store, &writer_session, "Work requested in #launch:\n\ndraft it", Some("d")), Some(Running::Delivery("d".into())));
     assert_eq!(status("bot_shared_channel_messages", "post"), "in_progress");
     shared_channels::reconcile_in_progress(&f.store).unwrap();
     assert_eq!((status("bot_shared_channel_deliveries", "d"), status("bot_shared_channel_messages", "post")), ("failed".into(), "failed".into()));
@@ -275,7 +285,7 @@ fn promoted_posts_recover_after_a_restart_and_launches_credit_their_own_request(
     f.store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('l',?1,'lost',?2,?3,'queued',2,2)", params![channel.id,writer.id,writer_session]).unwrap();
     f.store.db.execute("INSERT INTO bot_shared_channel_messages(id,channel_id,kind,text,status,created_at) VALUES('kept',?1,'user','ship it','queued',3)", [&channel.id]).unwrap();
     f.store.db.execute("INSERT INTO bot_shared_channel_deliveries(id,channel_id,message_id,bot_id,session_id,status,created_at,updated_at) VALUES('k',?1,'kept',?2,?3,'queued',3,3)", params![channel.id,writer.id,writer_session]).unwrap();
-    crate::message_queue::add(&f.store, &writer_session, "Work requested in #launch:\n\nship it", &json!([])).unwrap();
+    crate::message_queue::add_as(&f.store, Some("k"), &writer_session, "Work requested in #launch:\n\nship it", &json!([])).unwrap();
     shared_channels::reconcile_in_progress(&f.store).unwrap();
     assert_eq!((status("bot_shared_channel_messages", "lost"), status("bot_shared_channel_messages", "kept")), ("failed".into(), "queued".into()));
     // Two requests wait for Writer; the turn that launches marks only its own request running.
@@ -283,12 +293,12 @@ fn promoted_posts_recover_after_a_restart_and_launches_credit_their_own_request(
     for (id, text) in [("first", "one"), ("second", "two")] {
         f.store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'desktop','desktop',?6,'queued',1,1,1)", params![id,scout.id,writer.id,scout_session,writer_session,text]).unwrap();
     }
-    assert_eq!(shared_channels::promote_taken(&f.store, &writer_session, "Message from Scout:\n\ntwo"), Some(Running::Message("second".into())));
+    assert_eq!(shared_channels::promote_entry(&f.store, &writer_session, "Message from Scout:\n\ntwo", Some("second")), Some(Running::Message("second".into())));
     assert_eq!((status("bot_messages", "first"), status("bot_messages", "second")), ("queued".into(), "in_progress".into()));
     // A turn that fails to launch puts its request back to queued, with its post.
     shared_channels::launch_failed(&f.store, &writer_session, &Running::Message("second".into()));
     assert_eq!(status("bot_messages", "second"), "queued");
-    let promoted = shared_channels::promote_taken(&f.store, &writer_session, "Work requested in #launch:\n\nship it").unwrap();
+    let promoted = shared_channels::promote_entry(&f.store, &writer_session, "Work requested in #launch:\n\nship it", Some("k")).unwrap();
     assert_eq!((status("bot_shared_channel_deliveries", "k"), status("bot_shared_channel_messages", "kept")), ("in_progress".into(), "in_progress".into()));
     shared_channels::launch_failed(&f.store, &writer_session, &promoted);
     assert_eq!((status("bot_shared_channel_deliveries", "k"), status("bot_shared_channel_messages", "kept")), ("queued".into(), "queued".into()));
@@ -1257,10 +1267,10 @@ fn a_team_saved_after_the_early_check_refuses_the_turn_and_clears_its_images() {
     let bot = bot(&f);
     let task = f.store.create_session(&bot.project_id, "claude", "default", "ask").unwrap();
     // The early check in `start_or_queue` passed: no team yet, so the images are remembered.
-    assert!(gateway::claim_turn(&f.store, &bot, &task.id, "hi").is_ok());
+    assert!(gateway::claim_entry(&f.store, &bot, &task.id, "hi", None).is_ok());
     super::failover::remember_images(&task.id, &["img-1".to_string()]);
     f.store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'{}')", [&task.id]).unwrap();
-    assert_eq!(gateway::claim_turn(&f.store, &bot, &task.id, "hi").unwrap_err(), gateway::TEAM_NEEDS_FULL_BOT);
+    assert_eq!(gateway::claim_entry(&f.store, &bot, &task.id, "hi", None).unwrap_err(), gateway::TEAM_NEEDS_FULL_BOT);
     assert_eq!(super::failover::remembered_images(&task.id), None);
 }
 
@@ -1274,13 +1284,13 @@ fn an_unreadable_team_refuses_the_turn_without_promoting_its_request_or_keeping_
     f.store.db.execute("INSERT INTO bot_messages(id,source_bot_id,target_bot_id,source_session_id,target_session_id,source_channel_id,source_external_id,text,status,depth,created_at,updated_at) VALUES('m',?1,?2,?3,?3,'desktop','desktop','do it','queued',1,1,1)", params![scout.id, bot.id, task.id]).unwrap();
     f.store.db.execute("INSERT INTO architect_teams(session_id,content) VALUES(?1,'not json')", [&task.id]).unwrap();
     super::failover::remember_images(&task.id, &["img-1".to_string()]);
-    assert!(gateway::claim_turn(&f.store, &bot, &task.id, "Message from Scout:\n\ndo it").unwrap_err().starts_with("Invalid saved team"));
+    assert!(gateway::claim_entry(&f.store, &bot, &task.id, "Message from Scout:\n\ndo it", Some("m")).unwrap_err().starts_with("Invalid saved team"));
     assert_eq!(super::failover::remembered_images(&task.id), None);
     let status: String = f.store.db.query_row("SELECT status FROM bot_messages WHERE id='m'", [], |row| row.get(0)).unwrap();
     assert_eq!(status, "queued", "the request stays queued for the next turn");
     // Once the team row is readable the same request is promoted.
     f.store.db.execute("DELETE FROM architect_teams WHERE session_id=?1", [&task.id]).unwrap();
-    let (is_team, request) = gateway::claim_turn(&f.store, &bot, &task.id, "Message from Scout:\n\ndo it").unwrap();
+    let (is_team, request) = gateway::claim_entry(&f.store, &bot, &task.id, "Message from Scout:\n\ndo it", Some("m")).unwrap();
     assert_eq!((is_team, request), (false, Some(shared_channels::Running::Message("m".into()))));
 }
 

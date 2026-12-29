@@ -508,7 +508,7 @@ async function holdCommand(page: Page, command: 'list_providers' | 'create_sessi
     const response = await route.fetch();
     const marker = /switch\s*\(command\)\s*\{/;
     const gate = `const __commandGate = new Promise(done => { window.__releaseCommand = done; });\n`;
-    const body = (await response.text()).replace(marker, `if (command === ${JSON.stringify(command)}) await __commandGate;\nswitch (command) {`);
+    const body = (await response.text()).replace(marker, `if (command === ${JSON.stringify(command)}) { const result = await __commandGate; if (result !== undefined) return result; }\nswitch (command) {`);
     await route.fulfill({ response, body: `${gate}${body}\nwindow.__pandacodePreviewUrl = import.meta.url;\n` });
   });
 }
@@ -558,6 +558,34 @@ test('explicitly clicking Teams while harnesses load shows saved teams and stays
   await expect(back(page)).toHaveAccessibleName('Back to Claude Code');
   await expect(picker(page).locator('.model-menu-back strong')).toHaveText('Teams');
   await expect(picker(page).getByRole('option', { name: 'Agent team · Ship crew', exact: true })).toBeVisible();
+});
+
+test('switching threads cancels Model while New task waits for harnesses without a placeholder', async ({ page }) => {
+  await holdCommand(page, 'list_providers');
+  await page.goto('/');
+  const create = page.locator('.new-task-button');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await create.click();
+  await expect(create).toHaveAttribute('aria-busy', 'true');
+  await trigger(page).click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-2');
+  await page.evaluate(() => (window as any).__releaseCommand());
+  await expect(create).not.toHaveAttribute('aria-busy', 'true');
+  expect(await trigger(page).getAttribute('aria-busy')).not.toBe('true');
+  await expect(picker(page)).toHaveCount(0);
+});
+
+test('Model stays on the unchanged thread when New task finds no harness', async ({ page }) => {
+  await holdCommand(page, 'list_providers');
+  await page.goto('/');
+  await expect(page.locator('.task-item.selected')).toHaveAttribute('data-id', 'session-1');
+  await page.locator('.new-task-button').click();
+  await trigger(page).click();
+  await page.evaluate(() => (window as any).__releaseCommand([]));
+  await expect(picker(page)).toBeVisible();
+  await expect(page.locator('#prompt')).toHaveAttribute('data-session-id', 'session-1');
 });
 
 test('the Model button pressed while New task is on its way opens on the new task and stays open', async ({ page }) => {

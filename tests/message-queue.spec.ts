@@ -27,6 +27,7 @@ test.beforeEach(async ({ page, appearance }) => {
     const body = source.replace(marker, `(window.__queueCalls ??= []).push({ command, args: structuredClone(args) });
       if (command === 'send_message' && window.__holdAgent) { session(args.sessionId).status = 'running'; return; }
       if (command === 'steer_task' && window.__rejectSteer) throw new Error('No live run to steer.');
+      if (command === 'queue_take_steered' && window.__pauseTake) await new Promise(resolve => { window.__finishTake = resolve; });
       if (command === 'queue_add' && window.__slowQueue) await new Promise(resolve => setTimeout(resolve, 300));
       if (command === 'get_task' && args.sessionId === window.__holdDetails) {
         window.__holdDetails = undefined;
@@ -92,6 +93,35 @@ test('delivers the next message when a run finishes and holds after a failure or
   await panel(page).getByRole('button', { name: 'Resume' }).click();
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Then this']);
   await expect(panel(page)).toHaveCount(0);
+});
+
+test('a returned message a phone removes and puts back with Undo waits for Resume again', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Came back');
+  await prompt(page).press('Enter');
+  await expect(rows(page)).toHaveCount(1);
+  await page.reload();
+  await expect(panel(page)).toContainText('Paused after restart');
+  // The phone removes it: the page frees its restart hold by itself, and tells the host that nobody asked for it.
+  await page.evaluate(() => {
+    (window as any).__entries = localStorage.getItem('pandacode.preview.queue');
+    localStorage.setItem('pandacode.preview.queue', '[]');
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' });
+  });
+  await expect(panel(page)).toHaveCount(0);
+  await expect.poll(async () => (await calls(page, 'set_queue_hold')).map(c => c.args).at(-1)).toEqual({ sessionId: 'session-1', held: false, settled: true });
+  // Undo: the host holds the queue again and says so with the entry.
+  await page.evaluate(() => {
+    localStorage.setItem('pandacode.preview.queue', (window as any).__entries);
+    (window as any).__queueEmit('queue-changed', { sessionId: 'session-1', held: true, reason: 'stopped', holdSeq: 1e6 });
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Came back']);
+  await page.evaluate(() => (window as any).__queueEmit('queue-changed', { sessionId: 'session-1' }));
+  await expect(panel(page).getByRole('button', { name: 'Resume' })).toBeVisible();
+  expect(await calls(page, 'send_message')).toHaveLength(0);
+  await panel(page).getByRole('button', { name: 'Resume' }).click();
+  await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Came back']);
+  expect((await calls(page, 'set_queue_hold')).at(-1).args).toEqual({ sessionId: 'session-1', held: false });
 });
 
 test('queues a steer the running turn rejects', async ({ page }) => {
@@ -208,7 +238,8 @@ test('a queued message waiting on a thread load that a switch left still goes on
   expect(await calls(page, 'send_message')).toHaveLength(0);
   await page.locator('.task-item[data-id="session-1"]').click();
   await expect(page.locator('.task-item[data-id="session-1"]')).toHaveAttribute('aria-current', 'page');
-  expect(await calls(page, 'send_message')).toHaveLength(0);
+  // Away from the thread it may go before or after the details land (native routes a team thread's message to its team
+  // either way), but it goes once.
   await page.evaluate(() => (window as any).__releaseDetails());
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => [c.args.sessionId, c.args.text])).toEqual([['session-2', 'Queued while loading']]);
 });
@@ -240,6 +271,69 @@ test('Send now falls back to stopping the run when it cannot steer, and keeps th
   await emit(page, { sessionId: 'session-1', kind: 'done', text: '' });
   await expect.poll(async () => (await calls(page, 'send_message')).map(c => c.args.text)).toEqual(['Build the feature', 'Three', 'One']);
   await expect(rows(page).locator('.queue-text')).toHaveText(['Two']);
+});
+
+test('a side queue edit survives redraws independently of the main queue edit', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('/btw side question');
+  await prompt(page).press('Enter');
+  await expect(page.getByRole('button', { name: 'Stop side thread', exact: true })).toBeVisible();
+  const sideId = (await calls(page, 'send_message')).at(-1).args.sessionId;
+  const add = (text: string, sessionId = sideId) => page.evaluate(args => (window as any).__queueInvoke('queue_add', args), { sessionId, text, attachments: [] });
+  const side = page.locator('.btw-above'), main = page.locator('#composer');
+  const editor = side.locator('.queue-edit'), other = main.locator('.queue-edit');
+  await add('Main', 'session-1');
+  await add('Side');
+  await main.locator('[data-action="queue-edit"]').click();
+  await other.fill('Main draft');
+  await side.locator('[data-action="queue-edit"]').click();
+  await expect(editor).toBeFocused();
+  await editor.fill('Side draft');
+  await editor.evaluate((e: HTMLTextAreaElement) => e.setSelectionRange(2, 6, 'backward'));
+  await add('Second');
+  await expect(side.locator('.queue-row')).toHaveCount(2);
+  expect(await editor.inputValue()).toBe('Side draft');
+  await expect(editor).toBeFocused();
+  expect(await editor.evaluate((e: HTMLTextAreaElement) => [e.selectionStart, e.selectionEnd, e.selectionDirection])).toEqual([2, 6, 'backward']);
+  await editor.fill('');
+  await other.focus();
+  await add('Third');
+  await expect(side.locator('.queue-row')).toHaveCount(3);
+  await expect(editor).toHaveValue('');
+  await expect(other).toBeFocused();
+  await add('Another main', 'session-1');
+  await expect(main.locator('.queue-row')).toHaveCount(2);
+  await expect(other).toHaveValue('Main draft');
+  await side.locator('[data-action="queue-cancel"]').click();
+  await expect(editor).toHaveCount(0);
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Side');
+  await editor.fill('  Saved  ');
+  await editor.press('ControlOrMeta+Enter');
+  await expect(side.locator('.queue-text')).toHaveText(['Saved', 'Second', 'Third']);
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Saved');
+  await side.locator('[data-action="queue-edit"]').first().click();
+  await expect(editor).toHaveValue('Second');
+  await main.locator('[data-action="queue-save"]').click();
+  await expect(main.locator('.queue-text')).toHaveText(['Main draft', 'Another main']);
+});
+
+test('an edit saved between steer and removal stays queued without a change event', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Original');
+  await prompt(page).press('Enter');
+  await page.evaluate(() => { (window as any).__pauseTake = true; });
+  await rows(page).locator('[data-action="queue-steer"]').click();
+  await page.waitForFunction(() => !!(window as any).__finishTake);
+  await page.evaluate(() => {
+    const key = 'pandacode.preview.queue', entries = JSON.parse(localStorage.getItem(key)!);
+    entries[0].text = 'Edited elsewhere';
+    localStorage.setItem(key, JSON.stringify(entries));
+    (window as any).__finishTake();
+  });
+  await expect(rows(page).locator('.queue-text')).toHaveText(['Edited elsewhere']);
+  expect((await calls(page, 'steer_task')).map(c => c.args.text)).toEqual(['Original']);
 });
 
 test('Steer sends a queued entry into a steerable running turn', async ({ page }) => {
@@ -395,4 +489,37 @@ test('after a refusal, an unattended entry offers no Send now and says how to se
   await expect(row.getByRole('button', { name: 'Steer now: From a schedule' })).toHaveCount(0);
   await expect(row.locator('.queue-badge')).toHaveAccessibleDescription(/To send it now as yours, copy it into the composer\.$/);
   await expect(rows(page).locator('.queue-text')).toHaveText(['From a schedule']);
+});
+
+test('leaving a New task keeps its queued first message', async ({ page }) => {
+  await page.locator('.new-task-button').click();
+  await expect(prompt(page)).not.toHaveAttribute('data-session-id', /^(session-1$|pending-draft:)/);
+  await expect(prompt(page)).toBeEnabled();
+  const sessionId = await prompt(page).getAttribute('data-session-id');
+  await page.evaluate(async sessionId => {
+    const invoke = (window as any).__queueInvoke;
+    await invoke('set_queue_hold', { sessionId, held: true, reason: 'failed' });
+    await invoke('queue_add', { sessionId, text: 'First message', attachments: [] });
+  }, sessionId);
+  await expect(rows(page).locator('.queue-text')).toHaveText(['First message']);
+  await page.locator('.task-item[data-id="session-2"]').click();
+  await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+  expect((await calls(page, 'discard_draft')).map(call => call.args.sessionId)).not.toContain(sessionId);
+});
+
+test('a queue edit survives leaving the thread, including an empty edit', async ({ page }) => {
+  await startRun(page);
+  await prompt(page).fill('Original');
+  await prompt(page).press('Enter');
+  await panel(page).getByRole('button', { name: 'Edit queued message 1' }).click();
+  const editor = panel(page).locator('.queue-edit');
+  for (const text of ['\nUnsaved <draft>', '', 'Final edit']) {
+    await editor.fill(text);
+    await page.locator('.task-item[data-id="session-2"]').click();
+    await expect(editor).toHaveCount(0);
+    await page.locator('.task-item[data-id="session-1"]').click();
+    await expect(editor).toHaveValue(text);
+  }
+  await editor.press('ControlOrMeta+Enter');
+  await expect(rows(page).locator('.queue-text')).toHaveText('Final edit');
 });

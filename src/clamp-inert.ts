@@ -10,6 +10,7 @@ const ownedReplyInert = new WeakSet<Element>();
 const inertClippedCode = new WeakSet<Element>();
 const inertClippedControls = new WeakSet<Element>();
 const clippedControlsByBody = new WeakMap<Element, Set<Element>>();
+const clampScroll = new WeakMap<Element, AbortController>();
 const pendingReplyInert = new Set<Element>();
 const detachedReplyInert = new Set<WeakRef<Element>>();
 const detachedReplyInertSet = new WeakSet<Element>();
@@ -20,7 +21,7 @@ const CLAMPED_REPLY_BODY = `${CLAMPED_REPLY} > ${REPLY_BODY}`;
 const REPLY_ACTION = 'a[href], button, summary, input, select, textarea';
 const REPLY_INTERACTIVE = `${REPLY_ACTION}, [tabindex]:not([tabindex="-1"]), [contenteditable]`;
 const REPLY_INERT = 'data-reply-inert';
-const VIEW_SHADOW_HOSTS = 'pandacode-ui, .gu-custom, pandacode-rich-html';
+const VIEW_SHADOW_HOSTS = 'pandacode-ui, .gu-custom-host, pandacode-rich-html';
 const REPLY_SHADOW_HOSTS = `pandacode-code, ${VIEW_SHADOW_HOSTS}`;
 const REPLY_CANDIDATES = `${REPLY_INTERACTIVE}, ${REPLY_SHADOW_HOSTS}`;
 const codeScrollShadows = new WeakSet<ShadowRoot>();
@@ -139,11 +140,11 @@ function codeClipByReply(pre: Element): CodeClip {
   let blockRect: DOMRect | undefined;
   for (let parent = composedParent(pre); parent; parent = composedParent(parent)) {
     if (!(parent instanceof Element) || !parent.matches(CLAMPED_REPLY_BODY)) continue;
-    const bottom = parent.getBoundingClientRect().bottom;
+    const { top, bottom } = parent.getBoundingClientRect();
     preRect ??= pre.getBoundingClientRect();
     blockRect ??= block === pre ? preRect : block.getBoundingClientRect();
-    if (blockRect.top >= bottom - 1) return 'block';
-    if (preRect.top >= bottom - 1) clip = 'pre';
+    if (blockRect.bottom <= top || blockRect.top >= bottom - 1) return 'block';
+    if (preRect.bottom <= top || preRect.top >= bottom - 1) clip = 'pre';
     else if (preRect.bottom > bottom + 1 && clip === 'none') clip = 'partial';
   }
   return clip;
@@ -180,16 +181,28 @@ function replyBodiesFor(root: ParentNode): Element[] {
 function queueReplyInert(root: ParentNode): void {
   let queued = false;
   for (const body of replyBodiesFor(root)) {
-    if (!clippedControlsByBody.has(body) && !body.matches(CLAMPED_REPLY_BODY)) continue;
+    if (!clampScroll.has(body) && !body.matches(CLAMPED_REPLY_BODY)) continue;
     pendingReplyInert.add(body);
     queued = true;
   }
   if (queued && !codeScrollFrame) codeScrollFrame = requestAnimationFrame(flushCodeScroll);
 }
 
-function measureReplyControls(root: ParentNode, clip: DOMRect, clipped: Set<Element>): void {
+function onClampScroll(event: Event): void {
+  const root = event.currentTarget as ParentNode;
+  if (!replyBodiesFor(root).some(body => body.matches(CLAMPED_REPLY_BODY))) return;
+  queueReplyInert(root);
+  const roots = new Set<Node>([root]);
+  for (const pre of observedCodeScroll) {
+    if (isInsideAnyRoot(roots, pre)) pendingCodeScroll.add(pre);
+  }
+}
+
+function measureReplyControls(root: ParentNode, clip: DOMRect, clipped: Set<Element>, signal: AbortSignal): void {
+  // Scroll doesn't cross a shadow boundary. The same listener is deduplicated by EventTarget.
+  root.addEventListener?.('scroll', onClampScroll, { capture: true, passive: true, signal });
   for (const control of root.querySelectorAll(REPLY_CANDIDATES)) {
-    if (control.shadowRoot) measureReplyControls(control.shadowRoot, clip, clipped);
+    if (control.shadowRoot) measureReplyControls(control.shadowRoot, clip, clipped, signal);
     // Code scrollers manage their own focus so partially clipped code stays readable and selectable.
     if (!control.matches(REPLY_INTERACTIVE) || !control.getClientRects().length) continue;
     if (isCodeScrollTarget(control)) continue;
@@ -212,7 +225,8 @@ function measureCodeScroll(pre: Element): CodeScroll {
   const tooWide = pre.scrollWidth > clientWidth + 1, tooTall = pre.scrollHeight > clientHeight + 1;
   const live = pre.matches('.turn-card-reply.is-live .live-text pre');
   // A live pre that starts overflowing needs its scroller back even though its current style clips.
-  const clippedWhileFit = live && !pre.hasAttribute('tabindex');
+  // Code hidden under Read more clips as well (turn-card.css): it scrolls again as soon as it is back in view.
+  const clippedWhileFit = (live && !pre.hasAttribute('tabindex')) || (overflowX === 'clip' && pre.closest('[inert]') !== null);
   const scrollable = (tooWide && (clippedWhileFit || allowsCodeScroll(overflowX)))
     || (tooTall && (clippedWhileFit || allowsCodeScroll(overflowY)));
   return { pre, scrollable, clip };
@@ -334,7 +348,14 @@ function flushCodeScroll(): void {
       continue;
     }
     const clipped = new Set<Element>();
-    if (body.matches(CLAMPED_REPLY_BODY)) measureReplyControls(body, body.getBoundingClientRect(), clipped);
+    if (body.matches(CLAMPED_REPLY_BODY)) {
+      let scroll = clampScroll.get(body);
+      if (!scroll) clampScroll.set(body, scroll = new AbortController());
+      measureReplyControls(body, body.getBoundingClientRect(), clipped, scroll.signal);
+    } else {
+      clampScroll.get(body)?.abort();
+      clampScroll.delete(body);
+    }
     for (const control of clippedControlsByBody.get(body) ?? []) {
       if (!controls.has(control)) controls.set(control, false);
     }

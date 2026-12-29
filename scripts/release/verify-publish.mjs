@@ -28,17 +28,17 @@ function verifySignatureVersion(sigFile, releaseVersion, updaterAsset) {
   const line = Buffer.from(sigFile.trim(), 'base64').toString('utf8').split(/\r?\n/)[2] ?? '';
   const prefix = 'trusted comment: ';
   if (!line.startsWith(prefix)) throw new Error(`${updaterAsset}.sig has no trusted comment.`);
-  const versions = line
+  // Match tauri-plugin-updater's signed_version: the first version field, separated by tabs.
+  const version = line
     .slice(prefix.length)
-    .split(/\s+/)
-    .filter(token => token.startsWith('version:'))
-    .map(token => token.slice('version:'.length))
-    .filter(Boolean);
-  if (versions.length === 0) {
+    .split('\t')
+    .find(field => field.startsWith('version:'))
+    ?.slice('version:'.length);
+  if (!version) {
     throw new Error(`${updaterAsset}.sig does not bind a version in its trusted comment (expected version:${releaseVersion}).`);
   }
-  if (versions.length > 1 || versions[0] !== releaseVersion) {
-    throw new Error(`${updaterAsset}.sig binds version ${versions.join(', ')}, not ${releaseVersion}.`);
+  if (version !== releaseVersion) {
+    throw new Error(`${updaterAsset}.sig binds version ${version}, not ${releaseVersion}.`);
   }
 }
 
@@ -66,6 +66,16 @@ async function verifyManifest(directory, names, { releaseVersion, notes, reposit
   catch (error) { throw new Error(`${MANIFEST} is not valid JSON: ${error.message}`); }
   if (manifest?.version !== releaseVersion) throw new Error(`${MANIFEST} names version ${manifest?.version}, not ${releaseVersion}.`);
   if (manifest.notes !== notes.trim()) throw new Error(`${MANIFEST} notes differ from the release notes.`);
+  const date = manifest.pub_date;
+  const timestamp = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i;
+  // Round-trip just the calendar day so offsets cannot hide a rolled-over date.
+  if (typeof date !== 'string' || !timestamp.test(date) || !Number.isFinite(Date.parse(date)) ||
+      !new Date(date.slice(0, 10)).toISOString().startsWith(date.slice(0, 10))) {
+    throw new Error(`${MANIFEST} requires a valid pub_date in RFC 3339 format.`);
+  }
+  for (const target of Object.keys(manifest.platforms ?? {})) {
+    if (!Object.hasOwn(targets, target)) throw new Error(`${MANIFEST} contains unsupported platform ${target}.`);
+  }
   for (const [target, { updaterAsset }] of Object.entries(targets)) {
     const entry = manifest.platforms?.[target];
     if (!entry) throw new Error(`${MANIFEST} has no entry for ${target}.`);

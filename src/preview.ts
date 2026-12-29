@@ -1123,6 +1123,7 @@ function sampleDailyTokens(): { date: string; tokens: number }[] {
     return [{ date: key(date), tokens: Math.round((weekend ? 900 : 2400) * (0.3 + roll * roll * 3.2)) }];
   });
 }
+const previewSteering = new Set<string>();
 const previewQueueHolds = new Map<string, string>();
 let previewHoldSeq = 0;
 
@@ -2556,9 +2557,10 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     }
     case 'queue_remove': case 'queue_take_steered': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
+      if (command === 'queue_take_steered' && entry && entry.text !== args.text) { result = false; break; }
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       if (entry) emit('queue-changed', { sessionId: entry.sessionId });
-      result = null; break;
+      result = command === 'queue_take_steered' ? true : null; break;
     }
     case 'queue_reorder': {
       const queue = previewQueue(), own = queue.filter(e => e.sessionId === args.sessionId);
@@ -2571,6 +2573,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'queue_take': {
       const queue = previewQueue(), entry = queue.find(e => e.id === args.id);
       if (!entry) throw new Error('This queued message was already sent or removed.');
+      if (previewSteering.has(entry.id) || (args.automatic && (previewQueueHolds.has(entry.sessionId)
+        || queue.some(e => e.sessionId === entry.sessionId && e.position <= entry.position && previewSteering.has(e.id))))) { result = null; break; }
+      const expected = args.expected as PreviewQueued | undefined;
+      if (expected && (expected.text !== entry.text || JSON.stringify(expected.attachments) !== JSON.stringify(entry.attachments))) {
+        throw new Error('This queued message was changed. Check it and try again.');
+      }
       (entry.unattended ? previewTakenUnattended : previewTakenAttended).add(entry.id);
       savePreviewQueue(queue.filter(e => e.id !== args.id));
       emit('queue-changed', { sessionId: entry.sessionId });
@@ -2597,6 +2605,11 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
       if (args.queueEntryId && !entry) throw new Error('This queued message was already sent or removed.');
       if (entry ? entry.unattended : args.attended !== true) {
         if ((w.__previewComputerRuns ?? []).includes(s.id)) throw new Error("Not delivered: this task can use computer tools, so unattended text can't be steered into it; use queue_message instead.");
+      }
+      if (entry) {
+        if (previewSteering.has(entry.id)) throw new Error('This message is already being steered.');
+        if (entry.text.trim() !== String(args.text).trim()) throw new Error('This queued message was changed. Check it and steer it again.');
+        if (s.remoteDevice) previewSteering.add(entry.id);
       }
       if (w.__remoteSteerHold && s.remoteDevice) await new Promise<void>(resolve => { w.__remoteSteerRelease = () => { w.__remoteSteerHold = false; resolve(); }; });
       // Claude-family, Codex, Pi, Muse and Devin take it live; others hold it for the next turn of the same run.
@@ -2625,6 +2638,12 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
         // A sample bot shown as working has no preview run to answer it, so it answers here.
         if (previewBotBusy(s.id)) agent({ sessionId: s.id, kind: 'text', text: 'Got it, I will fold that in. (browser preview)' });
       }, mode === 'live' ? 900 : 1500);
+      // Routed steers finish here, even if the tab goes away before queue_take_steered.
+      if (entry && s.remoteDevice) {
+        previewSteering.delete(entry.id);
+        savePreviewQueue(previewQueue().filter(e => e.id !== entry.id || e.text !== entry.text || e.attachments.length));
+        emit('queue-changed', { sessionId: entry.sessionId });
+      }
       result = { steered: true, id: steerId, mode }; break;
     }
     case 'list_importable_conversations': {
@@ -2696,7 +2715,7 @@ export async function invoke<T>(command: string, args: Record<string, any>): Pro
     case 'open_support': window.open('https://github.com/aicodeking/pandacode/issues', '_blank', 'noopener,noreferrer'); break;
     case 'local_sign_app': break;
     case 'app_update_download': result = 1; break;
-    case 'app_update_install':
+    case 'app_update_install': result = { kind: 'installing' }; break;
     case 'app_update_install_supported': result = true; break;
     case 'support_details': result = { version: 'Preview', platform: 'Browser preview', architecture: 'Not reported' }; break;
     case 'browser_inspect':

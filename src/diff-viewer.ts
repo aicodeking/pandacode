@@ -4,7 +4,7 @@ import type { WorkerPoolManager } from '@pierre/diffs/worker';
 // A real module URL, not a blob: the app CSP allows no blob: workers.
 import DiffWorker from '@pierre/diffs/worker/worker.js?worker';
 import { loomCompileHighlights } from './bridge';
-import { createDiffHighlights, highlightPreview, retireDiffHighlights } from './diff-highlights';
+import { createDiffHighlights, createRowHighlights, highlightPreview, retireDiffHighlights } from './diff-highlights';
 import { forgetDiffPreload, likelyFileNames, patchKey, splitPatch, type PatchChunk } from './diff-prefetch';
 import './diff-viewer.css';
 
@@ -23,8 +23,19 @@ export interface DiffViewerInput {
    * against it, and the virtualizer watches that child for scroll-height changes.
    */
   scrollRoot?: HTMLElement;
+  /** Draws one file's unified rows without the diff engine where it can (changes-rows.ts), else with it. */
+  light?: boolean;
   /** Constant CSS added to every diff's shadow root (never patch content). */
   shadowCSS?: string;
+}
+
+/** What a file whose patch has no hunks changed. */
+function metadataNote(file: FileDiffMetadata): string {
+  return file.type === 'rename-pure'
+    ? `Renamed ${file.prevName ?? 'file'} to ${file.name}. Contents unchanged.`
+    : file.mode !== file.prevMode && file.prevMode
+      ? `File mode changed from ${file.prevMode} to ${file.mode ?? 'unknown'}.`
+      : 'File metadata changed. No line changes.';
 }
 
 export interface DiffViewerController {
@@ -560,6 +571,40 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
     button.click();
   }, { signal: listeners.signal });
 
+  function showReady(): void {
+    root.dataset.diffState = 'ready';
+    status.hidden = !input.truncated;
+    status.textContent = input.truncated ? 'This patch was shortened when recorded. Only available changes are shown.' : '';
+  }
+
+  /** Draws the patch as light rows; false hands it to the diff engine: several files in one patch, a language only the
+   *  engine colors, or a browser without CSS Custom Highlight. Throws on a patch the engine could not format either. */
+  async function mountLight(): Promise<boolean> {
+    const { diffRows, mountDiffRows, parsePatchFiles, rowsLanguage, scrollRowsByKey } = await import('./changes-rows');
+    if (disposed) return true;
+    const files = parsePatchFiles(input.patch, undefined, true).flatMap(patch => patch.files);
+    if (!files.length) { showFallback('No line changes in this patch.'); return true; }
+    const [file] = files, language = rowsLanguage(file.name);
+    if (files.length > 1 || language === undefined) return false;
+    const paint = createRowHighlights(loomCompileHighlights);
+    if (!paint) return false;
+    const frame = element('div', 'diff-viewer-file');
+    frame.setAttribute('aria-label', file.name);
+    content.append(frame);
+    const rows = mountDiffRows(frame, diffRows(file), language, scroller, paint);
+    disposePreview = rows.dispose;
+    content.addEventListener('keydown', event => scrollRowsByKey(event, frame.querySelector<HTMLElement>('.cr')!), { signal: listeners.signal });
+    if (!file.hunks.length) frame.append(element('p', 'diff-viewer-note', metadataNote(file)));
+    root.dataset.diffEngine = 'rows';
+    root.dataset.diffLayout = layout;
+    controls.hidden = true;
+    await rows.ready;
+    if (disposed) return true;
+    content.setAttribute('aria-busy', 'false');
+    showReady();
+    return true;
+  }
+
   async function initialize(): Promise<void> {
     if (input.error) { showFallback(input.error); return; }
     if (input.binary || /^(?:GIT binary patch|Binary files .+ differ)$/m.test(input.patch)) {
@@ -577,6 +622,8 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       ? 'This patch was shortened when recorded. Showing the available plain text patch.'
       : 'Unable to format this diff. Showing the recorded patch.');
     try {
+      if (input.light && await mountLight()) return;
+      if (disposed) return;
       release = holdEngine();
       const loaded = await engineReady();
       if (disposed) return;
@@ -640,12 +687,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
           mounted.push(file);
           view.render({ fileDiff: file, containerWrapper: target });
           if (!file.hunks.length) {
-            const message = file.type === 'rename-pure'
-              ? `Renamed ${file.prevName ?? 'file'} to ${file.name}. Contents unchanged.`
-              : file.mode !== file.prevMode && file.prevMode
-                ? `File mode changed from ${file.prevMode} to ${file.mode ?? 'unknown'}.`
-                : 'File metadata changed. No line changes.';
-            target.append(element('p', 'diff-viewer-note', message));
+            target.append(element('p', 'diff-viewer-note', metadataNote(file)));
           }
         });
       };
@@ -668,9 +710,7 @@ export function mountDiffViewer(host: HTMLElement, input: DiffViewerInput): Diff
       pump(FIRST_SLICE_MS);
       if (root.dataset.diffState === 'fallback') return;
       schedulePrime();
-      root.dataset.diffState = 'ready';
-      status.hidden = !input.truncated;
-      status.textContent = input.truncated ? 'This patch was shortened when recorded. Only available changes are shown.' : '';
+      showReady();
       themeObserver = new MutationObserver(() => {
         if (!disposed) for (const { view } of renderers) view.setThemeType(themeType());
       });

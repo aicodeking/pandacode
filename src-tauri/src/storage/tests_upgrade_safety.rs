@@ -40,7 +40,7 @@ impl TestDatabase {
         for table in V38_TRACKER_TABLES {
             db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
         }
-        db.execute_batch("DROP TABLE task_model_runs").unwrap();
+        db.execute_batch("DROP TABLE task_model_runs; DROP TABLE live_replies; DROP TABLE queue_deliveries").unwrap();
         for index in V38_SCHEMA_INDEXES.into_iter().chain(V38_BOT_INDEXES) {
             db.execute_batch(&format!("DROP INDEX {index}")).unwrap();
         }
@@ -422,11 +422,15 @@ fn v37_0_3_151_upgrade_preserves_every_table_and_passes_integrity_checks() {
         "content",
         r#"{"status":"interrupted","workers":[],"legacyPromptThroughId":0,"pendingTurn":null,"error":"PandaCode restarted. Resume explicitly to continue.","generation":1,"revision":1}"#,
     );
-    before.insert("task_model_runs".into(), TableSnapshot {
-        columns: ["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"]
-            .into_iter().map(str::to_owned).collect(),
-        rows: Vec::new(),
-    });
+    let added: [(&str, &[&str]); 3] = [
+        ("task_model_runs", &["turn_message_id", "harness", "requested_model", "requested_effort", "reported_model"]),
+        ("live_replies", &["session_id", "owner", "generation", "end_at", "saved_at", "content"]),
+        ("queue_deliveries", &["id", "session_id", "owner", "text", "attachments", "created_at", "updated_at", "unattended"]),
+    ];
+    for (table, columns) in added {
+        let columns = columns.iter().map(|column| (*column).to_owned()).collect();
+        before.insert(table.into(), TableSnapshot { columns, rows: Vec::new() });
+    }
     assert_eq!(snapshot(&store.db, false), before);
     let upgraded = snapshot(&store.db, true);
     drop(store);

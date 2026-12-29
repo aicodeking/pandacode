@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { prompt, pill, calls, open, start, release, mockVoiceSend, chooseSendTarget } from './voice-test-helpers';
 
 test.describe('voice input', () => {
@@ -274,6 +274,45 @@ test.describe('voice input', () => {
     expect(await page.evaluate(() => Boolean((window as any).__r13Sent))).toBe(false);
   });
 
+  for (const phase of ['transcribing', 'review']) test(`a /plan resolving during ${phase} sends nothing and keeps both texts`, async ({ page }) => {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `
+        if (command === 'set_task_preference') await new Promise(resolve => window.__planRelease = resolve);
+        if (command === 'send_message') window.__planSent = (window.__planSent ?? 0) + 1;
+        switch (command) {
+      `) });
+    });
+    await open(page, 'delayed'); await page.locator('.task-item[data-id="session-2"]').click();
+    await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+    await prompt(page).fill('/plan Ship the search fix'); await prompt(page).press('Enter');
+    await page.waitForFunction(() => typeof (window as any).__planRelease === 'function');
+    await expect(prompt(page)).toHaveValue('');
+    await start(page);
+    await pill(page).getByRole('button', { name: 'Stop and transcribe', exact: true }).click();
+    await expect(pill(page)).toHaveAttribute('data-phase', 'transcribing');
+    if (phase === 'review') {
+      await prompt(page).fill('temporary'); await prompt(page).fill('');
+      await release(page);
+      await expect(pill(page)).toHaveAttribute('data-phase', 'review');
+    }
+    await page.evaluate(() => (window as any).__planRelease());
+    await expect(page.locator('#toast')).toContainText('Plan mode enabled');
+    if (phase === 'review') {
+      await expect(prompt(page)).toHaveValue('Ship the search fix');
+      await pill(page).getByRole('button', { name: 'Insert transcript at cursor', exact: true }).click();
+      await expect(prompt(page)).toHaveValue(/Ship the search fix/);
+      await expect(prompt(page)).toHaveValue(/A dictated draft\./);
+    } else {
+      await expect(pill(page)).toHaveAttribute('data-phase', 'transcribing');
+      // The text waits outside the visible draft, so storage holds it for a reload.
+      expect(await page.evaluate(() => JSON.parse(localStorage.getItem('pandacode.draft:session-2') ?? 'null')?.text)).toBe('Ship the search fix');
+      await release(page);
+      await expect(prompt(page)).toHaveValue('Ship the search fix\nA dictated draft.');
+    }
+    expect(await page.evaluate(() => (window as any).__planSent ?? 0)).toBe(0);
+  });
+
   for (const order of [[0, 1], [1, 0]]) test(`two rejected queued messages restore in written order when message ${order[0] + 1} fails first`, async ({ page }) => {
     await page.route('**/src/preview.ts*', async route => {
       const response = await route.fetch(), source = await response.text();
@@ -325,5 +364,146 @@ test.describe('voice input', () => {
     }
     for (const index of [0, 1]) await page.evaluate(at => (window as any).__r14Queued[at](), index);
     await expect(prompt(page)).toHaveValue('Same follow-up\nSame follow-up');
+  });
+});
+
+test.describe('command drafts with attachments', () => {
+  // A command empties the composer, but the attachments stay the thread's own: storage keeps them, with the text it still owes.
+  const KEY = 'pandacode.draft:session-2';
+  const image = { kind: 'image', id: '11111111-1111-4111-8111-111111111111', name: 'screenshot.png', width: 640, height: 400, thumbnail: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==', source: 'paste' };
+  const chips = (page: Page) => page.locator('#attachments .prompt-chip');
+  const stored = (page: Page) => page.evaluate(key => {
+    const record = JSON.parse(localStorage.getItem(key) ?? 'null');
+    return record && { text: record.text, images: (record.a ?? []).map((item: { name: string }) => item.name) };
+  }, KEY);
+
+  async function openWithImage(page: Page) {
+    await page.route('**/src/preview.ts*', async route => {
+      const response = await route.fetch(), source = await response.text();
+      await route.fulfill({ response, body: source.replace(/switch\s*\(command\)\s*\{/, `
+        if (command === 'set_task_preference') await new Promise(resolve => window.__planRelease = resolve);
+        if (command === 'send_message') (window.__planSent ??= []).push(args);
+        switch (command) {
+      `) });
+    });
+    await page.addInitScript(([key, value]) => {
+      if (sessionStorage.getItem('seeded')) return;
+      sessionStorage.setItem('seeded', '1'); localStorage.setItem(key, value);
+    }, [KEY, JSON.stringify({ t: Date.now(), text: '', a: [image] })] as const);
+    await page.goto('/');
+    await page.locator('.task-item[data-id="session-2"]').click();
+    await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+    await expect(chips(page)).toHaveCount(1);
+  }
+  async function plan(page: Page) {
+    await prompt(page).fill('/plan map it out'); await prompt(page).press('Enter');
+    await page.waitForFunction(() => typeof (window as any).__planRelease === 'function');
+    await expect(prompt(page)).toHaveValue('');
+  }
+  async function reloaded(page: Page, text: string) {
+    await page.reload();
+    await expect(prompt(page)).toHaveAttribute('data-session-id', 'session-2');
+    await expect(prompt(page)).toHaveValue(text);
+    await expect(chips(page)).toHaveCount(1);
+  }
+
+  test('text typed while /plan is saved comes back with the command and its image after a reload', async ({ page }) => {
+    await openWithImage(page); await plan(page);
+    await prompt(page).fill('later');
+    await page.evaluate(() => (window as any).__planRelease());
+    await expect(prompt(page)).toHaveValue('map it out\nlater');
+    await expect.poll(() => stored(page)).toEqual({ text: 'map it out\nlater', images: ['screenshot.png'] });
+    await reloaded(page, 'map it out\nlater');
+  });
+
+  test('a reload while /plan is still being saved brings back the command and its image', async ({ page }) => {
+    await openWithImage(page); await plan(page);
+    expect(await stored(page)).toEqual({ text: '/plan map it out', images: ['screenshot.png'] });
+    await reloaded(page, '/plan map it out');
+  });
+
+  test('bare /btw keeps a pending /plan and its image across reload', async ({ page }) => {
+    await openWithImage(page); await plan(page);
+    await prompt(page).fill('/btw '); await prompt(page).press('Enter');
+    await expect(page.locator('.btw-panel')).toBeVisible();
+    expect(await page.evaluate(() => (window as any).__planSent ?? [])).toEqual([]);
+    await reloaded(page, '/plan map it out');
+  });
+
+  test('a late /wake keeps newer text and its image across reload', async ({ page }) => {
+    await page.route('**/src/preview-schedules.ts*', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: (await response.text()).replace(/switch\s*\(command\)\s*\{/, `
+        if (command === 'schedule_create') await new Promise(resolve => window.__wakeRelease = resolve);
+        switch (command) {
+      `) });
+    });
+    await openWithImage(page);
+    await prompt(page).fill('/wake 30m check CI'); await prompt(page).press('Enter');
+    await page.waitForFunction(() => typeof (window as any).__wakeRelease === 'function');
+    await prompt(page).fill('later');
+    await page.evaluate(() => (window as any).__wakeRelease());
+    await expect(page.locator('.wake-toggle .wake-count')).toHaveText('2 scheduled');
+    await expect(prompt(page)).toHaveValue('later');
+    await reloaded(page, 'later');
+  });
+
+  test('a /plan that sends its text and image leaves no draft behind', async ({ page }) => {
+    await openWithImage(page); await plan(page);
+    await page.evaluate(() => (window as any).__planRelease());
+    await page.waitForFunction(() => (window as any).__planSent?.length === 1);
+    expect(await page.evaluate(() => (window as any).__planSent[0].imageIds)).toEqual([image.id]);
+    await expect(chips(page)).toHaveCount(0);
+    await expect.poll(() => stored(page)).toBeNull();
+  });
+});
+
+test.describe('host queue holds in a browser tab', () => {
+  /** Browser mode against `host`, a second page whose preview backend plays the PandaCode host. */
+  async function openTab(page: Page, host: Page): Promise<string[]> {
+    const commands: string[] = [];
+    await page.route(url => url.pathname === '/', async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, body: (await response.text()).replace('<head>', '<head><meta name="pandacode-web" content="1"/>') });
+    });
+    await page.route('**/api/auth', route => route.fulfill({ status: 200, body: '' }));
+    await page.route('**/api/invoke', async route => {
+      const { command, args } = route.request().postDataJSON();
+      commands.push(command);
+      const reply = await host.evaluate(async ([name, values]) => {
+        const { invoke } = await import('/src/preview.ts' as string);
+        try { return { status: 200, body: await invoke(name, values) }; } catch (error) { return { status: 400, body: { error: String(error) } }; }
+      }, [command, args] as const);
+      await route.fulfill({ status: reply.status, contentType: 'application/json', body: reply.body === undefined ? '' : JSON.stringify(reply.body) });
+    });
+    await page.routeWebSocket(/\/api\/events$/, ws => {
+      ws.onMessage(message => { if (JSON.parse(String(message)).type === 'auth') ws.send(JSON.stringify({ type: 'ready' })); });
+    });
+    await page.goto('/#token=test-token');
+    return commands;
+  }
+
+  for (const held of [true, false]) test(`a browser tab shows a ${held ? 'held' : 'free'} host queue as it is and writes no hold`, async ({ page, context }) => {
+    test.setTimeout(40_000);
+    const host = await context.newPage();
+    await host.goto('/');
+    await expect(host.locator('#prompt')).toBeEnabled();
+    const sessionId = (await host.locator('#navigation .task-item.selected').getAttribute('data-id'))!;
+    await host.evaluate(async ({ sessionId, held }) => {
+      const { invoke } = await import('/src/preview.ts' as string);
+      // A running host task keeps the host page from draining the free queue.
+      (window as any).__previewSetStatus(sessionId, 'running');
+      (window as any).__previewEmit('agent-event', { sessionId, kind: 'status', text: '' });
+      if (held) await invoke('set_queue_hold', { sessionId, held: true, reason: 'stopped' });
+      await invoke('queue_add', { sessionId, text: 'Left from before the restart', attachments: [] });
+    }, { sessionId, held });
+
+    const commands = await openTab(page, host);
+    await expect(page.locator('.queue-row .queue-text')).toHaveText(['Left from before the restart'], { timeout: 15_000 });
+    // Boot has read the host's holds by now or is about to; the restart hold would have gone out before that read.
+    await expect.poll(() => commands).toContain('queue_holds');
+    await expect(page.locator('.queue-hold')).toHaveText(held ? ['Paused after you stopped the run'] : []);
+    expect(commands).not.toContain('set_queue_hold');
+    expect(await host.evaluate(async () => (await import('/src/preview.ts' as string)).invoke('queue_holds', {}))).toEqual(held ? { [sessionId]: 'stopped' } : {});
   });
 });

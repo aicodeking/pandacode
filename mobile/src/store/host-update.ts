@@ -83,7 +83,7 @@ export const markRestarting = (status: HostUpdateStatus | null): HostUpdateStatu
 
 /** The confirm's body: what Update and restart does there, and here, in full. */
 export const restartWarning = (computer: string): string =>
-  `PandaCode restarts on ${computer} to install the update. This phone disconnects until it is back, and agents running there stop until they are resumed.`;
+  `PandaCode won’t install the update while agents are running. Older versions may stop running agents. When PandaCode restarts on ${computer}, this phone disconnects until it’s back.`;
 
 /** The computers that just went offline: online in `before`, and off the list (or offline) in
  * `after`. client.ts fails those hosts' waiting calls at once — the reason this matters here is that

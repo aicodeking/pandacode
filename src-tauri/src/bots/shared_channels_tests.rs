@@ -202,3 +202,22 @@ fn corrupt_delivery_preserves_other_posts_during_recovery() {
         assert_eq!(statuses(), vec![("completed".into(), active.into()), ("failed".into(), "failed".into())]);
     }
 }
+
+#[test]
+fn stop_leaves_a_rewritten_assignment_queued() {
+    let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    store.db.execute_batch(
+        "INSERT INTO projects(id,name,path) VALUES('project','Project','/project');
+         INSERT INTO sessions(id,project_id,title,provider,model,mode,status,created_at,updated_at)
+         VALUES('task','project','Task','claude','default','ask','idle',1,1);"
+    ).unwrap();
+    let attachments = serde_json::json!([]);
+    let header = "Work requested in #launch:";
+    message_queue::add_as(&store, Some("d"), "task", &format!("{header}\n\nship it"), &attachments).unwrap();
+    message_queue::update(&store, "d", "private", &attachments, crate::turn_origin::Origin::Attended).unwrap();
+    let queue = message_queue::list(&store, Some("task")).unwrap();
+    if let Some(item) = queued_assignment(&queue, "d", "ship it") {
+        message_queue::remove_delivered(&store, &item.id).unwrap();
+    }
+    assert_eq!(message_queue::take(&store, "d").unwrap().text, "private");
+}

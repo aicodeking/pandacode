@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { agentTurns, exposePreviewMessages } from '../transcript-fixtures';
 import { cards, open, transcript } from './helpers';
 
 test('saved turns: header sentence and time, clamped reply, footer only with changes', async ({ page }) => {
@@ -679,6 +680,9 @@ test('Show less at the end of the thread keeps the reply top still', async ({ pa
   const waitForReply = () => expect.poll(() => body.evaluate(node =>
     node.getAnimations().length === 0 && node.style.overflow === '',
   )).toBe(true);
+  // Both land after the thread opens and move the end of the thread: measured before them, the reply's place is not its last.
+  await expect(body.locator('li').first()).toBeAttached();
+  await expect(page.locator('#wake-strip')).toBeVisible();
   await more.click();
   await expect(more).toHaveText('Show less');
   await waitForReply();
@@ -695,3 +699,103 @@ test('Show less at the end of the thread keeps the reply top still', async ({ pa
   )).toBe(false);
   expect(Math.abs((await reply.boundingBox())!.y - top)).toBeLessThanOrEqual(1);
 });
+
+test('code hidden under Read more is no scroller, so the fade costs WebKit no layer', async ({ page, browserName }) => {
+  const wide = `\`\`\`ts\nconst wide = "${'wide '.repeat(80)}";\n\`\`\``;
+  await exposePreviewMessages(page, { 'session-2': agentTurns(12, 'session-2', label => `Result ${label}\n\n${'Some text in a long reply. '.repeat(60)}\n\n${wide}`) });
+  await page.goto('/');
+  await page.locator('#navigation .task-item[data-id="session-2"]').click();
+  const reply = page.locator('#transcript .turn-card-reply[data-overflow]').filter({ hasText: 'Result 011' }), code = reply.locator('pre');
+  await expect(reply).toBeVisible({ timeout: 15_000 });
+  await expect(reply.locator('pandacode-code')).toHaveAttribute('inert', '');
+  await expect(code).toHaveCSS('overflow-x', 'clip');
+  if (browserName === 'webkit') {
+    // A scroller under the fade's mask makes WebKit back the whole clamped reply, hidden part included, with its own layer.
+    // Playwright has no public layer API: this reads WebKit's inspector protocol through its internals.
+    const session = (page as any)._connection.toImpl(page).delegate._session;
+    await session.send('LayerTree.enable');
+    const masked = async () => {
+      const { root } = await session.send('DOM.getDocument', {});
+      const { layers } = await session.send('LayerTree.layersForNode', { nodeId: root.nodeId });
+      const reasons = await Promise.all(layers.map((layer: any) => session.send('LayerTree.reasonsForCompositingLayer', { layerId: layer.layerId }).catch(() => null)));
+      return { read: layers.length > 0 && reasons.some(Boolean), masked: reasons.filter(each => each?.compositingReasons.maskWithCompositedDescendants).length };
+    };
+    await expect.poll(masked).toEqual({ read: true, masked: 0 });
+  }
+  await reply.locator('.turn-card-more').click();
+  await expect(code).toHaveCSS('overflow-x', 'auto');
+  await expect(code).toHaveAttribute('tabindex', '0');
+  // Expanded, the code still scrolls sideways, from the keyboard and in a right-to-left reply too.
+  await code.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect.poll(() => code.evaluate(pre => pre.scrollLeft)).toBeGreaterThan(0);
+  await reply.evaluate(el => el.setAttribute('dir', 'rtl'));
+  await expect(code).toHaveCSS('overflow-x', 'auto');
+  expect(await code.evaluate(pre => { pre.scrollLeft = 0; pre.scrollBy(-200, 0); pre.scrollBy(300, 0); return pre.scrollWidth > pre.clientWidth && pre.scrollLeft !== 0; })).toBe(true);
+});
+
+test('visible code in a clamped reply keeps its sideways place when the thread around it turns inert', async ({ page }) => {
+  const wide = `const wide = "${'wide '.repeat(80)}";`;
+  const fence = `\`\`\`ts\n${wide}\n\`\`\``;
+  await exposePreviewMessages(page, { 'session-2': agentTurns(12, 'session-2', label => `Result ${label}\n\n${fence}\n\n${'Some text in a long reply. '.repeat(60)}\n\n${fence}`) });
+  await page.goto('/');
+  await page.locator('#navigation .task-item[data-id="session-2"]').click();
+  const reply = page.locator('#transcript .turn-card-reply[data-overflow]').filter({ hasText: 'Result 011' });
+  await expect(reply).toBeVisible({ timeout: 15_000 });
+  const top = reply.locator('pre').first(), hidden = reply.locator('pre').last();
+  await expect(reply.locator('pandacode-code').last()).toHaveAttribute('data-reply-inert', '');
+  await expect(top).toHaveCSS('overflow-x', 'auto');
+  expect(await top.evaluate(pre => { pre.scrollLeft = 120; return pre.scrollLeft; })).toBe(120);
+  for (const inert of [true, false]) {
+    await page.locator('#transcript').evaluate((el, inert) => { el.toggleAttribute('inert', inert); }, inert);
+    await expect(top).toHaveCSS('overflow-x', 'auto');
+    expect(await top.evaluate(pre => pre.scrollLeft)).toBe(120);
+    await expect(hidden).toHaveCSS('overflow-x', 'clip');
+  }
+});
+
+for (const host of ['Markdown', 'rich HTML'] as const) {
+  for (const size of ['wide', 'short'] as const) {
+    test(`Read more expands and collapses the reply after hidden ${size} ${host} code comes back above the clamp`, async ({ page }) => {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      const text = size === 'wide' ? 'long_code_'.repeat(100) : 'short code';
+      const prose = 'Opening the disclosure moves the code below the clamp.\n\n'.repeat(6);
+      const fence = host === 'Markdown' ? `\`\`\`txt\n${text}\n\`\`\`` : `\`\`\`html\n<pre style="margin:0"><code>${text}</code></pre>\n\`\`\``;
+      const reply = await insertReplyMarkdown(page, `<details>\n<summary>More context</summary>\n\n${prose}</details>\n\n${fence}\n\n`, 'start');
+      const pre = reply.locator(host === 'Markdown' ? 'pandacode-code pre' : 'pandacode-rich-html pre');
+      const summary = reply.locator('summary').filter({ hasText: 'More context' }), more = reply.locator('.turn-card-more');
+      const hidden = () => pre.evaluate(el => {
+        for (let node: Node | null = el; node; node = node.parentNode ?? (node instanceof ShadowRoot ? node.host : null)) if (node instanceof Element && node.hasAttribute('inert')) return true;
+        return false;
+      });
+      // Only code that overflows is a Tab stop, with the name and role of a scroll region.
+      const shown = async () => {
+        await expect.poll(hidden).toBe(false);
+        for (const [name, value] of [['tabindex', '0'], ['role', 'region'], ['aria-label', 'Code block']]) {
+          if (size === 'wide') await expect(pre).toHaveAttribute(name, value); else await expect(pre).not.toHaveAttribute(name);
+        }
+      };
+      await expect(pre).toBeAttached({ timeout: 20_000 });
+      await shown();
+      await summary.click();
+      await expect.poll(hidden).toBe(true);
+      for (let round = 0; round < 2; round++) {
+        await more.click();
+        await expect(more).toHaveText('Show less');
+        await shown();
+        await more.click();
+        await expect(more).toHaveText('Read more');
+        await expect.poll(hidden).toBe(true);
+        await expect(pre).not.toHaveAttribute('tabindex');
+      }
+      if (host === 'Markdown') await expect(pre).toHaveCSS('overflow-x', 'clip');
+      await summary.click();
+      await shown();
+      await expect(pre).toHaveCSS('overflow-x', 'auto');
+      if (size === 'short') return;
+      await pre.focus();
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(() => pre.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+    });
+  }
+}

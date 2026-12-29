@@ -397,6 +397,9 @@ impl TaskLease {
         if state.shutdown.load(Ordering::SeqCst) != 0 {
             return Err("PandaCode is shutting down.".into());
         }
+        if crate::app_updates::installing() {
+            return Err(crate::APP_INSTALL_ERROR.into());
+        }
         if agents.contains_key(sid) || terminal::harness_running(&state.terminals, sid)? {
             return Err(
                 "Stop this task and close its harness console before changing its conversation."
@@ -1239,6 +1242,15 @@ mod command_tests {
         drop(held);
         assert!(same.try_lock().is_ok());
     }
+    #[test]
+    fn console_lease_waits_for_app_install_release() {
+        let state = state();
+        let install = crate::app_updates::test_install(&state).unwrap();
+        assert_eq!(TaskLease::acquire(&state, "one").err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        drop(install);
+        TaskLease::acquire(&state, "one").unwrap();
+    }
+
     #[test]
     fn task_lease_preserves_other_owners_and_rejects_shutdown() {
         let state = state();

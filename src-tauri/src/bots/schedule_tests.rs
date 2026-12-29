@@ -285,6 +285,35 @@ async fn run_tick_does_not_consume_or_deliver_due_work_during_shutdown() {
 }
 
 #[tokio::test]
+async fn install_defers_both_one_shot_and_heartbeat_exactly_once() {
+    let f = fixture();
+    let now = 1_767_225_600_000;
+    let due = now + MINUTE;
+    let bot = super::super::create(&f.store, &bot_input("Scout", 10), &f.root.0).unwrap();
+    f.store.db.execute("UPDATE bots SET next_heartbeat_at=?2 WHERE id=?1", params![bot.id, due]).unwrap();
+    create(&f.store, &bot.id, &ScheduleInput {
+        title: "Once".into(), prompt: "Send digest".into(), kind: "once".into(),
+        run_at: Some(due), ..Default::default()
+    }, "user", now).unwrap();
+    let store = Mutex::new(f.store);
+    let mut runs = Vec::new();
+    let mut beats = Vec::new();
+    for tick in due..=due + 2 {
+        let outcome = || std::future::ready(if tick == due && is_deferred_error(crate::APP_INSTALL_ERROR) {
+            RunOutcome::Deferred
+        } else {
+            RunOutcome::Settled
+        });
+        run_tick(&store, &AtomicU8::new(0), &crate::schedules::ClaimCleanup::new(), tick,
+            |_| { runs.push(tick); outcome() },
+            |_| { beats.push(tick); outcome() },
+            || {}).await;
+    }
+    assert_eq!(runs, [due, due + 1]);
+    assert_eq!(beats, runs);
+}
+
+#[tokio::test]
 async fn shutdown_between_claim_and_admission_restores_bot_schedule_and_heartbeat() {
     let f = fixture();
     let now = 1_767_225_600_000;
@@ -581,6 +610,7 @@ async fn run_loop_backs_off_by_retry_wait_on_next_due_at_error() {
 #[tokio::test]
 async fn quit_between_claim_and_admission_waits_for_bot_one_shot_restoration() {
     let _serial = crate::schedules::GLOBAL_CLAIM_CLEANUP_TEST_LOCK.lock().await;
+    let _updates = crate::app_updates::test_install_lock();
     let (state, _project) = crate::concurrent_task_tests::test_state();
     let root = TempDir(std::env::temp_dir().join(format!("pandacode-bot-claim-barrier-{}", crate::storage::id())));
     std::fs::create_dir_all(&root.0).unwrap();
@@ -716,4 +746,64 @@ async fn quit_between_claim_and_admission_waits_for_bot_one_shot_restoration() {
     let store = state.store.lock().unwrap();
     let restored_bot = super::super::get(&store, &bot.id).unwrap();
     assert_eq!(restored_bot.next_heartbeat_at, Some(due_at), "unstarted heartbeat must be restored due");
+}
+
+#[tokio::test]
+async fn install_and_automatic_bot_claims_exclude_each_other() {
+    let (state, _) = crate::concurrent_task_tests::test_state();
+    let root = TempDir(std::env::temp_dir().join(crate::storage::id()));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let now = 1_767_225_600_000;
+    let at = now + MINUTE;
+    let (bot, once) = {
+        let store = state.store.lock().unwrap();
+        let bot = super::super::create(&store, &bot_input("Scout", 10), &root.0).unwrap();
+        store.db.execute("UPDATE bots SET next_heartbeat_at=?2 WHERE id=?1", params![bot.id, at]).unwrap();
+        let once = create(&store, &bot.id, &ScheduleInput {
+            title: "Once".into(), prompt: "Send digest".into(), kind: "once".into(),
+            run_at: Some(at), ..Default::default()
+        }, "user", now).unwrap();
+        (bot, once)
+    };
+    let cleanup = crate::schedules::claim_cleanup();
+    let check_due = || {
+        let store = state.store.lock().unwrap();
+        let saved = get(&store, &once.id).unwrap();
+        assert_eq!((saved.enabled, saved.next_run_at, saved.last_run_at), (true, Some(at), None));
+        assert_eq!(super::super::get(&store, &bot.id).unwrap().next_heartbeat_at, Some(at));
+    };
+    let _updates = crate::app_updates::test_install_lock();
+    {
+        let mut refused = 0;
+        let mut heartbeat = 0;
+        assert!(!run_tick(&state.store, &state.shutdown, cleanup, at, |_| {
+            assert!(crate::app_updates::test_begin_install(&state).is_err());
+            refused += 1;
+            std::future::ready(RunOutcome::Deferred)
+        }, |_| {
+            assert!(crate::app_updates::test_begin_install(&state).is_err());
+            heartbeat += 1;
+            std::future::ready(RunOutcome::Deferred)
+        }, || panic!("deferred")).await);
+        assert_eq!((refused, heartbeat), (1, 1));
+        check_due();
+    }
+    {
+        let _install = crate::app_updates::test_begin_install(&state).unwrap();
+        assert!(!run_tick(&state.store, &state.shutdown, cleanup, at,
+            |_| async { panic!("schedule during install") }, |_| async { panic!("heartbeat during install") },
+            || panic!("nothing claimed")).await);
+        check_due();
+    }
+    let (mut schedules, mut heartbeats) = (0, 0);
+    for expected in [true, false] {
+        assert_eq!(run_tick(&state.store, &state.shutdown, cleanup, at, |_| {
+            schedules += 1;
+            std::future::ready(RunOutcome::Settled)
+        }, |_| {
+            heartbeats += 1;
+            std::future::ready(RunOutcome::Settled)
+        }, || {}).await, expected);
+    }
+    assert_eq!((schedules, heartbeats), (1, 1));
 }

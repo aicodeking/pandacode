@@ -9,12 +9,15 @@
 //! (`remote/methods/host_methods.rs`) read and write the same state as the page — so a phone sees a
 //! check the desktop already made without a second request to GitHub, and the page's own automatic
 //! check keeps working unchanged. Whichever side checked last wins; that is deliberate.
+//! A page that never starts cannot check at all: `page_fallback` then checks once from Rust.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tauri::Manager;
 
+pub(crate) mod page_fallback;
+mod question;
 pub(crate) mod targets;
 
 /// Longest version or error text kept: a phone shows it, and its page has a budget.
@@ -59,12 +62,45 @@ pub(crate) struct HostUpdateState {
     pub(crate) published: bool,
 }
 
-/// Set while an update replaces the app's files: no speech or profiler helper may start.
+/// Set under the agents lock once an install commits to replacing files.
+/// No agent, speech helper or profiler may start until the claim is released.
 /// Windows cannot overwrite a running executable.
 static ENGINES_HELD: AtomicBool = AtomicBool::new(false);
 /// Set from quitting on and never cleared: a late update status or failed install, which lift
 /// `ENGINES_HELD`, must not let a helper start that would outlive the app.
 static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Messages on their way to the computer that runs their thread. They own no agent here.
+static MIRROR_SENDS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct MirrorSend(());
+
+/// Call with the agents lock held, which `begin_install` holds too. `None` while an install runs.
+pub(crate) fn mirror_send() -> Option<MirrorSend> {
+    if installing() { return None; }
+    MIRROR_SENDS.fetch_add(1, Ordering::SeqCst);
+    Some(MirrorSend(()))
+}
+
+impl Drop for MirrorSend {
+    fn drop(&mut self) { MIRROR_SENDS.fetch_sub(1, Ordering::SeqCst); }
+}
+
+static INSTALL_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn installing() -> bool {
+    #[cfg(test)]
+    if !tests::HOLDS_ENGINES.get() { return false; }
+    ENGINES_HELD.load(Ordering::SeqCst)
+}
+
+pub(crate) async fn wait_for_install() {
+    loop {
+        let ended = INSTALL_ENDED.notified();
+        if !installing() { return; }
+        ended.await;
+    }
+}
 
 pub(crate) fn engines_held() -> bool {
     let held = ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) || ENGINES_HELD.load(Ordering::SeqCst);
@@ -113,7 +149,12 @@ pub(crate) fn stop_child(
 
 /// Lifts an install's hold, never the one for shutdown.
 fn release_engines() {
-    ENGINES_HELD.store(false, Ordering::SeqCst);
+    if ENGINES_HELD.swap(false, Ordering::SeqCst) {
+        // notify_one retains a wake even if a skipped tick has yet to start waiting.
+        crate::schedules::notify_changed();
+        crate::bots::schedule::notify();
+    }
+    INSTALL_ENDED.notify_waiters();
 }
 
 fn state() -> &'static Mutex<HostUpdateState> {
@@ -165,7 +206,7 @@ fn bounded(text: &str, max: usize) -> String {
 
 /// Records one check's outcome: a version found, nothing new, or why it failed. A failure clears
 /// the pending version (it may no longer be there) and never leaves a restart promised.
-pub(crate) fn apply_check(state: &mut HostUpdateState, current: &str, outcome: Result<Option<String>, String>) {
+fn apply_check(state: &mut HostUpdateState, current: &str, outcome: Result<Option<String>, String>) {
     if state.restarting() { return; }
     state.published = true;
     if !current.is_empty() {
@@ -209,7 +250,67 @@ pub(crate) fn claim(owner: Owner) -> Option<InstallClaim> {
     })
 }
 
+#[derive(Debug)]
+enum AdmissionError {
+    Busy(&'static str),
+    Failed(String),
+}
+
+impl AdmissionError {
+    fn message(self) -> String {
+        match self {
+            Self::Busy(reason) => reason.into(),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum InstallOutcome {
+    Installing,
+    Busy { reason: &'static str },
+    Held,
+}
+
 impl InstallClaim {
+    fn begin_install(&self, state: &crate::AppState, version: &str) -> Result<(), AdmissionError> {
+        use AdmissionError::{Busy, Failed};
+        // Admission takes agents first too. Team reservations cover the gap between
+        // reserving a worker or lead and registering its agent.
+        let agents = crate::run_requests::lock_agents(&state.agents).map_err(|_| Failed("Agent state is unavailable.".into()))?;
+        if state.shutdown.load(Ordering::SeqCst) != 0 {
+            return Err(Failed(crate::SHUTDOWN_ERROR.into()));
+        }
+        // Keep the agents lock from this check through hold(), just as
+        // agent_updates::reserve_install does through its own claim.
+        if crate::agent_updates::ensure_not_installing().is_err() {
+            return Err(Busy(crate::agent_updates::INSTALL_ERROR));
+        }
+        let launching = || {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            crate::architect::has_launch_reservation(&store)
+        };
+        if !agents.is_empty() || launching().map_err(Failed)? {
+            return Err(Busy("Agents are still running. Try the update again when they finish."));
+        }
+        if MIRROR_SENDS.load(Ordering::SeqCst) > 0 {
+            return Err(Busy("A message is still being sent to another computer. Try the update again in a moment."));
+        }
+        // A console owns an agent lease until it enters the live registry.
+        if crate::terminal::any_live_harness().map_err(Failed)? {
+            return Err(Busy("Close the open agent console to finish the update."));
+        }
+        self.hold(version);
+        // Windows can exit inside the installer, bypassing quit's cleanup wait. A tick
+        // enters before checking the hold, so it either skips or prevents this install.
+        if !crate::schedules::claim_cleanup().idle() {
+            release_engines();
+            return Err(Busy("Scheduled work is starting. Try the update again when it finishes."));
+        }
+        Ok(())
+    }
+
     fn hold(&self, version: &str) {
         update(|state| {
             assert!(self.id.is_some() && self.id == state.install);
@@ -242,9 +343,18 @@ impl InstallClaim {
 
     /// Run on the blocking pool, with the guard inside the job so losing the
     /// requesting webview cannot lift the hold while files are being replaced.
-    pub(crate) fn install(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn install(self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
+        if let Err(error) = self.begin_install(&app.state::<crate::AppState>(), &update.version) {
+            let error = error.message();
+            self.fail(&error);
+            return Err(error);
+        }
+        self.install_held(app, update, bytes)
+    }
+
+    fn install_held(mut self, app: tauri::AppHandle, update: &tauri_plugin_updater::Update, bytes: &[u8]) -> Result<(), String> {
         let _ = crate::local_signing::sign_running_app();
-        self.replace(&update.version, || stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
+        self.replace_held(|| stop_engines(&app), || update.install(bytes).map_err(|e| e.to_string()))?;
         let _ = crate::local_signing::sign_running_app();
         match self.owner {
             Owner::Desktop => crate::app_restart::restart_app(app),
@@ -254,6 +364,7 @@ impl InstallClaim {
         Ok(())
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         version: &str,
@@ -261,6 +372,14 @@ impl InstallClaim {
         install: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         self.hold(version);
+        self.replace_held(stop, install)
+    }
+
+    fn replace_held(
+        &mut self,
+        stop: impl FnOnce() -> Result<(), String>,
+        install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if let Err(message) = stop().and_then(|()| install()) {
             self.finish(|state| state.error = Some(bounded(&message, MAX_ERROR)));
             return Err(message);
@@ -284,42 +403,94 @@ struct Download {
 impl tauri::Resource for Download {}
 
 #[tauri::command]
-pub async fn app_update_download(webview: tauri::Webview, rid: u32, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
-    download(&webview, rid, |percent| { let _ = progress.send(percent); }).await
+pub async fn app_update_download(webview: tauri::Webview, rid: u32, replaces: Option<u32>, progress: tauri::ipc::Channel<u8>) -> Result<u32, String> {
+    let newer = download(&webview, rid, |percent| { let _ = progress.send(percent); }).await?;
+    // Only a complete newer version replaces the ready one: a failure leaves that installable. Both
+    // are in memory until here, which is fine for that short time. The old one may be gone already.
+    if let Some(old) = replaces { let _ = webview.resources_table().take::<Download>(old); }
+    Ok(newer)
 }
 
-async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, mut progress: impl FnMut(u8)) -> Result<u32, String> {
+async fn download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32, progress: impl FnMut(u8)) -> Result<u32, String> {
     let update = webview.resources_table().get::<tauri_plugin_updater::Update>(rid).map_err(|e| e.to_string())?;
-    let mut received = 0u64;
-    let mut last = None;
-    let bytes = update.download(|chunk, total| {
-        received += chunk as u64;
-        if let Some(total) = total.filter(|n| *n > 0) {
-            let percent = ((received * 100 + total / 2) / total).min(100) as u8;
-            if last != Some(percent) {
-                last = Some(percent);
-                progress(percent);
-            }
-        }
-    }, || {}).await.map_err(|e| e.to_string())?;
+    let bytes = page_download(progress, async |mut on_chunk| {
+        update.download(|size, total| on_chunk.report(size, total), || {}).await.map_err(|e| e.to_string())
+    }).await?;
     Ok(webview.resources_table().add(Download { update, bytes }))
 }
 
-fn claim_download<R: tauri::Runtime>(webview: &tauri::Webview<R>, rid: u32) -> Result<Option<(InstallClaim, Arc<Download>)>, String> {
-    let Some(guard) = claim(Owner::Desktop) else { return Ok(None) };
-    let download = webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string())?;
-    Ok(Some((guard, download)))
+async fn page_download<F: FnMut(u8)>(
+    progress: F,
+    transfer: impl AsyncFnOnce(PageProgress<F>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let on_chunk = PageProgress { activity: activity.clone(), received: 0, last: None, progress };
+    phone_download(&activity, transfer(on_chunk)).await
 }
 
+struct PageProgress<F> {
+    activity: Arc<tokio::sync::Notify>,
+    received: u64,
+    last: Option<u8>,
+    progress: F,
+}
+
+impl<F: FnMut(u8)> PageProgress<F> {
+    fn report(&mut self, chunk: usize, total: Option<u64>) {
+        // Bytes can arrive without a known total or a change in the displayed percentage.
+        if chunk > 0 { self.activity.notify_one(); }
+        self.received += chunk as u64;
+        if let Some(total) = total.filter(|n| *n > 0) {
+            let percent = ((self.received * 100 + total / 2) / total).min(100) as u8;
+            if self.last != Some(percent) {
+                self.last = Some(percent);
+                (self.progress)(percent);
+            }
+        }
+    }
+}
+
+fn claim_download<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>, rid: u32, state: &crate::AppState, version: &str,
+) -> Result<(InstallClaim, Arc<Download>), AdmissionError> {
+    claim_resource(state, version, || webview.resources_table().take::<Download>(rid).map_err(|e| e.to_string()))
+}
+
+fn claim_resource<T>(
+    state: &crate::AppState, version: &str, take: impl FnOnce() -> Result<T, String>,
+) -> Result<(InstallClaim, T), AdmissionError> {
+    use AdmissionError::{Busy, Failed};
+    let guard = claim(Owner::Desktop).ok_or(Busy("Another update is already in progress."))?;
+    // Only a permanent failure consumes the resource before installation.
+    match guard.begin_install(state, version) {
+        Ok(()) => Ok((guard, take().map_err(Failed)?)),
+        Err(Failed(error)) => {
+            drop(take().map_err(Failed)?);
+            guard.fail(&error);
+            Err(Failed(error))
+        }
+        Err(busy) => Err(busy),
+    }
+}
+
+/// `automatic` is false when the user asked the page for this install.
 #[tauri::command]
-pub async fn app_update_install(webview: tauri::Webview, rid: u32) -> Result<bool, String> {
+pub async fn app_update_install(webview: tauri::Webview, rid: u32, automatic: bool) -> Result<InstallOutcome, String> {
     if !install_supported_now() {
         return Err("This copy of PandaCode cannot update itself. Install the latest version manually.".into());
     }
-    let Some((guard, download)) = claim_download(&webview, rid)? else { return Ok(false) };
-    let app = webview.app_handle().clone();
-    crate::blocking(move || guard.install(app, &download.update, &download.bytes)).await?;
-    Ok(true)
+    crate::blocking(move || {
+        let version = webview.resources_table().get::<Download>(rid).map_err(|e| e.to_string())?.update.version.clone();
+        if let Some(outcome) = question::held_back(&version, automatic) { return Ok(outcome); }
+        let app = webview.app_handle().clone();
+        let (guard, download) = match claim_download(&webview, rid, &app.state::<crate::AppState>(), &version) {
+            Ok(ready) => ready,
+            Err(AdmissionError::Busy(reason)) => return Ok(InstallOutcome::Busy { reason }),
+            Err(AdmissionError::Failed(error)) => return Err(error),
+        };
+        guard.install_held(app, &download.update, &download.bytes)?;
+        Ok(InstallOutcome::Installing)
+    }).await
 }
 
 /// The wire shape a phone reads, seeding this build's version when nothing has been published yet,
@@ -355,11 +526,23 @@ fn install_supported_now() -> bool {
 /// What the webview's updater knows, from `src/app-updates.ts`: called after every state change so
 /// a phone's `host.updateStatus` shows a check the desktop already made. `current` is empty until
 /// the page has read its own version; the status then answers this build's. `phase` is the
-/// updater's state kind: `downloading` and `installing` hold off a phone's install. Whether this
+/// updater's state kind: `downloading` holds off a phone's install. Whether this
 /// copy can install is never taken from the page (an `installable` argument is ignored), and the
 /// command is desktop-only: a browser tab cannot reach it (`web_server::web_blocked_command`).
+/// `installing` brings only the setting. `mode` is the user's update setting, kept for a launch whose page never starts (`page_fallback`).
 #[tauri::command]
-pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
+pub fn app_update_publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>, mode: Option<String>) {
+    if let Some(mode) = mode {
+        page_fallback::remember_setting(&mode);
+    }
+    // The install's own claim says who installs: a page that goes away could never end this phase.
+    if phase.as_deref() == Some("installing") {
+        return;
+    }
+    publish(current, pending, error, phase);
+}
+
+fn publish(current: String, pending: Option<String>, error: Option<String>, phase: Option<String>) {
     update(|state| {
         state.desktop_busy = desktop_busy(phase.as_deref());
         if state.restarting() {
@@ -390,13 +573,18 @@ pub(crate) struct CheckGate {
 impl CheckGate {
     /// Runs `check` unless another caller finished one while this caller waited, in which case it
     /// answers `None` and the state already holds the shared answer.
-    pub(crate) async fn run<T>(&self, check: impl std::future::Future<Output = T>) -> Option<T> {
+    pub(crate) async fn run(
+        &self,
+        current: &str,
+        check: impl std::future::Future<Output = Result<Option<String>, String>>,
+    ) -> Option<Result<Option<String>, String>> {
         let seen = self.finished.load(Ordering::SeqCst);
         let _turn = self.running.lock().await;
         if self.finished.load(Ordering::SeqCst) != seen {
             return None;
         }
         let outcome = check.await;
+        update(|state| apply_check(state, current, outcome.clone()));
         self.finished.fetch_add(1, Ordering::SeqCst);
         Some(outcome)
     }
@@ -419,10 +607,34 @@ pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_install(state: &crate::AppState) -> Result<impl Sized, String> {
+    let lock = tests::EngineHold::new();
+    Ok((test_begin_install(state)?, lock))
+}
+
+/// Serialize the shared claim barrier with installs while driving a tick in a test.
+#[cfg(test)]
+pub(crate) fn test_install_lock() -> impl Sized {
+    tests::EngineHold::new()
+}
+
+/// Caller already owns the update test lock while driving an in-flight claim.
+#[cfg(test)]
+pub(crate) fn test_begin_install(state: &crate::AppState) -> Result<InstallClaim, String> {
+    let guard = claim(Owner::Desktop).unwrap();
+    if let Err(error) = guard.begin_install(state, "2") {
+        assert!(!installing(), "refusal must release the hold before the guard drops");
+        return Err(error.message());
+    }
+    Ok(guard)
+}
+
+#[cfg(test)]
 #[allow(unexpected_cfgs)] // updater_loopback requires Tauri's optional mock runtime.
 mod tests {
     #[cfg(all(target_os = "macos", updater_loopback))]
     mod loopback;
+    mod refused;
 
     use super::*;
     use crate::panda_router::{ErrorKind, Router, ONNX_AVAILABLE};
@@ -434,10 +646,10 @@ mod tests {
     }
 
     /// Opt into the process-wide hold for one test, serializing with other update tests.
-    struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
+    pub(super) struct EngineHold(#[allow(dead_code)] MutexGuard<'static, ()>);
 
     impl EngineHold {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let hold = Self(test_lock());
             HOLDS_ENGINES.set(true);
             hold
@@ -459,7 +671,7 @@ mod tests {
         let speech = || crate::voice::Voice::start_speech_helper(&dir.join("missing.gguf")).unwrap_err();
         let profiler = || Router::load(&dir).err().unwrap();
         let _hold = EngineHold::new();
-        let publish = |phase: &str| app_update_publish(String::new(), None, None, Some(phase.into()));
+        let publish = |phase: &str| super::publish(String::new(), None, None, Some(phase.into()));
 
         let guard = claim(Owner::Desktop).unwrap();
         guard.hold("2");
@@ -497,7 +709,7 @@ mod tests {
         for phase in ["downloading", "ready", "current", "error"] {
             let guard = claim(Owner::Desktop).unwrap();
             guard.hold("2");
-            app_update_publish(String::new(), None, None, Some(phase.into()));
+            publish(String::new(), None, None, Some(phase.into()));
             drop(guard);
             assert!(!ENGINES_HELD.load(Ordering::SeqCst), "{phase}");
             refused(phase);
@@ -506,6 +718,109 @@ mod tests {
         guard.hold("2");
         guard.fail("failed");
         refused("failed install");
+    }
+
+    #[test]
+    fn install_refuses_a_taken_message_until_failure_then_admits_it_once() {
+        use crate::message_queue::{add, list, restore, take};
+        let _test = EngineHold::new();
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let (sid, entry) = {
+            let store = state.store.lock().unwrap();
+            let sid = store.create_session(&project, "codex", "default", "ask").unwrap().id;
+            let entry = add(&store, &sid, "queued", &json!([])).unwrap();
+            (sid, take(&store, &entry.id).unwrap())
+        };
+        let send = || {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::prepare_task_run(&state, sid.clone(), Some(entry.text.clone()), vec![], tx, Default::default())
+        };
+        let guard = claim(Owner::Phone).unwrap();
+        // A phone owns the download, but it has not decided to install yet.
+        crate::check_run_available(&state, &crate::run_requests::lock_agents(&state.agents).unwrap(), &sid).unwrap();
+        guard.begin_install(&state, "2").unwrap();
+        assert_eq!(send().err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        restore(&state.store.lock().unwrap(), &entry).unwrap();
+        guard.fail("disk full");
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(list(&store, Some(&sid)).unwrap().len(), 1);
+            take(&store, &entry.id).unwrap();
+            assert!(take(&store, &entry.id).is_err());
+        }
+        send().unwrap();
+        assert_eq!(send().err().as_deref(), Some(crate::ALREADY_RUNNING_ERROR));
+    }
+
+    #[test]
+    fn live_console_defers_install_until_reaped() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let live = crate::terminal::register_test_harness("update-console", "ask", &std::env::temp_dir());
+        assert!(test_begin_install(&state).is_err());
+        drop(live);
+        let _install = test_begin_install(&state).unwrap();
+    }
+
+    #[test]
+    fn agent_update_defers_app_install_without_consuming_the_download() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let mut download = Some("verified");
+        let mut take = || download.take().ok_or_else(|| "already taken".to_string());
+        let agent = crate::agent_updates::reserve_install(&state).unwrap();
+        assert!(matches!(claim_resource(&state, "2", &mut take), Err(AdmissionError::Busy(_))));
+        assert!(!installing());
+        drop(agent);
+        let (_app, bytes) = claim_resource(&state, "2", take).unwrap();
+        assert_eq!(bytes, "verified");
+    }
+
+    #[test]
+    fn app_install_defers_agent_update_without_taking_the_slot() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let app = test_begin_install(&state).unwrap();
+        assert_eq!(crate::agent_updates::reserve_install(&state).err().as_deref(),
+            Some("PandaCode is installing an update. Try again after it restarts."));
+        crate::agent_updates::ensure_not_installing().unwrap();
+        drop(app);
+        let _agent = crate::agent_updates::reserve_install(&state).unwrap();
+    }
+
+    #[test]
+    fn agent_at_admission_keeps_the_verified_resource() {
+        struct File;
+        impl tauri::Resource for File {}
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let mut table = tauri::ResourceTable::default();
+        let rid = table.add(File);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert("live".into(), crate::RunningAgent::new(tx, Default::default()));
+        let result = claim_resource(&state, "2", || table.take::<File>(rid).map_err(|e| e.to_string()));
+        assert!(table.has(rid));
+        assert!(matches!(result, Err(AdmissionError::Busy(_))));
+        assert!(!engines_held());
+    }
+
+    #[test]
+    fn active_run_prevents_install_and_unwind_reopens_admission() {
+        let _test = EngineHold::new();
+        let (state, _) = crate::concurrent_task_tests::test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::run_requests::lock_agents(&state.agents).unwrap().insert("live".into(), crate::RunningAgent::new(tx, Default::default()));
+        let guard = claim(Owner::Desktop).unwrap();
+        assert!(guard.begin_install(&state, "2").is_err());
+        assert!(!engines_held());
+        crate::run_requests::lock_agents(&state.agents).unwrap().clear();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let claim = guard;
+            claim.begin_install(&state, "2").unwrap();
+            panic!("interrupted");
+        })).is_err());
+        crate::check_run_available(&state, &crate::run_requests::lock_agents(&state.agents).unwrap(), "next").unwrap();
+        assert!(!engines_held());
     }
 
     #[test]
@@ -601,27 +916,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checks_that_overlap_share_one_run() {
+    #[allow(clippy::await_holding_lock)]
+    async fn the_shared_check_is_published_before_the_first_caller_resumes() {
+        let _test = test_lock();
+        update(|state| apply_check(state, "1", Ok(None)));
         let gate = CheckGate::default();
-        let runs = std::sync::atomic::AtomicU64::new(0);
-        let work = || async {
-            runs.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            "answer"
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let first = async {
+            let outcome = gate.run("1", async {
+                released.await.unwrap();
+                Ok(Some("2".to_owned()))
+            }).await.unwrap();
+            resumed.await.unwrap();
+            assert_eq!(outcome, Ok(Some("2".into())));
         };
-        let (first, second) = tokio::join!(gate.run(work()), gate.run(work()));
-        // One of the two ran the check; the other shared its answer.
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert_eq!([first, second].iter().filter(|outcome| outcome.is_some()).count(), 1);
+        let second = async {
+            assert!(gate.run("1", async { panic!("duplicate check") }).await.is_none());
+            let pending = read(|state| state.pending.clone());
+            resume.send(()).unwrap();
+            pending
+        };
+        // Poll both callers before allowing the request to finish.
+        let (_, shared, _) = tokio::join!(biased; first, second, async { release.send(()).unwrap() });
+        assert_eq!(shared.as_deref(), Some("2"));
         // A caller after the check ran starts a new one.
-        assert_eq!(gate.run(work()).await, Some("answer"));
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.run("1", async { Ok(None) }).await, Some(Ok(None)));
     }
 
     #[test]
     fn phone_download_excludes_desktop_without_holding_helpers() {
         let _test = EngineHold::new();
-        app_update_publish("1".into(), Some("2".into()), None, Some("ready".into()));
+        publish("1".into(), Some("2".into()), None, Some("ready".into()));
         let phone = claim(Owner::Phone).unwrap();
         assert!(claim(Owner::Desktop).is_none());
         assert!(!engines_held());
@@ -631,7 +957,7 @@ mod tests {
         desktop.hold("2");
         assert!(engines_held());
         assert!(claim(Owner::Phone).is_none());
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         assert!(engines_held(), "native install survives page reload");
         assert_eq!(status_json("1")["update"]["version"], "2");
         assert_eq!(status_json("1")["restarting"], true);
@@ -647,7 +973,7 @@ mod tests {
         assert!(!engines_held());
         assert!(claim(Owner::Phone).is_none());
         drop(desktop);
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         let phone = claim(Owner::Phone).unwrap();
         phone.hold("2");
         assert!(engines_held());
@@ -661,14 +987,14 @@ mod tests {
     #[test]
     fn a_reload_or_stale_release_cannot_end_the_next_install() {
         let _test = EngineHold::new();
-        app_update_publish("1".into(), Some("2".into()), None, Some("installing".into()));
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), Some("2".into()), None, Some("installing".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         let first = claim(Owner::Phone).unwrap();
         let stale = InstallClaim { id: first.id, owner: first.owner };
         drop(first);
         let phone = claim(Owner::Phone).unwrap();
         phone.hold("2");
-        app_update_publish("1".into(), None, None, Some("idle".into()));
+        publish("1".into(), None, None, Some("idle".into()));
         stale.fail("old failure");
         assert!(engines_held());
         assert!(claim(Owner::Desktop).is_none());
@@ -694,10 +1020,10 @@ mod tests {
         let _tests = test_lock();
         // A page that has not read its version yet publishes an empty `current` first: the status
         // answers this build's version rather than going blank.
-        app_update_publish(String::new(), None, None, None);
+        publish(String::new(), None, None, None);
         assert_eq!(status_json("9.9.9")["currentVersion"], "9.9.9");
 
-        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some("available".into()));
+        publish("0.3.161".into(), Some("0.3.162".into()), None, Some("available".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], json!({"version": "0.3.162"}));
@@ -707,7 +1033,7 @@ mod tests {
 
         // A later publish with a found version cleared and an error records both, and keeps the
         // version it already knew instead of blanking it.
-        app_update_publish(String::new(), None, Some("Couldn’t check: offline.".into()), Some("error".into()));
+        publish(String::new(), None, Some("Couldn’t check: offline.".into()), Some("error".into()));
         let status = status_json("9.9.9");
         assert_eq!(status["currentVersion"], "0.3.161");
         assert_eq!(status["update"], Value::Null);
@@ -720,7 +1046,7 @@ mod tests {
     fn a_publisher_cannot_spoof_installability() {
         let _tests = test_lock();
         // The command takes no `installable` argument: a page's extra key binds to nothing.
-        app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, None);
+        publish("0.3.161".into(), Some("0.3.162".into()), None, None);
         assert_eq!(status_json("9.9.9")["installable"], install_supported_now());
         assert_eq!(installable_now(), install_supported_now());
         assert_eq!(HostUpdateState::default().to_json("1", false)["installable"], false);
@@ -733,16 +1059,46 @@ mod tests {
     fn the_desktops_own_download_or_install_holds_off_a_phone_restart() {
         let _tests = test_lock();
         for phase in ["downloading", "installing"] {
-            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
+            publish("0.3.161".into(), Some("0.3.162".into()), None, Some(phase.into()));
             assert!(read(|state| state.desktop_busy), "{phase}");
             assert!(claim(Owner::Phone).is_none(), "{phase}: the desktop owns the install");
             assert!(!read(HostUpdateState::restarting), "{phase}");
         }
         for phase in [None, Some("ready"), Some("error"), Some("available"), Some("current")] {
-            app_update_publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
+            publish("0.3.161".into(), Some("0.3.162".into()), None, phase.map(Into::into));
             assert!(!read(|state| state.desktop_busy), "{phase:?}");
         }
         assert!(claim(Owner::Phone).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_page_download_drops_the_transfer_after_a_minute_without_data() {
+        let started = tokio::time::Instant::now();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+        let result = page_download(|_| {}, async move |mut chunk| {
+            tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+            chunk.report(1, None);
+            tokio::time::sleep(DOWNLOAD_IDLE * 2).await;
+            sender.send(()).unwrap();
+            Ok(vec![])
+        }).await;
+        assert_eq!(result.unwrap_err(), "Update download stalled.");
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(90));
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_chunks_keep_the_download_alive_even_when_the_percentage_does_not_change() {
+        let mut reports = vec![];
+        let result = page_download(|percent| reports.push(percent), async |mut chunk| {
+            for size in [1, 1, 1, 997] {
+                tokio::time::sleep(DOWNLOAD_IDLE / 2).await;
+                chunk.report(size, Some(1000));
+            }
+            Ok(vec![1])
+        }).await;
+        assert_eq!(result, Ok(vec![1]));
+        assert_eq!(reports, [0, 100]);
     }
 
     #[tokio::test(start_paused = true)]

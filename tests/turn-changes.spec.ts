@@ -309,7 +309,10 @@ test.describe('turn changes', () => {
     const current = files.first();
     await expect(current.locator('.diff-viewer')).toHaveAttribute('data-diff-state', 'ready');
     await expect(current.locator('.diff-viewer')).toHaveAttribute('data-diff-layout', 'unified');
-    await expect(current.getByText('createSearchIndex', { exact: true }).first()).toBeVisible();
+    // A light row holds its line as one text, so the row is matched by what it contains.
+    const line = current.locator('.cr-row').filter({ hasText: 'createSearchIndex' }).first();
+    await expect(line).toBeVisible();
+    await expect(line).toContainText('createSearchIndex');
     await expect(files.locator('.diff-viewer[data-diff-state="ready"]')).toHaveCount(await files.count());
     expect(await page.evaluate(() => (window as any).__turnChangesTest.calls.filter((call: any) => call.command === 'git_diff').length)).toBe(await files.count());
   });

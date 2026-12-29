@@ -20,9 +20,9 @@ function minisignKey() {
   const keyId = randomBytes(8);
   const raw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');
   const pubkey = b64(`untrusted comment: minisign public key\n${b64(Buffer.concat([Buffer.from('Ed'), keyId, raw]))}\n`);
-  const signFile = (data, { version: signedVersion = releaseVersion } = {}) => {
+  const signFile = (data, { version: signedVersion = releaseVersion, separator = '\t' } = {}) => {
     const signature = sign(null, createHash('blake2b512').update(data).digest(), privateKey);
-    const comment = signedVersion === null ? 'timestamp:1\tfile:update' : `timestamp:1\tfile:update\tversion:${signedVersion}`;
+    const comment = ['timestamp:1', 'file:update', ...(signedVersion === null ? [] : [`version:${signedVersion}`])].join(separator);
     const global = sign(null, Buffer.concat([signature, Buffer.from(comment)]), privateKey);
     return b64(`untrusted comment: signature\n${b64(Buffer.concat([Buffer.from('ED'), keyId, signature]))}\ntrusted comment: ${comment}\n${b64(global)}\n`);
   };
@@ -69,6 +69,20 @@ test('a complete signed release for all six platforms passes', async (t) => {
   assert.deepEqual(warnings, []);
 });
 
+test('latest.json accepts the generated pub_date format', async (t) => {
+  const { verify, editManifest } = await release(t);
+  await editManifest(manifest => { manifest.pub_date = new Date().toISOString(); });
+  await verify();
+});
+
+for (const date of ['yesterday', undefined, '2026-02-30T00:00:00Z', '2026-12-28']) {
+  test(`latest.json rejects pub_date ${date ?? '(missing)'}`, async (t) => {
+    const { verify, editManifest } = await release(t);
+    await editManifest(manifest => { manifest.pub_date = date; });
+    await assert.rejects(verify, /latest\.json.*pub_date.*RFC 3339/);
+  });
+}
+
 test('a missing platform installer fails', async (t) => {
   const { directory, verify } = await release(t);
   await unlink(join(directory, targets['windows-aarch64'].asset));
@@ -112,6 +126,14 @@ test('a signature without a version binding in its trusted comment fails', async
   await assert.rejects(verify, /PandaCode-Linux-x86_64\.AppImage\.sig does not bind a version in its trusted comment \(expected version:1\.2\.3\)/);
 });
 
+test('a valid signature with space-separated trusted fields has no version for Tauri', async (t) => {
+  const { directory, write, verify, editManifest } = await release(t);
+  const sig = key.signFile(await readFile(join(directory, linux.updaterAsset)), { separator: ' ' });
+  await write(`${linux.updaterAsset}.sig`, sig);
+  await editManifest(manifest => { manifest.platforms['linux-x86_64'].signature = sig; });
+  await assert.rejects(verify, /does not bind a version in its trusted comment/);
+});
+
 test('a signature bound to a different version fails', async (t) => {
   const { directory, write, verify, editManifest } = await release(t);
   const sig = key.signFile(await readFile(join(directory, linux.updaterAsset)), { version: '1.2.2' });
@@ -127,6 +149,7 @@ test('latest.json must exist and match the version, notes, URLs and signatures',
     ['url', manifest => { manifest.platforms['linux-aarch64'].url = 'https://example.com/x'; }, /URL for linux-aarch64/],
     ['signature', manifest => { manifest.platforms['windows-x86_64'].signature = 'c2ln'; }, /signature for windows-x86_64 differs/],
     ['platform', manifest => { delete manifest.platforms['darwin-x86_64']; }, /no entry for darwin-x86_64/],
+    ['extra platform', manifest => { manifest.platforms['windows-x86_64-nsis'] = manifest.platforms['windows-x86_64']; }, /unsupported platform windows-x86_64-nsis/],
   ]) {
     await t.test(name, async (t) => {
       const { verify, editManifest } = await release(t);

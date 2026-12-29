@@ -43,19 +43,33 @@ function installProbes(): void {
   const scroller = () => document.querySelector<HTMLElement>('#inspector-content .changes-view .cv-body');
   const viewer = (path: string) => document.querySelector<HTMLElement>(`#inspector-content .cv-file[data-path="${path}"] .diff-viewer`);
   const shadows = () => [...document.querySelectorAll('#inspector-content .changes-view diffs-container')].flatMap(c => c.shadowRoot ? [c.shadowRoot] : []);
-  // Plain rows are bare <span>s; Shiki's rows carry --diffs-token-* colors.
+  // One file per patch draws light rows (`.cr-row`) in the page; the diff engine draws the rest in shadow roots.
+  const allRows = () => [
+    ...document.querySelectorAll('#inspector-content .changes-view .cr-row:not([data-kind="hunk"],[data-eof])'),
+    ...shadows().flatMap(shadow => [...shadow.querySelectorAll('[data-line]')]),
+  ];
+  // Shiki's tokens carry --diffs-token-* colors; native colors are CSS Custom Highlight ranges over a row's one text.
   const TOKEN = 'span[style*="--diffs-token"]';
+  const painted = () => {
+    const texts = new Set<Node>();
+    for (const [name, ranges] of (CSS as any).highlights ?? []) if (/^pandacode-diff-\d+$/.test(name)) for (const range of ranges) texts.add(range.startContainer);
+    return texts;
+  };
+  const colored = (row: Element, texts: Set<Node>) => {
+    const code = row.querySelector('.cr-code') ?? row;
+    return !!row.querySelector(TOKEN) || (code.firstChild !== null && texts.has(code.firstChild));
+  };
   /** Non-empty rows inside the list's viewport. */
   const visibleRows = () => {
     const view = scroller()?.getBoundingClientRect();
     if (!view) return [];
-    return shadows().flatMap(shadow => [...shadow.querySelectorAll('[data-line]')].filter(row => {
+    return allRows().filter(row => {
       const box = row.getBoundingClientRect();
-      return box.bottom > view.top && box.top < view.bottom && box.height > 0 && !!row.textContent?.trim();
-    }));
+      return box.bottom > view.top && box.top < view.bottom && box.height > 0 && !!(row.querySelector('.cr-code') ?? row).textContent?.trim();
+    });
   };
-  const coloredAll = () => { const rows = visibleRows(); return rows.length > 0 && rows.every(row => row.querySelector(TOKEN)); };
-  const renderedRows = () => shadows().reduce((sum, shadow) => sum + shadow.querySelectorAll('[data-line]').length, 0);
+  const coloredAll = () => { const rows = visibleRows(), texts = painted(); return rows.length > 0 && rows.every(row => colored(row, texts)); };
+  const renderedRows = () => allRows().length;
   const blocked = (t0: number, t1: number) => supported ? longtasks.filter(e => e.start >= t0 && e.start < t1).reduce((sum, e) => sum + e.duration, 0) : undefined;
   const round = (n: number | undefined) => n === undefined ? null : Math.round(n * 10) / 10;
   const tab = (view: string) => document.querySelector<HTMLElement>(`#inspector .inspector-tab[data-view="${view}"] .inspector-tab-button`);
@@ -74,14 +88,15 @@ function installProbes(): void {
         const now = performance.now() - t0;
         state = viewer(path)?.dataset.diffState ?? '';
         if (state === 'fallback') throw new Error('Diff fell back: ' + viewer(path)?.textContent?.slice(0, 200));
-        const rows = visibleRows();
+        const rows = visibleRows(), texts = painted();
         at.line ??= rows.length ? now : undefined;
-        at.hl ??= rows.some(row => row.querySelector(TOKEN)) ? now : undefined;
+        at.hl ??= rows.some(row => colored(row, texts)) ? now : undefined;
         at.hlAll ??= at.hl !== undefined && coloredAll() ? now : undefined;
         at.ready ??= state === 'ready' ? now : undefined;
         if (at.ready !== undefined && at.hlAll !== undefined) break;
-        // Some rows may never color (e.g. over the tokenize limit): stop 5 s after ready.
-        if (at.ready !== undefined && now - at.ready > 5_000) break;
+        // Some rows may never color (e.g. over the tokenize limit): stop 5 s after ready. The preview's stand-in for the
+        // native highlighter colors no TypeScript, so light rows report hl and hlAll as null here and wait only briefly.
+        if (at.ready !== undefined && now - at.ready > (viewer(path)?.dataset.diffEngine === 'rows' ? 500 : 5_000)) break;
       }
       if (at.ready === undefined) throw new Error('Diff never became ready (state ' + state + ')');
       const end = performance.now();
@@ -141,8 +156,11 @@ function installProbes(): void {
       let row: Element | undefined;
       for (let i = 0; i < 30 && !row; i++) { await frame(); row = visibleRows()[0]; }
       if (!row) throw new Error('No rows after parking at ' + at);
-      const shadow = row.getRootNode() as ShadowRoot, index = row.getAttribute('data-line-index');
-      const offset = () => shadow.querySelector(`[data-line][data-line-index="${index}"]`)?.getBoundingClientRect().top ?? NaN;
+      // A row can be redrawn while parked: find it again by its place, in its block or in its shadow root.
+      const root = row.getRootNode() as ShadowRoot, index = row.getAttribute('data-line-index');
+      const block = row.closest('.cr-block'), place = block ? [...block.children].indexOf(row) : -1;
+      const same = () => block ? block.children[place] : root.querySelector(`[data-line][data-line-index="${index}"]`);
+      const offset = () => same()?.getBoundingClientRect().top ?? NaN;
       const top = offset(), scrollTop = list.scrollTop;
       const t0 = performance.now();
       while (performance.now() - t0 < wait) await frame();

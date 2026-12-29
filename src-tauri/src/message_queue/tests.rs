@@ -27,6 +27,23 @@ fn reject_commits(store: &Store) {
 }
 
 #[test]
+fn refused_take_preserves_the_new_task_and_its_queue_on_discard() {
+    let (store, task) = store();
+    let draft = store.mark_draft(&task).unwrap();
+    let empty = store.create_session(&draft.project_id, "claude", "sonnet", "full").unwrap();
+    store.mark_draft(&empty.id).unwrap();
+    let entry = add(&store, &task, "first", &json!([])).unwrap();
+    let stale = ExpectedMessage { text: "changed".into(), attachments: json!([]) };
+    assert!(take_checked(&store, &entry.id, false, Some(stale)).is_err());
+    assert!(!store.is_empty_draft(&task).unwrap());
+    assert!(store.is_empty_draft(&empty.id).unwrap());
+    assert_eq!(store.discard_empty_drafts().unwrap(), 1);
+    assert!(store.session(&empty.id).is_err());
+    assert!(!store.session(&task).unwrap().draft);
+    assert_eq!(get(&store, &entry.id).unwrap().text, "first");
+}
+
+#[test]
 fn withdraw_preserves_queue_when_row_decoding_fails() {
     let (store, task) = store();
     store.db.execute(
@@ -64,6 +81,17 @@ fn rejected_delivery_commit_preserves_queue_and_delivery_count() {
     assert_eq!(get(&store, &entry.id).unwrap(), entry);
     assert_eq!(deliveries(&task), 0);
     assert!(result.is_err(), "remove_delivered must report the rejected commit");
+}
+
+#[test]
+fn held_queue_refuses_automatic_take_but_allows_send_now() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "pending", &json!([])).unwrap();
+    set_queue_held(&task, true);
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert_eq!(take_for_delivery(&store, &entry.id, false).unwrap().unwrap().id, entry.id);
+    assert!(is_queue_held(&task));
+    set_queue_held(&task, false);
 }
 
 #[test]
@@ -258,7 +286,9 @@ fn only_real_deliveries_are_counted() {
     assert!(withdraw(&store, &raced.id).is_err(), "withdrawn once");
     let removed = list(&store, Some(&task)).unwrap().remove(0);
     remove(&store, &removed.id).unwrap();
+    assert!(store.mark_draft(&task).unwrap().draft);
     reinsert(&store, &removed).unwrap();
+    assert!(!store.session(&task).unwrap().draft);
     assert_eq!(deliveries(&task), 0, "an Undo's reinsert is not a delivery either");
     take(&store, &first.id).unwrap();
     assert_eq!(deliveries(&task), 1);
@@ -283,7 +313,12 @@ fn steered_and_other_takes_count_as_deliveries() {
     let (store, task) = store();
     let first = add(&store, &task, "first", &json!([])).unwrap();
     let second = add(&store, &task, "second", &json!([])).unwrap();
-    remove_delivered(&store, &first.id).unwrap();
+    {
+        let _guard = SteerGuard::start(first.id.clone()).unwrap();
+        assert!(remove_by_agent(&store, &first.id).unwrap_err().contains("being steered"));
+        assert_eq!(deliveries(&task), 0);
+    }
+    remove_by_agent(&store, &first.id).unwrap();
     assert_eq!(deliveries(&task), 1);
     assert_eq!(list(&store, Some(&task)).unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [second.id.as_str()]);
     remove_delivered(&store, &first.id).expect("already gone is fine, as remove");
@@ -293,12 +328,12 @@ fn steered_and_other_takes_count_as_deliveries() {
     let queue_ops = include_str!("../../../src/message-queue-ops.ts");
     let steer = &queue_ops[queue_ops.find("async function steerQueued(").unwrap()..];
     let steer = &steer[..steer.find("\n  }\n").unwrap()];
-    assert!(steer.contains("call('queue_take_steered', { id })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
+    assert!(steer.contains("call('queue_take_steered', { id, text: entry.text })") && !steer.contains("'queue_remove'"), "the desktop steer counts");
     assert!(include_str!("../lib.rs").contains("message_queue::queue_take_steered,"));
     let channels = include_str!("../bots/shared_channels.rs");
     assert!(channels.contains("message_queue::remove_delivered(&store,&queued.id)") && !channels.contains("message_queue::remove(&store"));
     let tools = include_str!("../agent_tools.rs");
-    assert!(tools.contains("crate::message_queue::remove_delivered(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
+    assert!(tools.contains("crate::message_queue::remove_by_agent(&store, &id)?;") && !tools.contains("crate::message_queue::remove(&store"));
 }
 
 #[test]
@@ -660,4 +695,102 @@ async fn a_running_computer_run_keeps_its_mark_until_it_ends() {
     finish.send(()).unwrap();
     assert_eq!(handle.await.unwrap(), Some(()));
     assert!(!turn_origin::has_computer_run(&task), "cleared when the run ends");
+}
+
+/// A steered entry leaves its queue in the transaction that saves the steer, so a kill cannot
+/// leave it both sent and queued. Only the steer that carries it takes it.
+#[tokio::test]
+async fn a_steered_entry_leaves_the_queue_with_its_message() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "steer me", &json!([])).unwrap();
+    let prompts = || store.db.query_row("SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='user'", [&task], |row| row.get::<_, i64>(0)).unwrap();
+    assert!(!save_steer(&store, &task, "steer me").unwrap(), "a typed steer takes nothing");
+    crate::live_checkpoint::delivering(Some(entry.id.clone()), async {
+        store.db.execute_batch("CREATE TEMP TRIGGER refuse BEFORE DELETE ON queued_messages BEGIN SELECT RAISE(ABORT,'refused'); END").unwrap();
+        assert!(save_steer(&store, &task, "steer me").is_err());
+        assert_eq!((prompts(), list(&store, Some(&task)).unwrap().len()), (1, 1), "both or neither");
+        store.db.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(save_steer(&store, &task, "steer me").unwrap());
+    })
+    .await;
+    assert_eq!((prompts(), list(&store, Some(&task)).unwrap().len(), deliveries(&task)), (2, 0, 1));
+    remove_delivered(&store, &entry.id).unwrap();
+    assert_eq!(deliveries(&task), 1, "the page's own call then counts nothing");
+}
+
+#[test]
+fn queue_ownership_steer_keeps_later_edits() {
+    let (store, task) = store();
+    for (text, attachments) in [("edited", json!([])), ("original", json!([{"kind":"document"}]))] {
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        update(&store, &entry.id, text, &attachments, Origin::Attended).unwrap();
+        let count = deliveries(&task);
+        assert!(!take_steered(&store, &entry.id, Some("original")).unwrap());
+        assert_eq!(get(&store, &entry.id).unwrap().text, text);
+        assert_eq!(deliveries(&task), count);
+        assert!(take_steered(&store, &entry.id, None).unwrap());
+        assert_eq!(deliveries(&task), count + 1);
+    }
+}
+
+#[test]
+fn queue_ownership_edited_steer_drops_only_its_own_recovery_mark() {
+    let (store, task) = store();
+    for restored in [false, true] {
+        let entry = add(&store, &task, "original", &json!([])).unwrap();
+        if restored { mark_returned(&store, &entry.id).unwrap(); }
+        assert_eq!(mark_steered(&store, &entry.id, "original").unwrap(), !restored);
+        update(&store, &entry.id, "edited", &json!([]), Origin::Attended).unwrap();
+        assert!(!take_steered(&store, &entry.id, Some("original")).unwrap());
+        assert!(!steering(&entry.id));
+        assert_eq!(is_returned(&store, &entry.id), restored);
+    }
+    let entry = add(&store, &task, "sent", &json!([])).unwrap();
+    assert!(take_steered(&store, &entry.id, Some("sent")).unwrap());
+    assert!(take_steered(&store, &entry.id, Some("sent")).unwrap());
+    assert_eq!(deliveries(&task), 1);
+}
+
+#[test]
+fn steering_blocks_single_and_batch_drains_until_refusal() {
+    let (store, task) = store();
+    let [entry, next] = ["first", "second"].map(|text| add(&store, &task, text, &json!([])).unwrap());
+    let guard = SteerGuard::start(entry.id.clone()).unwrap();
+    assert!(mark_steered(&store, &entry.id, "first").unwrap());
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert!(take_for_delivery(&store, &next.id, true).unwrap().is_none());
+    assert!(take(&store, &entry.id).is_err());
+    {
+        let tx = store.db.unchecked_transaction().unwrap();
+        assert!(take_all_ready(&tx, &task, |_| true).unwrap().is_empty());
+    }
+    unmark_steered(&store, &entry.id).unwrap();
+    drop(guard);
+    assert_eq!(take_for_delivery(&store, &entry.id, true).unwrap(), Some(entry));
+}
+
+#[tokio::test]
+async fn accepted_steer_survives_cleanup_failure() {
+    let (store, task) = store();
+    let entry = add(&store, &task, "accepted", &json!([])).unwrap();
+    let guard = SteerGuard::start(entry.id.clone()).unwrap();
+    assert!(mark_steered(&store, &entry.id, "accepted").unwrap());
+    store.db.execute_batch("CREATE TRIGGER refused BEFORE DELETE ON queued_messages BEGIN SELECT RAISE(ABORT,'full'); END;").unwrap();
+    crate::live_checkpoint::delivering(Some(entry.id.clone()), async {
+        for saved in [save_steer(&store, &task, "accepted"), take_steered(&store, &entry.id, Some("accepted"))] {
+            assert_eq!(saved.as_ref().unwrap_err(), "full");
+            let mut reply = json!({"id":"live", "mode":"live"});
+            assert!(settle_accepted(&mut reply, saved, &task, Some(&guard)).is_some());
+            assert_eq!(reply, json!({"id":"live", "mode":"live", "unsaved":true}));
+        }
+    }).await;
+    drop(guard);
+    assert_eq!(queue_hold_reason(&task).as_deref(), Some("failed"));
+    assert!(take_for_delivery(&store, &entry.id, true).unwrap().is_none());
+    assert!(is_returned(&store, &entry.id));
+    assert_eq!(get(&store, &entry.id).unwrap(), entry);
+    store.db.execute_batch("DROP TRIGGER refused").unwrap();
+    remove(&store, &entry.id).unwrap();
+    assert!(list(&store, Some(&task)).unwrap().is_empty());
+    set_queue_hold_state(&task, false, None);
 }

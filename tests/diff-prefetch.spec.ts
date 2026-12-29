@@ -69,28 +69,30 @@ test('hovering a change starts one worker, which retires when no diff mounts and
   expect(await diffWorkers(page)).toBe(2);
 });
 
-test('opening the inspector mounts diffs on one worker; closing it lets the engine retire', async ({ page }) => {
+test('opening, pointing at and focusing the Changes panel never starts a diff worker; closing it gives back its rows', async ({ page }) => {
   test.slow();
   await boot(page);
   await page.clock.runFor(LONG_IDLE);
-  expect(await diffWorkers(page)).toBe(0);
   await page.locator('#inspector-toggle').click();
   await expect(page.locator('#inspector')).toBeVisible();
-  await expect.poll(() => diffWorkers(page), { timeout: 15_000 }).toBe(1);
-  await expect(page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]').first()).toBeVisible({ timeout: 15_000 });
-  // Mounted diffs hold the engine.
-  await page.clock.runFor(RETIRE_AFTER_MS + 1_000);
-  expect(await terminated(page)).toBe(0);
-  await page.locator('#inspector-toggle').click();
+  const ready = page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]');
+  await expect(ready.first()).toBeVisible({ timeout: 15_000 });
+  await page.locator('#inspector-content .cv-file').first().hover();
+  await page.locator('#inspector-content .diff-viewer-content').first().focus();
+  await page.clock.runFor(LONG_IDLE);
+  await page.waitForTimeout(500);
+  expect(await diffWorkers(page)).toBe(0);
+  // Off the thread first: its changed-files card, which closing uncovers, does prefetch the engine. The toggle can sit
+  // under this narrow window's floating inspector, so it is pressed from the page.
+  await page.mouse.move(5, 5);
+  const toggle = () => page.locator('#inspector-toggle').evaluate(button => (button as HTMLElement).click());
+  await toggle();
   await expect(page.locator('#inspector')).toBeHidden();
   await page.clock.runFor(HIDDEN_RELEASE_MS + 1_000);
   await expect(page.locator('#inspector-content .diff-viewer')).toHaveCount(0);
-  await page.clock.runFor(RETIRE_AFTER_MS + 1_000);
-  await expect.poll(() => terminated(page)).toBe(1);
-  // Opening it again mounts the diffs on a fresh engine.
-  await page.locator('#inspector-toggle').click();
-  await expect(page.locator('#inspector-content .diff-viewer[data-diff-state="ready"]').first()).toBeVisible({ timeout: 15_000 });
-  expect(await diffWorkers(page)).toBe(2);
+  await toggle();
+  await expect(ready.first()).toBeVisible({ timeout: 15_000 });
+  expect(await diffWorkers(page)).toBe(0);
 });
 
 test('a clean repo with Changes visible starts no diff workers after idle', async ({ page }) => {

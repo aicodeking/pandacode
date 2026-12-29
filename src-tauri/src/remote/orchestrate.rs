@@ -491,6 +491,7 @@ async fn message(app: &tauri::AppHandle, session: &str, args: &Value) -> Result<
         _ => return Err("Invalid argument: action".into()),
     };
     let text = string(args, "text").ok_or("Missing argument: text")?;
+    let _claim = mirror::claim_send(&app.state::<AppState>())?;
     let routed = super::route(app, &app.state::<AppState>(), &child.id, method, json!({"text": text})).await;
     // A steer goes straight to the agent, so a refused one is nowhere; a host's wording is the composer's.
     let routed = if action == "steer" { routed.map_err(|error| crate::message_queue::steer_refusal(&error, "Use machine_message with action send.")) } else { routed };

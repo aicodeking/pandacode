@@ -54,7 +54,12 @@ macro_rules! empty_draft {
     () => { "draft=1 AND pandacode_valid_utf8(id,0)
         AND (remote_device IS NULL OR pandacode_valid_utf8(remote_device,0))
         AND (worktree_path IS NULL OR pandacode_valid_utf8(worktree_path,0))
-        AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))" };
+        AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
+        AND NOT EXISTS(SELECT 1 FROM queued_messages WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
+        AND NOT EXISTS(SELECT 1 FROM queue_deliveries WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
+        AND NOT EXISTS(SELECT 1 FROM live_replies WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB)))
+        AND NOT EXISTS(SELECT 1 FROM task_schedules WHERE session_id IN (sessions.id,CAST(sessions.id AS BLOB))
+            OR watch_session_id IN (sessions.id,CAST(sessions.id AS BLOB)))" };
 }
 pub(super) const IS_EMPTY_DRAFT_SQL: &str = concat!("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND ", empty_draft!(), ")");
 /// Through the `sessions_draft` partial index.

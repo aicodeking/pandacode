@@ -27,6 +27,11 @@ impl ClaimCleanup {
         self.0.read().await
     }
 
+    /// An installer holds the agents lock, which delivery may need. Never wait here.
+    pub(crate) fn idle(&self) -> bool {
+        self.0.try_write().is_ok()
+    }
+
     pub(crate) async fn wait(&self, deadline: Instant) {
         if tokio::time::timeout_at(deadline, self.0.write()).await.is_err() {
             eprintln!("Timed out waiting for schedule claim cleanup.");
@@ -96,6 +101,12 @@ pub(super) fn agent_plan(schedule: &TaskSchedule, target: crate::SendTarget, clo
     }
 }
 
+fn delivery_agent_plan(store: &Store, schedule: &TaskSchedule) -> Result<AgentPlan> {
+    let target = crate::send_target(store, &schedule.session_id)?;
+    let cloud = crate::cloud_agents::load(store, &schedule.session_id)?.is_some();
+    Ok(agent_plan(schedule, target, cloud))
+}
+
 fn started(agent: Option<&str>) -> (&'static str, String) {
     ("started", agent.map(|agent| format!("Started a turn on {agent}")).unwrap_or_else(|| "Started a turn".to_owned()))
 }
@@ -113,7 +124,7 @@ pub(super) fn console_only(state: &AppState, session_id: &str) -> bool {
 }
 
 /// Pre- and post-claim snapshots of a due schedule, so an occurrence that could not be started
-/// or durably queued due to shutdown or console ownership can be restored without clobbering
+/// or durably queued due to shutdown, an update or console ownership can be restored without clobbering
 /// concurrent user edits.
 struct ClaimedSchedule {
     before: TaskSchedule,
@@ -154,7 +165,7 @@ pub(super) fn note_enabled_edit(id: &str, enabled: bool) {
 enum DeliverStatus {
     /// Started, durably queued, skipped, or failed for a real non-deferral error.
     Settled,
-    /// Refused before starting/queueing due to shutdown or console ownership; restore claim.
+    /// Refused before starting/queueing due to shutdown, an update or console ownership; restore claim.
     Deferred,
 }
 
@@ -228,7 +239,7 @@ fn restore_unstarted(store: &Store, claimed: &ClaimedSchedule) -> Result<bool> {
 }
 
 fn is_deferred_admission_error(error: &str) -> bool {
-    matches!(error, crate::SHUTDOWN_ERROR | crate::CONSOLE_RUNNING_ERROR)
+    crate::deferred_run_error(error)
 }
 
 #[cfg(test)]
@@ -252,7 +263,7 @@ pub(crate) async fn deliver(app: &tauri::AppHandle, schedule: &TaskSchedule, man
 }
 
 /// Returns `Ok(None)` only for automatic runs (`manual == false`) when delivery could not start or
-/// durably queue because shutdown began or a harness console owns the thread.
+/// durably queue because of shutdown, an update or a harness console.
 async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: bool) -> Result<Option<ScheduleRun>> {
     let state = app.state::<AppState>();
     if !manual && (state.shutdown.load(Ordering::SeqCst) != 0 || console_only(&state, &schedule.session_id)) {
@@ -283,7 +294,7 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
         }
         // A schedule pinned to an agent cannot switch a thread a team, another computer or a
         // cloud machine runs: those own their harness, so say why instead of sending anyway.
-        let plan = agent_plan(schedule, crate::send_target(&store, &schedule.session_id)?, crate::cloud_agents::transport::is_cloud(&schedule.session_id));
+        let plan = delivery_agent_plan(&store, schedule)?;
         if let AgentPlan::Skip(reason) = plan {
             let run = record_run(&store, schedule, now, "skipped", reason, manual)?;
             drop(store);
@@ -452,6 +463,9 @@ async fn tick_with<F: Future<Output = DeliverStatus>>(
             continue;
         }
         let _claim_cleanup = claim_cleanup.enter().await;
+        if crate::app_updates::installing() {
+            return;
+        }
         let claimed = {
             let Ok(store) = state.store.lock() else { return };
             if state.shutdown.load(Ordering::SeqCst) != 0 {
@@ -813,6 +827,43 @@ mod tests {
         assert!(get(&store, &schedule.id).unwrap().enabled);
     }
 
+    #[test]
+    fn automatic_one_shot_plans_with_the_held_store_and_releases_it() {
+        for (cloud, expected) in [(false, AgentPlan::Keep), (true, AgentPlan::Skip(AGENT_CLOUD_SKIP))] {
+            let (state, project) = crate::concurrent_task_tests::test_state();
+            let now = crate::storage::now();
+            let due = now + 1_000;
+            let schedule = {
+                let store = state.store.lock().unwrap();
+                let session = store.create_session(&project, "codex", "default", "ask").unwrap();
+                if cloud {
+                    crate::cloud_agents::save(&store, &session.id, Some(&Default::default())).unwrap();
+                }
+                let once = create(&store, &ScheduleInput {
+                    session_id: session.id, prompt: "Check build".into(), kind: "once".into(),
+                    run_at: Some(due), agent_provider: cloud.then(|| "codex".into()),
+                    agent_model: cloud.then(|| "default".into()), ..Default::default()
+                }, "user", None, now).unwrap();
+                take_checked_due(&store, due, &(&once.id, &once.session_id)).unwrap().unwrap()
+            };
+            let (done, finished) = std::sync::mpsc::channel();
+            let worker = {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    let plan = {
+                        let store = crate::run_requests::lock_store(&state.store).unwrap();
+                        delivery_agent_plan(&store, &schedule).unwrap()
+                    };
+                    done.send(plan).unwrap();
+                })
+            };
+            let plan = finished.recv_timeout(std::time::Duration::from_secs(20)).expect("schedule planning blocked");
+            assert!(state.store.try_lock().is_ok());
+            worker.join().unwrap();
+            assert_eq!(plan, expected);
+        }
+    }
+
     /// A pinned-agent fire on an idle thread switches the harness under one store lock (#585): it
     /// must finish rather than deadlock, and only a real harness change clears the usage limit.
     #[test]
@@ -896,6 +947,59 @@ mod tests {
         assert!(take(&third).is_empty());
         let held = get(&store, &one_shot.id).unwrap();
         assert_eq!((held.run_count, held.enabled, held.next_run_at), (0, true, Some(now)));
+    }
+
+    #[tokio::test]
+    async fn install_defers_a_one_shot_until_the_next_tick() {
+        let (state, project) = crate::concurrent_task_tests::test_state();
+        let now = crate::storage::now();
+        let due = now + 1000;
+        let schedule = {
+            let store = state.store.lock().unwrap();
+            let session = store.create_session(&project, "codex", "default", "ask").unwrap();
+            create(&store, &ScheduleInput {
+                session_id: session.id, prompt: "Check build".into(), kind: "once".into(),
+                run_at: Some(due), ..Default::default()
+            }, "user", None, now).unwrap()
+        };
+        let _updates = crate::app_updates::test_install_lock();
+        {
+            use futures_util::FutureExt;
+            let _install = crate::app_updates::test_begin_install(&state).unwrap();
+            tick_with(&state, &CLAIM_CLEANUP, due, |_| false, |_| async { panic!("automatic claim during install") }).await;
+            let manual = claim_manual(&state, &schedule.id).now_or_never().unwrap();
+            let saved = get(&state.store.lock().unwrap(), &schedule.id).unwrap();
+            assert_eq!((saved.run_count, saved.enabled, saved.next_run_at), (0, true, Some(due)));
+            assert_eq!(manual.err().as_deref(), Some(crate::APP_INSTALL_ERROR));
+        }
+        {
+            let mut refused = false;
+            tick_with(&state, &CLAIM_CLEANUP, due, |_| false, |s| {
+                assert_eq!(get(&state.store.lock().unwrap(), &s.id).unwrap().run_count, 1);
+                assert!(crate::app_updates::test_begin_install(&state).is_err());
+                refused = true;
+                std::future::ready(DeliverStatus::Deferred)
+            }).await;
+            assert!(refused);
+            let saved = get(&state.store.lock().unwrap(), &schedule.id).unwrap();
+            assert_eq!((saved.run_count, saved.enabled, saved.next_run_at), (0, true, Some(due)));
+            drop(crate::app_updates::test_begin_install(&state).unwrap());
+        }
+        let mut attempts = Vec::new();
+        for tick in due..=due + 2 {
+            let state = &*state;
+            tick_with(state, &ClaimCleanup::new(), tick, |_| false, |s| {
+                attempts.push(tick);
+                async move {
+                    let result = deliver_message(state, &s, false, tick, false, AgentPlan::Keep,
+                        |_| std::future::ready(if tick == due { Err(crate::APP_INSTALL_ERROR.into()) } else { Ok(()) }),
+                        || panic!("idle thread")).await.unwrap();
+                    if result.is_none() { DeliverStatus::Deferred } else { DeliverStatus::Settled }
+                }
+            }).await;
+        }
+        assert_eq!(attempts, [due, due + 1]);
+        assert_eq!(get(&state.store.lock().unwrap(), &schedule.id).unwrap().run_count, 1);
     }
 
     #[tokio::test]
@@ -1054,6 +1158,7 @@ mod tests {
     #[tokio::test]
     async fn quit_between_claim_and_admission_waits_for_one_shot_restoration() {
         let _serial = GLOBAL_CLAIM_CLEANUP_TEST_LOCK.lock().await;
+        let _updates = crate::app_updates::test_install_lock();
         let (state, project) = crate::concurrent_task_tests::test_state();
         let now = crate::storage::now();
         let due_at = now + 1_000;

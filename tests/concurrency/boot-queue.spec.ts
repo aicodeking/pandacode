@@ -109,8 +109,8 @@ test('concurrency dispatches a fresh follow-up after the only saved queue entry 
       .replace(queueRead, '$& if (args.sessionId === "session-1") (window.__queueReads ??= []).push(previewQueue().map(entry => entry.text));')
       .replace(queueHold, '$& if (args.held) (window.__restartHolds ??= []).push(args.sessionId);')
       + `
-window.__removeSaved = async () => { await invoke('queue_remove', { id: 'saved' }); emit('queue-changed', { sessionId: 'session-1' }); };
-window.__addFresh = async () => { await invoke('queue_add', { sessionId: 'session-1', text: 'Fresh follow-up during boot', attachments: [] }); emit('queue-changed', { sessionId: 'session-1' }); };
+window.__removeSaved = async () => { await invoke('queue_remove', { id: 'saved' }); };
+window.__addFresh = async () => { await invoke('queue_add', { sessionId: 'session-1', text: 'Fresh follow-up during boot', attachments: [] }); };
 `;
     await route.fulfill({ response, body });
   });

@@ -502,3 +502,225 @@ test('a held send keeps Message not sent over a refused batch’s inserted path'
   assert.deepEqual(inserted, ['/tmp/b.bin']);
   assert.deepEqual(toasts, [['error', 'No images here. Message not sent.']], 'Message not sent stands for the held-back refusal');
 });
+
+async function projectDrafts() {
+  const { PersistedDrafts } = await import('../src/launch-restore.ts');
+  const { mountPromptAttachments } = await loadPasteModule({ call: '(_, args) => args.dataUrl' });
+  const data = new Map(), due = new Set();
+  const store = {
+    get length() { return data.size; }, key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key),
+  };
+  const timer = { wait(run) { due.add(run); return run; }, cancel: run => due.delete(run) };
+  const tick = () => { for (const run of [...due]) { due.delete(run); run(); } };
+  const drafts = new PersistedDrafts(store, () => 100, timer);
+  drafts.newTaskKey = id => id === 'first' || id === 'second' ? 'new:p' : undefined;
+  const attachments = mountPromptAttachments({
+    blocked: () => null, otherImages: () => 0, rerender() {},
+    beginImport: () => drafts.beginImport(),
+    changed: (id, edited, order) => drafts.setAttachments(id, attachments.list(id), edited, order),
+  });
+  const saved = () => new PersistedDrafts(store, () => 100);
+  return { drafts, attachments, tick, saved };
+}
+
+for (const scenario of ['stored', 'pending', 'no later edit', 'earlier pending edit', 'failed', 'replacement']) {
+  test(`a slow New task image import respects edit order (${scenario})`, async () => {
+    const { drafts, attachments, tick, saved } = await projectDrafts();
+    drafts.set('first', 'older');
+    const replace = scenario === 'replacement' ? 'original' : undefined;
+    if (replace) attachments.hydrate('first', [image(replace)]);
+    const earlierPending = scenario === 'earlier pending edit';
+    if (earlierPending) tick();
+    drafts.set('second', 'existing');
+    if (!earlierPending) tick();
+    // The stub bridge returns the controlled promise passed in place of the image bytes.
+    const importImage = Promise.withResolvers();
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: importImage.promise, replace });
+    assert.equal(saved().get('new:p'), earlierPending ? 'older' : 'existing');
+    if (scenario === 'failed') {
+      importImage.reject(new Error('decode failed'));
+      await assert.rejects(done, /decode failed/);
+      tick();
+      assert.equal(saved().get('new:p'), 'existing');
+      return;
+    }
+    const newer = !earlierPending && scenario !== 'no later edit';
+    if (newer) drafts.set('second', 'newer');
+    if (newer && scenario !== 'pending') tick();
+    importImage.resolve(image('late'));
+    await done;
+    tick();
+    assert.deepEqual(drafts.attachments('first').map(item => item.id), ['late']);
+    const restart = saved();
+    assert.equal(restart.get('new:p'), newer ? 'newer' : 'older');
+    assert.deepEqual(restart.attachments('new:p').map(item => item.id), newer ? [] : ['late']);
+  });
+}
+
+for (const scenario of ['waiting', 'restored', 'sent', 'delete', 'clear', 'settings', 'erase', 'newer import']) {
+  test(`a late image respects a New task command (${scenario})`, async () => {
+    const { drafts, attachments, tick, saved } = await projectDrafts();
+    drafts.set('first', 'older');
+    tick();
+    const slow = Promise.withResolvers();
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+    drafts.set('second', '/plan newer');
+    const finish = drafts.beginSubmission('second');
+    drafts.clearText('second');
+    drafts.carry('second', '/plan newer');
+    assert.equal(saved().get('new:p'), '/plan newer');
+    if (scenario === 'delete') drafts.delete('second');
+    if (scenario === 'clear') drafts.clear();
+    if (scenario === 'settings') drafts.clearStored();
+    if (scenario !== 'waiting') {
+      drafts.carry('second');
+      if (scenario === 'restored' || scenario === 'erase') drafts.set('second', '/plan newer', false);
+      finish();
+    }
+    if (scenario === 'erase') drafts.set('second', '');
+    if (scenario === 'newer import') await attachments.addImage('second', { origin: 'paste', dataUrl: Promise.resolve(image('recent')) });
+    drafts.reclaim('second');
+    drafts.reclaimAll();
+    slow.resolve(image('late'));
+    await done;
+    tick();
+    assert.deepEqual(drafts.attachments('first').map(item => item.id), ['late']);
+    const restart = saved();
+    if (scenario === 'waiting' || scenario === 'restored') {
+      assert.equal(restart.get('new:p'), '/plan newer');
+      assert.deepEqual(restart.attachments('new:p'), []);
+    } else if (scenario === 'newer import') {
+      assert.deepEqual(restart.attachments('new:p').map(item => item.id), ['recent']);
+    } else {
+      assert.equal(restart.get('new:p'), scenario === 'clear' || scenario === 'settings' ? '' : 'older');
+      assert.deepEqual(restart.attachments('new:p').map(item => item.id), ['late']);
+    }
+  });
+}
+
+test('a rejected first send restores its order even if the older import finished while published', async () => {
+  const { drafts, attachments, tick, saved } = await projectDrafts();
+  const key = drafts.newTaskKey;
+  drafts.set('first', 'older');
+  const slow = Promise.withResolvers();
+  const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+  drafts.set('second', '/plan newer');
+  const finish = drafts.beginSubmission('second');
+  drafts.clearText('second');
+  drafts.carry('second', '/plan newer');
+  drafts.carry('second');
+  drafts.set('second', 'newer', false);
+  const sent = drafts.beginSubmission('second');
+  drafts.newTaskKey = id => id === 'second' ? undefined : key(id);
+  drafts.clearText('second');
+  slow.resolve(image('late'));
+  await done;
+  drafts.newTaskKey = key;
+  drafts.reclaim('second');
+  drafts.set('second', '/plan newer', false);
+  sent();
+  finish();
+  tick();
+  assert.equal(saved().get('new:p'), '/plan newer');
+  assert.deepEqual(saved().attachments('new:p'), []);
+});
+
+for (const action of ['clearText', 'finish', 'erase']) {
+  test(`an emptied attachment list cannot keep a finished New task's edit order (${action})`, async () => {
+    const { drafts, tick, saved } = await projectDrafts();
+    drafts.set('first', 'older');
+    const order = drafts.beginImport();
+    drafts.set('second', 'newer');
+    drafts.setAttachments('second', [image('removed')]);
+    // attachments() exposes the stored list, which a caller can empty in place.
+    drafts.attachments('second').pop();
+    const finish = action === 'finish' ? drafts.beginSubmission('second') : undefined;
+    if (action === 'erase') drafts.set('second', '');
+    else drafts.clearText('second');
+    finish?.();
+    if (action !== 'erase') assert.equal(drafts.has('second'), false);
+    drafts.setAttachments('first', [image('late')], true, order);
+    tick();
+    assert.equal(saved().get('new:p'), 'older');
+  });
+}
+
+test('binding a New task keeps the image edit order across a late import', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { stripTypeScriptTypes } = await import('node:module');
+  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
+  const source = main.slice(main.indexOf('function moveDraftAttachments('), main.indexOf('function abandonPendingDraft('));
+  const bind = new Function('state', 'attachments', 'draftWaitingSends', 'deletedSessions', stripTypeScriptTypes(source) + `
+    const promptField = () => null, btwDrafts = new Map(), threadPages = new Map(), teams = new Map();
+    const pendingDrafts = { parkedDraftFiles: new Map() }, btwPanel = { moveUnlinkedDraft() {} }, voiceDictation = { migrateThread() {} };
+    return bindPendingDraft({ id: 'pending' }, { id: 'second' });
+  `);
+  for (const kind of ['image', 'both', 'text', 'importing', 'command', 'send', 'older']) {
+    const { drafts, attachments, tick, saved } = await projectDrafts();
+    const state = { drafts, sessions: [{ id: 'pending' }], browserAttachments: new Map(), moodboardAttachments: new Map() };
+    drafts.newTaskKey = id => id === 'first' || state.sessions.some(task => task.id === id) ? 'new:p' : undefined;
+    const slow = Promise.withResolvers(), next = Promise.withResolvers();
+    if (kind === 'older') drafts.set('pending', 'old');
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+    const text = ['text', 'both', 'command', 'send'].includes(kind) ? 'newer' : '';
+    if (text) drafts.set('pending', text);
+    const finish = ['command', 'send'].includes(kind) && drafts.beginSubmission('pending');
+    if (finish) drafts.clearText('pending');
+    if (kind === 'command') drafts.carry('pending', text);
+    const adding = ['image', 'both', 'importing'].includes(kind)
+      ? attachments.addImage('pending', { origin: 'paste', dataUrl: next.promise }) : undefined;
+    next.resolve(image('new'));
+    if (kind !== 'importing') await adding;
+    const waiting = new Map([['pending', { sessionId: 'pending' }]]);
+    assert.ok(bind(state, attachments, waiting, new Set()));
+    assert.equal(waiting.get('second').sessionId, 'second');
+    await adding;
+    slow.resolve(image('late'));
+    await done;
+    if (kind === 'send') drafts.set('second', text, false);
+    tick();
+    const restart = saved();
+    assert.deepEqual(restart.attachments('new:p').map(a => a.id), kind === 'older' ? ['late'] : adding ? ['new'] : [], kind);
+    assert.equal(restart.get('new:p'), text, kind);
+    if (kind === 'command') drafts.carry('second');
+    if (finish) finish();
+    for (const map of [drafts, drafts.latestEdit, drafts.submitting, drafts.claimed, drafts.attached, drafts.carried, drafts.pending]) {
+      assert.ok(!map.has('pending'), kind);
+    }
+    assert.ok(!drafts.submitting.has('second'), kind);
+  }
+});
+
+for (const scenario of ['image only', 'later typing', 'newer first edit', 'caption']) {
+  test(`refused first send restores the latest New task image (${scenario})`, async () => {
+    const { drafts, attachments, saved } = await projectDrafts();
+    const key = drafts.newTaskKey;
+    drafts.set('first', 'older');
+    const slow = Promise.withResolvers();
+    const done = attachments.addImage('first', { origin: 'paste', dataUrl: slow.promise });
+    const caption = scenario === 'caption' ? 'caption' : '';
+    if (caption) drafts.set('second', caption);
+    await attachments.addImage('second', { origin: 'paste', dataUrl: Promise.resolve(image('recent')) });
+    const items = [...attachments.list('second')];
+    const finish = drafts.beginSubmission('second');
+    drafts.newTaskKey = id => id === 'second' ? undefined : key(id);
+    attachments.consume('second', items);
+    drafts.clearText('second');
+    const firstWins = scenario === 'newer first edit';
+    if (firstWins) drafts.set('first', 'edited');
+    slow.resolve(image('late'));
+    await done;
+    drafts.newTaskKey = key;
+    drafts.reclaim('second');
+    drafts.set('second', caption, false);
+    attachments.restore('second', items);
+    finish();
+    if (scenario === 'later typing') drafts.set('second', 'next');
+    drafts.flush();
+    const restart = saved();
+    assert.equal(restart.get('new:p'), firstWins ? 'edited' : scenario === 'later typing' ? 'next' : caption);
+    assert.deepEqual(restart.attachments('new:p').map(item => item.id), [firstWins ? 'late' : 'recent']);
+    assert.equal(restart.has('second'), false);
+  });
+}

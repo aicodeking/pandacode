@@ -189,8 +189,10 @@
   --diffs-bg-separator-override: color-mix(in srgb, var(--text) 5%, transparent);
   --diffs-bg-context-gutter-override: transparent;
 }
-@media (prefers-reduced-transparency: reduce) { .cv-file-body { background: color-mix(in srgb, var(--text) 6%, var(--bg)); } }
-@media (prefers-contrast: more) { .cv-file-body { outline: 1px solid var(--border); outline-offset: -1px; } }
+@media (prefers-reduced-transparency: reduce) { .cv-file-body { --cr-card: color-mix(in srgb, var(--text) 6%, var(--bg)); background: var(--cr-card); } }
+/* The card's inner outlines go over its content: the diff's line numbers are opaque and would cover them. */
+.cv-file-body::after { position: absolute; inset: 0; z-index: 1; border-radius: inherit; pointer-events: none; }
+@media (prefers-contrast: more) { .cv-file-body::after { content: ""; outline: 1px solid var(--border); outline-offset: -1px; } }
 
 .cv-state {
   display: flex;
@@ -210,4 +212,4 @@
    focuses only from the keyboard and which reports focus on its host but never :focus-visible) get the shared
    ring, drawn inside the body's clip at its inner radius. */
 .cv-file-body :is(.diff-viewer-content, diffs-container):focus { outline: none; }
-.cv-file-body:has(.diff-viewer-content:focus-visible, diffs-container:focus) { outline: 2px solid var(--focus); outline-offset: -2px; }
+.cv-file-body:has(.diff-viewer-content:focus-visible, diffs-container:focus)::after { content: ""; outline: 2px solid var(--focus); outline-offset: -2px; }

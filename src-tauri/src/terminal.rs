@@ -143,6 +143,8 @@ pub type Terminals = Arc<Mutex<HashMap<String, Terminal>>>;
 /// The permissions and checkout were captured at spawn. Keep them until the child
 /// is reaped, even when Close has already removed its PTY from the UI registry.
 struct LiveHarness {
+    #[cfg(test)]
+    owner: std::thread::ThreadId,
     session_id: String,
     mode: String,
     root: PathBuf,
@@ -157,6 +159,8 @@ impl LiveHarness {
         checkout: crate::checkout::CheckoutIdentity,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            owner: std::thread::current().id(),
             session_id: session_id.into(),
             mode: mode.into(),
             root: root.to_owned(),
@@ -247,6 +251,16 @@ pub(crate) fn has_live_harness(session_id: &str) -> Result<bool, String> {
     Ok(registry
         .values()
         .any(|harness| harness.session_id == session_id))
+}
+
+/// Called under the agents lock, which also serializes console admission.
+pub(crate) fn any_live_harness() -> Result<bool, String> {
+    let registry = LIVE_HARNESSES.lock().map_err(|e| e.to_string())?;
+    #[cfg(not(test))]
+    return Ok(!registry.is_empty());
+    // Parallel tests share the process-wide registry but have independent app states.
+    #[cfg(test)]
+    Ok(registry.values().any(|harness| harness.owner == std::thread::current().id()))
 }
 
 /// The caller holds the mode write gate and the Store lock, in that order.
@@ -2852,7 +2866,10 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             let result = loop {
                 let result = activity(&shell.terms, &shell.id).unwrap();
-                if result.running == busy || std::time::Instant::now() >= deadline {
+                // A new child is still named "sh" until its exec, and already counts as running.
+                let settled = result.running == busy
+                    && (!busy || result.process_names.iter().any(|name| name == "sleep"));
+                if settled || std::time::Instant::now() >= deadline {
                     break result;
                 }
                 std::thread::sleep(Duration::from_millis(10));
