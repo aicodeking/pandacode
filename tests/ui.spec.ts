@@ -685,7 +685,7 @@ test('offers only reported reasoning efforts and remembers the selected effort f
   await effortButton(page).click();
   await expect(effortChoices(page).getByRole('option')).toHaveText(['Default', 'Low', 'High']);
   await expect(effortChoices(page).locator('[data-model-default]')).toHaveText('Low');
-  await expect(effortOption(page, 'Default')).toHaveAccessibleDescription("Use the harness's saved setting. Reported model default: Low.");
+  await expect(effortOption(page, 'Default')).toHaveAccessibleDescription("Use the harness's saved setting. The harness reports Low.");
   await expect(modelPicker(page).getByRole('button', { name: 'Reset reasoning effort', exact: true })).toHaveCount(0);
   await expect(settings).not.toContainText('Claude Sonnet');
   // The context window is shown under the composer and beside each model, not in the footer.

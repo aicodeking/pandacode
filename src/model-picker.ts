@@ -4,6 +4,7 @@ import { escape, icon, isImeKey } from './dom';
 import { providerLogo } from './provider-logos';
 import { showPopover, hidePopover } from './popover-motion';
 import { TEAM_MODELS_EVENT } from './team-catalog';
+import { defaultEffortDescription } from './effort-label';
 
 /** A named agent team from Settings, offered beside the models. `detail` is one line ("lead · N workers"); `roster` its harnesses. */
 export type PickerTeam = { id: string; name: string; detail: string; provider: ProviderId; roster?: ProviderId[]; selected: boolean };
@@ -528,9 +529,8 @@ export function openModelPicker(options: ModelPickerOptions): ModelPickerHandle 
     if (!teamSelected && model && onSpeedSelect && tiers.length) kinds.push('speed');
     if (expanded && !kinds.includes(expanded)) expanded = undefined;
     const modelDefault = model?.defaultReasoningEffort;
-    const defaultEffort = efforts.find(effort => effort.id === modelDefault);
     const choices: Record<Kind, Choice[]> = {
-      effort: [{ id: '', name: 'Default', description: `Use the harness's saved setting.${defaultEffort ? ` Reported model default: ${defaultEffort.name}.` : ''}` }, ...efforts],
+      effort: [{ id: '', name: 'Default', description: defaultEffortDescription(model) }, ...efforts],
       speed: [{ id: '', name: 'Standard', description: "The model's standard speed." }, ...withSaved(tiers, chosenOf('speed'))],
     };
     const label = (kind: Kind) => kind === 'effort' ? 'Effort' : 'Speed';
