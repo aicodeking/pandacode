@@ -68,7 +68,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -
 
 Some Rust tests start the same helpers as the desktop app. If you run
 `cargo test` directly, first run `npm run engines:build` from the repository
-root to build `pandacode-speech` and, on arm64, `pandacode-profiler`. For
+root to build `pandacode-speech` and, on arm64 and x86_64 Linux, `pandacode-profiler`. For
 `cargo test --release`, use `npm run engines:build -- release` instead.
 
 For UI changes, also run the relevant Playwright tests in Chrome and WebKit
@@ -100,7 +100,7 @@ CI (`.github/workflows/ci.yml`) runs four jobs on every pull request: the
 typecheck and bundle (`npm run build`), the Node unit tests, the release-script
 tests and the website build on Linux; `cargo test --lib` and
 `cargo clippy -- -D warnings` on Linux, plus the release-profile real-audio
-smoke; the Panda Router ONNX parity tests on macOS; and Clippy across the
+smoke; the Panda Router ONNX parity tests on macOS and x86_64 Linux; and Clippy across the
 Apple silicon, Intel Mac, Windows x64, Windows arm64 and Linux arm64 targets.
 It never runs the Playwright suite or builds installers, so run the browser
 tests yourself for UI changes.

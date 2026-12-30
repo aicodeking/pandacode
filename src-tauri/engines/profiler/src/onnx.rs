@@ -1,5 +1,5 @@
 //! PandaOrchestrator v4 int8 Ettin inference and calibrated head decoding.
-use std::{path::Path, sync::LazyLock};
+use std::{path::Path, sync::OnceLock};
 
 use ort::{session::Session, value::Tensor};
 use pandacode_engine_protocol::profiler::{read_assets, ErrorReply, Profile, Profiler, MAX_TOKENS};
@@ -37,13 +37,44 @@ fn heads() -> Result<Heads, ErrorReply> {
 }
 
 // ONNX Runtime allows one environment per process. Keep it across model reloads.
-static ENVIRONMENT: LazyLock<Result<ort::environment::Environment, String>> = LazyLock::new(|| {
+static ENVIRONMENT: OnceLock<Result<ort::environment::Environment, ErrorReply>> = OnceLock::new();
+
+/// x86_64 Linux loads the downloaded Microsoft library (`ort`'s `load-dynamic`); it sits beside the
+/// model files and is checked against its pinned hash before `ort` opens it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn runtime_library(dir: &Path) -> Result<std::path::PathBuf, ErrorReply> {
+    use pandacode_engine_protocol::profiler::{verify_runtime, ONNXRUNTIME_FILE};
+    let library = dir.join(ONNXRUNTIME_FILE);
+    verify_runtime(&library)?;
+    Ok(library)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn build_environment(dir: &Path) -> Result<ort::environment::Environment, ErrorReply> {
+    let library = runtime_library(dir)?;
+    ort::init_from(&library)
+        .map_err(|e| ErrorReply::engine(format!("onnx runtime: {e}")))?
+        .with_name("panda-router")
+        .with_telemetry(false)
+        .build()
+        .map_err(|e| ErrorReply::engine(format!("onnx runtime: {e}")))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn build_environment(_dir: &Path) -> Result<ort::environment::Environment, ErrorReply> {
     ort::init()
         .with_name("panda-router")
         .with_telemetry(false)
         .build()
-        .map_err(|e| e.to_string())
-});
+        .map_err(|e| ErrorReply::engine(format!("onnx runtime: {e}")))
+}
+
+fn environment(dir: &Path) -> Result<&'static ort::environment::Environment, ErrorReply> {
+    ENVIRONMENT
+        .get_or_init(|| build_environment(dir))
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 pub(super) struct OnnxProfiler {
     tokenizer: Tokenizer,
@@ -53,8 +84,9 @@ pub(super) struct OnnxProfiler {
 
 impl OnnxProfiler {
     /// `read_assets` checked the hashes of these bytes, so no failure here is `CorruptAsset`:
-    /// that would delete good files and download the same ones again.
-    fn from_verified(model: &[u8], tokenizer: &[u8]) -> Result<Self, ErrorReply> {
+    /// that would delete good files and download the same ones again. `dir` holds the downloaded
+    /// ONNX Runtime library on x86_64 Linux.
+    fn from_verified(model: &[u8], tokenizer: &[u8], dir: &Path) -> Result<Self, ErrorReply> {
         let heads = heads()?;
         let mut tokenizer = Tokenizer::from_bytes(tokenizer)
             .map_err(|e| ErrorReply::engine(format!("tokenizer.json: {e}")))?;
@@ -70,9 +102,7 @@ impl OnnxProfiler {
         if tokenizer.token_to_id("[PAD]").is_none() {
             return Err(ErrorReply::engine("tokenizer.json has no [PAD] token"));
         }
-        let env = ENVIRONMENT
-            .as_ref()
-            .map_err(|e| ErrorReply::engine(format!("onnx runtime: {e}")))?;
+        let env = environment(dir)?;
         // No memory pattern or arena: freed tensors return to the system.
         let mut builder = Session::builder(env)
             .and_then(|b| Ok(b.with_intra_threads(INTRA_THREADS)?))
@@ -97,7 +127,8 @@ impl OnnxProfiler {
 impl Profiler for OnnxProfiler {
     fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self, ErrorReply> {
         let (model, tokenizer) = read_assets(model_path, tokenizer_path)?;
-        Self::from_verified(&model, &tokenizer)
+        let dir = model_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Self::from_verified(&model, &tokenizer, dir)
     }
 
     fn token_ids(&self, text: &str) -> Result<Vec<u32>, ErrorReply> {
@@ -211,14 +242,37 @@ mod tests {
         for (tokenizer, expected) in [
             ("not json".to_owned(), "tokenizer.json: "),
             (tokenizer("[UNK]"), "no [PAD] token"),
-            (tokenizer("[PAD]"), "cannot load model.int8.onnx"),
         ] {
-            let error = OnnxProfiler::from_verified(b"not a model", tokenizer.as_bytes())
+            let error = OnnxProfiler::from_verified(b"not a model", tokenizer.as_bytes(), Path::new("."))
                 .err()
                 .unwrap();
             assert_eq!(error.kind, ErrorKind::EngineFailure, "{}", error.message);
             assert!(error.message.contains(expected), "{}", error.message);
         }
+        // x86_64 Linux loads its runtime library before the session; that check is below.
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let error = OnnxProfiler::from_verified(b"not a model", tokenizer("[PAD]").as_bytes(), Path::new("."))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, ErrorKind::EngineFailure, "{}", error.message);
+            assert!(error.message.contains("cannot load model.int8.onnx"), "{}", error.message);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_downloaded_runtime_is_checked_before_it_loads() {
+        let dir = std::env::temp_dir().join(format!("pandacode-profiler-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = runtime_library(&dir).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::CorruptAsset, "{error}");
+        assert!(error.message.contains("cannot read libonnxruntime.so"), "{error}");
+        std::fs::write(dir.join(pandacode_engine_protocol::profiler::ONNXRUNTIME_FILE), b"not onnxruntime").unwrap();
+        let error = runtime_library(&dir).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::CorruptAsset, "{error}");
+        assert!(error.message.contains("sha256"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -9,7 +9,8 @@ export function sidecars(target, profile = 'release') {
   if (!['debug', 'release', 'fast-release'].includes(profile)) throw new Error('Unsupported engine build profile.');
   const extension = platform === 'win32' ? '.exe' : '';
   const names = ['pandacode-speech'];
-  if (arch === 'arm64') names.push('pandacode-profiler');
+  // arm64 links ONNX Runtime; x86_64 Linux loads the downloaded Microsoft library at runtime.
+  if (arch === 'arm64' || target === 'linux-x86_64') names.push('pandacode-profiler');
   return names.map(name => {
     const externalBin = `target/sidecars/${profile}/${name}`;
     return { name, filename: name + extension, externalBin, staged: `${externalBin}-${triple}${extension}` };

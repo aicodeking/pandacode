@@ -4,9 +4,11 @@ In an automatic team the lead can let PandaCode pick each worker's model with
 [Panda Router](https://github.com/aicodeking/PandaOrchestrator) v4 (MIT). PandaCode
 matches models locally in Rust. On supported arm64 systems, it starts
 `pandacode-profiler` on demand. This helper ships beside the app executable
-and runs ONNX Runtime and the tokenizer. On x86_64, PandaCode uses a keyword
-heuristic. Routing keeps the task on your machine and requires no Python,
-server or extra install.
+and runs ONNX Runtime and the tokenizer. On x86_64 Linux with glibc 2.28 or
+later, the helper loads a downloaded ONNX Runtime shared library at runtime.
+On Intel Macs, x86_64 Windows and x86_64 Linux with older glibc, PandaCode uses
+a keyword heuristic. Routing keeps the task on your machine and requires no
+Python, server or extra install.
 
 ## How it works
 
@@ -60,8 +62,8 @@ Settings → Agents → Model routing:
   **Download** (or **Retry**). *Failed* covers a failed download and a helper that could
   not start or load its files; the keyword heuristic routes until **Retry** succeeds.
   *Keyword heuristic: …* (no button) means the profiler cannot run on this system — a build
-  without the profiler (Intel Mac, x86_64 Linux, x86_64 Windows) or macOS older than 13.4 —
-  and the heuristic routes for the rest of the session.
+  without the profiler (Intel Mac, x86_64 Windows), macOS older than 13.4, or x86_64 Linux
+  with glibc older than 2.28 — and the heuristic routes for the rest of the session.
 - **Route**: describe a task to see the pick and the alternatives, with
   P(success) and estimated cost.
 
@@ -193,16 +195,20 @@ rosters, existing team limits and the two-retry cap still apply.
 The profiler files — `model.int8.onnx` (31 MB) and `tokenizer.json` (3.5 MB) — are
 downloaded once from `raw.githubusercontent.com`, from a pinned commit
 (`83e408c794ef1d09b6d13b6ad8734e984f552402`) of `aicodeking/PandaOrchestrator`,
-and verified by SHA-256 before use. They go to `panda-router/v4` in app data; the
-v2 files of earlier releases are deleted once v4 loads. The request carries no
-content from your work. It happens only while routing is enabled and only when a team needs it (turning a team
-on, or a team's first routed dispatch) or when you click **Download** or **Route** in
-Settings, never at launch. After a failed attempt it waits 10 minutes before trying again
-(**Retry** works any time). On macOS older than 13.4 it never happens: the bundled ONNX
-Runtime needs 13.4, so routing keeps the keyword heuristic there. Builds for Intel Macs,
-x86_64 Linux and x86_64 Windows have no ONNX profiler at all (no baseline-compatible prebuilt ONNX Runtime;
-`panda_onnx` in `src-tauri/build.rs`), so they also route with the heuristic and never
-download it. Routing itself makes no
+and verified by SHA-256 before use. On x86_64 Linux (glibc 2.28 or later), PandaCode
+also downloads Microsoft's ONNX Runtime 1.31.0 Linux x86_64 release archive once from
+`github.com/microsoft/onnxruntime` releases (pinned, verified by SHA-256), extracts only
+its `libonnxruntime.so`, and checks that file again before the helper loads it. The files
+go to `panda-router/v4` in app data; the v2 files of earlier releases are deleted once
+v4 loads. The requests carry no content from your work. They happen only while routing
+is enabled and only when a team needs it (turning a team on, or a team's first routed
+dispatch) or when you click **Download** or **Route** in Settings, never at launch.
+After a failed attempt it waits 10 minutes before trying again (**Retry** works any
+time). On macOS older than 13.4 or x86_64 Linux older than glibc 2.28 it never happens:
+the ONNX Runtime needs that version, so routing keeps the keyword heuristic there.
+Builds for Intel Macs and x86_64 Windows have no ONNX profiler at all (no
+baseline-compatible prebuilt ONNX Runtime; `panda_onnx` in `src-tauri/build.rs`), so
+they also route with the heuristic and never download it. Routing itself makes no
 network request.
 
 ## Limits
@@ -219,8 +225,9 @@ network request.
   keyword heuristic, MIRT matcher, success head and v4 policy with its escalation ladder.
 - `src-tauri/engines/profiler` runs tokenization (`tokenizers`) and int8 inference
   (`ort`). The app and helper share the pipe protocol and asset hashes in
-  `src-tauri/engines/protocol/src/profiler.rs`. The macOS `router` CI job checks
-  exact tokenizer ids and well-formed profiles and routes against the pinned assets. int8 results
+  `src-tauri/engines/protocol/src/profiler.rs`. The macOS `router` CI job and the Linux
+  `rust` job check exact tokenizer ids and well-formed profiles and routes against the
+  pinned assets (on x86_64 Linux, with the downloaded ONNX Runtime). int8 results
   vary slightly by CPU, so numeric parity with the Python reference (1e-4) runs with
   `PANDA_ROUTER_STRICT=1` on the machine that dumped `data/parity.json`; the matcher
   is pinned exactly by the heuristic parity tests.

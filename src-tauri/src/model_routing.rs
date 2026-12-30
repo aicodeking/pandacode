@@ -1,8 +1,9 @@
 //! Model routing (Settings → Agents → Model routing, and `profileId: "auto"` in teams): settings,
-//! the profiler download and one process-wide Panda Router. The only network request is the
-//! profiler download from `panda_router::ASSET_BASE_URL`, sha256-verified, started on an explicit
-//! Settings click or when a route runs with routing enabled. Team routes never wait for it: they use
-//! the keyword heuristic until the profiler is ready.
+//! the profiler download and one process-wide Panda Router. The only network requests are the
+//! profiler download from `panda_router::ASSET_BASE_URL` and, on x86_64 Linux, Microsoft's ONNX
+//! Runtime release (`ONNXRUNTIME_URL`), both sha256-verified, started on an explicit Settings click
+//! or when a route runs with routing enabled. Team routes never wait for it: they use the keyword
+//! heuristic until the profiler is ready.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,12 @@ const LANGUAGES_TTL: Duration = Duration::from_secs(600);
 const LOGIN_TTL: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+/// x86_64 Linux runs the profiler with a downloaded ONNX Runtime (`ort` `load-dynamic`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+const PROFILER_RUNTIME: bool = true;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))]
+const PROFILER_RUNTIME: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -404,6 +411,10 @@ pub async fn model_routing_set_exclusions(providers: Vec<String>, models: Vec<Ex
 #[cfg(target_os = "macos")]
 const MIN_MACOS: (u32, u32) = (13, 4);
 
+/// The downloaded ONNX Runtime 1.31.0 x86_64 library needs glibc 2.28 (and libstdc++ GLIBCXX_3.4.22).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+const MIN_GLIBC: (u32, u32) = (2, 28);
+
 struct Runtime {
     root: PathBuf,
     settings: Mutex<Settings>,
@@ -552,6 +563,7 @@ pub fn min_p() -> f64 {
 
 pub fn assets_present(dir: &Path) -> bool {
     panda_router::ASSETS.iter().all(|(file, _)| dir.join(file).is_file())
+        && (!PROFILER_RUNTIME || dir.join(pandacode_engine_protocol::profiler::ONNXRUNTIME_FILE).is_file())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -586,6 +598,8 @@ pub async fn download_assets(dir: &Path) -> Result<(), String> {
                 download_one(&client, &format!("{}{file}", panda_router::ASSET_BASE_URL), &dest, sha).await?;
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        download_runtime(&client, dir).await?;
         Ok(())
     };
     tokio::time::timeout(DOWNLOAD_TIMEOUT, all).await.map_err(|_| "The profiler download timed out.".to_string())?
@@ -642,6 +656,73 @@ async fn download_one(client: &reqwest::Client, url: &str, dest: &Path, sha: &st
     result.map_err(fail)
 }
 
+/// Downloads Microsoft's pinned ONNX Runtime archive, checks it, extracts only the shared library
+/// and checks that too. The x86_64 Linux helper loads it at runtime (`ort` `load-dynamic`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+async fn download_runtime(client: &reqwest::Client, dir: &Path) -> Result<(), String> {
+    use pandacode_engine_protocol::profiler::{
+        ONNXRUNTIME_ARCHIVE_MEMBER, ONNXRUNTIME_ARCHIVE_SHA256, ONNXRUNTIME_FILE, ONNXRUNTIME_SHA256,
+        ONNXRUNTIME_URL,
+    };
+    let dest = dir.join(ONNXRUNTIME_FILE);
+    if dest.is_file() {
+        return Ok(());
+    }
+    let archive = dir.join("onnxruntime-linux-x64-1.31.0.tgz");
+    let result = async {
+        download_one(client, ONNXRUNTIME_URL, &archive, ONNXRUNTIME_ARCHIVE_SHA256).await?;
+        let (archive_path, dest_path) = (archive.clone(), dest.clone());
+        tokio::task::spawn_blocking(move || {
+            extract_tar_gz_member(&archive_path, ONNXRUNTIME_ARCHIVE_MEMBER, &dest_path, ONNXRUNTIME_SHA256)
+        })
+        .await
+        .map_err(|e| format!("Extracting {ONNXRUNTIME_FILE} failed: {e}"))?
+        .map_err(|e| format!("Extracting {ONNXRUNTIME_FILE} failed: {e}"))
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&archive).await;
+    result
+}
+
+/// Extracts `member` from a `.tar.gz` to `dest` only when its SHA-256 is `sha`, writing a temp
+/// file first so `dest` never holds partial bytes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn extract_tar_gz_member(archive: &Path, member: &str, dest: &Path, sha: &str) -> Result<(), String> {
+    use std::io::Read;
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in tar.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        if entry.path().map_err(|e| e.to_string())?.to_string_lossy() != member {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() || entry.size() > MAX_ASSET_BYTES {
+            return Err(format!("{member} is not a valid file"));
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_ASSET_BYTES {
+            return Err(format!("{member} is too large"));
+        }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if digest != sha {
+            let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("library");
+            return Err(format!("{name} has sha256 {digest}, expected {sha}"));
+        }
+        let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("library");
+        let temp = dest.with_file_name(format!("{name}.{}-{}.part", std::process::id(), crate::storage::id()));
+        if let Err(error) = std::fs::write(&temp, &bytes) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error.to_string());
+        }
+        return std::fs::rename(&temp, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            e.to_string()
+        });
+    }
+    Err(format!("the archive has no {member}"))
+}
+
 /// Single flight: concurrent callers share one download and its outcome.
 async fn prepare(rt: &'static Runtime) -> Result<(), String> {
     let seen = rt.attempts.load(Ordering::SeqCst);
@@ -671,11 +752,11 @@ fn background_download(rt: &'static Runtime) -> Option<tauri::async_runtime::Joi
     (rt.settings().enabled && !recent_failure && rt.gave_up().is_none() && unsupported_os().is_none()).then(|| tauri::async_runtime::spawn(prepare(rt)))
 }
 
-/// The bundled ONNX Runtime is built for macOS 13.4; older systems keep the keyword heuristic and
-/// never download or load the profiler.
+/// ONNX Runtime needs macOS 13.4 (linked) or glibc 2.28 (x86_64 Linux, loaded at runtime); older
+/// systems keep the keyword heuristic and never download or load the profiler.
 fn unsupported_os() -> Option<String> {
     if !panda_router::ONNX_AVAILABLE {
-        return Some("This build of PandaCode has no ONNX profiler (Intel Mac, x86_64 Linux and x86_64 Windows); routing uses the keyword heuristic.".into());
+        return Some("This build of PandaCode has no ONNX profiler; routing uses the keyword heuristic.".into());
     }
     #[cfg(target_os = "macos")]
     {
@@ -690,7 +771,32 @@ fn unsupported_os() -> Option<String> {
             return Some(format!("The profiler needs macOS {}.{} or later; routing uses the keyword heuristic.", MIN_MACOS.0, MIN_MACOS.1));
         }
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        let supported = *SUPPORTED.get_or_init(linux_glibc_supported);
+        if !supported {
+            return Some(format!("The profiler needs glibc {}.{} or later; routing uses the keyword heuristic.", MIN_GLIBC.0, MIN_GLIBC.1));
+        }
+    }
     None
+}
+
+/// Whether the running glibc is at least `MIN_GLIBC`. Unparseable fails closed.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn linux_glibc_supported() -> bool {
+    // SAFETY: gnu_get_libc_version returns a static NUL-terminated version string.
+    let version = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_string_lossy();
+    glibc_supported(&version)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn glibc_supported(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().unwrap_or(Some(0))) {
+        (Some(major), Some(minor)) => (major, minor) >= MIN_GLIBC,
+        _ => false,
+    }
 }
 
 /// Whether a `sw_vers -productVersion` string is at least `MIN_MACOS`. Unparseable fails closed:
@@ -756,6 +862,8 @@ async fn router(rt: &'static Runtime, wait: bool) -> Arc<Router> {
             for (file, _) in panda_router::ASSETS {
                 let _ = std::fs::remove_file(dir.join(file));
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            let _ = std::fs::remove_file(dir.join(pandacode_engine_protocol::profiler::ONNXRUNTIME_FILE));
             rt.set_error(Some(format!("The profiler could not load: {error}")));
             if let Ok(mut failed_at) = rt.failed_at.lock() {
                 *failed_at = Some(Instant::now());
@@ -991,6 +1099,46 @@ pub async fn model_routing_route(text: String, pool: Vec<PoolEntry>) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn glibc_floor_is_2_28_and_fails_closed() {
+        for v in ["2.28", "2.31", "2.35", "2.39", "2.44", "3.0"] {
+            assert!(super::glibc_supported(v), "{v}");
+        }
+        for v in ["2.27", "2.17", "1.9", "", "2", "abc", "2.x"] {
+            assert!(!super::glibc_supported(v), "{v}");
+        }
+        assert!(super::linux_glibc_supported());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    #[test]
+    fn runtime_archive_extracts_only_the_pinned_library() {
+        let dir = std::env::temp_dir().join(format!("pandacode-runtime-archive-{}", crate::storage::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("onnxruntime.tgz");
+        let library = b"fake onnxruntime library";
+        let sha = format!("{:x}", Sha256::digest(library));
+        let member = "onnxruntime-linux-x64-1.31.0/lib/libonnxruntime.so.1.31.0";
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&archive).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(library.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, member, &library[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let dest = dir.join("libonnxruntime.so");
+        extract_tar_gz_member(&archive, member, &dest, &sha).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), library);
+        assert!(extract_tar_gz_member(&archive, member, &dest, &"0".repeat(64)).is_err());
+        assert!(extract_tar_gz_member(&archive, "other/lib.so", &dest, &sha).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1312,6 +1460,9 @@ mod tests {
         std::fs::create_dir_all(rt.assets()).unwrap();
         for (file, _) in panda_router::ASSETS {
             std::fs::write(rt.assets().join(file), b"x").unwrap();
+        }
+        if PROFILER_RUNTIME {
+            std::fs::write(rt.assets().join(pandacode_engine_protocol::profiler::ONNXRUNTIME_FILE), b"x").unwrap();
         }
         *rt.engine_failure() = Some("The profiler could not start: busy".into());
 

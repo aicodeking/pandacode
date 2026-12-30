@@ -7,16 +7,18 @@ fn main() {
     link_compiler_rt();
 }
 
-/// `cfg(panda_onnx)`: targets that link Panda Router's ONNX profiler; the same predicate gates `ort` and
-/// `tokenizers` in Cargo.toml.
+/// `cfg(panda_onnx)`: targets that build Panda Router's ONNX profiler; the same predicate gates `ort`
+/// and `tokenizers` in Cargo.toml. x86_64 Linux (glibc) loads ONNX Runtime at runtime (`load-dynamic`).
 fn panda_onnx() {
     println!("cargo:rustc-check-cfg=cfg(panda_onnx)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if matches!(
         (os.as_str(), arch.as_str()),
         ("macos" | "linux" | "windows", "aarch64")
-    ) {
+    ) || (os == "linux" && arch == "x86_64" && env == "gnu")
+    {
         println!("cargo:rustc-cfg=panda_onnx");
     }
 }
