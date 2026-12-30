@@ -10,8 +10,10 @@ export const SOUNDS = ['Basso', 'Blow', 'Bottle', 'Frog', 'Funk', 'Glass', 'Hero
 export const SOUND_NONE = 'None';
 
 export interface NotificationSettings {
-  /** Master switch: show banners while PandaCode is not the focused app. */
+  /** Master switch: desktop notifications are allowed at all. */
   enabled: boolean;
+  /** Only show banners while PandaCode is not the focused app. */
+  onlyWhenUnfocused: boolean;
   approval: boolean;
   input: boolean;
   finished: boolean;
@@ -24,12 +26,12 @@ export interface NotificationSettings {
 }
 
 export const DEFAULT_SETTINGS: NotificationSettings = {
-  enabled: true, approval: true, input: true, finished: false, failed: false,
+  enabled: true, onlyWhenUnfocused: true, approval: true, input: true, finished: false, failed: false,
   soundWhenFocused: false, sound: 'Glass', hideDetails: false,
 };
 
 const PREFIX = 'pandacode.notifications.';
-const BOOLS = ['enabled', 'approval', 'input', 'finished', 'failed', 'soundWhenFocused', 'hideDetails'] as const;
+const BOOLS = ['enabled', 'onlyWhenUnfocused', 'approval', 'input', 'finished', 'failed', 'soundWhenFocused', 'hideDetails'] as const;
 
 /** Reads the stored choices; anything missing or malformed keeps its default. */
 export function readSettings(storage: Pick<Storage, 'getItem'>): NotificationSettings {
@@ -51,10 +53,11 @@ export function saveSetting(storage: Pick<Storage, 'setItem'>, key: (typeof BOOL
 export type GateAction = 'banner' | 'sound';
 
 export function gate(kind: NotificationEventKind, on: NotificationSettings, focused: boolean): GateAction | null {
+  if (!on.enabled) return null;
   const wanted = kind === 'approval' ? on.approval : kind === 'input' ? on.input : kind === 'done' ? on.finished : on.failed;
   if (!wanted) return null;
-  if (!focused) return on.enabled ? 'banner' : null;
-  // Focused: no banner for anything; approvals and questions may still chime.
+  if (!focused || !on.onlyWhenUnfocused) return 'banner';
+  // Focused with only-when-unfocused on: no banner; approvals and questions may still chime.
   return kind === 'approval' || kind === 'input' ? (on.soundWhenFocused ? 'sound' : null) : null;
 }
 
@@ -65,12 +68,14 @@ export function soundOf(on: Pick<NotificationSettings, 'sound'>): string | undef
 
 /** The batch is re-gated when its window ends: the app may have been focused (or the
  * notifications turned off) since the requests arrived. Each request passes its own kind's
- * gate (a kind switched off mid-window stops counting), a focused flush downgrades to the
- * chosen sound alone, and a batch nothing wants is dropped. */
+ * gate (a kind switched off mid-window stops counting), a focused flush keeps its banner
+ * only when only-when-unfocused is off and otherwise downgrades to the chosen sound alone,
+ * and a batch nothing wants is dropped. */
 export function flushGate(batch: PendingRequest[], on: NotificationSettings, focused: boolean): { action: GateAction; batch: PendingRequest[] } | null {
   const kept = batch.filter(item => gate(item.kind, on, focused));
   if (!kept.length) return null;
-  return { action: focused ? 'sound' : 'banner', batch: kept };
+  const action = gate(kept[0].kind, on, focused);
+  return action ? { action, batch: kept } : null;
 }
 
 export interface Notice { title: string; body: string; sessionId?: string }
