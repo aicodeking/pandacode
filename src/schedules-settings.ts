@@ -8,7 +8,7 @@ import { projectTitle } from './project-title';
 import { openChoiceMenu } from './choice-menu';
 import { trackSegment } from './motion';
 import { infoMark } from './tooltip';
-import { cadence, clockAt, clockTime, schedulesApi, when, SCHEDULES_CHANGED, type ScheduleInput, type ScheduleKind, type ScheduleRun, type SchedulerSettings, type TaskSchedule, isFinished } from './schedules-api';
+import { cadence, clockAt, clockTime, schedulesApi, when, SCHEDULES_CHANGED, type AgentChoice, type ScheduleInput, type ScheduleKind, type ScheduleRun, type SchedulerSettings, type TaskSchedule, isFinished } from './schedules-api';
 import type { Project, Provider, ProviderModel, ProviderId, Session } from './types';
 
 export interface SchedulesSettingsOptions {
@@ -28,6 +28,7 @@ const SNOOZE_MINUTES = 60;
 const LIMIT_MIN = 1, LIMIT_MAX = 50;
 const INTERVAL_MIN = 5, INTERVAL_MAX = 7 * 24 * 60;
 const STEPS_MIN = 2, STEPS_MAX = 6;
+const FALLBACK_MAX = 5;
 const TEMPLATES: { id: string; title: string; detail?: string; input?: Partial<ScheduleInput> }[] = [
   { id: 'standup', title: 'Morning standup summary', input: { title: 'Morning standup summary', prompt: 'Summarize what changed since yesterday, what is in progress and anything blocked.', kind: 'weekdays', timeOfDay: '09:00' } },
   { id: 'ci', title: 'Check CI every 30 min', input: { title: 'Check CI', prompt: 'Check whether CI passed on this branch and fix anything red.', kind: 'interval', intervalMinutes: 30 } },
@@ -104,6 +105,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
       ${field('Thread', '<select class="schedules-thread" aria-label="Thread"></select>')}
       ${field('Leader agent', '<select class="schedules-agent" aria-label="Leader agent"></select>')}
       <div class="schedules-agent-model-field" hidden>${field('Agent model', '<select class="schedules-agent-model" aria-label="Agent model"></select>')}</div>
+      <div class="schedules-field schedules-fallbacks-field" hidden><span>Fallbacks</span><div class="schedules-fallbacks"><ol class="schedules-fallback-list" aria-label="Fallback agents"></ol><button type="button" class="secondary-button schedules-add-fallback">${icon('plus')}Add fallback</button></div></div>
       ${field('Title', '<input type="text" class="schedules-title" maxlength="120" autocomplete="off" aria-label="Title" placeholder="Optional; the message’s first words otherwise">')}
       ${field('Message', '<textarea class="schedules-message" rows="3" aria-label="Message" placeholder="What should the thread be asked?"></textarea>', 'schedules-field-top')}
       <div class="schedules-field"><span>When</span>${segmented('schedules-kinds', 'When', KINDS, 'kind')}</div>
@@ -143,6 +145,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
   const editor = $<HTMLFormElement>('.schedules-editor'), formError = editor.querySelector<HTMLElement>('.schedules-form-error')!, preview = editor.querySelector<HTMLElement>('.schedules-preview')!;
   const thread = $<HTMLSelectElement>('.schedules-thread'), title = $<HTMLInputElement>('.schedules-title'), prompt = $<HTMLTextAreaElement>('.schedules-message');
   const agent = $<HTMLSelectElement>('.schedules-agent'), agentModel = $<HTMLSelectElement>('.schedules-agent-model'), agentModelField = $<HTMLElement>('.schedules-agent-model-field');
+  const fallbacksField = $<HTMLElement>('.schedules-fallbacks-field'), fallbackList = $<HTMLElement>('.schedules-fallback-list'), addFallback = $<HTMLButtonElement>('.schedules-add-fallback');
   const kinds = $<HTMLElement>('.schedules-kinds'), runAt = $<HTMLInputElement>('.schedules-run-at'), every = $<HTMLInputElement>('.schedules-every'), unit = $<HTMLSelectElement>('.schedules-unit');
   const time = $<HTMLInputElement>('.schedules-time'), days = $<HTMLElement>('.schedules-days'), watch = $<HTMLSelectElement>('.schedules-watch');
   const success = $<HTMLInputElement>('.schedules-success'), maxRuns = $<HTMLInputElement>('.schedules-max');
@@ -156,6 +159,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
   let agents: Provider[] = [];
   const agentModels = new Map<string, ProviderModel[]>();
   let sessions: Session[] = [], projects: Project[] = [];
+  let fallbacks: AgentChoice[] = [];
   let filter: Filter = 'all', kind: ScheduleKind = 'weekdays', start: Start = 'now', editing: TaskSchedule | null = null;
   let repeat: 'next' | 'every' = 'next', confirming: string | null = null;
   let loaded = false, disposed = false, busy = false, intent = options.intent, menu: (() => void) | undefined;
@@ -169,23 +173,62 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     const choices = agents.filter(provider => provider.installed || provider.id === selected);
     agent.innerHTML = `<option value="">Thread’s current agent</option>${choices.map(provider => `<option value="${escape(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escape(provider.name)}</option>`).join('')}`;
   }
+  /** One harness's models, cached for this panel. */
+  async function loadModels(provider: string): Promise<ProviderModel[]> {
+    let models = agentModels.get(provider);
+    if (!models) {
+      try { models = await call<ProviderModel[]>('list_provider_models', { attended: true, provider }); }
+      catch { models = []; }
+      if (disposed) return [];
+      agentModels.set(provider, models);
+    }
+    return models;
+  }
   /** The chosen harness's models, cached for this panel; nothing is chosen for the default agent. */
   async function renderAgentModels(provider: string, selected: string | null = null): Promise<void> {
     agentModelField.hidden = !provider;
-    if (!provider) { agentModel.innerHTML = ''; return; }
-    let models = agentModels.get(provider);
-    if (!models) {
-      agentModel.innerHTML = '<option value="">Loading models…</option>';
-      try { models = await call<ProviderModel[]>('list_provider_models', { attended: true, provider }); }
-      catch { models = []; }
-      if (disposed) return;
-      agentModels.set(provider, models);
-    }
+    fallbacksField.hidden = !provider;
+    if (!provider) { agentModel.innerHTML = ''; fallbacks = []; renderFallbacks(); return; }
+    const models = await loadModels(provider);
+    if (disposed) return;
     const current = selected ?? (agentModel.value || null);
     agentModel.innerHTML = models.length
       ? models.map(model => `<option value="${escape(model.id)}" ${model.id === current ? 'selected' : ''}>${escape(model.name)}</option>`).join('')
       : '<option value="">No models listed</option>';
     if (current && models.some(model => model.id === current)) agentModel.value = current;
+    renderFallbacks();
+  }
+  /** The installed harnesses a fallback row may name, plus its own current choice. */
+  function fallbackAgentOptions(selected: string): string {
+    const choices = agents.filter(provider => provider.installed || provider.id === selected);
+    return `<option value="">Choose an agent…</option>${choices.map(provider => `<option value="${escape(provider.id)}" ${provider.id === selected ? 'selected' : ''}>${escape(provider.name)}</option>`).join('')}`;
+  }
+  /** One fallback row's models; a missing list loads in the background and redraws. */
+  function fallbackModelOptions(provider: string, selected: string): string {
+    if (!provider) return '<option value="">Choose an agent first</option>';
+    const models = agentModels.get(provider);
+    if (!models) {
+      void loadModels(provider).then(() => { if (!disposed) { renderFallbacks(); updatePreview(); } });
+      return '<option value="">Loading models…</option>';
+    }
+    const known = models.some(model => model.id === selected);
+    const extra = selected && !known ? `<option value="${escape(selected)}" selected>${escape(selected)}</option>` : '';
+    const options = models.map(model => `<option value="${escape(model.id)}" ${model.id === selected ? 'selected' : ''}>${escape(model.name)}</option>`).join('');
+    const head = `<option value="" ${selected ? '' : 'selected'}>${models.length ? 'Choose a model…' : 'No models listed'}</option>`;
+    return `${extra}${head}${options}`;
+  }
+  /** The ordered fallback rows below the leader agent. */
+  function renderFallbacks(): void {
+    fallbacksField.hidden = !agent.value;
+    addFallback.disabled = !agent.value || fallbacks.length >= FALLBACK_MAX;
+    fallbackList.innerHTML = fallbacks.map((choice, index) => `<li class="schedules-fallback" data-fallback="${index}">
+      <span class="schedules-fallback-number" aria-hidden="true">${index + 1}</span>
+      <select class="schedules-fallback-agent" aria-label="Fallback ${index + 1} agent">${fallbackAgentOptions(choice.provider)}</select>
+      <select class="schedules-fallback-model" aria-label="Fallback ${index + 1} model">${fallbackModelOptions(choice.provider, choice.model)}</select>
+      <button type="button" class="icon-button" data-fallback-move="up" data-index="${index}" aria-label="Move fallback ${index + 1} up" title="Move up" ${index === 0 ? 'disabled' : ''}>${icon('chevron')}</button>
+      <button type="button" class="icon-button" data-fallback-move="down" data-index="${index}" aria-label="Move fallback ${index + 1} down" title="Move down" ${index === fallbacks.length - 1 ? 'disabled' : ''}>${icon('chevron')}</button>
+      <button type="button" class="icon-button" data-remove-fallback data-index="${index}" aria-label="Remove fallback ${index + 1}" title="Remove">${icon('close')}</button>
+    </li>`).join('');
   }
   void call<Provider[]>('list_providers').then(found => {
     if (disposed) return;
@@ -231,9 +274,12 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     const how = schedule.kind === 'after' && !step && schedule.maxRuns === 1 ? `Next time ${cadence(schedule).replace(/^A/, 'a')}` : cadence(schedule);
     const controls = confirming === schedule.id ? confirmHtml(schedule.title)
       : `${step || spent ? '' : `<input type="checkbox" class="settings-switch" data-toggle aria-label="${escape(schedule.title)}" ${held()} ${schedule.enabled ? 'checked' : ''}>`}<button type="button" class="icon-button" data-more aria-haspopup="menu" aria-label="More for ${escape(schedule.title)}" title="More">${icon('more')}</button>`;
+    const leader = agentName(schedule.agentProvider);
+    const fallbackNames = (schedule.agentFallbacks ?? []).map(choice => agentName(choice.provider) ?? choice.provider);
+    const agentTitle = leader ? `Leader agent: ${leader}${fallbackNames.length ? `; fallbacks: ${fallbackNames.join(' → ')}` : ''}` : 'Leader agent';
     return `<li class="schedule-row" data-id="${escape(schedule.id)}" data-origin="${schedule.createdBy}" data-enabled="${schedule.enabled}">
       <div class="schedule-main"><strong>${escape(schedule.title)}</strong><span class="schedule-meta"><button type="button" class="schedule-thread" data-thread="${escape(schedule.sessionId)}" title="Open thread">${escape(schedule.sessionTitle)}</button><span>${escape(how)}</span>${next}</span>${progress}</div>
-      ${agentName(schedule.agentProvider) ? `<span class="schedule-agent" title="Leader agent">${icon('bot')}${escape(agentName(schedule.agentProvider)!)}</span>` : ''}<span class="schedule-origin">${schedule.createdBy === 'agent' ? `${icon('bot')}Agent` : 'You'}</span>${controls}
+      ${leader ? `<span class="schedule-agent" title="${escape(agentTitle)}">${icon('bot')}${escape(leader)}${fallbackNames.length ? ` +${fallbackNames.length}` : ''}</span>` : ''}<span class="schedule-origin">${schedule.createdBy === 'agent' ? `${icon('bot')}Agent` : 'You'}</span>${controls}
     </li>`;
   }
   /** A workflow as one unit: a header with one switch and menu, its steps indented below on one connector. */
@@ -335,6 +381,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
       maxRuns: kind === 'after' && repeat === 'next' ? 1 : stop ? Math.max(1, Math.round(Number(stop))) || null : null,
       agentProvider: agent.value ? agent.value as ProviderId : null,
       agentModel: agent.value ? agentModel.value || null : null,
+      agentFallbacks: agent.value ? fallbacks.map(choice => ({ provider: choice.provider as ProviderId, model: choice.model })) : [],
     };
   }
   /** The first thing that would stop this schedule from saving, and the field to fix. */
@@ -347,6 +394,16 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     if (kind === 'once' && !(input.runAt && input.runAt > Date.now() - 60_000)) return { text: 'Pick a time in the future.', field: runAt };
     if (kind === 'after' && !input.watchSessionId) return { text: 'Pick a thread to follow.', field: watch };
     if (input.agentProvider && !input.agentModel) return { text: 'Pick the model this agent runs.', field: agentModel };
+    if (agent.value) {
+      if (fallbacks.some(choice => !choice.provider)) return { text: 'Pick an agent for each fallback.', field: addFallback };
+      if (fallbacks.some(choice => !choice.model)) return { text: 'Pick a model for each fallback.', field: fallbackList };
+      const seen = new Set([`${input.agentProvider}:${input.agentModel}`]);
+      for (const choice of fallbacks) {
+        const key = `${choice.provider}:${choice.model}`;
+        if (seen.has(key)) return { text: 'List each fallback agent and model once, different from the leader agent.', field: fallbackList };
+        seen.add(key);
+      }
+    }
     return null;
   }
   function updatePreview(): void {
@@ -358,7 +415,9 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     const next = nextRun(input);
     const stop = input.maxRuns && !stopField.hidden ? ` · stops after ${input.maxRuns} run${input.maxRuns === 1 ? '' : 's'}` : '';
     const by = agentName(input.agentProvider);
-    preview.textContent = `Sends to ${quote(name)} ${phrase(input, input.watchSessionId ? threadName(input.watchSessionId) : null)}${by ? ` on ${by}` : ''}${next ? ` · next: ${when(next)}` : ''}${stop}`;
+    const fallbackNames = (input.agentFallbacks ?? []).map(choice => agentName(choice.provider)).filter((label): label is string => Boolean(label));
+    const withFallbacks = fallbackNames.length ? ` (fallbacks: ${fallbackNames.join(' → ')})` : '';
+    preview.textContent = `Sends to ${quote(name)} ${phrase(input, input.watchSessionId ? threadName(input.watchSessionId) : null)}${by ? ` on ${by}${withFallbacks}` : ''}${next ? ` · next: ${when(next)}` : ''}${stop}`;
   }
   function openEditor(schedule: TaskSchedule | null, seed: Partial<ScheduleInput> = {}): void {
     menu?.(); closeWorkflow(false);
@@ -367,6 +426,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     const sessionId = source.sessionId && sessions.some(s => s.id === source.sessionId) ? source.sessionId : sessions[0]?.id ?? '';
     thread.innerHTML = sessionOptions(sessionId);
     renderAgents(source.agentProvider ?? '');
+    fallbacks = (source.agentFallbacks ?? []).map(choice => ({ provider: choice.provider, model: choice.model }));
     void renderAgentModels(source.agentProvider ?? '', source.agentModel ?? null);
     title.value = source.title ?? ''; prompt.value = source.prompt ?? '';
     const minutes = source.intervalMinutes ?? 30, hours = minutes % 60 === 0;
@@ -395,6 +455,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     if (/time|passed|one-off|year/.test(t)) return kind === 'once' ? runAt : time;
     if (/watch|follow|wake itself|same project|loop|chain/.test(t)) return kind === 'after' ? watch : thread;
     if (/max runs|stop/.test(t)) return maxRuns;
+    if (/fallback/.test(t)) return addFallback;
     if (/agent|model/.test(t)) return agent;
     if (/title/.test(t)) return title;
     if (/message|prompt/.test(t)) return prompt;
@@ -569,6 +630,18 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
       stepList.querySelector<HTMLElement>(`select[aria-label="${label}"]`)?.focus();
     }
     if (editor.contains(target)) { if (target === thread && kind === 'after') setKind(kind); updatePreview(); }
+    const fallbackRow = target.closest<HTMLElement>('.schedules-fallback');
+    if (fallbackRow && target instanceof HTMLSelectElement) {
+      const index = Number(fallbackRow.dataset.fallback);
+      const choice = fallbacks[index];
+      if (choice && target.classList.contains('schedules-fallback-agent')) {
+        fallbacks[index] = { provider: target.value as ProviderId, model: '' };
+        renderFallbacks();
+      } else if (choice && target.classList.contains('schedules-fallback-model')) {
+        fallbacks[index] = { provider: choice.provider, model: target.value };
+      }
+      updatePreview();
+    }
     if (flow.contains(target)) updateFlowPreview();
   });
   host.addEventListener('click', event => {
@@ -588,6 +661,19 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     }
     const day = target.closest<HTMLElement>('[data-day]');
     if (day) { day.setAttribute('aria-pressed', String(day.getAttribute('aria-pressed') !== 'true')); updatePreview(); return; }
+    if (target.closest('.schedules-add-fallback')) { fallbacks.push({ provider: '' as ProviderId, model: '' }); renderFallbacks(); updatePreview(); fallbackList.querySelector<HTMLElement>('.schedules-fallback:last-child .schedules-fallback-agent')?.focus(); return; }
+    const fallbackMove = target.closest<HTMLElement>('[data-fallback-move]');
+    if (fallbackMove) {
+      const index = Number(fallbackMove.dataset.index), to = fallbackMove.dataset.fallbackMove === 'up' ? index - 1 : index + 1;
+      if (to >= 0 && to < fallbacks.length) {
+        [fallbacks[index], fallbacks[to]] = [fallbacks[to], fallbacks[index]];
+        renderFallbacks(); updatePreview();
+        fallbackList.querySelector<HTMLElement>(`[data-fallback="${to}"] [data-fallback-move="${fallbackMove.dataset.fallbackMove}"]`)?.focus();
+      }
+      return;
+    }
+    const fallbackRemove = target.closest<HTMLElement>('[data-remove-fallback]');
+    if (fallbackRemove) { fallbacks.splice(Number(fallbackRemove.dataset.index), 1); renderFallbacks(); updatePreview(); addFallback.focus(); return; }
     if (target.closest('.schedules-new, [data-empty-new]')) { openEditor(null); return; }
     if (target.closest('.schedules-new-workflow')) { openWorkflow(); return; }
     if (target.closest('.workflow-add')) { renderSteps([...readSteps(), { sessionId: '', prompt: '' }]); stepList.querySelector<HTMLElement>('.workflow-step:last-child select')!.focus(); return; }
@@ -603,7 +689,7 @@ export function mountSchedulesSettings(host: HTMLElement, options: SchedulesSett
     if (flowMore && flowId) openFlowMenu(flowMore, flowId);
   });
   editor.addEventListener('input', updatePreview);
-  agent.addEventListener('change', () => { void renderAgentModels(agent.value).then(updatePreview); });
+  agent.addEventListener('change', () => { if (!agent.value) fallbacks = []; void renderAgentModels(agent.value).then(updatePreview); });
   flow.addEventListener('input', updateFlowPreview);
   editor.addEventListener('submit', event => { event.preventDefault(); void save(); });
   flow.addEventListener('submit', event => { event.preventDefault(); void saveWorkflow(); });

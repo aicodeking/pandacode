@@ -1,7 +1,7 @@
 //! The clock loop and delivery: due schedules are advanced under the store lock, then
 //! their message is queued behind a busy thread or sent as a turn through `send_prompt`.
 
-use super::{advance, changed, due, message, note_outcome, record_run, select, settings, trigger, ScheduleRun, TaskSchedule};
+use super::{advance, changed, due, message, note_outcome, record_run, select, settings, trigger, AgentChoice, ScheduleRun, TaskSchedule};
 use crate::{message_queue, storage::Store, AppState, Result};
 use serde_json::json;
 use std::collections::HashMap;
@@ -73,12 +73,12 @@ pub(super) async fn lock_schedule(id: &str) -> OwnedMutexGuard<()> {
 
 /// What a schedule's pinned agent (#496) means for this fire: nothing, a switch of the thread's
 /// harness and model before its message starts, or a skip because this thread's turns are not
-/// this computer's to run.
+/// this computer's to run or none of its agents is available.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum AgentPlan {
     Keep,
-    Switch { provider: String, model: String },
-    Skip(&'static str),
+    Switch { provider: String, model: String, fallback_from: Option<String> },
+    Skip(String),
 }
 
 pub(crate) const AGENT_TEAM_SKIP: &str = "Skipped: this schedule picks an agent, and its thread leads a team, whose turns run on the team's own lead. Clear the schedule's agent to send to the team.";
@@ -88,23 +88,55 @@ pub(crate) const AGENT_CLOUD_SKIP: &str = "Skipped: this schedule picks an agent
 /// the queue delivers on the thread's current agent, so say so rather than pretend.
 pub(crate) const AGENT_QUEUED: &str = "Queued behind the running turn; it runs on the thread's current agent, and the schedule's agent applies from its next run";
 
-/// The switch a schedule asks for, refused on a thread another computer or a team owns.
-pub(super) fn agent_plan(schedule: &TaskSchedule, target: crate::SendTarget, cloud: bool) -> AgentPlan {
+fn agent_label(provider: &str, model: &str) -> String {
+    format!("{provider} · {model}")
+}
+
+/// Why a candidate agent cannot run this fire, if it cannot: the thread's current harness is out
+/// of quota, or `model_health` paused the model after a failure (including provider outages).
+fn unavailable_reason(provider: &str, model: &str, current_provider: &str, current_limited: bool) -> Option<&'static str> {
+    if provider == current_provider && current_limited {
+        return Some("out of quota");
+    }
+    (!crate::model_health::is_healthy(provider, model)).then_some("paused after a failure")
+}
+
+/// The switch a schedule asks for, refused on a thread another computer or a team owns. Uses the
+/// first available agent in the schedule's order (leader, then fallbacks); a fallback records the
+/// leader it replaced, and when none is available the skip names every one and its reason.
+pub(super) fn agent_plan(
+    schedule: &TaskSchedule,
+    target: crate::SendTarget,
+    cloud: bool,
+    current_provider: &str,
+    current_limited: bool,
+) -> AgentPlan {
     let (Some(provider), Some(model)) = (schedule.agent_provider.as_deref(), schedule.agent_model.as_deref()) else {
         return AgentPlan::Keep;
     };
     match target {
-        crate::SendTarget::Local if !cloud => AgentPlan::Switch { provider: provider.to_owned(), model: model.to_owned() },
-        crate::SendTarget::Local => AgentPlan::Skip(AGENT_CLOUD_SKIP),
-        crate::SendTarget::Team => AgentPlan::Skip(AGENT_TEAM_SKIP),
-        crate::SendTarget::Mirror => AgentPlan::Skip(AGENT_REMOTE_SKIP),
+        crate::SendTarget::Local if !cloud => {}
+        crate::SendTarget::Local => return AgentPlan::Skip(AGENT_CLOUD_SKIP.to_owned()),
+        crate::SendTarget::Team => return AgentPlan::Skip(AGENT_TEAM_SKIP.to_owned()),
+        crate::SendTarget::Mirror => return AgentPlan::Skip(AGENT_REMOTE_SKIP.to_owned()),
     }
+    let leader = AgentChoice { provider: provider.to_owned(), model: model.to_owned() };
+    let mut unavailable = Vec::new();
+    for (index, choice) in std::iter::once(&leader).chain(schedule.agent_fallbacks.iter()).enumerate() {
+        if let Some(reason) = unavailable_reason(&choice.provider, &choice.model, current_provider, current_limited) {
+            unavailable.push(format!("{} ({reason})", agent_label(&choice.provider, &choice.model)));
+            continue;
+        }
+        let fallback_from = (index > 0).then(|| agent_label(&leader.provider, &leader.model));
+        return AgentPlan::Switch { provider: choice.provider.clone(), model: choice.model.clone(), fallback_from };
+    }
+    AgentPlan::Skip(format!("Skipped: every agent for this schedule is unavailable right now: {}.", unavailable.join(", ")))
 }
 
-fn delivery_agent_plan(store: &Store, schedule: &TaskSchedule) -> Result<AgentPlan> {
+fn delivery_agent_plan(store: &Store, schedule: &TaskSchedule, current_provider: &str, current_limited: bool) -> Result<AgentPlan> {
     let target = crate::send_target(store, &schedule.session_id)?;
     let cloud = crate::cloud_agents::load(store, &schedule.session_id)?.is_some();
-    Ok(agent_plan(schedule, target, cloud))
+    Ok(agent_plan(schedule, target, cloud, current_provider, current_limited))
 }
 
 fn started(agent: Option<&str>) -> (&'static str, String) {
@@ -294,9 +326,11 @@ async fn deliver_inner(app: &tauri::AppHandle, schedule: &TaskSchedule, manual: 
         }
         // A schedule pinned to an agent cannot switch a thread a team, another computer or a
         // cloud machine runs: those own their harness, so say why instead of sending anyway.
-        let plan = delivery_agent_plan(&store, schedule)?;
+        // Otherwise it picks the first of its agents that is not paused or out of quota.
+        let current_limited = session.limited_at.is_some() && session.limited_until.is_none_or(|until| until > now);
+        let plan = delivery_agent_plan(&store, schedule, &session.provider, current_limited)?;
         if let AgentPlan::Skip(reason) = plan {
-            let run = record_run(&store, schedule, now, "skipped", reason, manual)?;
+            let run = record_run(&store, schedule, now, "skipped", &reason, manual)?;
             drop(store);
             changed(app, Some(&schedule.session_id));
             return Ok(Some(run));
@@ -356,7 +390,7 @@ async fn deliver_message<F: Future<Output = Result<()>>>(
     // A busy thread keeps its current harness: the running turn owns it until it ends, so the
     // queued message cannot be switched (the detail says so).
     let mut agent: Option<String> = None;
-    if let (AgentPlan::Switch { provider, model }, false) = (&plan, busy) {
+    if let (AgentPlan::Switch { provider, model, fallback_from }, false) = (&plan, busy) {
         // One guard for the whole switch: the store mutex is not reentrant, so locking it again
         // while a `match` scrutinee still holds it would deadlock this fire.
         let store = state.store.lock().map_err(|e| e.to_string())?;
@@ -368,7 +402,10 @@ async fn deliver_message<F: Future<Output = Result<()>>>(
                 if previous.as_deref() != Some(provider.as_str()) {
                     store.clear_usage_limit(&schedule.session_id)?;
                 }
-                agent = Some(format!("{provider} · {model}"));
+                agent = Some(match fallback_from {
+                    Some(from) => format!("{provider} · {model} (fallback from {from})"),
+                    None => format!("{provider} · {model}"),
+                });
             }
             Err(error) => {
                 let detail = format!("Skipped: could not switch this thread to {provider} · {model}: {error}");
@@ -829,7 +866,7 @@ mod tests {
 
     #[test]
     fn automatic_one_shot_plans_with_the_held_store_and_releases_it() {
-        for (cloud, expected) in [(false, AgentPlan::Keep), (true, AgentPlan::Skip(AGENT_CLOUD_SKIP))] {
+        for (cloud, expected) in [(false, AgentPlan::Keep), (true, AgentPlan::Skip(AGENT_CLOUD_SKIP.to_owned()))] {
             let (state, project) = crate::concurrent_task_tests::test_state();
             let now = crate::storage::now();
             let due = now + 1_000;
@@ -852,7 +889,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let plan = {
                         let store = crate::run_requests::lock_store(&state.store).unwrap();
-                        delivery_agent_plan(&store, &schedule).unwrap()
+                        delivery_agent_plan(&store, &schedule, "codex", false).unwrap()
                     };
                     done.send(plan).unwrap();
                 })
@@ -888,7 +925,7 @@ mod tests {
                 let (state, schedule) = (state.clone(), schedule.clone());
                 std::thread::spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    let plan = AgentPlan::Switch { provider: provider.into(), model: "default".into() };
+                    let plan = AgentPlan::Switch { provider: provider.into(), model: "default".into(), fallback_from: None };
                     let run = runtime.block_on(deliver_message(&state, &schedule, false, now, false, plan, |_| std::future::ready(Ok(())), || {}));
                     let _ = done.send(run);
                 })

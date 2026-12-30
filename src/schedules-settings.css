@@ -34,6 +34,18 @@
 .schedules-field>:is(input:not([type=checkbox]),select,textarea){flex:1;min-width:0}
 .schedules-field-top{align-items:flex-start}
 .schedules-field-top>span:first-child{padding-top:6px}
+.schedules-fallbacks-field{align-items:flex-start}
+.schedules-fallbacks-field[hidden]{display:none}
+.schedules-fallbacks{display:flex;flex-direction:column;gap:6px;flex:1;min-width:0}
+.schedules-fallback-list{display:flex;flex-direction:column;gap:6px;margin:0;padding:0;list-style:none}
+.schedules-fallback{display:flex;align-items:center;gap:6px}
+.schedules-fallback-number{flex:none;display:grid;place-items:center;width:1.25rem;color:var(--muted);font-size:var(--type-caption);line-height:var(--type-caption-leading);font-weight:var(--type-meta-weight);font-variant-numeric:tabular-nums}
+.schedules-fallback select{flex:1 1 0;min-width:0;height:32px;padding-block:0;padding-inline-start:10px;border:0;border-radius:var(--ds-control-radius);background-color:var(--ds-card-inset);color:var(--text);font:inherit;font-size:var(--type-body);font-weight:var(--type-body-weight)}
+.schedules-fallback .icon-button{flex:none;width:28px;height:28px}
+.schedules-fallback [data-fallback-move="up"] .icon{rotate:-90deg}
+.schedules-fallback [data-fallback-move="down"] .icon{rotate:90deg}
+.schedules-add-fallback{align-self:flex-start;display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:0 10px;font-size:var(--type-meta)}
+.schedules-fallback .icon-button:disabled{opacity:.4;cursor:default}
 .schedules-field textarea{height:auto;min-height:4.5rem;padding:8px 10px;border-radius:var(--ds-control-radius);line-height:var(--type-body-leading);resize:vertical}
 .schedules-inline{display:flex;align-items:center;gap:8px}
 .schedules-inline input{width:6rem}

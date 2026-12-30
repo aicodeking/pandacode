@@ -137,14 +137,75 @@ fn the_agent_plan_skips_threads_this_computer_does_not_run() {
     let store = store();
     let pinned = create(&store, &every(Some("codex"), Some("gpt-5.2-codex")), "user", None, NOW).unwrap();
     let plain = once(&store);
-    assert_eq!(super::firing::agent_plan(&plain, crate::SendTarget::Local, false), super::firing::AgentPlan::Keep);
+    assert_eq!(super::firing::agent_plan(&plain, crate::SendTarget::Local, false, "claude", false), super::firing::AgentPlan::Keep);
     assert_eq!(
-        super::firing::agent_plan(&pinned, crate::SendTarget::Local, false),
-        super::firing::AgentPlan::Switch { provider: "codex".into(), model: "gpt-5.2-codex".into() }
+        super::firing::agent_plan(&pinned, crate::SendTarget::Local, false, "claude", false),
+        super::firing::AgentPlan::Switch { provider: "codex".into(), model: "gpt-5.2-codex".into(), fallback_from: None }
     );
-    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Team, false), super::firing::AgentPlan::Skip(super::firing::AGENT_TEAM_SKIP));
-    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Mirror, false), super::firing::AgentPlan::Skip(super::firing::AGENT_REMOTE_SKIP));
-    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Local, true), super::firing::AgentPlan::Skip(super::firing::AGENT_CLOUD_SKIP));
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Team, false, "claude", false), super::firing::AgentPlan::Skip(super::firing::AGENT_TEAM_SKIP.to_owned()));
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Mirror, false, "claude", false), super::firing::AgentPlan::Skip(super::firing::AGENT_REMOTE_SKIP.to_owned()));
+    assert_eq!(super::firing::agent_plan(&pinned, crate::SendTarget::Local, true, "claude", false), super::firing::AgentPlan::Skip(super::firing::AGENT_CLOUD_SKIP.to_owned()));
+}
+
+#[test]
+fn a_schedule_keeps_its_ordered_fallbacks_and_refuses_bad_ones() {
+    let store = store();
+    let choice = |provider: &str, model: &str| super::AgentChoice { provider: provider.into(), model: model.into() };
+    let make = |fallbacks: Vec<super::AgentChoice>| ScheduleInput { agent_fallbacks: fallbacks, ..every(Some("claude"), Some("opus")) };
+    let fallbacks = vec![choice("codex", "gpt-5.2-codex"), choice("antigravity", "gemini-3-pro")];
+    let saved = create(&store, &make(fallbacks.clone()), "user", None, NOW).unwrap();
+    assert_eq!(get(&store, &saved.id).unwrap().agent_fallbacks, fallbacks);
+    // An edit replaces the list in order, and clearing the leader clears them.
+    let flipped = vec![choice("antigravity", "gemini-3-pro"), choice("codex", "gpt-5.2-codex")];
+    update(&store, &saved.id, &make(flipped.clone()), NOW).unwrap();
+    assert_eq!(get(&store, &saved.id).unwrap().agent_fallbacks, flipped);
+    update(&store, &saved.id, &every(None, None), NOW).unwrap();
+    assert!(get(&store, &saved.id).unwrap().agent_fallbacks.is_empty());
+    assert!(create(&store, &ScheduleInput { agent_fallbacks: fallbacks, ..every(None, None) }, "user", None, NOW).unwrap_err().contains("leader agent"));
+    assert!(create(&store, &make(vec![choice("codex", "")]), "user", None, NOW).unwrap_err().contains("every fallback"));
+    assert!(create(&store, &make(vec![choice("chatgpt", "x")]), "user", None, NOW).unwrap_err().contains("Unknown agent"));
+    assert!(create(&store, &make(vec![choice("claude", "opus")]), "user", None, NOW).unwrap_err().contains("once"));
+    assert!(create(&store, &make(vec![choice("codex", "gpt-5.2-codex"), choice("codex", "gpt-5.2-codex")]), "user", None, NOW).unwrap_err().contains("once"));
+    let too_many = (0..=super::FALLBACK_LIMIT).map(|i| choice("codex", &format!("model-{i}"))).collect();
+    assert!(create(&store, &make(too_many), "user", None, NOW).unwrap_err().contains("at most"));
+}
+
+#[test]
+fn the_agent_plan_uses_the_first_available_fallback() {
+    for (provider, model) in [("claude", "opus"), ("codex", "gpt-5.2-codex")] {
+        crate::model_health::model_health_clear(Some(provider.to_owned()), Some(model.to_owned()));
+    }
+    let store = store();
+    let choice = |provider: &str, model: &str| super::AgentChoice { provider: provider.into(), model: model.into() };
+    let schedule = create(&store, &ScheduleInput { agent_fallbacks: vec![choice("codex", "gpt-5.2-codex")], ..every(Some("claude"), Some("opus")) }, "user", None, NOW).unwrap();
+    // Leader healthy: it runs first and is not a fallback.
+    assert_eq!(
+        super::firing::agent_plan(&schedule, crate::SendTarget::Local, false, "claude", false),
+        super::firing::AgentPlan::Switch { provider: "claude".into(), model: "opus".into(), fallback_from: None }
+    );
+    // Leader paused after a failure: the fallback runs and says where it fell back from.
+    crate::model_health::record_failure("claude", "opus", "usage limit");
+    assert_eq!(
+        super::firing::agent_plan(&schedule, crate::SendTarget::Local, false, "claude", false),
+        super::firing::AgentPlan::Switch { provider: "codex".into(), model: "gpt-5.2-codex".into(), fallback_from: Some("claude · opus".into()) }
+    );
+    // The thread's own harness out of quota skips the leader even while it is healthy.
+    crate::model_health::model_health_clear(Some("claude".into()), Some("opus".into()));
+    assert_eq!(
+        super::firing::agent_plan(&schedule, crate::SendTarget::Local, false, "claude", true),
+        super::firing::AgentPlan::Switch { provider: "codex".into(), model: "gpt-5.2-codex".into(), fallback_from: Some("claude · opus".into()) }
+    );
+    // No agent left: the skip names each one and why.
+    crate::model_health::record_failure("claude", "opus", "usage limit");
+    crate::model_health::record_failure("codex", "gpt-5.2-codex", "rate limit");
+    let plan = super::firing::agent_plan(&schedule, crate::SendTarget::Local, false, "claude", false);
+    let super::firing::AgentPlan::Skip(reason) = plan else { panic!("expected a skip, got {plan:?}") };
+    assert!(reason.contains("every agent"), "{reason}");
+    assert!(reason.contains("claude · opus"), "{reason}");
+    assert!(reason.contains("codex · gpt-5.2-codex"), "{reason}");
+    for (provider, model) in [("claude", "opus"), ("codex", "gpt-5.2-codex")] {
+        crate::model_health::model_health_clear(Some(provider.to_owned()), Some(model.to_owned()));
+    }
 }
 
 #[test]
@@ -168,12 +229,13 @@ fn opening_adds_the_agent_columns_to_an_older_database() {
         let store = store_at(&path);
         once(&store);
         // Additive: dropping them leaves `user_version` at 37, and opening restores them.
-        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN agent_provider; ALTER TABLE task_schedules DROP COLUMN agent_model; PRAGMA user_version=37;").unwrap();
+        store.db.execute_batch("ALTER TABLE task_schedules DROP COLUMN agent_provider; ALTER TABLE task_schedules DROP COLUMN agent_model; ALTER TABLE task_schedules DROP COLUMN agent_fallbacks; PRAGMA user_version=37;").unwrap();
     }
     let store = Store::open(&path).unwrap();
     assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), crate::storage::SCHEMA_VERSION);
     let schedule = list(&store, None).unwrap().remove(0);
     assert_eq!((schedule.agent_provider, schedule.agent_model), (None, None));
+    assert!(schedule.agent_fallbacks.is_empty());
     drop(store);
     let _ = std::fs::remove_file(&path);
 }

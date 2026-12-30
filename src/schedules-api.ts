@@ -9,6 +9,12 @@ export type ScheduleKind = 'once' | 'interval' | 'daily' | 'weekdays' | 'weekly'
 export type ScheduleOrigin = 'user' | 'agent';
 export type RunOutcome = 'started' | 'queued' | 'skipped' | 'failed';
 
+/** One harness and model a schedule can wake its thread with. */
+export interface AgentChoice {
+  provider: ProviderId;
+  model: string;
+}
+
 export interface TaskSchedule {
   id: string;
   /** The thread that receives the message. */
@@ -48,6 +54,8 @@ export interface TaskSchedule {
    *  current agent. A pinned schedule is skipped on a team, mirror or cloud thread. */
   agentProvider: ProviderId | null;
   agentModel: string | null;
+  /** Ordered fallbacks tried when the pinned agent is paused or out of quota. */
+  agentFallbacks: AgentChoice[];
   createdAt: number;
   updatedAt: number;
 }
@@ -86,6 +94,8 @@ export interface ScheduleInput {
   /** A harness id with the model to run it on; both or neither. Null keeps the thread's agent. */
   agentProvider?: ProviderId | null;
   agentModel?: string | null;
+  /** Ordered fallback agents used when the leader is paused or out of quota; needs a leader. */
+  agentFallbacks?: AgentChoice[];
 }
 
 export interface SchedulerSettings {
