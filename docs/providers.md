@@ -1,7 +1,7 @@
 # Provider integrations
 
 PandaCode launches each installed CLI directly. Claude, Codex, Kimi, OpenCode,
-Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, Cursor CLI and Mistral Vibe own their authentication; sign in using their official
+Antigravity, Grok Build, Devin CLI, ZCode, Hermes Agent, Cursor CLI, Mistral Vibe and A0 Lite own their authentication; sign in using their official
 CLI or extension.
 The optional Z.AI Coding Plan and MiMo Token Plan API keys are stored as separate
 entries in PandaCode's secrets store (see [secret storage](#secret-storage)) and injected only into their isolated Claude subprocesses. The app discovers executable paths
@@ -83,6 +83,19 @@ configuration and credentials are discarded rather than sent to the UI. Its proc
 is limited to 8 seconds and 1 MiB of output. Provider-supplied `displayName` values
 take precedence; entries without display metadata show the exact wire model name.
 See [Kimi model configuration](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/config-files#models).
+
+### A0 Lite
+
+Install A0 Lite (`a0lite`, the Agent Zero CLI) and configure its provider and
+model with `a0lite` (its configuration lives under `~/.a0lite/`), then select
+**A0 Lite** in Settings → Providers. PandaCode launches `a0lite acp` over ACP
+and uses any model choices A0 Lite advertises in its session; **Default** leaves
+model selection to A0 Lite. A0 Lite authenticates at its own provider level and
+advertises no ACP auth methods. Standard, Accept edits and Full access run in
+A0 Lite's own approval policy; Plan mode is unavailable until A0 Lite advertises
+a read-only mode. A0 Lite resumes saved sessions with `session/resume`. A0 Lite
+does not expose account usage over ACP, so the Agent usage panel reports no
+limits for it.
 
 ## How providers relate to agents
 

@@ -43,6 +43,9 @@ fn configure_discovery(provider: &str, path: &Path, command: &mut tokio::process
         }
         "antigravity" => crate::providers::acp::antigravity_args(command),
         "vibe" => {}
+        "a0lite" => {
+            command.arg("acp");
+        }
         _ => {
             #[cfg(target_os = "linux")]
             command.arg("--uid=");
@@ -118,7 +121,7 @@ mod tests {
 
     #[test]
     fn commands_use_real_provider_names_and_advertised_hints() {
-        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor", "vibe"] {
+        for provider in ["opencode", "kilo", "antigravity", "grok", "github-copilot", "hermes", "cursor", "vibe", "a0lite"] {
             let catalog = parse_runtime(provider,&json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"[focus]"}}]}}})).unwrap();
             assert_eq!(catalog.commands[0].id, format!("{provider}:/review"));
             assert_eq!(

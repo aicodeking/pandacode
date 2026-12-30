@@ -1,5 +1,6 @@
 //! ACP v1 transport for OpenCode, Kilo, Antigravity, Grok Build, Command Code, Cline,
-//! GitHub Copilot CLI, Devin, Hermes and Cursor. Kimi retains its provider-specific mode mapping.
+//! GitHub Copilot CLI, Devin, Hermes, Cursor, Mistral Vibe and A0 Lite. Kimi retains
+//! its provider-specific mode mapping.
 use super::*;
 use crate::slash_commands::claude::Pipe;
 
@@ -92,6 +93,7 @@ pub(super) fn configure(command: &mut Command, config: &RunConfig) {
         "vibe" => {
             super::vibe::configure(command);
         }
+        "a0lite" => super::a0lite::configure(command),
         "antigravity" => {
             configure_antigravity_base(command, config);
             antigravity_gemini_dir(command);
@@ -363,6 +365,7 @@ pub(super) fn is_acp_provider(provider: &str) -> bool {
             | "hermes"
             | "cursor"
             | "vibe"
+            | "a0lite"
     )
 }
 
@@ -3819,6 +3822,21 @@ mod tests {
         pipe.finish().await;
         let _ = std::fs::remove_dir(&cfg.cwd);
         result.unwrap();
+    }
+
+    #[test]
+    fn a0lite_uses_session_resume_when_load_session_is_false() {
+        let mut cfg = config("a0lite");
+        cfg.resume_id = Some("existing".into());
+        let mut caps = capabilities();
+        caps["result"]["agentCapabilities"] = json!({
+            "loadSession": false,
+            "sessionCapabilities": {"resume": {}}
+        });
+        caps["result"]["agentInfo"] = json!({"name":"a0lite","title":"A0 Lite","version":"0.14.0"});
+        let step = Protocol::new(cfg).receive(caps).unwrap();
+        assert_eq!(step.write[0]["method"], "session/resume");
+        assert_eq!(step.write[0]["params"]["sessionId"], "existing");
     }
 
     #[test]

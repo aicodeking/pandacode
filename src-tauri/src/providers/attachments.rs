@@ -89,7 +89,7 @@ pub(super) async fn load(provider: &str, paths: &[PathBuf]) -> Result<Vec<Value>
             }}),
             // Cline's ACP prompt keeps only text blocks; its read_files tool opens images.
             "cline" => json!({"type":"text","text":super::cline::image_reference(path)}),
-            "kimi" | "opencode" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "antigravity" | "grok" | "pi" | "deepseek" | "commandcode" | "omp" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" => {
+            "kimi" | "opencode" | "kilo" | "goose" | "qwen" | "letta" | "fx" | "antigravity" | "grok" | "pi" | "deepseek" | "commandcode" | "omp" | "github-copilot" | "devin" | "hermes" | "cursor" | "vibe" | "a0lite" => {
                 json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(&bytes)})
             }
             // session/send attachments: array of objects. kind/filename/mimeType/dataBase64

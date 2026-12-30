@@ -239,6 +239,7 @@ export const STANDARD_POLICY = {
   cline: 'prompts', kilo: 'prompts', // "PandaCode asks before edits, commands and other tools."
   hermes: 'prompts', // "Asks you before terminal commands or dangerous actions."
   vibe: 'prompts', // "asks before tool executions."
+  a0lite: 'unprompted', // A0 Lite's Standard policy is not yet verified to prompt before an OS-level run.
   antigravity: 'prompts', // "asks you before edits, commands and other actions that need permission."
   'github-copilot': 'prompts', // "Allow All off. PandaCode asks before permission requests."
   codex: 'unprompted', // works in the project; asks only when an action needs extra permission.

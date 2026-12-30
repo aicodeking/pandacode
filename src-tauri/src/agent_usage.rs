@@ -383,6 +383,7 @@ fn cache() -> &'static HashMap<&'static str, CacheSlot> {
             "hermes",
             "cursor",
             "vibe",
+            "a0lite",
             "local",
         ]
         .into_iter()
@@ -812,6 +813,7 @@ async fn fetch_provider(provider: &str, env: &[(String, String)], refresh: bool,
             crate::agent_usage_providers::fetch(provider, env).await
         }
         "vibe" => Usage::empty(provider, "unsupported", "Mistral Vibe does not expose account usage through ACP. Check your usage in Mistral AI Studio."),
+        "a0lite" => Usage::empty(provider, "unsupported", "A0 Lite does not expose account usage through ACP. Check your LLM provider's dashboard."),
         "grok" => Usage::empty(provider, "unsupported", "Grok does not expose subscription usage through this agent. Check your account dashboard."),
         "mimo" => Usage::empty(provider, "unsupported", "MiMo does not expose account limits through this agent. View your Token Plan dashboard."),
         "alibaba" => Usage::empty(provider, "unsupported", "Alibaba Token Plan does not expose plan usage through this agent. Check your Model Studio subscription page."),
