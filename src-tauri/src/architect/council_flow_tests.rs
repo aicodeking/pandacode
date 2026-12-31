@@ -252,8 +252,13 @@ fn council_is_never_a_saved_default() {
     let (state, sid) = council_state(on(9.0, 0, 0));
     let mut with = config();
     with.council = Some(on(7.0, 0, 0));
-    configure_state(&state, &sid, Some(with.clone()), None, None).unwrap();
+    let team = configure_state(&state, &sid, Some(with.clone()), None, None).unwrap().unwrap();
+    // Council is the thread's own business and stays on its team...
+    assert!(team.config.council.is_some());
     let store = state.store.lock().unwrap();
+    assert!(!profiles::read(&store).unwrap().enabled, "configuring a thread writes no default");
+    // ...while the explicit default for new tasks never carries it.
+    profiles::set_default(&store, Some(profiles::TeamSetup { architect: profiles::ModelSelection::from_session(&store.session(&sid).unwrap()), config: with }), None).unwrap();
     assert_eq!(profiles::read(&store).unwrap().last_setup.unwrap().config.council, None);
 }
 

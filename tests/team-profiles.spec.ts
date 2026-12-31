@@ -51,10 +51,23 @@ async function newConversation(page: Page): Promise<string> {
   return (await currentId(page))!;
 }
 
-/** Turning Team on remembers an automatic team for new tasks; the menu pick is the whole setup. */
+/** The Team menu's footer sets the default for new conversations; picks above only change this one. */
+async function setDefault(page: Page, on: boolean): Promise<void> {
+  await trigger(page).click();
+  const box = page.locator('.choice-menu-foot-check');
+  await expect(box).toBeVisible();
+  await expect(box).toBeEnabled();
+  if (on) await box.check(); else await box.uncheck();
+  await expect(box).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await expect(box).toBeHidden();
+}
+
+/** Turning Team on remembers an automatic team for this thread; the default is set from the footer. */
 async function turnOn(page: Page): Promise<void> {
   await pickTeam(page, 'Balanced team');
   await expect(trigger(page)).toHaveAttribute('data-on', '');
+  await setDefault(page, true);
 }
 
 async function assertAutoDefault(page: Page, id: string, lead: { provider: string; model: string }): Promise<void> {
@@ -114,11 +127,35 @@ test.describe('team inheritance', () => {
     expect(await calls(page, 'architect_start')).toHaveLength(0);
   });
 
-  test('turning Team off disables inheritance for future tasks', async ({ page }) => {
+  test('No team on one thread leaves the default and new conversations untouched', async ({ page }) => {
     await install(page); await turnOn(page);
+    const before = await library(page);
+    expect(before.enabled).toBe(true);
+    // Turning this thread's team off is a thread-only change, never a disable of the default.
     await pickTeam(page, 'No team');
     await expect(trigger(page)).not.toHaveAttribute('data-on');
-    expect((await library(page)).enabled).toBe(false);
+    expect(await read(page, 'architect_get', { sessionId: 'session-2' })).toBeNull();
+    const after = await library(page);
+    expect(after.enabled).toBe(true);
+    expect(after.lastSetup).toEqual(before.lastSetup);
+    expect(after.activeProfileId).toBe(before.activeProfileId);
+    // A brand-new conversation still starts with the team on.
+    await page.reload();
+    const id = await newConversation(page);
+    expect(id).not.toBe('session-2');
+    await expect(trigger(page)).toHaveAttribute('data-on', '');
+    await assertAutoDefault(page, id, await read(page, 'get_task', { sessionId: id }));
+  });
+
+  test('unchecking the footer disables inheritance for future tasks', async ({ page }) => {
+    await install(page); await turnOn(page);
+    // The footer only works while this thread has a team, so uncheck it before turning the thread off.
+    await setDefault(page, false);
+    const libraryAfter = await library(page);
+    expect(libraryAfter.enabled).toBe(false);
+    expect(libraryAfter.lastSetup).not.toBeNull();
+    await pickTeam(page, 'No team');
+    await expect(trigger(page)).not.toHaveAttribute('data-on');
     await page.reload(); await newConversation(page);
     await expect(trigger(page)).not.toHaveAttribute('data-on');
     expect(await read(page, 'architect_get', { sessionId: await currentId(page) })).toBeNull();

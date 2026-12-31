@@ -322,7 +322,7 @@ fn ipc_set_advance_accept_mirror_refusal_and_profile_stripping() {
         let store = state.store.lock().unwrap();
         let lib = profiles::save_profile(&store, None, "Designers".into(), setup.clone()).unwrap();
         assert!(lib.profiles[0].setup.config.design_mode.is_none());
-        profiles::remember(&store, Some(setup.clone()), None).unwrap();
+        profiles::set_default(&store, Some(setup.clone()), None).unwrap();
         let lib = profiles::read(&store).unwrap();
         assert!(lib.last_setup.unwrap().config.design_mode.is_none());
     }
