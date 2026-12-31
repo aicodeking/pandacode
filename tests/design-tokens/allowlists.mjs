@@ -378,7 +378,7 @@ export const MARKDOWN_OUTSIDE = [
   ...outside('src/github.css', LABEL, ['.github-issue-copy strong']),
   ...outside('src/integrations.css', LABEL, ['.integration-row strong']),
   ...outside('src/jev-assist.css', COPY, ['.jev-assist-recommendation p']),
-  ...outside('src/jev-assist.css', HEADING, ['.jev-assist-history-heading h3', '.jev-assist-report h4', '.jev-assist-matches h4']),
+  ...outside('src/jev-assist.css', HEADING, ['.jev-assist-criteria h4', '.jev-assist-history-heading h3', '.jev-assist-report h4', '.jev-assist-matches h4']),
   ...outside('src/jev-assist.css', LABEL, ['.jev-assist-evidence-heading strong', '.jev-assist-recommendation strong']),
   ...outside('src/jev-assist.css', ROWS, ['.jev-assist-findings li']),
   ...outside('src/jev-live.css', ROWS, ['.jev-live-timeline li']),

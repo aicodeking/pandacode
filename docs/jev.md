@@ -18,7 +18,7 @@ needed for these checks.
 
 | Option | Where it fits | What it returns |
 | --- | --- | --- |
-| Work review | Task actions → Jev assistance, or Review with Jev in a saved diff / worker | Advisory checks on requested behavior, verification evidence, and unresolved work |
+| Work review | Task actions → Jev assistance, or Review with Jev in a saved diff / worker | Advisory checks on requested behavior, verification evidence, and unresolved work, plus any requirements you type yourself |
 | Project rules | Jev assistance → Project rules | File-level assessment of saved changes against up to eight rules you write |
 | Find context | Jev assistance → Find context | Relevant original excerpts from a bounded recent task window |
 | Choose worker | Workers → Suggest worker, or Jev assistance → Choose worker | A suggestion among configured worker profiles, or no recommendation |
@@ -39,6 +39,17 @@ work review packs the latest saved browser run by default, and the native
 prepare/run contract accepts a specific saved run ID instead. The packing policy
 version is bound into the preview fingerprint and recorded on each report, so a
 future packing change invalidates stale previews and labels older reports.
+
+Work review can also check requirements you type into **Requirements to check**:
+up to 13 lines of 500 characters, kept verbatim, with no requirements guessed
+from the task when the field is empty. Each requirement is associated only with
+evidence you attach to it from the packed preview, and the association is part
+of the fingerprint, so attaching evidence requires preparing again. A
+requirement with no attached evidence — or whose attached evidence was left out
+of the packed review — is reported as uncertain with that reason, an observed
+failed browser check attached to it cannot be called supported, and similar
+wording alone is never treated as implementation evidence. These are coverage
+labels about the evidence shown, not verified correctness per requirement.
 
 These are probability-based judgments, not tests or proof of correctness. An
 uncertain answer stays uncertain. Worker selection does not automatically change
