@@ -48,8 +48,19 @@ export interface TaskSchedule {
    *  current agent. A pinned schedule is skipped on a team, mirror or cloud thread. */
   agentProvider: ProviderId | null;
   agentModel: string | null;
+  /** External events that run this schedule (null when it has no triggers). */
+  triggerConfig: TriggerConfig | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Which external events run a schedule: GitHub issues opened or labeled with one of
+ *  the watched labels, and pull requests opened or merged. */
+export interface TriggerConfig {
+  onIssueOpened?: boolean;
+  onIssueLabeled?: string[];
+  onPrOpened?: boolean;
+  onPrMerged?: boolean;
 }
 
 export interface ScheduleRun {
@@ -86,6 +97,7 @@ export interface ScheduleInput {
   /** A harness id with the model to run it on; both or neither. Null keeps the thread's agent. */
   agentProvider?: ProviderId | null;
   agentModel?: string | null;
+  triggerConfig?: TriggerConfig | null;
 }
 
 export interface SchedulerSettings {

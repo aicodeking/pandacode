@@ -244,6 +244,7 @@ struct Names {
     workflow: bool,
     chain: bool,
     agent: bool,
+    triggers: bool,
 }
 
 fn names(params: &Value) -> Names {
@@ -252,11 +253,12 @@ fn names(params: &Value) -> Names {
         workflow: input.get("workflowId").is_some(),
         chain: input.get("chainFromId").is_some(),
         agent: input.get("agentProvider").is_some() || input.get("agentModel").is_some(),
+        triggers: input.get("triggerConfig").is_some(),
     }
 }
 
-/// `input` with the workflow, chain and agent of the schedule it edits wherever `named` leaves
-/// them out, so an edit from a device that does not know about a field keeps it.
+/// `input` with the workflow, chain, agent and triggers of the schedule it edits wherever `named`
+/// leaves them out, so an edit from a device that does not know about a field keeps it.
 fn keep_chain(mut input: ScheduleInput, named: &Names, before: &desktop::TaskSchedule) -> ScheduleInput {
     if !named.workflow {
         input.workflow_id = before.workflow_id.clone();
@@ -267,6 +269,9 @@ fn keep_chain(mut input: ScheduleInput, named: &Names, before: &desktop::TaskSch
     if !named.agent {
         input.agent_provider = before.agent_provider.clone();
         input.agent_model = before.agent_model.clone();
+    }
+    if !named.triggers {
+        input.trigger_config = before.trigger_config.clone();
     }
     input
 }
@@ -437,7 +442,7 @@ mod tests {
             kind: "after".into(), interval_minutes: None, time_of_day: None, days: vec![], watch_session_id: Some("t2".into()), watch_session_title: None, only_on_success: false,
             next_run_at: None, last_run_at: None, enabled: true, created_by: "user".into(), created_by_session: None, run_count: 0, max_runs: None,
             workflow_id: Some("wf-1".into()), chain_from_id: Some("s0".into()), created_at: 0, updated_at: 0, created_by_title: None, trigger_ok: None,
-            agent_provider: Some("codex".into()), agent_model: Some("gpt-5.2-codex".into()),
+            agent_provider: Some("codex".into()), agent_model: Some("gpt-5.2-codex".into()), trigger_config: None,
         };
         let params = json!({"scheduleId": "s1", "input": {"sessionId": "t1", "prompt": "y", "kind": "after", "watchSessionId": "t2"}});
         let kept = keep_chain(input_param(&params).unwrap(), &names(&params), &before);
