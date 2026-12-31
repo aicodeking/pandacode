@@ -122,6 +122,7 @@ pub(super) fn run_config(dir: &Temp, key: String) -> crate::providers::RunConfig
         skill: None,
         goal: None,
         codex_settings: None,
+        github_pin: None,
         images: Vec::new(),
         no_fresh_resume_fallback: false,
         install_lock: None,

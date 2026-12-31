@@ -116,6 +116,8 @@ export function createLazyGithub(
     onMenu: async (...args: Parameters<GithubFeature['onMenu']>) => (await loadGithub()).onMenu(...args),
     showImport: (projectId: string): void => { void loadGithub().then(feature => feature.showImport(projectId)).catch(report); },
     submit: async (...args: Parameters<GithubFeature['submit']>) => (await loadGithub()).submit(...args),
+    fetchGithubAccounts: (...args: Parameters<GithubFeature['fetchGithubAccounts']>) => loadGithub().then(feature => feature.fetchGithubAccounts(...args)),
+    setGithubAccount: async (...args: Parameters<GithubFeature['setGithubAccount']>) => (await loadGithub()).setGithubAccount(...args),
     mountSettings: (target: HTMLElement, projectId: string): (() => void) => {
       let dispose: (() => void) | undefined, gone = false;
       void loadGithub().then(feature => { if (!gone) dispose = feature.mountSettings(target, projectId); }).catch(report);

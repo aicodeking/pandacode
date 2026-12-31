@@ -44,7 +44,7 @@ pub(super) const WEB_CHECKOUT_COMMANDS: &[&str] = &[
 /// that reaches Git, Jujutsu, `gh` or another program it must not start with PandaCode's grants
 /// goes in a list here.
 pub(super) const WEB_READ_COMMANDS: &[&str] = &[
-    "jj_log", "worktree_status", "git_branches", "github_status", "github_repos", "github_repo_pulls",
+    "jj_log", "worktree_status", "git_branches", "github_accounts", "github_status", "github_repos", "github_repo_pulls",
     "github_repo_issues", "github_repo_runs", "github_run_details", "github_project_repos", "github_clone_repo",
     "github_search", "github_issues", "github_resolve", "github_refresh_links", "github_pull_request",
     "github_pull_request_diff", "github_detect_pull_request", "github_link_pull_request", "jev_start",
@@ -92,7 +92,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "turn_change_diff", "turn_change_summary", "task_token_usage", "usage_ledger",
     // Task controls, teams and the queue (a running Codex is only asked, never started).
     "codex_jobs", "fork_session_at_message", "get_message_content", "export_task", "save_task_export",
-    "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles",
+    "export_debug_bundle", "architect_worker_messages", "architect_team_messages", "architect_profiles", "github_set_account",
     "architect_save_profile", "architect_delete_profile", "architect_set_lead_guidance", "queue_list",
     "queue_holds", "queue_remove", "queue_reorder", "queue_take", "queue_take_steered",
     // Bots and schedules: records only. Commands that deliver, fire or start a listener are left out.

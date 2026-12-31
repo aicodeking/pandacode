@@ -282,6 +282,8 @@ fn key_with_disabled(
         "environment": crate::provider_settings::environment_fingerprint(&config.provider),
         // So does an exported value that overrides one of Claude Code's trims.
         "inheritedTrims": super::claude_trim_inheritance(),
+        // So does a GitHub account pin: the token is fixed at spawn.
+        "githubPin": config.github_pin,
         // So do the telemetry opt-outs (`privacy.rs`).
         "telemetryOff": super::privacy::telemetry_off(),
         // Both selecting another executable and replacing this binary start cold.
@@ -604,6 +606,14 @@ async fn start(mut config: RunConfig, tools: Vec<Value>, approval_tools: HashSet
         ControlFlow::Continue(launch) => launch,
         ControlFlow::Break(remaining) => return Ok(remaining),
     };
+    // A pinned project's warm agent runs gh and git as that account; a stale pin keeps
+    // gh's active account instead of failing the preparation.
+    if let Some(pin) = &config.github_pin {
+        if let Ok(Some(token)) = crate::github_accounts::token_for(Some(pin)) {
+            command.env("GH_TOKEN", &token);
+            command.env("GH_ENTERPRISE_TOKEN", &token);
+        }
+    }
     let server = if tools.is_empty() {
         None
     } else {
