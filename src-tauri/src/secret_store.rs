@@ -113,6 +113,50 @@ pub(crate) fn peek(service: &str, account: &str) -> Option<String> {
     }
 }
 
+/// Checked access exclusively for Jev's undo journal. Unlike the legacy
+/// best-effort API, an unavailable/corrupt backend must abort a settings save.
+pub(crate) fn jev_openrouter_snapshot() -> crate::Result<Option<String>> {
+    #[cfg(test)]
+    {
+        Ok(get("app.pandacode.jev", "openrouter"))
+    }
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        Ok(load::<Map>(&app_dir()?.join(FILE), LABEL)?
+            .get("app.pandacode.jev/openrouter")
+            .cloned())
+    }
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "windows")))]
+    {
+        if file_mode() {
+            return Ok(load::<Map>(&app_dir()?.join(FILE), LABEL)?
+                .get("app.pandacode.jev/openrouter")
+                .cloned());
+        }
+        match keyring::Entry::new("app.pandacode.jev", "openrouter").and_then(|e| e.get_password())
+        {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("Could not read the Jev credential backend.".into()),
+        }
+    }
+    #[cfg(all(
+        not(test),
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+    ))]
+    {
+        Err("Secure storage is not available on this platform.".into())
+    }
+}
+/// Removal goes through the checked `try_remove` API so a failed deletion
+/// aborts the settings save instead of silently dropping the credential.
+pub(crate) fn jev_openrouter_write(value: Option<&str>) -> crate::Result<()> {
+    if let Some(value) = value {
+        return set("app.pandacode.jev", "openrouter", value);
+    }
+    try_remove("app.pandacode.jev", "openrouter")
+}
+
 /// Best-effort removal for callers with nothing to roll back.
 pub(crate) fn remove(service: &str, account: &str) {
     let _ = try_remove(service, account);
