@@ -417,10 +417,14 @@ async function mountTests(view: JevView, context: TestContext, compact = false):
       reportButtons.set(report.id, button);
     }
     button.querySelector('.jev-run-title')!.textContent = report.goal;
-    button.querySelector('small')!.textContent = `${statuses[report.status]} · ${duration(report.durationMs)}`;
+    // The agent's own outcome and the independent check verdict are different
+    // facts; every row names both so an agent finishing never reads as a pass.
+    const live = running(report), verdict = live ? 'Checks pending' : verificationLabels[report.verification];
+    button.querySelector('small')!.textContent = `${statuses[report.status]} · ${verdict} · ${duration(report.durationMs)}`;
     button.querySelector<HTMLElement>('.jev-run-state')!.dataset.status = report.status;
-    button.title = `${report.url}\n${report.goal}`;
-    button.setAttribute('aria-label', `${report.goal}, ${statuses[report.status]}`);
+    button.dataset.verification = live ? 'not_checked' : report.verification;
+    button.title = `Run ${report.id} · Task ${report.sessionId}\n${report.url}\n${report.goal}`;
+    button.setAttribute('aria-label', `${report.goal}, ${statuses[report.status]}, ${verdict}`);
     const list = query('.jev-run-list');
     const order = [...reports.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 30);
     order.forEach((item, index) => { const node = reportButtons.get(item.id)!; if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null); });

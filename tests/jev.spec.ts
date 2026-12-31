@@ -32,7 +32,11 @@ const probe = `
     if (window.__jevDelayInstall) await new Promise(resolve => { window.__jevReleaseInstall = resolve; });
     return { ready: true, pythonVersion: 'Python 3.12.10', jevVersion: '0.1.0', chromePath: '/test/chrome', issues: [] };
   }
-  if (command === 'jev_list_runs') return Object.values(window.__jevRuns).filter(run => run.sessionId === args.sessionId).sort((a,b) => b.createdAt-a.createdAt);
+  if (command === 'jev_list_runs') {
+    const reports = structuredClone(Object.values(window.__jevRuns).filter(run => run.sessionId === args.sessionId).sort((a,b) => b.createdAt-a.createdAt));
+    if (window.__jevDelayList) await new Promise(resolve => { (window.__jevListReleases ??= []).push(resolve); });
+    return reports;
+  }
   if (command === 'jev_read_run') {
     if (window.__jevDelayRead) await new Promise(resolve => { window.__jevReleaseRead = resolve; });
     return structuredClone(window.__jevRuns[args.runId]);
@@ -574,6 +578,101 @@ test('runs are cancellable and live activity follows conversation and board deta
   await expect(chip).toBeVisible();
   await chip.click();
   await expect(page.locator('.jev-run-item')).toHaveCount(2);
+});
+
+test('report rows and the activity chip keep the agent result separate from check results with stable identifiers', async ({ page }) => {
+  await installProbe(page); await tests(page); await run(page);
+  await emit(page, { status: 'done', verification: 'failed', summary: 'The page never showed the title.', checks: [{ name: 'Expected title', passed: false, expected: 'Minesweeper' }] });
+  // The row names the agent outcome and the independent verdict side by side.
+  const row = page.locator('.jev-run-item').first();
+  await expect(row).toContainText('Agent finished · Checks failed');
+  await expect(row).toHaveAttribute('data-verification', 'failed');
+  await expect(row).toHaveAttribute('title', /Run run-1 · Task session-1/);
+  // The report detail carries the stable task/run identifiers agents select by.
+  await expect(page.locator('.jev-report-ids code')).toHaveText(['run-1', 'session-1']);
+  await expect(page.locator('.jev-check-badge')).toHaveText('Checks failed');
+  // A settled run without configured checks must never read as a check verdict.
+  await emit(page, { id: 'run-2', status: 'done', verification: 'not_checked', summary: 'Finished without configured checks.', createdAt: Date.now() + 2000 });
+  const second = page.locator('.jev-run-item').first();
+  await expect(second).toContainText('Agent finished · Not checked');
+  await expect(second).toHaveAttribute('data-verification', 'not_checked');
+  await second.click();
+  await expect(page.locator('.jev-report-ids')).toContainText('Run run-2');
+  await expect(page.locator('.jev-check-badge')).toHaveText('Not checked');
+  // The conversation chip separates the agent result from the check verdict and counts recent runs.
+  await page.locator('[data-jev-close]').click();
+  const chip = page.getByRole('button', { name: 'Open Jev browser test reports', exact: true });
+  await expect(chip).toContainText('Agent finished · Not checked · 2 runs');
+  await expect(chip).toHaveAttribute('title', /Task session-1\nRun run-2 — Agent finished · Not checked\nRun run-1 — Agent finished · Checks failed/);
+});
+
+test('activity merges delayed saved history with concurrent runs and keeps fresh snapshots', async ({ page }) => {
+  await installProbe(page);
+  await emit(page, { id: 'saved-old', createdAt: 100, status: 'done', verification: 'passed' });
+  await emit(page, { id: 'saved-new', createdAt: 200, status: 'running' });
+  // Reload this task's activity while the native history snapshot is held.
+  await page.evaluate(async () => {
+    // @ts-expect-error Vite serves the source module in the browser.
+    const { JevActivity } = await import('/src/jev-activity.ts');
+    const w = window as any;
+    w.__jevDelayList = true;
+    w.__activity = new JevActivity();
+    w.__activity.host.id = 'hydrating-activity';
+    document.body.append(w.__activity.host);
+    w.__activity.setTask('session-1');
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__jevListReleases?.length)).toBe(1);
+  const chip = page.locator('#hydrating-activity button');
+  await emit(page, { id: 'saved-new', createdAt: 200, status: 'done', verification: 'failed' });
+  await emit(page, { id: 'live-new', createdAt: 300, status: 'running' });
+  await page.evaluate(() => (window as any).__jevListReleases.shift()());
+  await expect(chip).toContainText('Testing app… · 3 runs');
+  await expect(chip).toHaveAttribute('title', 'Task session-1\nRun live-new — Testing · Not checked\nRun saved-new — Agent finished · Checks failed\nRun saved-old — Agent finished · Checks passed');
+  // An older run can finish without replacing the newer run at the front.
+  await emit(page, { id: 'saved-new', createdAt: 200, status: 'done', verification: 'passed' });
+  await expect(chip).toContainText('Testing app… · 3 runs');
+  await expect(chip).toHaveAttribute('title', /Run saved-new — Agent finished · Checks passed/);
+});
+
+test('activity keeps a newer saved run ahead of an older concurrent event', async ({ page }) => {
+  await installProbe(page);
+  await emit(page, { id: 'saved-latest', createdAt: 300, status: 'done', verification: 'passed' });
+  await page.evaluate(async () => {
+    // @ts-expect-error Vite serves the source module in the browser.
+    const { JevActivity } = await import('/src/jev-activity.ts');
+    const w = window as any; w.__jevDelayList = true;
+    w.__activity = new JevActivity(); w.__activity.host.id = 'hydrating-activity';
+    document.body.append(w.__activity.host); w.__activity.setTask('session-1');
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__jevListReleases?.length)).toBe(1);
+  await emit(page, { id: 'live-older', createdAt: 100, status: 'running' });
+  await emit(page, { id: 'foreign', sessionId: 'session-4', createdAt: 400, status: 'running' });
+  await page.evaluate(() => (window as any).__jevListReleases.shift()());
+  await expect(page.locator('#hydrating-activity button')).toHaveText('Jev · Agent finished · Checks passed · 2 runs');
+  await expect(page.locator('#hydrating-activity button')).not.toHaveAttribute('title', /foreign/);
+});
+
+test('activity ignores delayed history after task teardown and a same-task return', async ({ page }) => {
+  await installProbe(page);
+  await emit(page, { id: 'stale', createdAt: 100, status: 'running' });
+  await page.evaluate(async () => {
+    // @ts-expect-error Vite serves the source module in the browser.
+    const { JevActivity } = await import('/src/jev-activity.ts');
+    const w = window as any; w.__jevDelayList = true;
+    w.__activity = new JevActivity(); w.__activity.host.id = 'hydrating-activity';
+    document.body.append(w.__activity.host); w.__activity.setTask('session-1');
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__jevListReleases?.length)).toBe(1);
+  await page.evaluate(() => { const w = window as any; w.__activity.setTask(''); w.__jevRuns = {}; });
+  await emit(page, { id: 'while-hidden', createdAt: 200 });
+  await expect(page.locator('#hydrating-activity')).toBeHidden();
+  await page.evaluate(() => { const w = window as any; w.__jevRuns = {}; w.__activity.setTask('session-1'); });
+  await expect.poll(() => page.evaluate(() => (window as any).__jevListReleases.length)).toBe(2);
+  await page.evaluate(() => (window as any).__jevListReleases.pop()());
+  await page.evaluate(() => (window as any).__jevListReleases.shift()());
+  await expect(page.locator('#hydrating-activity')).toBeHidden();
+  await emit(page, { id: 'current', createdAt: 300, status: 'done', verification: 'passed' });
+  await expect(page.locator('#hydrating-activity button')).toHaveAttribute('title', 'Task session-1\nRun current — Agent finished · Checks passed');
 });
 
 test('closing or replacing settings clears draft credentials and ignores late work', async ({ page }) => {
