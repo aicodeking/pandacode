@@ -20,7 +20,7 @@ needed for these checks.
 | --- | --- | --- |
 | Work review | Task actions → Jev assistance, or Review with Jev in a saved diff / worker | Advisory checks on requested behavior, verification evidence, and unresolved work |
 | Project rules | Jev assistance → Project rules | File-level assessment of saved changes against up to eight rules you write |
-| Find context | Jev assistance → Find context | Relevant original excerpts from a bounded recent task window |
+| Find context | Jev assistance → Find context | Relevant original excerpts from a recent window you set (1–16 original messages; default 16), returning at most your chosen excerpt limit |
 | Choose worker | Workers → Suggest worker, or Jev assistance → Choose worker | A suggestion among configured worker profiles, or no recommendation |
 
 Use **Preview evidence** to inspect the local source excerpts before **Run**.
@@ -39,6 +39,28 @@ work review packs the latest saved browser run by default, and the native
 prepare/run contract accepts a specific saved run ID instead. The packing policy
 version is bound into the preview fingerprint and recorded on each report, so a
 future packing change invalidates stale previews and labels older reports.
+
+This implementation records `jev-packing/2`, including for the default 16/16
+selection. PR #10's offline calibration corpus and evaluation scaffold describe
+historical `jev-packing/1` behavior. Their fixtures and results do not establish
+calibration or accuracy for `/2`; evaluating `/2` requires matching policy-version
+fixtures and results. Older `/1` reports retain their recorded policy when read.
+
+Find context reads only the newest window of original messages that you select
+in its tab — between 1 and 16, defaulting to today's 16 — and returns at most
+your chosen number of matching originals (also 1–16, default 16). Native code
+validates both fields, and they are accepted for this workflow only. The
+selection never widens retrieval: anything older than the window stays in the
+task untouched and is named in the coverage manifest as omitted, with no
+compression, rewriting, deletion, or new automatic inference. If the 32 KiB
+evidence budget still forces narrowing, find context narrows from the oldest
+end of the window and keeps excerpts whose text literally contains query terms
+where possible — a deterministic preference, not a relevance judgment; relevance
+is assessed only by the model when you run. The effective window and limit
+travel inside the prepared state, so a changed selection invalidates a saved
+preview even when the packed evidence is otherwise unchanged, and a report that
+returns fewer matches than were found says so in its summary and keeps its
+uncertain label.
 
 These are probability-based judgments, not tests or proof of correctness. An
 uncertain answer stays uncertain. Worker selection does not automatically change

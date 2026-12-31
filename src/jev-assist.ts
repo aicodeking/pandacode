@@ -17,6 +17,10 @@ export interface AssistPreview {
   fingerprint: string; decisionProvider?: JevConfiguration['decisionProvider'];
   /** Deterministic coverage manifest of every source considered, including omissions. */
   manifest?: AssistManifestEntry[];
+  /** Effective bounded recent-original window for find context. */
+  recentWindow?: number;
+  /** Effective cap on returned matching originals for find context. */
+  maxMatches?: number;
 }
 export interface AssistReport {
   id: string; sessionId: string; kind: AssistKind; title: string; createdAt: number; model: string;
@@ -30,7 +34,7 @@ type AssistContext = {
   sessionId: string; kind?: AssistKind; changeId?: string; query?: string;
   attach?(text: string): void; openDiff?(changeId: string, path: string): void; settings?(): void;
 };
-type Request = { kind: AssistKind; changeId?: string; browserReportId?: string; query?: string; rules?: string[]; fingerprint?: string; expectedProvider?: JevConfiguration['decisionProvider'] };
+type Request = { kind: AssistKind; changeId?: string; browserReportId?: string; query?: string; rules?: string[]; fingerprint?: string; recentWindow?: number; maxMatches?: number; expectedProvider?: JevConfiguration['decisionProvider'] };
 const kinds: Record<AssistKind, { label: string; description: string; action: string }> = {
   review: { label: 'Work review', description: 'Check whether the saved work and evidence support calling this task finished.', action: 'Review work' },
   rules: { label: 'Project rules', description: 'Check saved changes against rules written in your own words.', action: 'Check rules' },
@@ -72,6 +76,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     <div class="jev-assist-tabs" role="tablist" aria-label="Jev assistance tools">${Object.entries(kinds).map(([id, tab]) => `<button type="button" role="tab" id="jev-assist-tab-${id}" data-assist-tab="${id}" aria-controls="jev-assist-panel">${tab.label}</button>`).join('')}</div>
     <section id="jev-assist-panel" role="tabpanel"><p class="jev-assist-description"></p>
       <form class="jev-assist-form"><div class="jev-assist-query-field"><label for="jev-assist-query"></label><textarea id="jev-assist-query" rows="2" maxlength="4000"></textarea></div>
+        <div class="jev-assist-window-field" hidden><div class="jev-assist-window-control"><label for="jev-assist-window">Recent messages</label><select id="jev-assist-window" aria-description="Only this many of the newest original messages are read"></select></div><div class="jev-assist-window-control"><label for="jev-assist-max-matches">Returned excerpts</label><select id="jev-assist-max-matches" aria-description="At most this many matching originals are returned"></select></div><small>Only the newest chosen original messages are read; older history is disclosed as omitted and is never rewritten, compressed, or deleted. Relevance is judged only among the previewed excerpts when you run.</small></div>
         <div class="jev-assist-rules-field" hidden><label for="jev-assist-rules">Rules for this project</label><textarea id="jev-assist-rules" rows="4" maxlength="4008" placeholder="No hardcoded service URLs.\nNew behavior has meaningful validation."></textarea><div class="jev-assist-rules-footer"><small>One rule per line · up to 8 rules</small><button type="button" class="jev-text-button" data-assist-save-rules>Save rules</button></div></div>
         <div class="jev-assist-setup" role="status" hidden><span></span><button type="button" class="jev-text-button" data-assist-settings>Set up Jev ${icon('forward')}</button></div>
         <div class="jev-assist-preview"></div><p class="jev-feedback" role="status" aria-live="polite"></p>
@@ -83,6 +88,18 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
   dialog.replaceChildren(host);
   const el = <T extends HTMLElement = HTMLElement>(selector: string) => host.querySelector<T>(selector)!;
   const query = el<HTMLTextAreaElement>('#jev-assist-query'), rules = el<HTMLTextAreaElement>('#jev-assist-rules');
+  // Bounded find-context selection: 1–16 recent originals, 1–16 returned
+  // excerpts. Changing a control only invalidates the local preview; it never
+  // prepares, runs, or contacts a provider.
+  const recentWindow = el<HTMLSelectElement>('#jev-assist-window'), maxMatches = el<HTMLSelectElement>('#jev-assist-max-matches');
+  for (let value = 1; value <= 16; value++) {
+    const option = document.createElement('option');
+    option.value = String(value);
+    option.textContent = value === 16 ? '16 (default)' : String(value);
+    recentWindow.append(option);
+    maxMatches.append(option.cloneNode(true));
+  }
+  recentWindow.value = '16'; maxMatches.value = '16';
   const alive = () => !disposed && host.isConnected && dialog.contains(host);
   const dispose = () => { if (disposed) return; disposed = true; revision++; observer.disconnect(); dialog.removeEventListener('close', dispose); if (views.get(dialog) === dispose) views.delete(dialog); };
   const observer = new MutationObserver(() => { if (!dialog.open || !host.isConnected || !dialog.contains(host)) dispose(); });
@@ -106,6 +123,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     const result: Request = { kind };
     if (context.changeId && (kind === 'review' || kind === 'rules')) result.changeId = context.changeId;
     if (query.value.trim()) result.query = query.value.trim();
+    if (kind === 'context') { result.recentWindow = Number(recentWindow.value); result.maxMatches = Number(maxMatches.value); }
     if (kind === 'rules' && (rulesLoaded || rulesDirty)) result.rules = readRules();
     return result;
   }
@@ -129,6 +147,7 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     el('#jev-assist-panel').setAttribute('aria-labelledby', `jev-assist-tab-${kind}`);
     el('.jev-assist-description').textContent = kinds[kind].description;
     el('.jev-assist-query-field').hidden = kind === 'rules';
+    el('.jev-assist-window-field').hidden = kind !== 'context';
     el('.jev-assist-rules-field').hidden = kind !== 'rules';
     el('.jev-assist-query-field label').textContent = kind === 'context' ? 'What are you looking for?' : kind === 'route' ? 'Assignment for the worker' : 'Review focus (optional)';
     query.placeholder = kind === 'context' ? 'e.g. Failed approaches to the login bug' : kind === 'route' ? 'e.g. Add keyboard navigation to the settings panel' : 'e.g. Missing tests or unsupported completion claims';
@@ -186,6 +205,8 @@ export async function showJevAssist(dialog: HTMLDialogElement, context: AssistCo
     if (selected) select.value = selected.id; else if (reports[0]) selectReport(reports[0]);
   }
   query.addEventListener('input', invalidate);
+  recentWindow.addEventListener('change', invalidate);
+  maxMatches.addEventListener('change', invalidate);
   rules.addEventListener('input', () => { rulesDirty = true; invalidate(); });
   host.querySelectorAll<HTMLButtonElement>('[data-assist-tab]').forEach(button => button.addEventListener('click', () => { tab(button.dataset.assistTab as AssistKind); if (!pending && (kind === 'review' || kind === 'rules')) void prepare(); }));
   el('.jev-assist-tabs').addEventListener('keydown', event => {
