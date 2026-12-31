@@ -88,6 +88,8 @@ test('every harness has environment settings, and all but GLM, MiMo and Alibaba 
   await expect(codex.locator('h3')).toContainText('Codex');
   await expect(codex.locator('.connection-state')).toHaveText(/Installed/);
   await codex.locator('summary').first().click();
+  await codex.getByRole('button', { name: 'Test Codex', exact: true }).click();
+  await expect(codex.locator('.provider-test [role="status"]')).toContainText('Working');
   await codex.locator('details.connection-env > summary').click();
   await expect(codex.getByRole('checkbox', { name: 'Use global environment variables' })).toBeChecked();
   await codex.getByLabel('Variable name').fill('CODEX_EXTRA');
@@ -234,18 +236,18 @@ test('provider connections show Claude credential conflicts and let users prefer
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('region', { name: 'Settings', exact: true }).getByRole('tab', { name: 'Agents', exact: true }).click(); await page.getByRole('region', { name: 'Settings', exact: true }).getByRole('tab', { name: 'Providers', exact: true }).click(); await page.locator('#settings-panel-providers details.connection-card').first().waitFor(); for (const s of await page.locator('#settings-panel-providers details.connection-card>summary').all()) await s.click();
   const card = page.locator('#claude-connection');
-  await expect(card.getByRole('status')).toContainText('Environment API key');
+  await expect(card.locator('.claude-auth-source')).toContainText('Environment API key');
   await expect(card).toContainText('https://gateway.example');
   await expect(card).toContainText('can override your saved Claude login');
   const mode = card.getByLabel('Claude connection', { exact: true });
   await expect(mode).toHaveValue('inherit');
   await mode.selectOption('subscription');
-  await expect(card.getByRole('status')).toContainText('Saved Claude login');
+  await expect(card.locator('.claude-auth-source')).toContainText('Saved Claude login');
   await expect(card.locator('.claude-auth-conflict')).toBeHidden();
   await expect(card.locator('.claude-auth-endpoint')).toBeHidden();
   expect(await page.evaluate(() => (window as any).__claudeMode)).toBe('subscription');
   await mode.selectOption('inherit');
-  await expect(card.getByRole('status')).toContainText('Environment API key');
+  await expect(card.locator('.claude-auth-source')).toContainText('Environment API key');
 });
 
 test('the Claude Code card lets PandaCode run Claude Code to refresh an expired login, on by default', async ({ page }) => {

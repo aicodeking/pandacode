@@ -79,7 +79,7 @@ export async function chooseSendTarget(page: Page, target: string) {
   if (target === 'cloud') {
     await settings.getByRole('tab', { name: 'Cloud sandboxes', exact: true }).click();
     const fold = settings.locator('details.cloud-more');
-    if (!await fold.evaluate(el => (el as HTMLDetailsElement).open)) await fold.locator('summary').click();
+    if (!await fold.evaluate(el => (el as HTMLDetailsElement).open)) await fold.locator(':scope > summary').click();
     await settings.getByRole('button', { name: 'Connect E2B', exact: true }).click();
     await settings.getByLabel('E2B API key').fill('preview');
     await settings.getByRole('form', { name: 'Connect E2B' }).locator('[type="submit"]').click();
