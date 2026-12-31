@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 
-const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'vibe', 'alibaba'];
+const installed = ['claude', 'codex', 'kimi', 'opencode', 'glm', 'grok', 'mimo', 'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'goose', 'qwen', 'letta', 'fx', 'github-copilot', 'muse', 'devin', 'zcode', 'hermes', 'cursor', 'vibe', 'alibaba', 'local'];
 const usageButton = (page: Page) => page.getByRole('button', { name: 'Agent usage', exact: true });
 const dialog = (page: Page) => page.getByRole('dialog', { name: 'Agent usage', exact: true });
 const card = (page: Page, name: string) => dialog(page).locator('.usage-card').filter({ hasText: name });
@@ -81,6 +81,11 @@ async function openApp(page: Page, hold: string[] = [], failures: string[] = [],
       }
       if (command === 'connections_list' && window.__usageFixture.connections) return structuredClone(window.__usageFixture.connections);
       if (command === 'account_pool_status' && window.__usageFixture.pool) return structuredClone(window.__usageFixture.pool[args.provider] ?? []);
+      if (command === 'agent_usage_use_reset') {
+        const fixture = window.__usageFixture;
+        (fixture.resets ??= []).push(structuredClone(args));
+        return { ok: true, message: 'Reset applied.' };
+      }
       if (command === 'agent_usage') {
         const fixture = window.__usageFixture;
         fixture.calls.push(structuredClone(args));
@@ -157,6 +162,61 @@ test('Agent usage loads only on opening and reopening, with explicit used percen
   await expect(refresh(page)).toBeEnabled();
   expect(await calls(page)).toHaveLength(installed.length * 2);
   expect((await calls(page)).every(call => call.refresh === false)).toBe(true);
+});
+
+test('A window shows what is left and, with a banked reset, offers to spend one after confirming', async ({ page }, testInfo) => {
+  await openApp(page);
+  // The fixture's Codex card: one exhausted window it can reset, one without a reset.
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.codex = {
+      ...fixture.responses.codex,
+      windows: [
+        { label: '5-hour window', usedPercent: 100, resetsAt: new Date(Date.now() + 7_200_000).toISOString(), detail: null },
+        { label: 'Weekly window', usedPercent: 68, resetsAt: new Date(Date.now() + 172_800_000).toISOString(), detail: null },
+      ],
+      resets: [{ window: '5-hour window', available: 2, expiresAt: new Date(Date.now() + 172_800_000).toISOString(), id: 'credit-1' }],
+    };
+  });
+  await openUsage(page);
+  await tab(page, 'Codex').click();
+  const codex = card(page, 'Codex');
+  // The amount left rides beside the amount used, and only the exhausted window banks a reset.
+  await expect(codex).toContainText('100% used');
+  await expect(codex).toContainText('0% left');
+  await expect(codex).toContainText('68% used');
+  await expect(codex).toContainText('32% left');
+  await expect(codex.locator('.usage-reset-inventory')).toContainText('2 resets available');
+  await expect(codex.locator('.usage-reset-inventory')).toContainText(/expires/);
+  await expect(codex.getByRole('button', { name: 'Use reset', exact: true })).toHaveCount(1);
+  await page.screenshot({ path: testInfo.outputPath('usage-resets.png'), animations: 'disabled' });
+  // The button names the window it clears; a dismissed confirm spends nothing.
+  const use = codex.getByRole('button', { name: 'Use reset', exact: true });
+  await expect(use).toHaveAttribute('data-usage-reset-id', 'credit-1');
+  await expect(use).toHaveAttribute('data-usage-reset-window', '5-hour window');
+  page.once('dialog', dialog => dialog.dismiss());
+  await use.click();
+  await expect(codex).toContainText('2 resets available');
+});
+
+test('Confirming Use reset spends exactly that reset, says so, and reads the card again', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    const fixture = (window as any).__usageFixture;
+    fixture.responses.codex.resets = [{ window: '5-hour window', available: 1, expiresAt: new Date(Date.now() + 172_800_000).toISOString(), id: 'credit-9' }];
+  });
+  await openUsage(page);
+  await tab(page, 'Codex').click();
+  const codex = card(page, 'Codex');
+  const before = (await calls(page)).length;
+  page.once('dialog', dialog => dialog.accept());
+  await codex.getByRole('button', { name: 'Use reset', exact: true }).click();
+  // The wire call carries the reset's own id and window, then the card is re-read.
+  await expect.poll(() => page.evaluate(() =>
+    ((window as any).__usageFixture.resets ?? []).map((call: any) => [call.provider, call.window, call.resetId]),
+  )).toEqual([['codex', '5-hour window', 'credit-9']]);
+  await expect.poll(async () => (await calls(page)).length).toBeGreaterThan(before);
+  await expect(codex.locator('.usage-reset-outcome')).toHaveText('Reset applied.');
 });
 
 test('Agent usage shows successful and unavailable cards while a different provider is still loading', async ({ page }) => {

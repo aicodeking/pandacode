@@ -36,6 +36,73 @@ fn codex_signed_out_and_key_accounts_never_show_unrelated_limits() {
 }
 
 
+#[test]
+fn codex_reset_credits_arrive_as_one_spendable_reset() {
+    let result = codex_usage(
+        &json!({"account":{"type":"chatgpt","planType":"pro"}}),
+        &json!({
+            "rateLimitsByLimitId":{"codex":{"limitName":"Codex","primary":{"usedPercent":80.0,"windowDurationMins":300}}},
+            "rateLimitResetCredits":{"availableCount":2,"credits":[
+                {"id":"credit-later","expiresAt":1800576000,"status":"available"},
+                {"id":"credit-soon","expiresAt":1799571360,"status":"available"}
+            ]}
+        }),
+    );
+    assert_eq!(result.status, "ready");
+    assert_eq!(result.windows.len(), 1);
+    assert_eq!(result.resets.len(), 1);
+    let reset = &result.resets[0];
+    assert_eq!(reset.window, "Codex · 5 hours");
+    assert_eq!(reset.available, 2);
+    assert_eq!(reset.id, "credit-soon");
+    assert_eq!(
+        reset.expires_at.as_deref(),
+        crate::agent_usage_providers::epoch_iso(1799571360).as_deref()
+    );
+    // Always serialized, even when empty elsewhere: the panel reads the field.
+    let encoded = serde_json::to_string(&result).unwrap();
+    assert!(encoded.contains("\"resets\":"));
+    // A count the server rounds into a float still reads, clamped to u32.
+    let clamped = codex_usage(
+        &json!({"account":{"type":"chatgpt"}}),
+        &json!({
+            "rateLimits":{"primary":{"usedPercent":10.0}},
+            "rateLimitResetCredits":{"availableCount":1.0,"credits":[{"id":"only","expiresAt":1799571360.0}]}
+        }),
+    );
+    assert_eq!(clamped.resets.len(), 1);
+    assert_eq!(clamped.resets[0].available, 1);
+    assert_eq!(clamped.resets[0].id, "only");
+}
+
+#[test]
+fn codex_missing_or_unusable_reset_credits_are_neither_a_reset_nor_an_error() {
+    let account = json!({"account":{"type":"chatgpt"}});
+    let limits = json!({"rateLimits":{"primary":{"usedPercent":10.0}}});
+    let plain = codex_usage(&account, &limits);
+    assert_eq!(plain.status, "ready");
+    assert_eq!(plain.windows.len(), 1);
+    assert!(plain.resets.is_empty());
+    // Explicitly null is the same as absent.
+    let nulled = codex_usage(&account, &json!({"rateLimits":{"primary":{"usedPercent":10.0}},"rateLimitResetCredits":null}));
+    assert_eq!(nulled.status, "ready");
+    assert!(nulled.resets.is_empty());
+    // A count of zero, and a count whose credits carry no usable id, offer
+    // nothing to spend; the ready status is untouched either way.
+    for credits in [
+        json!({"availableCount":0,"credits":[{"id":"spent","expiresAt":1799571360,"status":"redeemed"}]}),
+        json!({"availableCount":3,"credits":[{"id":"","expiresAt":1799571360}]}),
+        json!({"availableCount":3,"credits":"unreadable"}),
+    ] {
+        let body = json!({"rateLimits":{"primary":{"usedPercent":10.0}},"rateLimitResetCredits":credits});
+        let result = codex_usage(&account, &body);
+        assert_eq!(result.status, "ready", "case: {credits}");
+        assert_eq!(result.windows.len(), 1);
+        assert!(result.resets.is_empty(), "case: {credits}");
+    }
+}
+
+
 #[tokio::test]
 async fn credential_client_rejects_cleartext_before_connecting() {
     let error = http_client()
