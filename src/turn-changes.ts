@@ -124,7 +124,7 @@ export function mountCombinedReview(host: HTMLElement, sessionId: string, change
 }
 
 export function changeRequest(element: HTMLElement): { sessionId: string; changes: TurnChanges; path?: string } | undefined {
-  const card = element.closest<HTMLElement>('.turn-changes');
+  const card = element.closest<HTMLElement>('.turn-changes, .turn-deliverables');
   if (!card?.dataset.sessionId || !card.dataset.changes) return;
   return { sessionId: card.dataset.sessionId, changes: JSON.parse(card.dataset.changes) as TurnChanges, path: element.dataset.path };
 }

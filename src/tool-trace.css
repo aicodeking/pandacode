@@ -19,6 +19,10 @@
 .tool-trace-chip .icon{width:11px;height:11px;flex:none;color:var(--muted)}
 .tool-trace-chip .brand-icon{width:12px;height:12px;flex:none}
 .tool-trace-chip b{max-width:19ch;font-weight:var(--weight-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* A file chip is a real button (it opens the file), drawn as the same chip: the UA button font and chrome give way to
+ * the row's, the app's `button:focus-visible` ring marks the keyboard, and hover only strengthens the hairline. */
+button.tool-trace-chip{appearance:none;cursor:pointer;text-align:start;font-family:inherit}
+button.tool-trace-chip:hover{border-color:var(--ds-border-strong)}
 .tool-trace-object{flex:0 100000 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 /* A result after the object (`· 1 passed`, `· no matches`) stays whole; the object before it ellipsizes. */
 .tool-trace-object.is-tally{flex:none}
@@ -167,6 +171,7 @@
 html[data-theme="dark"] .tool-activity .tool-trace-card pre,html[data-theme="dark"] .tool-trace-bubble{background:var(--bg)}
 @media(prefers-contrast:more){
   .tool-trace-chip,.tool-trace-image>.tool-image-name,.tool-trace-card,.tool-trace-roster>li,.tool-trace-files code,.tool-trace-list li{border-color:var(--text)}
+  button.tool-trace-chip:hover{border-color:var(--text)}
   .tool-trace-card{box-shadow:none}
   .tool-trace-badge{outline:1px solid currentColor}
   .tool-activity .tool-trace-raw>summary{color:var(--text)}

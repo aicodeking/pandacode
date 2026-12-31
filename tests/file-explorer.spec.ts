@@ -92,6 +92,8 @@ test('file explorer: rejects duplicate names and traversal without dismissing th
 
 test('file explorer: preserves unsaved edits across file tabs and rejects stale saves', async ({ page }) => {
   await item(page, 'README.md').click();
+  // Prose opens as a reader; the draft is typed in the editor it trades places with.
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   const original = await disk(page, 'read_file', { path: 'README.md' });
   await replaceEditor(page, 'README.md', '# My draft\n');
   await page.locator('#file-tabs [data-file-tab="close"]').click();
@@ -112,6 +114,8 @@ test('file explorer: auto-refreshes new, changed and deleted files on disk', asy
   await disk(page, 'manage_workspace_entry', { action: 'new-file', path: 'external.txt' });
   await expect(item(page, 'external.txt')).toBeVisible();
   await item(page, 'external.txt').click();
+  // Plain text opens as a reader; the refresh this test watches arrives in the editor it switches to.
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await disk(page, 'write_workspace_file', { path: 'external.txt', expected: '', content: 'Updated on disk' });
   await expect(page.locator('#file-panel [contenteditable="true"]')).toContainText('Updated on disk');
   await disk(page, 'manage_workspace_entry', { action: 'delete', path: 'external.txt' });
@@ -311,6 +315,8 @@ test('file explorer: visible Files and open tabs stay fresh after a long idle wi
   const periods = await trackPollTimer(page);
   const polls = await countPolls(page);
   await item(page, 'README.md').click();
+  // Prose opens as a reader; the poll this test watches refreshes the editor it switches to.
+  await page.locator('#file-panel').getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(page.locator('#file-panel [contenteditable="true"]')).toBeVisible();
   const original = await disk(page, 'read_file', { path: 'README.md' });
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));

@@ -69,8 +69,23 @@ test('rows read as finished sentences even while running; failures lead with Cou
   assert.equal(describeTool(tool('Read', { file_path: 'a' }, { status: 'failed' })).verb, "Couldn't read");
   assert.equal(describeTool(tool('Skill', { skill: 's' }, { status: 'failed' })).verb, "Couldn't load skill");
   // Only brand marks sit inside the chip; a line icon would repeat the row's kind icon.
-  assert.match(traceRowHtml(describeTool(tool('Read', { file_path: 'src/a.ts' }))), /tool-trace-chip" title="src\/a\.ts"><b>a\.ts<\/b>/);
+  assert.match(traceRowHtml(describeTool(tool('Read', { file_path: 'src/a.ts' }))), /<button type="button" class="tool-trace-chip is-file" title="src\/a\.ts" aria-label="Open src\/a\.ts" data-action="open-file" data-path="src\/a\.ts"><b>a\.ts<\/b><\/button>/);
   assert.equal(describeTool(tool('pandacode_dispatch_workers', {}, { status: 'running' })).verb, 'Dispatched');
+});
+
+test('file chips open their file; command and folder chips stay text', () => {
+  // A read, write or edit chip carries the workspace path and the Files tree's own `open-file` action.
+  const write = traceRowHtml(describeTool(tool('Write', { file_path: 'docs/plan.md', content: 'x' })));
+  assert.match(write, /<button type="button" class="tool-trace-chip is-file" title="docs\/plan\.md" aria-label="Open docs\/plan\.md" data-action="open-file" data-path="docs\/plan\.md"><b>plan\.md<\/b><\/button>/);
+  // A command chip (a Bash row's program) and a search's folder chip stay text.
+  const shell = traceRowHtml(describeTool(tool('Bash', { command: 'rg -n "foo" src-tauri/src' }, { output: 'a.rs:1:foo' })));
+  assert.ok(shell.includes('<span class="tool-trace-chip"') && !shell.includes('data-action'), shell);
+  // A result card's file head (an interrupted read's preview) opens the file too.
+  const card = toolPreview(tool('Read', { file_path: 'src/a.ts' }, { output: '[Request interrupted by user]' }));
+  assert.match(card, /<div class="tool-trace-card-head"><button type="button" class="tool-trace-chip is-file" title="src\/a\.ts"[^]*data-path="src\/a\.ts"><b>a\.ts<\/b><\/button>/);
+  // The new attributes escape file data like the rest of the row.
+  const unsafe = traceRowHtml(describeTool(tool('Read', { file_path: `/a/<img src=x onerror=alert(1)>"` })));
+  assert.ok(!unsafe.includes('<img src=x') && unsafe.includes('&lt;img'), unsafe);
 });
 
 test('summaries pluralise, merge verbs and report running and failures', () => {

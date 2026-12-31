@@ -1,7 +1,7 @@
 import { copyToClipboard } from './clipboard.ts';
 import './file-tabs.css';
 import { webMode } from './bridge';
-import { renderDocument } from './document-viewer';
+import { kindOf, renderDocument } from './document-viewer';
 import { escape, fileIcon, icon, isImeKey } from './dom';
 import { createFileWindow } from './file-window';
 import { isPreviewableFile } from './file-links';
@@ -169,7 +169,9 @@ export function createFileTabs(deps: Deps) {
       tab.stamp = stamp; tab.error = undefined;
       if (sameContent(content, tab.content)) return;
       tab.editorKey = crypto.randomUUID();
-      if (typeof content === 'string') tab.editing ??= true;
+      // A tab's first read picks its view: code opens in the editor, prose (markdown, text) as a reader. A tab that has
+      // already chosen — Edit or Preview — keeps its choice (`??=`); office and binary files are never text at all.
+      if (typeof content === 'string') tab.editing ??= kindOf(tab.path) === 'code';
       tab.content = content;
       if (current() === tab) render(); else trim();
     } catch (error) {
