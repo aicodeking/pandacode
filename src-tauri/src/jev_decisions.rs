@@ -1551,6 +1551,7 @@ mod tests {
             lead_guidance: None,
             council: None,
             design_mode: None,
+            allow_worker_model_override: true,
         };
         let team = architect::new_team(task.id.clone(), config);
         store

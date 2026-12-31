@@ -867,6 +867,7 @@ mod council_diversity_tests {
             catalog: vec![], max_parallel: 0, max_rounds: 0, max_assignments: 0, workspace: "shared".into(), summary_limit: 0, lead_guidance: None,
             council: Some(Default::default()),
             design_mode: None,
+            allow_worker_model_override: true,
         });
         let mut old: crate::architect::Worker = serde_json::from_value(json!({"id":"old","sessionId":"s","name":"n","profileId":"auto","provider":"codex","model":"m","reasoningEffort":null,"status":"failed","assignment":"a","summary":"","error":null,"dependsOn":[],"files":[],"attempt":1,"createdAt":1,"updatedAt":1})).unwrap();
         old.council = Some(Default::default());
@@ -940,6 +941,7 @@ mod council_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: None,
+            allow_worker_model_override: true,
         };
         let store = storage::Store::open(std::path::Path::new(":memory:")).unwrap();
         let project = store.add_project(&std::env::temp_dir()).unwrap();
@@ -1142,6 +1144,7 @@ mod design_mode_diversity_tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: Some(DesignModeConfig::default()),
+                allow_worker_model_override: true,
             },
         );
         team.design_since = 100;
@@ -1208,6 +1211,7 @@ mod design_mode_diversity_tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: Some(DesignModeConfig::default()),
+                allow_worker_model_override: true,
             },
         );
         team.design_since = 100;
@@ -1281,6 +1285,7 @@ mod design_mode_diversity_tests {
                     rounds: 2,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             },
         );
         team.design_since = 100;
@@ -1354,6 +1359,7 @@ mod design_mode_diversity_tests {
                     rounds: 2,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             },
         );
         team.design_since = 100;
@@ -1419,6 +1425,7 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            allow_worker_model_override: true,
         };
         let router = crate::panda_router::Router::heuristic();
         let prefs = crate::panda_router::Preferences { mode: Mode::Balanced, ..Default::default() };
@@ -1546,6 +1553,7 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            allow_worker_model_override: true,
         };
         let langs = vec!["rust".to_string()];
         // Error/timeout-failed worker has an entry in `chains` with an empty `Vec`.
@@ -1737,6 +1745,7 @@ mod design_mode_diversity_tests {
             lead_guidance: None,
             council: None,
             design_mode: Some(DesignModeConfig::default()),
+            allow_worker_model_override: true,
         };
         let args = json!({"assignments":[
             {"key":"v1","profileId":"auto","name":"Round two","prompt":"Continue the work.","files":[".pandacode/design/v1.html"],"designPhase":"variation"},

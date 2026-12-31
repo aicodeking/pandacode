@@ -577,6 +577,7 @@ mod design_bot_mode_tests {
                     rounds: 1,
                     implement,
                 }),
+                allow_worker_model_override: true,
             };
             let state = AppState {
                 store: Arc::new(Mutex::new(store)),
@@ -792,6 +793,7 @@ mod design_bot_mode_tests {
                     rounds: 1,
                     implement: false,
                 }),
+                allow_worker_model_override: true,
             };
             let mut team = architect::new_team(lead_id.clone(), cfg);
             team.status = "running".into();
@@ -943,6 +945,7 @@ mod design_bot_mode_tests {
                 rounds: 1,
                 implement: false,
             }),
+            allow_worker_model_override: true,
         };
         let mut team = architect::new_team(lead.id.clone(), cfg);
         team.status = "running".into();
@@ -14795,6 +14798,7 @@ pub(crate) fn main_invoke_handler(invoke: tauri::ipc::Invoke<tauri::Wry>) -> boo
         architect::architect_design_mode_accept,
         architect::architect_start,
         architect::commands::architect_control,
+        architect::architect_worker_set_model,
         architect::architect_worker_messages,
         architect::coordination::architect_team_messages,
         task_controls::task_goal,

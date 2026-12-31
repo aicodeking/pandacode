@@ -401,6 +401,7 @@ fn open_thread_and_bootstrap_return_the_lean_team_snapshot() {
         lead_guidance: None,
         council: Some(Default::default()),
         design_mode: None,
+        allow_worker_model_override: true,
     };
     let mut team = architect::new_team(task.id.clone(), config);
     team.status = "waiting".into();
@@ -471,6 +472,7 @@ fn open_thread_and_bootstrap_bound_oversized_worker_assignments_and_checkpoints(
         lead_guidance: Some(huge_guidance.clone()),
         council: None,
         design_mode: None,
+        allow_worker_model_override: true,
     };
     let mut team = architect::new_team(task.id.clone(), config);
     team.status = "waiting".into();

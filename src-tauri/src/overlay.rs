@@ -1912,6 +1912,7 @@ mod tests {
                 lead_guidance: None,
                 council: None,
                 design_mode: None,
+                allow_worker_model_override: true,
             }),
             Some(ModelSelection {
                 provider: "claude".into(),

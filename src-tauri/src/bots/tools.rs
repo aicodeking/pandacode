@@ -243,6 +243,7 @@ mod tests {
                 rounds: 1,
                 implement: false,
             }),
+            allow_worker_model_override: true,
         };
         let mut team = crate::architect::new_team(lead.id.clone(), cfg);
         team.status = "running".into();
