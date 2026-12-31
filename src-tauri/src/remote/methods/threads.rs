@@ -437,6 +437,93 @@ fn parse_set_stage(params: &Value) -> Result<Box<dyn Run>> {
     Ok(Box::new(SetStage { session_id: id_param(params, "sessionId")?, stage: stage_param(params)? }))
 }
 
+// ---- thread.handoffExport / thread.handoffImport ----
+
+/// One page of a task's portable handoff bundle: the same snapshot paging as
+/// `thread.export`, but the JSON bundle `portable_handoff` builds (conversation,
+/// schedules, checkpoints, origin and provenance) instead of the Markdown transcript.
+/// Offset 0 builds and snapshots; later pages pass back the answered `token`.
+#[derive(Debug, PartialEq)]
+struct HandoffExport {
+    session_id: String,
+    offset: usize,
+    token: Option<String>,
+}
+
+impl Run for HandoffExport {
+    fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
+        Box::pin(async move {
+            local_task(&ctx.state(), &self.session_id).await?;
+            let now = std::time::Instant::now();
+            let (text, token) = match export_source(self.offset, self.token.as_deref())? {
+                ExportSource::Snapshot(token) => {
+                    let found = SNAPSHOTS.lock().map_err(|e| e.to_string())?.find(token, ctx.from, &self.session_id, now);
+                    (found.ok_or(EXPORT_EXPIRED)?, Some(token.to_owned()))
+                }
+                ExportSource::Build => {
+                    let store = ctx.state().store.clone();
+                    let session_id = self.session_id.clone();
+                    let text = std::sync::Arc::new(crate::blocking(move || {
+                        let store = store.lock().map_err(|e| e.to_string())?;
+                        crate::portable_handoff::export_task_json(&store, &session_id)
+                    }).await?);
+                    let token = uuid::Uuid::new_v4().simple().to_string();
+                    let snapshot = Snapshot { token: token.clone(), device: ctx.from.to_owned(), session_id: self.session_id.clone(), at: now, text: text.clone() };
+                    SNAPSHOTS.lock().map_err(|e| e.to_string())?.keep(snapshot, now);
+                    (text, Some(token))
+                }
+            };
+            let (part, next) = export_chunk(&text, self.offset, EXPORT_CHUNK)?;
+            Ok(json!({ "bundle": part, "offset": self.offset, "next": next, "total": text.len(), "token": token, "version": export_version(&text) }))
+        })
+    }
+}
+
+fn parse_handoff_export(params: &Value) -> Result<Box<dyn Run>> {
+    let token = match params.get("token").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) => Some(id_param(params, "token")?),
+    };
+    Ok(Box::new(HandoffExport { session_id: id_param(params, "sessionId")?, offset: offset_param(params)?, token }))
+}
+
+/// Recreate a handoff bundle's task on this host: the explicit target project wins, else
+/// an exact local project path match, else a detached import keeping the origin. Runs
+/// the desktop's own import, so validation, project resolution and schedule recreation
+/// are the desktop's. Answers which resolution it used.
+#[derive(Debug, PartialEq)]
+struct HandoffImport {
+    bundle: String,
+    target_project_id: Option<String>,
+}
+
+impl Run for HandoffImport {
+    fn run<'a>(self: Box<Self>, ctx: Ctx<'a>) -> Reply<'a> {
+        Box::pin(async move {
+            let store = ctx.state().store.clone();
+            let result = crate::blocking(move || {
+                let store = store.lock().map_err(|e| e.to_string())?;
+                crate::portable_handoff::import_bundle_json(&store, &self.bundle, self.target_project_id.as_deref())
+            })
+            .await?;
+            changed(ctx.app);
+            serde_json::to_value(&result).map_err(|e| e.to_string())
+        })
+    }
+}
+
+fn parse_handoff_import(params: &Value) -> Result<Box<dyn Run>> {
+    let bundle = params.get("bundle").and_then(Value::as_str).ok_or("Missing bundle.")?;
+    if bundle.is_empty() {
+        return Err("Missing bundle.".into());
+    }
+    let target_project_id = match params.get("targetProjectId").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) => Some(id_param(params, "targetProjectId")?),
+    };
+    Ok(Box::new(HandoffImport { bundle: bundle.to_owned(), target_project_id }))
+}
+
 pub(crate) const METHODS: &[Method] = &[
     Method { name: "thread.rename", access: Access::Control, read_only: false, parse: parse_rename },
     Method { name: "thread.archive", access: Access::Control, read_only: false, parse: parse_archive },
@@ -447,6 +534,8 @@ pub(crate) const METHODS: &[Method] = &[
     Method { name: "thread.goal", access: Access::View, read_only: true, parse: parse_goal },
     Method { name: "thread.setGoal", access: Access::Control, read_only: false, parse: parse_set_goal },
     Method { name: "thread.setStage", access: Access::Control, read_only: false, parse: parse_set_stage },
+    Method { name: "thread.handoffExport", access: Access::View, read_only: true, parse: parse_handoff_export },
+    Method { name: "thread.handoffImport", access: Access::Full, read_only: false, parse: parse_handoff_import },
 ];
 
 #[cfg(test)]
@@ -493,6 +582,10 @@ mod tests {
             assert_eq!(access(name), Access::View, "{name}");
             assert!(super::super::find(name).unwrap().read_only, "{name}");
         }
+        assert_eq!(access("thread.handoffExport"), Access::View);
+        assert!(super::super::find("thread.handoffExport").unwrap().read_only);
+        assert_eq!(access("thread.handoffImport"), Access::Full);
+        assert!(!super::super::find("thread.handoffImport").unwrap().read_only);
     }
 
     #[test]
@@ -534,6 +627,12 @@ mod tests {
         assert!(parsed("thread.setStage", json!({"sessionId": "s1", "stage": "archived"})).is_err());
         assert!(parsed("thread.export", json!({"sessionId": "s1", "offset": -1})).is_err());
         assert!(parsed("thread.export", json!({"sessionId": "s1"})).unwrap().contains("offset: 0"));
+        assert!(parsed("thread.handoffExport", json!({"sessionId": "s1"})).unwrap().contains("offset: 0"));
+        assert!(parsed("thread.handoffExport", json!({"sessionId": "s1", "offset": -1})).is_err());
+        assert!(parsed("thread.handoffImport", json!({"bundle": "{}"})).unwrap().contains("bundle: \"{}\""));
+        assert!(parsed("thread.handoffImport", json!({"bundle": "", "targetProjectId": "p1"})).is_err(), "empty bundle");
+        assert!(parsed("thread.handoffImport", json!({"targetProjectId": "p1"})).is_err(), "missing bundle");
+        assert!(parsed("thread.handoffImport", json!({"bundle": "{}", "targetProjectId": "p1"})).unwrap().contains("target_project_id: Some"));
     }
 
     #[test]

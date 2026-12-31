@@ -2189,6 +2189,9 @@ fn web_blocked_command(command: &str) -> bool {
         "computer_stop",
         "computer_take_over",
         "computer_hand_back",
+        // Portable task bundles carry a task's full history and recreate tasks on import.
+        "export_task_bundle",
+        "import_task_bundle",
     ];
     DESKTOP_ONLY.contains(&command) || ["overlay_", "plugin:"].iter().any(|prefix| command.starts_with(prefix))
 }
