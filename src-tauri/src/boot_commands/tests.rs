@@ -399,6 +399,8 @@ fn open_thread_and_bootstrap_return_the_lean_team_snapshot() {
         workspace: "shared".into(),
         summary_limit: 200,
         lead_guidance: None,
+        environment: Default::default(),
+        use_global_environment: true,
         council: Some(Default::default()),
         design_mode: None,
     };
@@ -469,6 +471,8 @@ fn open_thread_and_bootstrap_bound_oversized_worker_assignments_and_checkpoints(
         workspace: "shared".into(),
         summary_limit: 200,
         lead_guidance: Some(huge_guidance.clone()),
+        environment: Default::default(),
+        use_global_environment: true,
         council: None,
         design_mode: None,
     };

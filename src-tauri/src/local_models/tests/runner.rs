@@ -186,6 +186,8 @@ async fn openai_runner_stops_a_stalled_sse_stream_without_waiting_for_the_server
             codex_settings: None,
             images: vec![],
             no_fresh_resume_fallback: false,
+            team_environment: Default::default(),
+            team_use_global_environment: true,
             install_lock: None,
             auto_retry: false,
         },

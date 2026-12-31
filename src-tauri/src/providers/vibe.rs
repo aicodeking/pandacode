@@ -41,7 +41,7 @@ pub(super) async fn models(path: &Path) -> Result<Vec<ModelInfo>, String> {
         return Ok(models);
     }
     let discovery = acp_catalog::begin("vibe", path);
-    let command = super::provider_command("vibe", path)?;
+    let command = super::provider_command("vibe", path, true)?;
     let cwd = std::env::temp_dir();
     let mut pipe = Pipe::spawn(command, &cwd, DISCOVERY_TIMEOUT)
         .map_err(|_| "Could not start Mistral Vibe model discovery.".to_owned())?;
