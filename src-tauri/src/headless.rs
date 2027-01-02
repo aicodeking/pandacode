@@ -1056,7 +1056,11 @@ mod tests {
         assert!(drain.contains("starts::starting(&app, &session_id);\n            if let Some(entry) = claim_next_queued"));
         let queue = include_str!("message_queue.rs");
         let take = &queue[queue.find("pub async fn queue_take(").unwrap()..];
-        assert!(take.find("starts::starting(&app, &session_id)").unwrap() < take.find("take_here(&store, &id,").unwrap());
+        let take = &take[..take.find("\n}\n").unwrap()];
+        assert!(take.contains("starts::with_viewer(&app, |viewer|") && take.contains("take_here_if(&store, &id,") && take.contains("viewer.starting(session_id)"));
+        let steered = &queue[queue.find("pub async fn queue_take_steered(").unwrap()..];
+        let steered = &steered[..steered.find("\n}\n").unwrap()];
+        assert!(steered.contains("starts::with_viewer(&app, |viewer|") && steered.contains("remove_steered_here(&store, &id,") && steered.contains("viewer.starting(session_id)"));
         // Nor does a Resume meanwhile unmark what is queued for it.
         assert!(include_str!("lib.rs").contains("if !held && resume == Some(true) && !remote::mirror::starts::starting(&app, &session_id) {"));
     }

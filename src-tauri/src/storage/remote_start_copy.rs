@@ -84,6 +84,16 @@ impl super::Store {
         self.db.query_row("SELECT remote_device IS NULL AND remote_session IS NOT NULL AND remote_session<>?2 FROM sessions WHERE id=?1", [id, super::sql::UNSTARTED], |row| row.get(0)).map_err(|e| e.to_string())
     }
 
+    /// Whether `from` has a persisted link to remote mirror `to`, with no local user messages.
+    pub(crate) fn draft_linked_to_mirror(&self, from: &str, to: &str) -> Result<bool> {
+        self.db.query_row(super::sql::DRAFT_LINKED_TO_MIRROR_SQL, [from, to], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
+    /// Whether `from` is a local draft with no user messages eligible to move entries into pending mirror `to`.
+    pub(crate) fn draft_pending_for_mirror(&self, from: &str, to: &str) -> Result<bool> {
+        self.db.query_row(super::sql::DRAFT_PENDING_FOR_MIRROR_SQL, [from, to], |row| row.get(0)).map_err(|e| e.to_string())
+    }
+
     /// A failed start's row that must be kept (it holds a message or a queued follow-up, say)
     /// becomes an idle task of this computer that shows `error`. A row that is linked, or already
     /// put back, stays as it is.

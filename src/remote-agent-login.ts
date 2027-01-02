@@ -251,7 +251,8 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
   function agentRow(deviceId: string, agent: RemoteAgent): string {
     const k = key(deviceId, agent.provider), ek = escape(k), where = escape(nameOf(deviceId)), label = escape(agent.name);
     const busy = (active(agent.signIn) && watched.has(k)) || pending.has(k) || confirming.has(k) || confirmingOut.has(k) || lostSignOut.has(k);
-    const start = !agent.installed ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
+    const refresh = !agent.installed || (githubToken(agent) && agent.signedIn !== true && !busy);
+    const start = refresh ? `<button type="button" class="secondary-button" data-agent-retry="${escape(deviceId)}" data-key="${ek}:refresh" aria-label="Refresh ${where} (${label})">Refresh</button>`
       : busy || githubToken(agent) ? '' : `<button type="button" class="secondary-button" data-agent-start="${ek}" data-key="${ek}:start" aria-label="${agent.signedIn ? 'Sign in again' : 'Sign in'} on ${where} (${label})">${agent.signedIn ? `Sign in again on ${where}` : `Sign in on ${where}`}</button>`;
     // Only GitHub signs out from here (`gh auth logout`): the box's agents and remote starts then can't use it. Also
     // while its state is unknown: gh may hold a login it couldn't check.
@@ -609,9 +610,9 @@ export function mountRemoteAgentLogin(root: HTMLElement, host: RemoteHost): { up
       void call(deviceId, 'signOut', provider);
     }
     else if (data.agentRetry) {
-      // Refresh on an agent's row: focus comes back to that agent (its Sign in, or Refresh again).
+      // Refresh on an agent's row: focus comes back to that agent (its Sign in, Refresh again, or status text).
       const agentKey = data.key?.endsWith(':refresh') ? data.key.slice(0, -':refresh'.length) : '';
-      if (agentKey) focusNext = `${agentKey}:start|${agentKey}:refresh`;
+      if (agentKey) focusNext = `${agentKey}:start|${agentKey}:refresh|${agentKey}:text`;
       for (const k of Object.keys(hostErrors)) if (k.startsWith(`${data.agentRetry}:`)) delete hostErrors[k];
       delete views[data.agentRetry]; render(); void call(data.agentRetry, 'status');
     }

@@ -22,8 +22,8 @@ export interface RemoteStartProgress { deviceId: string; startId?: string | null
   attached?: boolean }
 export interface RemoteStart {
   sessionId: string; deviceId: string; device: string; repo: string | null; stage: RemoteStartStage; percent: number | null; detail: string | null; reason?: string | null; retry?: () => void; onStage?: (start: RemoteStart) => void; cancelling?: boolean; startId?: string;
-  /** Stop reached no confirmation yet (`remote_cancel_start` answered `pending`); `offline`: that computer can't be told now. `giveUp` ends the start here. */
-  unconfirmed?: boolean; offline?: boolean; giveUp?: () => void;
+  /** Stop reached no confirmation yet (`remote_cancel_start` answered `pending`); `offline`: that computer can't be told now. `giveUp` ends the start here. `cancelError`: latest refusal reason from a background cancel retry. */
+  unconfirmed?: boolean; offline?: boolean; giveUp?: () => void; cancelError?: string | null;
   /** The start's reply was lost (`pending`): the mirror row exists, its host task may not yet. `attached`: it does now. */
   waiting?: boolean; attached?: boolean; mirrorId?: string; settle?: (error?: Error) => void;
 }
@@ -125,7 +125,9 @@ export function syncStartPresence(online: (deviceId: string) => boolean): void {
 
 /** A stop nobody confirmed yet, with a way to have the prompt back meanwhile. */
 function stoppingStrip(start: RemoteStart): string {
-  const text = start.offline ? `Stopping… ${start.device} is offline. It will be told to stop when it is back.` : `Stopping… ${start.device} has not confirmed yet.`;
+  const text = start.offline ? `Stopping… ${start.device} is offline. It will be told to stop when it is back.`
+    : start.cancelError ? `Stopping… ${start.device} refused to stop (${start.cancelError}). Trying again…`
+    : `Stopping… ${start.device} has not confirmed yet.`;
   return `<div class="remote-start-strip ds-status-row" data-stage="stopping" data-wrap><span class="remote-start-status ds-status-row-main" role="status"><span class="support-spinner" data-state-tone="remote" aria-hidden="true"></span><span class="remote-start-text ds-status-row-text">${escape(text)}</span></span><button type="button" class="ds-btn" data-remote-start="give-up"><span>Get my prompt back</span></button></div>`;
 }
 
@@ -192,7 +194,7 @@ export function onRemoteStartProgress(event: RemoteStartProgress): void {
   if (event.reason === 'stop_confirmed' ? start.reason !== 'may_have_run' : event.fromReply && start.stage === 'error' && start.reason) return;
   // A frame that arrives late never moves a start backwards, except into an error.
   if (event.stage !== 'error' && STAGES.indexOf(event.stage) < STAGES.indexOf(start.stage)) return;
-  Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null, reason: event.stage === 'error' ? event.reason ?? null : null });
+  Object.assign(start, { stage: event.stage, repo: event.repo ?? start.repo, percent: event.stage === 'downloading' ? event.percent ?? null : null, detail: event.stage === 'error' || event.stage === 'starting' ? event.detail ?? null : null, reason: event.stage === 'error' ? event.reason ?? null : null, cancelError: event.stage === 'starting' && event.reason === 'cancel_refused' ? event.detail ?? null : event.stage === 'error' || event.attached ? null : start.cancelError });
   start.onStage?.(start);
   if (event.attached) { start.attached = true; if (start.waiting) start.settle?.(); }
   // A start being cancelled, or one whose reply was lost, ends with this frame.

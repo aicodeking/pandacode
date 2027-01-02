@@ -204,8 +204,14 @@ pub(super) const QUEUE_ELSEWHERE_SQL: &str = concat!("SELECT ", queue_elsewhere!
 pub(crate) const QUEUED_COLUMNS: &str = concat!("id,session_id,position,text,attachments,created_at,updated_at,unattended,COALESCE((SELECT ", queue_elsewhere!(), " FROM sessions WHERE id=queued_messages.session_id),0)");
 /// `Store::keep_unstarted`'s row.
 pub(super) const KEEP_UNSTARTED_SQL: &str = concat!("UPDATE sessions SET remote_device=NULL,remote_start_copy=0,status='idle',", unstarted_mark!(), ",draft=0 WHERE id=?1 AND remote_device IS NOT NULL AND remote_session IS NULL");
-/// Linked drafts with late follow-ups, and the one row of that host task they belong to.
-pub(super) const LINKED_DRAFT_QUEUES_SQL: &str = "SELECT d.id,m.id FROM sessions d JOIN sessions m ON m.remote_session=d.remote_session AND m.remote_device IS NOT NULL WHERE d.draft=1 AND d.remote_device IS NULL AND d.remote_session IS NOT NULL AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=d.id) GROUP BY d.id HAVING COUNT(*)=1";
+/// Linked drafts (including previously-published ones with no local user messages) with late
+/// follow-ups, and the one row of that host task they belong to.
+pub(super) const LINKED_DRAFT_QUEUES_SQL: &str = "SELECT d.id,m.id FROM sessions d JOIN sessions m ON m.remote_session=d.remote_session AND m.remote_device IS NOT NULL WHERE d.remote_device IS NULL AND d.remote_session IS NOT NULL AND d.remote_session<>'unstarted' AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=d.id AND role='user') AND EXISTS(SELECT 1 FROM queued_messages WHERE session_id=d.id) GROUP BY d.id HAVING COUNT(*)=1";
+/// Whether `from` (`?1`) has a persisted link to remote mirror `to` (`?2`), with no local user
+/// messages and not running on another computer.
+pub(super) const DRAFT_LINKED_TO_MIRROR_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions d JOIN sessions m ON m.id=?2 WHERE d.id=?1 AND d.project_id=m.project_id AND d.remote_device IS NULL AND d.remote_session IS NOT NULL AND d.remote_session<>'unstarted' AND m.remote_device IS NOT NULL AND m.remote_session=d.remote_session AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=d.id AND role='user'))";
+/// Whether `from` (`?1`) is a draft eligible to move entries into an active pending mirror `to` (`?2`).
+pub(super) const DRAFT_PENDING_FOR_MIRROR_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sessions d JOIN sessions m ON m.id=?2 WHERE d.id=?1 AND d.project_id=m.project_id AND d.remote_device IS NULL AND (d.remote_session IS NULL OR d.remote_session='unstarted') AND m.remote_device IS NOT NULL AND m.remote_session IS NULL AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=d.id AND role='user'))";
 /// A draft with queued follow-ups (a remote start that failed, was cut off, or linked to a row that is gone)
 /// becomes a listed task: a draft is listed nowhere and swept at launch, its queue with it. The queue keeps
 /// or gets its mark, so nothing sends it here by itself. Through `sessions_draft`.

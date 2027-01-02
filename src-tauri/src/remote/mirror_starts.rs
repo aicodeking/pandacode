@@ -93,6 +93,11 @@ impl Viewer {
         self.starts.contains_key(id) || self.starts.values().any(|start| sent_from(&start.draft)) || self.uploads.values().any(|upload| sent_from(&upload.draft))
     }
 
+    /// Whether an active pending start links draft `from` to mirror row `to`.
+    pub(crate) fn links(&self, from: &str, to: &str) -> bool {
+        self.open_start(to).is_some_and(|start| start.draft.as_deref() == Some(from))
+    }
+
     /// Forgets a start that ended; whether the user had stopped it. One that [`MAY_HAVE_RUN`] is noted
     /// nowhere: a page that asks later then warns about it, as about any start nobody knows the end of.
     pub(super) fn end(&mut self, local: &str, start_id: &str, linked: bool, reason: Option<&str>) -> bool {
@@ -171,6 +176,25 @@ impl Viewer {
 /// Whether a start of `id` is pending, so nothing queued under it may run yet.
 pub(crate) fn starting(app: &tauri::AppHandle, id: &str) -> bool {
     remote(app).lock().viewer.starting(id)
+}
+
+/// Runs `f` while holding the remote lock before the caller takes `AppState::store` (matching
+/// `commit` and `attach_own`'s lock order), closing the TOCTOU window between checking pending
+/// starts and mutating queued messages.
+pub(crate) fn with_viewer<T>(app: &tauri::AppHandle, f: impl FnOnce(&Viewer) -> T) -> T {
+    let state = remote(app);
+    let inner = state.lock();
+    f(&inner.viewer)
+}
+
+/// Tells the window why a background cancel retry did not settle yet, without ending the start
+/// or clearing `cancelling`.
+pub(super) fn cancel_refused(app: &tauri::AppHandle, device: &str, start_id: &str, error: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "remote://start-progress",
+        json!({"deviceId": device, "startId": start_id, "repo": null, "stage": "starting", "percent": null, "detail": error, "reason": "cancel_refused"}),
+    );
 }
 
 /// This run's starts by `startId`: `pending`, `linked` and `failed` (none of them may have run). A page that loads mid-start asks
@@ -388,6 +412,25 @@ pub(super) fn follow_cancel(app: &tauri::AppHandle, local: &str, start_id: &str)
     }
 }
 
+/// What `cancel_until_heard` does after `settle_cancel` returns.
+#[derive(Debug, PartialEq)]
+pub(super) enum CancelLoopAction {
+    /// Keep retrying after backoff while `start.cancelling` stays true.
+    Retry,
+    /// Log/report the refusal and keep retrying after backoff while `start.cancelling` stays true.
+    RetryRefused(String),
+    /// Settled; exit the loop.
+    Done,
+}
+
+pub(super) fn cancel_loop_action(settled: Result<Value>) -> CancelLoopAction {
+    match settled {
+        Ok(reply) if reply["pending"] == true => CancelLoopAction::Retry,
+        Ok(_) => CancelLoopAction::Done,
+        Err(error) => CancelLoopAction::RetryRefused(error),
+    }
+}
+
 async fn cancel_until_heard(app: tauri::AppHandle, local: String, start_id: String) {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut tries = 0;
@@ -403,9 +446,14 @@ async fn cancel_until_heard(app: tauri::AppHandle, local: String, start_id: Stri
             // The host is making the task: the start's own reply names it, and it is stopped then.
             Cancel::Unsupported | Cancel::TooLate => return,
             outcome => {
-                let settled = settle_cancel(&app, &app.state::<AppState>(), &local, &start, outcome, true).await;
-                if !settled.is_ok_and(|reply| reply["pending"] == true) {
-                    return;
+                let settled = settle_cancel(&app, &app.state::<AppState>(), &local, &start, outcome, true, false).await;
+                match cancel_loop_action(settled) {
+                    CancelLoopAction::Retry => {}
+                    CancelLoopAction::RetryRefused(error) => {
+                        eprintln!("PandaCode Connect: could not cancel a start on {}: {error}", crate::remote::device_label(device));
+                        cancel_refused(&app, device, &start_id, &error);
+                    }
+                    CancelLoopAction::Done => return,
                 }
             }
         }
@@ -430,8 +478,10 @@ pub(super) enum Settle {
 }
 
 /// Decides that by `start_id`, never by the row alone: `local` may have been sent again while the answer
-/// was on its way, and that newer start is left as it is.
-pub(super) fn settle(viewer: &mut Viewer, local: &str, start_id: &str, outcome: Cancel) -> Settle {
+/// was on its way, and that newer start is left as it is. `clear_on_refusal`: true only for the
+/// synchronous `remote_cancel_start` IPC (whose UI caller catches `Err`); background cancel loops keep
+/// `cancelling = true` so `Viewer::end` still stops a completed task and `Viewer::give_up` still matches.
+pub(super) fn settle(viewer: &mut Viewer, local: &str, start_id: &str, outcome: Cancel, clear_on_refusal: bool) -> Settle {
     let open = viewer.own_start(local, start_id).is_some();
     match outcome {
         Cancel::Started(session) if open => Settle::Link(session),
@@ -441,8 +491,10 @@ pub(super) fn settle(viewer: &mut Viewer, local: &str, start_id: &str, outcome: 
         Cancel::Cancelled => Settle::Over,
         Cancel::Pending | Cancel::Unsupported | Cancel::TooLate => Settle::Unsettled,
         Cancel::Refused(error) => {
-            if let Some(start) = viewer.starts.get_mut(local).filter(|start| start.start_id == start_id) {
-                start.cancelling = false;
+            if clear_on_refusal {
+                if let Some(start) = viewer.starts.get_mut(local).filter(|start| start.start_id == start_id) {
+                    start.cancelling = false;
+                }
             }
             Settle::Refused(error)
         }
@@ -754,12 +806,12 @@ mod tests {
             (Cancel::Refused("Off.".into()), Settle::Refused("Off.".into())),
         ] {
             let (mut viewer, _) = sent_again("D");
-            assert_eq!(settle(&mut viewer, "D", "s1", outcome), settled);
+            assert_eq!(settle(&mut viewer, "D", "s1", outcome, true), settled);
             let newer = viewer.open_start("D").expect("still starting");
             assert_eq!((newer.start_id.as_str(), newer.cancelling), ("s2", true), "{settled:?}");
         }
         // Its own answers do settle it.
-        let own = |outcome| { let (mut viewer, _) = sent_again("D"); (settle(&mut viewer, "D", "s2", outcome), viewer.starts["D"].cancelling) };
+        let own = |outcome| { let (mut viewer, _) = sent_again("D"); (settle(&mut viewer, "D", "s2", outcome, true), viewer.starts["D"].cancelling) };
         assert_eq!(own(Cancel::Cancelled), (Settle::End, true));
         assert_eq!(own(Cancel::Started("h2".into())), (Settle::Link("h2".into()), true));
         assert_eq!(own(Cancel::Refused("Off.".into())), (Settle::Refused("Off.".into()), false));
@@ -767,7 +819,62 @@ mod tests {
         let (mut viewer, _) = sent_again("D");
         viewer.starts.clear();
         viewer.ended.insert("s2".into(), true);
-        assert_eq!(settle(&mut viewer, "D", "s2", Cancel::Started("h2".into())), Settle::AlreadyLinked);
+        assert_eq!(settle(&mut viewer, "D", "s2", Cancel::Started("h2".into()), true), Settle::AlreadyLinked);
+    }
+
+    /// Background cancel loops (`resume_cancel` and `cancel_until_heard`) keep `cancelling = true`
+    /// on `Cancel::Refused`, stay retryable, and never silently drop Stop or break `Viewer::give_up`.
+    #[test]
+    fn background_cancel_refusal_keeps_cancelling_and_retries() {
+        use super::super::{resume_cancel_outcome, Asked};
+
+        // 1. Synchronous IPC (`clear_on_refusal = true`) clears `cancelling` on refusal.
+        let mut sync_viewer = Viewer::default();
+        sync_viewer.starts.insert("row".into(), PendingStart { cancelling: true, ..pending("s1", "draft") });
+        assert_eq!(settle(&mut sync_viewer, "row", "s1", Cancel::Refused("Off.".into()), true), Settle::Refused("Off.".into()));
+        assert!(!sync_viewer.starts["row"].cancelling);
+
+        // 2. Background cancel loop (`clear_on_refusal = false`) preserves `cancelling = true`.
+        let mut bg_viewer = Viewer::default();
+        bg_viewer.starts.insert("row".into(), PendingStart { cancelling: true, ..pending("s1", "draft") });
+        assert_eq!(settle(&mut bg_viewer, "row", "s1", Cancel::Refused("Off.".into()), false), Settle::Refused("Off.".into()));
+        assert!(bg_viewer.starts["row"].cancelling, "refusal in background must not drop Stop");
+        // If the task completes and links later, Viewer::end still sees `cancelling == true` and stops it.
+        let mut end_viewer = Viewer::default();
+        end_viewer.starts.insert("row".into(), bg_viewer.starts["row"].clone());
+        assert!(end_viewer.end("row", "s1", true, None), "completed task is still stopped");
+        // And Viewer::give_up still matches so "Get my prompt back" is never broken.
+        let (row, start) = bg_viewer.give_up("draft", Some("s1")).expect("give_up still matches after refusal");
+        assert_eq!((row.as_str(), start.start_id.as_str()), ("row", "s1"));
+
+        // 3. Both background loop decision helpers treat refusal as retryable, never silent exit / Follow.
+        assert_eq!(resume_cancel_outcome(&Err("Off.".into())), Asked::Unsettled);
+        assert_eq!(resume_cancel_outcome(&Ok(json!({"cancelled": false, "pending": true}))), Asked::Unsettled);
+        assert_eq!(resume_cancel_outcome(&Ok(json!({"cancelled": true}))), Asked::Ended);
+        assert_eq!(cancel_loop_action(Err("Off.".into())), CancelLoopAction::RetryRefused("Off.".into()));
+        assert_eq!(cancel_loop_action(Ok(json!({"cancelled": false, "pending": true}))), CancelLoopAction::Retry);
+        assert_eq!(cancel_loop_action(Ok(json!({"cancelled": true}))), CancelLoopAction::Done);
+
+        // 4. Wiring check: synchronous `cancel_start` clears on refusal; background loops do not.
+        let mirror = include_str!("mirror.rs");
+        fn body<'a>(src: &'a str, name: &str) -> &'a str {
+            let from = &src[src.find(name).unwrap()..];
+            &from[..from.find("\n}\n").unwrap()]
+        }
+        assert!(body(mirror, "async fn cancel_start(").contains("settle_cancel(app, state, local, &start, outcome, thread, true)"));
+        assert!(body(mirror, "async fn resume_cancel(").contains("settle_cancel(app, &app.state::<AppState>(), local, start, outcome, true, false)"));
+        assert!(body(include_str!("mirror_starts.rs"), "async fn cancel_until_heard(").contains("settle_cancel(&app, &app.state::<AppState>(), &local, &start, outcome, true, false)"));
+    }
+
+    #[test]
+    fn viewer_links_only_an_active_pending_start_for_its_draft_and_mirror() {
+        let mut viewer = Viewer::default();
+        viewer.starts.insert("mirror".into(), pending("s1", "draft"));
+        assert!(viewer.links("draft", "mirror"));
+        assert!(!viewer.links("other", "mirror"));
+        assert!(!viewer.links("draft", "other"));
+        viewer.starts.get_mut("mirror").unwrap().ending = true;
+        assert!(!viewer.links("draft", "mirror"), "ending start no longer links");
     }
 
     /// The task of the start that was replaced is stopped on its host until that is confirmed, by one caller.

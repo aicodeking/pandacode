@@ -57,7 +57,7 @@ function attachmentLabel(entry: QueuedMessage): string {
 
 function row(entry: QueuedMessage, index: number, view: QueueView): string {
   if (entry.id === view.editingId) {
-    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">${escape(entry.text)}</textarea>
+    return `<li class="queue-row editing" data-queue-id="${escape(entry.id)}" tabindex="-1"><div class="queue-edit-head"><span class="queue-badge">Editing</span><span class="queue-edit-notice" role="note">You are editing a queued message. Save or cancel the edit to let it run.</span></div><textarea class="queue-edit" aria-label="Edit queued message" rows="2">${escape(entry.text)}</textarea>
       <div class="queue-edit-actions"><button type="button" class="secondary-button" data-action="queue-cancel">Cancel edit</button><button type="button" class="primary-button" data-action="queue-save">Save</button></div></li>`;
   }
   const preview = escape(entry.text.slice(0, 60));
@@ -103,16 +103,34 @@ export function queuePanel(view: QueueView): string {
 }
 
 /** Remembers the queue control that has focus in `root`. The result, called after a redraw, gives focus back to that
- * control, or to its row (the first one for the heading's button) when it is gone. */
+ * control (preserving `.queue-edit`'s text and selection while editing), or to its row (the first one for the heading's button) when it is gone. */
 export function queueFocus(root: ParentNode & Node): (() => void) | undefined {
   const active = document.activeElement as HTMLElement | null;
   if (!active?.closest('.queue-panel') || !root.contains(active)) return undefined;
   const id = active.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId, action = active.dataset.action;
+  const editing = Boolean(active.classList?.contains('queue-edit'));
+  const editValue = editing && 'value' in active ? (active as HTMLTextAreaElement).value : undefined;
+  const editStart = editing && 'selectionStart' in active ? (active as HTMLTextAreaElement).selectionStart : null;
+  const editEnd = editing && 'selectionEnd' in active ? (active as HTMLTextAreaElement).selectionEnd : null;
+  const editDir = editing && 'selectionDirection' in active ? (active as HTMLTextAreaElement).selectionDirection : undefined;
   return () => {
     if (active.isConnected || (document.activeElement && document.activeElement !== document.body)) return;
     const row = root.querySelector<HTMLElement>(id ? `.queue-row[data-queue-id="${CSS.escape(id)}"]` : '.queue-row');
+    if (editing) {
+      const edit = row?.querySelector<HTMLTextAreaElement>('.queue-edit');
+      if (edit) {
+        if (editValue !== undefined && edit.value !== editValue) edit.value = editValue;
+        edit.focus({ preventScroll: true });
+        if (editStart !== null && editEnd !== null && typeof edit.setSelectionRange === 'function') {
+          edit.setSelectionRange(editStart, editEnd, editDir ?? undefined);
+        }
+        return;
+      }
+      row?.focus({ preventScroll: true });
+      return;
+    }
     const scope = id ? row : root.querySelector<HTMLElement>('.queue-heading');
-    const again = action ? scope?.querySelector<HTMLElement>(`button[data-action="${action}"]:not(:disabled)`) : null;
+    const again = action ? scope?.querySelector<HTMLElement>(`button[data-action="${CSS.escape(action)}"]:not(:disabled)`) : null;
     (again ?? row)?.focus({ preventScroll: true });
   };
 }

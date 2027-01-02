@@ -447,6 +447,8 @@ mod tests {
         refused(&state, &source, &["late"]);
 
         // This one links: its row gets the queue, and a later entry is not for this computer either.
+        // Because `source` was published (`draft = 0`) with zero local user messages, reopening delivers
+        // that late follow-up to `mirror` as well.
         let mirror = send(&state, &source);
         super::super::attach(&state, &mirror, "h1", Some(&source)).unwrap();
         assert_eq!(queued(&state.store.lock().unwrap(), &mirror), ["late"]);
@@ -454,7 +456,23 @@ mod tests {
         refused(&state, &source, &["later"]);
         drop(state);
         let state = reopen();
-        refused(&state, &source, &["later"]);
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.session(&source).unwrap().draft);
+            assert!(queued(&store, &source).is_empty(), "late follow-up moved to mirror on reopen");
+            assert_eq!(queued(&store, &mirror), ["late", "later"]);
+        }
+
+        // Once the published source has a local user message, its queue stays local on reopen.
+        state.store.lock().unwrap().message(&source, "user", "Use this worktree here").unwrap();
+        add(&state, &source, "local-later");
+        drop(state);
+        let state = reopen();
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(queued(&store, &source), ["local-later"]);
+            assert_eq!(queued(&store, &mirror), ["late", "later"]);
+        }
 
         // A reused draft's queue is marked as soon as its start fails, not at the next restart.
         let reused = state.store.lock().unwrap().create_session(&project, "claude", "sonnet", "full").unwrap().id;

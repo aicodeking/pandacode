@@ -66,28 +66,96 @@ test('while a start is pending a queue says once what it waits for, with no Stee
   assert.match(main, /=> \{ if \(queueOf\(s\.id\)\.length && state\.sessionId === s\.id\) renderComposer\(\); return call<\{ sessionId: string; note\?: string \}>\('remote_start_task'/);
 });
 
-test('a queue control that a redraw takes away gives its focus to its row', () => {
+test('a queue control or editor that a redraw replaces restores focus cleanly', () => {
+  // Editing row markup itself must be focusable (`tabindex`) so row fallback never drops to document.body.
+  const editingHtml = panel({ editingId: 'q1' });
+  assert.match(editingHtml, /<li class="queue-row editing" data-queue-id="q1" tabindex="(?:-1|0)">/);
+  assert.match(panel(), /<li class="queue-row" data-queue-id="q1" draggable="false" tabindex="0"/);
+
   const { document: page, CSS: css } = globalThis;
   try {
-    globalThis.CSS = { escape: String };
+    const escaped = [];
+    globalThis.CSS = { escape: value => { escaped.push(value); return String(value).replace(/["\\]/g, '\\$&'); } };
     const body = {}, focused = [];
-    const control = (name, extra = {}) => ({ isConnected: true, dataset: {}, focus() { focused.push(name); globalThis.document.activeElement = this; }, ...extra });
-    const redraw = (action, left) => {
-      const row = control('row'), old = control('old', { dataset: { action } });
+    // Strict focusable check: only controls or elements with an explicit tabindex can take focus.
+    const node = (name, { focusable = true, ...extra } = {}) => ({
+      isConnected: true,
+      dataset: {},
+      classList: { contains: () => false },
+      focus() {
+        if (!focusable) return;
+        focused.push(name);
+        globalThis.document.activeElement = this;
+      },
+      ...extra,
+    });
+
+    const redrawButton = (action, left, rowFocusable = true) => {
+      escaped.length = 0;
+      const row = node('row', { focusable: rowFocusable }), old = node('old', { dataset: { action } });
       old.closest = selector => selector === '.queue-panel' ? {} : { dataset: { queueId: 'q1' } };
-      row.querySelector = selector => left.includes(selector.match(/data-action="([^"]+)"/)[1]) ? control(`new ${action}`) : null;
+      row.querySelector = selector => {
+        const match = selector.match(/^button\[data-action="([^"]+)"\]:not\(:disabled\)$/);
+        return match && left.includes(match[1]) ? node(`new ${action}`) : null;
+      };
       const root = { contains: () => true, querySelector: () => row };
       globalThis.document = { body, activeElement: old };
       const restore = queueFocus(root);
       old.isConnected = false; globalThis.document.activeElement = body; focused.length = 0;
       restore();
-      return [...focused];
+      return { focused: [...focused], escaped: [...escaped] };
     };
-    assert.deepEqual(redraw('queue-send-now', ['queue-edit']), ['row']);
-    assert.deepEqual(redraw('queue-edit', ['queue-edit']), ['new queue-edit']);
+
+    assert.deepEqual(redrawButton('queue-send-now', ['queue-edit']).focused, ['row']);
+    const kept = redrawButton('queue-edit', ['queue-edit']);
+    assert.deepEqual(kept.focused, ['new queue-edit']);
+    assert.ok(kept.escaped.includes('queue-edit'), 'action selector uses CSS.escape');
+    assert.deepEqual(redrawButton('queue-send-now', [], false).focused, [], 'non-focusable row would drop focus to body');
+
+    // Editing `.queue-edit` restores focus, unsaved value, and selection range across redraws.
+    let selection;
+    const oldEdit = node('old-edit', {
+      classList: { contains: name => name === 'queue-edit' },
+      value: 'Unsaved edit text',
+      selectionStart: 7,
+      selectionEnd: 11,
+      selectionDirection: 'forward',
+      closest: selector => selector === '.queue-panel' ? {} : { dataset: { queueId: 'q1' } },
+    });
+    const newEdit = node('new-edit', {
+      classList: { contains: name => name === 'queue-edit' },
+      value: 'Then deploy it there',
+      setSelectionRange(start, end, dir) { selection = [start, end, dir]; },
+    });
+    const editRow = node('editing-row', {
+      focusable: true,
+      querySelector: selector => selector === '.queue-edit' ? newEdit : null,
+    });
+    globalThis.document = { body, activeElement: oldEdit };
+    const restoreEdit = queueFocus({ contains: () => true, querySelector: () => editRow });
+    oldEdit.isConnected = false; globalThis.document.activeElement = body; focused.length = 0;
+    restoreEdit();
+    assert.deepEqual(focused, ['new-edit']);
+    assert.equal(newEdit.value, 'Unsaved edit text');
+    assert.deepEqual(selection, [7, 11, 'forward']);
+
+    // If editing ended during the redraw (`.queue-edit` gone), focus falls back to the focusable row.
+    const endedRow = node('row-after-edit', { focusable: true, querySelector: () => null });
+    oldEdit.isConnected = true;
+    globalThis.document = { body, activeElement: oldEdit };
+    const restoreEnded = queueFocus({ contains: () => true, querySelector: () => endedRow });
+    oldEdit.isConnected = false; globalThis.document.activeElement = body; focused.length = 0;
+    restoreEnded();
+    assert.deepEqual(focused, ['row-after-edit']);
+
     globalThis.document = { body, activeElement: { closest: () => null } };
     assert.equal(queueFocus({}), undefined, 'focus elsewhere is left alone');
   } finally { globalThis.document = page; globalThis.CSS = css; }
+});
+
+test('queue-resume is guarded against pending remote starts in message-queue-ops', () => {
+  const ops = readFileSync(new URL('../src/message-queue-ops.ts', import.meta.url), 'utf8');
+  assert.match(ops, /action === 'queue-steer' \|\| action === 'queue-send-now' \|\| action === 'queue-resume'/);
 });
 
 test('a stop the host confirmed replaces the text that said it was still tried, for that start only', async () => {

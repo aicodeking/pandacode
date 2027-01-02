@@ -707,10 +707,112 @@ fn a_queue_move_that_fails_halfway_leaves_every_entry_once() {
     let entry = |text: &str, unattended: bool| (text.to_string(), unattended);
     assert!(move_to_mirror(&store, &from, &to).is_err(), "only to a task on another computer");
     store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&to]).unwrap();
+    assert!(move_to_mirror(&store, &from, &to).is_err(), "an unrelated task cannot move into an arbitrary mirror");
+    store.mark_draft_linked(&from, "h1").unwrap();
     store.db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON queued_messages WHEN OLD.text='two' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     assert!(move_to_mirror(&store, &from, &to).unwrap_err().contains("injected"));
     assert_eq!((texts(&from), texts(&to)), (vec![entry("one", false), entry("two", false)], vec![entry("there", false)]));
     store.db.execute_batch("DROP TRIGGER refuse;").unwrap();
     assert_eq!(move_to_mirror(&store, &from, &to).unwrap().len(), 3);
     assert_eq!((texts(&from), texts(&to)), (vec![], vec![entry("there", false), entry("one", true), entry("two", true)]));
+}
+
+#[test]
+fn queue_move_requires_native_draft_to_mirror_linkage() {
+    let (store, draft) = store();
+    let project = store.session(&draft).unwrap().project_id;
+    let other_dir = std::env::temp_dir().join(format!("pandacode-queue-move-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_project = store.add_project(&other_dir).unwrap().id;
+    let mirror = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let other_mirror = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let unrelated = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let cross_project = store.create_session(&other_project, "claude", "sonnet", "full").unwrap().id;
+    store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h1' WHERE id=?1", [&mirror]).unwrap();
+    store.db.execute("UPDATE sessions SET remote_device='host',remote_session='h2' WHERE id=?1", [&other_mirror]).unwrap();
+    insert(&store, &unrelated, "secret", &json!([]), Origin::Attended).unwrap();
+    insert(&store, &draft, "follow-up", &json!([]), Origin::Attended).unwrap();
+
+    // Unrelated local task -> mirror is refused.
+    assert!(move_to_mirror(&store, &unrelated, &mirror).unwrap_err().contains("draft that started"));
+    assert_eq!(list(&store, Some(&unrelated)).unwrap().len(), 1);
+    assert!(list(&store, Some(&mirror)).unwrap().is_empty());
+
+    // Unstarted draft -> linked mirror without active pending link is refused.
+    store.mark_unstarted(&draft).unwrap();
+    assert!(move_to_mirror(&store, &draft, &mirror).is_err());
+
+    // Draft linked to a different mirror is refused.
+    store.mark_draft_linked(&draft, "h2").unwrap();
+    assert!(move_to_mirror(&store, &draft, &mirror).is_err());
+
+    // Another remote mirror -> mirror is refused.
+    assert!(move_to_mirror(&store, &other_mirror, &mirror).is_err());
+
+    // Cross-project draft with same remote_session is refused.
+    store.mark_draft_linked(&cross_project, "h1").unwrap();
+    insert(&store, &cross_project, "cross", &json!([]), Origin::Attended).unwrap();
+    assert!(move_to_mirror(&store, &cross_project, &mirror).is_err());
+
+    // Draft linked to mirror but now holding a local user message is refused.
+    store.mark_draft_linked(&draft, "h1").unwrap();
+    store.message(&draft, "user", "Run locally instead").unwrap();
+    assert!(move_to_mirror(&store, &draft, &mirror).is_err());
+
+    // Legitimately linked draft (both draft=1 and published draft=0 with zero local user messages) succeeds.
+    for is_draft in [1i64, 0i64] {
+        let linked = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+        store.db.execute("UPDATE sessions SET draft=?2 WHERE id=?1", params![linked, is_draft]).unwrap();
+        store.mark_draft_linked(&linked, "h1").unwrap();
+        insert(&store, &linked, &format!("ok-{is_draft}"), &json!([]), Origin::Attended).unwrap();
+        let moved = move_to_mirror(&store, &linked, &mirror).unwrap();
+        assert!(moved.iter().any(|e| e.text == format!("ok-{is_draft}") && e.unattended));
+        assert!(list(&store, Some(&linked)).unwrap().is_empty());
+    }
+
+    // Active pending start (`pending_link = true`) allows moving into an unlinked mirror row,
+    // while still refusing if `from` has local user messages.
+    let pending_draft = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let pending_mirror = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    store.db.execute("UPDATE sessions SET remote_device='host',remote_session=NULL WHERE id=?1", [&pending_mirror]).unwrap();
+    store.mark_unstarted(&pending_draft).unwrap();
+    insert(&store, &pending_draft, "during-start", &json!([]), Origin::Attended).unwrap();
+    assert!(move_to_mirror_with(&store, &pending_draft, &pending_mirror, false).is_err());
+    let moved = move_to_mirror_with(&store, &pending_draft, &pending_mirror, true).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].text, "during-start");
+    store.message(&pending_draft, "user", "local").unwrap();
+    insert(&store, &pending_draft, "local-followup", &json!([]), Origin::Attended).unwrap();
+    assert!(move_to_mirror_with(&store, &pending_draft, &pending_mirror, true).is_err());
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[test]
+fn steer_entry_and_queue_take_guards_enforce_ownership_and_remote_state() {
+    let (store, a) = store();
+    let project = store.session(&a).unwrap().project_id;
+    let b = store.create_session(&project, "claude", "sonnet", "full").unwrap().id;
+    let entry_a = insert(&store, &a, "for-a", &json!([]), Origin::Attended).unwrap();
+
+    // `steer_entry_send_id` refuses an entry belonging to another task.
+    assert_eq!(steer_entry_send_id(&store, &a, &entry_a.id).unwrap(), entry_send_id(&entry_a));
+    assert!(steer_entry_send_id(&store, &b, &entry_a.id).unwrap_err().contains("another task"));
+
+    // `take_here_if` refuses pending starts even when `resume = true`, without clearing `unstarted`.
+    store.mark_unstarted(&a).unwrap();
+    assert!(take_here_if(&store, &entry_a.id, true, |sid| sid == a).unwrap_err().contains("still starting"));
+    assert!(store.queue_elsewhere(&a).unwrap(), "pending-start refusal did not unmark elsewhere");
+    assert_eq!(list(&store, Some(&a)).unwrap().len(), 1);
+
+    // `remove_steered_here` refuses both pending starts and `queue_elsewhere` entries.
+    assert!(remove_steered_here(&store, &entry_a.id, |sid| sid == a).unwrap_err().contains("still starting"));
+    assert!(remove_steered_here(&store, &entry_a.id, |_| false).unwrap_err().contains("another computer"));
+    assert_eq!(list(&store, Some(&a)).unwrap().len(), 1);
+
+    // Once allowed to run locally, `remove_steered_here` deletes and counts the delivery.
+    store.run_queue_here(&a).unwrap();
+    let before = deliveries(&a);
+    assert_eq!(remove_steered_here(&store, &entry_a.id, |_| false).unwrap(), Some(a.clone()));
+    assert_eq!(deliveries(&a), before + 1);
+    assert!(list(&store, Some(&a)).unwrap().is_empty());
 }

@@ -313,7 +313,7 @@ export function createQueueOps(d: QueueDeps) {
   async function queueAction(action: string, element: HTMLElement): Promise<void> {
     const s = d.actionTask(element); if (!s) return;
     const id = element.closest<HTMLElement>('[data-queue-id]')?.dataset.queueId ?? '';
-    if (action === 'queue-steer' || action === 'queue-send-now') {
+    if (action === 'queue-steer' || action === 'queue-send-now' || action === 'queue-resume') {
       // Nothing runs yet, and what is queued goes to that computer.
       const starting = remoteStart(s.id);
       if (starting && starting.stage !== 'error') { d.notify(`${starting.device} is still starting this task; the message stays queued.`); return; }
@@ -362,6 +362,8 @@ export function createQueueOps(d: QueueDeps) {
     // The open thread's team may not be known yet: like sendDraft, wait for its load (openThread dispatches again then),
     // so a team thread's message never goes out as a plain one.
     if (id === state.sessionId && d.threadLoading()) return;
+    const starting = remoteStart(id);
+    if (starting && starting.stage !== 'error') return;
     if (!task || !next || d.isBotProject(task.projectId) || (state.queueHolds.has(id) && next.id !== first?.id) || state.queueBusy.has(id) || steeringQueued.has(next.id) || next.id === state.queueEditing || d.isRunning(id) || d.finishingStreams.has(id) || d.configuringSession(id) || task.archived) return;
     if (limitActive(task)) { setQueueHold(id, 'limited'); if (id === state.sessionId) d.renderComposer(); return; }
     state.queueBusy.add(id);

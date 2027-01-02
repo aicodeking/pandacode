@@ -372,6 +372,39 @@ test('a follow-up left by a failed start waits again when the task is sent again
   await expectWaitsForStart(page);
 });
 
+test('editing a queued follow-up keeps focus and text across a remote start redraw', async ({ page }) => {
+  await sendToStudio(page, 'Build it there');
+  for (let step = 0; step < 6; step++) await next(page);
+  await queueFollowUp(page, 'Then deploy it there');
+  await expectWaitsForStart(page);
+  await queued(page).getByRole('button', { name: 'Edit queued message 1' }).click();
+  const editor = page.locator('#composer .queue-edit');
+  await expect(editor).toBeFocused();
+  await editor.fill('Then deploy it with smoke tests');
+  await editor.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(5, 11));
+  // Trigger a composer redraw while editing: the remote start fails and restores the non-starting queue controls.
+  await page.evaluate(() => { (window as any).__remoteStartFail = 'No room'; });
+  await next(page);
+  await expect(page.locator('#composer .queue-hold')).toHaveText('Meant for another computer. Not sent.');
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue('Then deploy it with smoke tests');
+  expect(await editor.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([5, 11]);
+});
+
+test('a pending remote start queue transitions to active controls once attached', async ({ page }) => {
+  await sendToStudio(page, 'Build it there');
+  for (let step = 0; step < 6; step++) await next(page);
+  await queueFollowUp(page, 'Then deploy it there');
+  await expectWaitsForStart(page);
+  for (let step = 0; step < 2; step++) await next(page);
+  await expect(page.locator('#composer-area .composer-computer-fixed')).toHaveText('on Studio iMac');
+  await expect(queued(page)).toHaveCount(1);
+  await expect(queued(page)).toContainText('Then deploy it there');
+  await expect(page.locator('#composer .queue-hold')).toHaveCount(0);
+  await expect(queued(page).getByRole('button', { name: 'Steer now: Then deploy it there' })).toBeVisible();
+  await expect(queued(page).getByRole('button', { name: 'Send now: Then deploy it there' })).toBeVisible();
+});
+
 const runHere = (page: Page) => page.locator('#composer .queue-panel').getByRole('button', { name: 'Run on this computer', exact: true });
 const sentHere = (page: Page, sessionId: string) => page.evaluate(async sessionId => {
   const { invoke } = await import('/src/preview.ts' as string);

@@ -289,14 +289,23 @@ test('the host’s GitHub texts name the computer and are not prefixed twice', a
   }
 });
 
-test('a token set on the computer that GitHub refuses: the failed start’s action focuses the row’s text, which says so', async ({ page }) => {
+test('a token set on the computer that GitHub refuses: shows and focuses Refresh so status re-checks in place', async ({ page }) => {
   await page.addInitScript(() => { (window as any).__agentEnvironmentRejected = ['dev-studio:github']; });
   const strip = await failOnGh(page, KNOWN);
   await strip.getByRole('button', { name: 'Sign in to GitHub on Studio iMac' }).click();
-  const row = page.getByRole('tabpanel', { name: 'Remote access' }).locator('[data-agent-row="dev-studio:github"]');
+  const panel = page.getByRole('tabpanel', { name: 'Remote access' });
+  const row = panel.locator('[data-agent-row="dev-studio:github"]');
   const text = row.locator('[data-key="dev-studio:github:text"]');
+  const refresh = row.getByRole('button', { name: 'Refresh Studio iMac (GitHub)' });
   await expect(text).toHaveText('The GH_TOKEN or GITHUB_TOKEN set on Studio iMac isn’t accepted. Replace or remove it there. The GitHub CLI also reports this when it can’t reach GitHub.');
   await expect(row).not.toContainText('Signed in');
+  await expect(row.getByRole('button', { name: /Sign (in|out)/ })).toHaveCount(0);
+  await expect(refresh).toBeVisible();
+  await expect(refresh).toBeFocused();
+  // Once the token is replaced on the host, Refresh re-checks in place without reopening Settings.
+  await page.evaluate(() => { const w = window as any; w.__agentEnvironmentRejected = []; w.__agentEnvironment = ['dev-studio:github']; });
+  await refresh.click();
+  await expect(text).toHaveText('Signed in with a GH_TOKEN or GITHUB_TOKEN set on Studio iMac. Remove it there to sign in from here.');
   await expect(row.getByRole('button')).toHaveCount(0);
   await expect(text).toBeFocused();
 });

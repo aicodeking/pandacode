@@ -1703,13 +1703,25 @@ async fn resume_start(app: tauri::AppHandle, local: String, start_id: String) {
 }
 
 /// What one round of [`resume_start`] learned.
-enum Asked {
+#[derive(Debug, PartialEq)]
+pub(super) enum Asked {
     Ended,
     Running,
     /// It can't be cancelled: follow it with `task.startStatus`.
     Follow,
-    /// No answer, or a started task that is neither linked nor stopped yet.
+    /// No answer, a refused cancel to retry, or a started task that is neither linked nor stopped yet.
     Unsettled,
+}
+
+/// Maps a background `settle_cancel` result for [`resume_cancel`]: a refusal stays retryable
+/// (`Asked::Unsettled`, keeping `start.cancelling = true`) rather than switching to `Follow` and
+/// letting `resume_status` link the task without stopping it.
+pub(super) fn resume_cancel_outcome(settled: &Result<Value>) -> Asked {
+    match settled {
+        Ok(reply) if reply["pending"] == true => Asked::Unsettled,
+        Ok(_) => Asked::Ended,
+        Err(_) => Asked::Unsettled,
+    }
 }
 
 async fn resume_cancel(app: &tauri::AppHandle, local: &str, start: &PendingStart) -> Asked {
@@ -1719,14 +1731,14 @@ async fn resume_cancel(app: &tauri::AppHandle, local: &str, start: &PendingStart
         Cancel::Unsupported | Cancel::TooLate => Asked::Follow,
         Cancel::Pending => Asked::Unsettled,
         // Made before the cancel arrived: the user asked for it to stop.
-        outcome => match settle_cancel(app, &app.state::<AppState>(), local, start, outcome, true).await {
-            Ok(reply) if reply["pending"] == true => Asked::Unsettled,
-            Ok(_) => Asked::Ended,
-            Err(error) => {
+        outcome => {
+            let settled = settle_cancel(app, &app.state::<AppState>(), local, start, outcome, true, false).await;
+            if let Err(error) = &settled {
                 eprintln!("PandaCode Connect: could not cancel a start on {}: {error}", super::device_label(&start.device));
-                Asked::Follow
+                starts::cancel_refused(app, &start.device, &start.start_id, error);
             }
-        },
+            resume_cancel_outcome(&settled)
+        }
     }
 }
 
@@ -1903,9 +1915,10 @@ pub(super) fn cancel_outcome(reply: &Result<Value>) -> Cancel {
 }
 
 /// Acts on what `task.cancelStart` answered about `start` ([`starts::settle`]); the `remote_cancel_start`
-/// reply. `stop`: stop a task already made here too (the window stops its own).
-async fn settle_cancel(app: &tauri::AppHandle, state: &AppState, local: &str, start: &PendingStart, outcome: Cancel, stop: bool) -> Result<Value> {
-    let settled = starts::settle(&mut remote(app).lock().viewer, local, &start.start_id, outcome);
+/// reply. `stop`: stop a task already made here too (the window stops its own). `clear_on_refusal`: true
+/// only for synchronous `remote_cancel_start`; background loops preserve `cancelling = true`.
+async fn settle_cancel(app: &tauri::AppHandle, state: &AppState, local: &str, start: &PendingStart, outcome: Cancel, stop: bool, clear_on_refusal: bool) -> Result<Value> {
+    let settled = starts::settle(&mut remote(app).lock().viewer, local, &start.start_id, outcome, clear_on_refusal);
     match settled {
         Settle::Link(session) => Ok(match link_started(app, state, local, start, &session, Some(stop)).await {
             // The row to stop: a worktree draft's start has one of its own.
@@ -2395,7 +2408,7 @@ async fn cancel_start(app: &tauri::AppHandle, state: &AppState, local: &str, sta
         }
     }
     // A machine thread already ended here: it is stopped there too. The window stops its own.
-    let settled = settle_cancel(app, state, local, &start, outcome, thread).await;
+    let settled = settle_cancel(app, state, local, &start, outcome, thread, true).await;
     if settled.as_ref().is_ok_and(|reply| reply["pending"] == true) {
         starts::follow_cancel(app, local, &start.start_id);
     }
